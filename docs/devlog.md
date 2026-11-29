@@ -2,6 +2,104 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-11-29: an eleventh Tailwind carrier; twelve window-B misses turn out unverifiable; a planted-bug "exercise" family
+
+**Stage(s):** review, live evaluation (no code changes: rule freeze)
+**Context:** This covers review from the 03:16Z run on 11-28 to the 13:49Z run on 11-29 (35
+runs). It also covers the live-evals at 01:31Z and 21:54Z on 11-28, and the 11-27 label-blind
+sample.
+
+### Challenges
+- **An eleventh carrier of the Tailwind-plugin template: `hostkeycss-bridge` 4.1.8 (andycam).**
+  - It was published at 16:01Z, three minutes after an empty 0.0.0-stage version. It was rank 18
+    in the 16:29Z run, which had its report by 16:43Z.
+  - Like the previous four, it scored 3.0 from `npm.dependency.missing` alone. Its payload is
+    `@andycam/motion-forge`, which returns 404 and is watched.
+  - It is the third copy of postcss-next's files: `plugin.js` is byte-identical to
+    `material-utils` 1.0.3 and to the OSV-labelled `tailwind-keyframe-utils` 1.0.8.
+  - It was recorded malicious at 17:52Z, 1.2 hours after its report existed, because the review
+    session was paused when the tick finished. A report was written for the owner. It was still
+    live at 17:43Z.
+- **The window-B misses: 12 of 18 are unverifiable, not missed malware.**
+  - The 01:31Z live-eval counted 18 window-B misses; 14 were strict misses, because OSV labels
+    them malicious.
+  - A miss batch took the 12 OSV-labelled ones. None could be judged on behaviour:
+    - `axp-data-manager-utils` (jikaya497), 11 versions: `index.js` only requires a dependency
+      pinned to an off-registry URL on artifacts.koliroute.com. That host is unknown and not on
+      the fetch list, so the payload wasn't fetched. They were recorded `unverified --reason
+      remote`. npm replaced the package with a security holder at 14:57Z on 11-27.
+    - `@omnitron-dev/omnitron` 0.4.18 was unpublished about 80 minutes after release. It was
+      never captured and Stage 2 skipped it as over the 16 MB no-hook cap. It was recorded
+      `unverified --reason gone`.
+  - At 21:54Z, window-B misses fell from 18 to 7, and strict misses from 14 to 2: the two
+    `create-ai-agent-setup` 2.x versions. Unverified rose from 4 to 16.
+  - The 11-27 sample added one miss, `@jsprismarine/script-host` (own-binary download, unwanted).
+- **A family of four accounts publishing a deliberately planted bug.**
+  - `@sessionbridge/state-adapter` 1.1.0 swaps its own path writer for `setValue()` from a new
+    dependency, `@dotwise/object-path-utils`. Its 0.2.1 lets a crafted dotted key escape to
+    another top-level field.
+  - On 11-29 `@keyloft/profile-state` 1.0.0 (we.were.on.a.break) added a consumer. It reaches
+    the bug through its preferences API, and its top-level key allowlist doesn't stop it.
+  - `@dotwise/object-path-utils` 0.2.2, published 15 minutes before keyloft, closes the escape,
+    and `^0.2.0` now resolves to it.
+  - The READMEs call it a "security exercise". Nothing harms the installer. Both versions are
+    recorded unwanted (probe), and the owner has to rule.
+- **A bug in my own per-tick carrier check (scratch tooling, not the repo).**
+  - The check looked up `npm.dependency.missing` in `score_terms` as if it were a dict. It is a
+    list of `{rule_id, …}`, so the check could never match. It ran that way on the first 11-29
+    run.
+  - A corrected scan of all 454 report files on disk found no carrier without a verdict. The
+    reviewers had seen every hit anyway.
+  - **Lesson:** a check that can never fire looks the same as a quiet day. Test the check on a
+    known positive (`hostkeycss-bridge` in 20261128T162940Z) before relying on it.
+- **Smaller cases recorded under existing rulings:**
+  - `@awangxcode/qiro-baileys` 7.1.1-7.1.3: as well as the channel follow, a new self-updater
+    runs on import. It downloads newer versions from the registry and extracts them over its own
+    `node_modules`, past the app's lockfile, then restarts the app. Unwanted, and watched.
+  - `esqywz` 1.0.0: a dependency-confusion PoC whose listener is the template placeholder
+    `YOUR-LISTENER`, so nothing is sent. Unwanted (probe), and watched for a real host.
+  - `@maverick-doan/ddd-brisbane-demo-package` 0.3.0: prints `~/.aws/credentials` masked to the
+    install log, with no network. Benign under decision 0015. A later version that sends it
+    anywhere would be malicious.
+  - `keel-agent` 0.126.0 is unwanted again. 0.124.0 and 0.125.0 were benign only because the
+    build manifests that its Windows installer needs were missing.
+  - Baileys forks keep changing their dependency aliases. `@rizzxdc/baileys` 8.1.1 pulls
+    `npm:@skycodee/libsignal@*`. That owner has OSV-labelled Baileys versions, and its libsignal
+    is clean but watched.
+
+### Evaluation snapshot
+- **Live-eval at 21:54Z, labels 20261128T183134Z, window B:**
+  - flag-worthy: 2,528 TP, 560 FP, 7 FN; recall 99.7% [99.4-99.9%], precision 81.9%;
+  - strict: 23 of 25 (92.0% [75.0-97.8%]);
+  - OSV-only: 12 of 32 (37.5%).
+  - Verdicts: 25 malicious, 2,510 unwanted, 724 benign, 16 unverified (gone 3, remote 13).
+  - Of the 7 misses, 3 were read with no finding (1 new, 2 updates) and 4 had findings below the
+    report bar (all updates).
+  - The 01:31Z live-eval had 2,090 TP, 433 FP and 18 FN (99.1%), and strict 20 of 34.
+- **The 11-27 sample** (55 versions not reported): U1 20 benign; U2 19 benign and 1 unwanted;
+  U3 15 benign. No malicious.
+- **Queue:**
+  - 11-28 (21 runs, 03:16Z-23:35Z): 458 versions; 344 unwanted, 113 benign, 1 malicious
+    (`hostkeycss-bridge`).
+  - 11-29 to 13:49Z (14 runs): 267 versions; 206 unwanted, 61 benign.
+- **Disk:** the prunes at 16:48Z on 11-28 (35.87 GB) and 03:56Z on 11-29 (39.02 GB) kept the hold
+  at its 15 GB cap. 69 GB was free at 14:02Z on 11-29.
+
+### Open questions / next steps
+- The 11-28 sample is drawn at the next live-eval, which runs when the labels next sync.
+- After the freeze: a rule for the carrier template; the per-tick alert.
+- Owner rulings open:
+  - still from 11-27: keel-agent, @kurrent/kcap, holysheep-cli, @docmd/engine-rust,
+    react-native-litert-lm, koliroute (also axp-data-manager-utils), @ia-ccun/idea-plugin-share,
+    @ohos-ports/canvas-prebuilt, @twarimitswe/thprot;
+  - new:
+    - the planted-bug family above;
+    - `herdr-antigravity-status`: a disclosed mod copied into the user-wide Herdr folder;
+    - `thumbgate` 1.54.1: a detached self-refresh plus a telemetry ping, recorded benign;
+    - `t-cli-sfmc-cb-downloader` 1.0.14: a postinstall `npm audit fix`, recorded benign;
+    - whether benign verdicts from before 11-10 should be re-recorded under the stricter
+      download rulings (e.g. alpha-harness 0.8.4).
+
 ## 2026-11-28: a reviewer's helper takes the session down; four more Tailwind carriers; two old misses
 
 **Stage(s):** review, live evaluation (no code changes: rule freeze)
