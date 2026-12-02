@@ -2,6 +2,139 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-02: window B closes clean through two outages; npm sweeps the Tailwind campaign; its payloads were real but never in the feed
+
+**Stage(s):** collection, review, live evaluation (no code changes: rule freeze)
+**Context:** This covers review from the 11-30 00:57Z run to the 12-02 01:54Z run, and the end of
+window B (`[11-25 00:00Z, 12-02 00:00Z)`).
+- Review stopped on 11-30 when the session hit its usage limit. 23 runs (11-30 05:00Z to 12-01
+  03:19Z, 762 versions) queued up and were cleared on 12-01.
+- The VM went down twice on 12-01; the first time was a power cut.
+
+### Challenges
+- **Two outages on the last day of the window. The chain held; the cost was latency and
+  repository comparisons.**
+  - **First outage:** the host went down after 13:10Z. No tick was running: the last had finished
+    at 12:57Z. It booted at 16:15Z.
+    - The ticks at 13:26, 14:26 and 15:26 never ran.
+    - The verdict ledger, the last report, the checkpoint and the git tree were intact.
+  - **Its catch-up run, `20261201T162023Z`, started by the timer's `OnBootSec`:**
+    - chained from the last good run;
+    - 26,198 changes and 0 skipped, with the window covered;
+    - 105 minutes long, with 132 reports.
+  - **Measured cost of the catch-up:**
+    - **Stage 2 without files:** 1,314 of 14,750 (8.9%). The 25 runs before were at 6.3-15.3%,
+      so no visible loss of tarballs.
+    - **Stage 4 repository comparisons:** 1,246 versions compared and 4,818 left over
+      `MAX_REPO_COMPARISONS` (normal runs: 0, once 287). Flagged versions go first, so the
+      skipped ones had no other signal. Whether that hid a report can't be measured without
+      re-running Stage 4.
+    - **Latency:** releases from 12:26Z to 16:20Z were seen up to about 4 hours late.
+  - **Second outage:** between 19:29Z and 20:46Z, so the 20:06Z tick never ran. The 20:51Z run
+    caught up 7,908 changes with nothing over the comparison budget.
+  - **What broke on our side:** the restarts cleared `/tmp`, which held the session's background
+    watchers and helper scripts. The registry watcher now lives under the scratch directory.
+    Cached tarballs that were mid-download came back as zero-byte files, and a reviewer's reads
+    failed on them until they were deleted.
+- **npm swept the Tailwind-plugin campaign on 12-01, carriers and payloads together.**
+  - **Before the sweep:** five new carriers on 11-30, all recorded malicious, of which two use
+    the `lib/` variant: `stylesheet-sync-runtime` 3.0.6 and 3.0.7, `nextjs-uikit` 1.0.5,
+    `runtime-htch` 2.4.3, `mui-cards` 1.0.3 and `config-parser-utils` 2.1.3. `hunterx` 1.0.0 was
+    already gone (`unverified --reason gone`).
+  - **Inventory:** a registry search for the template's descriptions, together with the ledger,
+    found 58 copies at 03:20Z on 12-01: 11 armable (live, every payload name unregistered),
+    21 inert (live, a payload held by npm) and 26 removed.
+  - **The sweep:** npm acted between 11:34Z and 15:09Z. That covered the reported carriers
+    `material-utils`, `mui-cards`, `build-ui-utils`, `nextjs-uikit`, `class-registry-runtime`,
+    `runtime-htch`, `token-layout-parser` and `hostkeycss-bridge`. For six of them it also put the
+    payload package on hold; `nextjs-uikit`'s payload name was still unregistered at the close. The owner had not yet sent our reports for the 11-30 carriers.
+  - **The payloads were real.** Each of the six payloads npm put on hold shows earlier versions
+    in its packument (published 11-25 to 11-30), although every one returned 404 to us on 12-01
+    03:20Z. Five predate their carrier's release by 6 minutes to 8.5 hours. `runtime-htch`'s
+    payload had five versions, published by the carrier's own account.
+  - **The payloads never reached the public changes feed.** None of the six payload names
+    appears in any decision ledger from 11-24 to 11-30. So the carrier is the only half of this attack
+    Kitsunox can see, and `npm.dependency.missing` is the right signal: from where we stand the
+    payload really is missing.
+  - **The campaign resumed within two hours.** `motion-catalog-engine` (16:49Z) and
+    `materialui-cards` (16:51Z) appeared, each within two minutes of an empty `0.0.0-stage`.
+    - Both were reported in the 18:06Z run (ranks 66-68), 1-2 hours after release; the run
+      was late because of the catch-up.
+    - `motion-catalog-engine` 3.0.8 split its payload name across a line break, a syntax error,
+      so it could never load the payload. 3.0.9, 53 minutes later, fixes only that line.
+    - `materialui-cards` and `config-parser-utils` were unpublished by 20:40Z.
+  - **State at 12-02 01:39Z:** 3 armable copies, 21 inert, 36 removed.
+- **Two more malicious packages outside the campaign, both still live when found.**
+  - `wallet-adapter-wallets` 1.2.0 (the `sol-wallet-adapater` family): its postinstall downloads
+    an .exe from a file-share link and runs it.
+  - `awesome-node-utility-kit` 1.1.0: an obfuscated remote-access trojan. It polls its C2 every
+    15 seconds, runs `node -e` code it receives, and uploads and downloads files.
+  - npm put both on hold on 12-01, at 12:37Z and 12:41Z.
+- **CTF players' dependency-confusion probes from one challenge ("Spectral Corsair" /
+  ecto-modules, HackTheBox per two READMEs).**
+  - `ecto-probe-x7q` 1.0.0 pings webhook.site with no host data: unwanted, recorded as a probe.
+  - `confusion-pkg`, `corsair-nav` and `iter-9-smee` 99.9.9: the preinstall reads
+    `/flag.txt` (or `/flag`, `/app/flag.txt`) and sends only `found=yes|no` to a raw IP. Recorded
+    unwanted as probes. One bit of host state leaves the machine, which is an open owner ruling.
+  - `cursed-modules` 1000.0.0 beacons `os.hostname()` to webhook.site on import: malicious under
+    the 11-08 probe ruling, like `crassula` 1.0.0 on 12-01. OSV already holds the name from earlier
+    versions, so no report was written.
+- **Version ordering picks the wrong base.** `@marimo-team/frontend` 0.26.1-dev83's "previous" is
+  dev8, because prerelease identifiers compare as text. Stage 2 then diffed against a months-old
+  build and flagged files that hadn't changed. `@meshsdk/provider` (11-29) has the same cause.
+  Noted for after the freeze: use publish time for the diff base.
+
+### Evaluation snapshot
+- **Window B is closed, and the run is clean:**
+  - **Chain:** 167 chained runs (from 11-24 20:15Z through the 12-02 00:53Z run that covers the
+    close); 791,123 changes; 0 skipped; every feed range continues the last; every run is
+    marked window covered.
+  - **Gaps:** only three tick gaps over 75 minutes, all on 12-01: 234 and 105 minutes for the two
+    outages, and 106 minutes for the catch-up run itself.
+  - **Single rule version:** all 163 decision ledgers that overlap the window carry the same
+    pipeline fingerprint (Stage 1 `a9b50197`, Stage 2 `98dbd1a9`, Stage 3 `b14ed2f3`, Stage 4
+    28/`2c5cae80`) and the same report bar (6.0). None was re-scored.
+  - **Review coverage:** every one of the 5,174 reported versions published inside the window
+    has a verdict: 4,143 unwanted, 992 benign, 36 malicious and 3 unverified.
+- **Interim live-eval** (12-01 10:25Z, labels `20261201T072340Z`), **window B:**
+  - **Flag-worthy:** 3,783 TP, 883 FP, 10 FN; recall 99.7% [99.5-99.9%], precision 81.1%
+    [79.9-82.2%].
+  - **Strict:** 31 of 34 (91.2% [77.0-97.0%]).
+  - **OSV:** OSV-only recall 40.4%.
+  - **Rules:** single rule version, yes (150 runs at the time).
+  - Final numbers come from the next live-eval, with the D = 3 row on 12-05 and D = 7 on 12-09.
+- **Misses adjudicated:**
+  - `@whuthj/dsh-frpc-darwin-arm64` is benign: the frp binary's hash matches upstream.
+  - `wechaty-puppet-bridge` 0.17.14, 0.17.15 and 0.17.17 are unverified (gone).
+  - `feature-orchestra` 0.21.0 (MAL-2026-20773) is unverified (gone). It is a new 22.3 MB package
+    with no hook, over the 16 MB read cap, so no rule could fire.
+- **Samples:**
+  - 11-29: 53 of 55 benign, 2 unwanted (`@wwkit/llmproxy` 1.0.37, `@jsprismarine/script-host`).
+  - 11-30: 54 of 55 benign, 1 unwanted (`@jsprismarine/native-worldgen`).
+- **Recorded since the last entry:**
+  - 13 malicious, counting the two probes;
+  - 5 unverified, all gone (`hunterx`, three `wechaty-puppet-bridge` versions,
+    `feature-orchestra`).
+
+### Open questions / next steps
+- **Post-freeze rule notes (from review; none applied):**
+  - `npm.install-download` fires on printed install hints and on data-only fetches.
+  - The install-change rules fire when the install code changed only in comments, or not at all.
+  - The git-dependency rules re-fire on unchanged pins, and on same-org pin bumps with no install
+    scripts.
+  - `static.channel-follow` fires on README examples.
+  - `static.obfuscated` fires alone on an obfuscated vendor CLI with no hooks.
+  - `npm.install-agent-user-wide` fires on a tool's own `~/.X/skills`.
+  - Use publish order for "previous".
+  - Read large no-hook new packages' entry points.
+- **Owner rulings open:**
+  - the three flag-file probes (one bit of host state);
+  - `@aui.io/apollo` 0.1.121, which still has the text that hides reports from the user;
+  - the 11-29 list.
+- Collection can stop now that the window is closed. The last window-B sample is drawn by the
+  next daily live-eval, or by `kitsunox live sample` by hand. Then run `labels sync` and
+  `live eval` for D = 3 (12-05) and D = 7 (12-09).
+
 ## 2026-11-30: two of npm's own takedowns aren't supported by the code; a clean 11-28 sample; vendor text that hides reports from the user
 
 **Stage(s):** review, live evaluation (no code changes: rule freeze)
