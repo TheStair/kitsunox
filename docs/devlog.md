@@ -2,6 +2,50 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-02 (later): window B's last misses and sample reviewed; collection stopped
+
+**Stage(s):** live evaluation, review (no code changes)
+**Context:** The owner stopped the collection timer at about 03:23Z on 12-02, after window B
+closed. Label sets `20261202T032508Z` and `20261202T034529Z` were synced by hand. The last
+window-B work was the three misses those labels added, plus the 12-01 label-blind sample.
+
+### Challenges
+- **New verdicts didn't count until the labels were synced again.** `live eval` counts only
+  verdicts recorded before the label set's fetch time, which is its `as_of`; that keeps a
+  dataset reproducible. So the first rerun after review still showed 13 FN, and a second
+  `labels sync` was needed. Because collection has stopped, the order from now on is: review,
+  then `labels sync`, then `live eval`.
+- **The three misses:**
+  - `my-first-project-alice` 1.0.0 (MAL-2026-20834) is benign: an `add()` demo. Its publisher is
+    the account behind `awesome-node-utility-kit`, the remote-access trojan, and npm put both on
+    hold a minute apart (12:41Z and 12:42Z on 12-01). The label follows the account, not this
+    code.
+  - `@randev404/baileys` 2.1.1 (23.5 MB) and `@luckylillia-dev/plugin-nt-protocol` 1.0.5 (149 MB)
+    were never read, because both are over the 16 MB cap for versions without an install hook.
+    Both are gone from npm, so both are `unverified --reason gone`. This is the same coverage gap
+    as `feature-orchestra`.
+- **`0.0.0-stage` is not a campaign marker (correcting earlier entries).** In the 12-01 sample,
+  six ordinary publishers released an empty `0.0.0-stage` minutes before their first real version.
+  They include established organisations (Open edX, Adena). Its description reads "Temporary
+  package placeholder for staged publishing". It is a publishing step npm offers, and the ledger
+  already treats it as a placeholder. The Tailwind carriers use it, but so does everyone else.
+
+### Evaluation snapshot
+- **Window B, live-eval on labels `20261202T034529Z`, D = 7:**
+  - **Flag-worthy:** 4,267 TP, 992 FP, 10 FN; recall 99.8% [99.6-99.9%], precision 81.1%
+    [80.1-82.2%].
+  - **Strict:** 36 of 38 (94.7% [82.7-98.5%]).
+  - **By unit:** OSV-record recall 93.1%; OSV-only recall 60.3%.
+  - **Rules:** a single rule version over all 162 runs.
+  - **Verdicts:** 38 malicious, 4,239 unwanted, 1,377 benign, 24 unverified (gone 11, remote 13).
+- **The 10 FN** are 8 versions recorded unwanted that weren't reported and the 2
+  `create-ai-agent-setup` releases recorded malicious. By cause: 6 were read with no finding
+  (1 new package, 5 updates) and 4 had findings below the report bar (all updates).
+- **The 12-01 sample:** 55 of 55 benign.
+- **Still provisional:** 663,409 versions are not yet 7 days past release. The D = 3 row
+  (complete on 12-05) and the D = 7 headline (complete on 12-09) need `labels sync` and then
+  `live eval` on those days.
+
 ## 2026-12-02: window B closes clean through two outages; npm sweeps the Tailwind campaign; its payloads were real but never in the feed
 
 **Stage(s):** collection, review, live evaluation (no code changes: rule freeze)
