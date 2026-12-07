@@ -2,6 +2,62 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-07: late OSV labels adjudicated; the 30-day hold had been keeping only labeled tarballs
+
+**Stage(s):** live evaluation, review, retention (no code changes; collection stopped since 12-02)
+**Context:** For the semester report, labels were synced on 12-07 (`20261207T184847Z`). OSV had
+labeled 39 more window-B versions that Kitsunox did not report. Unadjudicated labels count as
+malicious misses, so window B moved from FN 10 / recall 99.8% / strict 36 of 38 to FN 49 / 98.9%
+/ 36 of 77. All 39 were adjudicated, labels were synced again (`20261207T194445Z`; verdicts
+after a label fetch don't count), and `live eval` was rerun.
+
+### Challenges
+- **37 of the 39 late-labeled versions could no longer be read.** npm had replaced or removed
+  them, registry.npmmirror.com, jsDelivr and unpkg returned 404, and Kitsunox's blobs were pruned.
+  - 19 releases of `witplayer` (publisher `wit-ui`, a Vue video player with no install script):
+    npm's security holder arrived at 12-02 16:32Z, the same minute as MAL-2026-20999. 16 of them
+    grew by under 64 KiB, so routing never sent them to Stage 2; the 3 that were read had no finding.
+  - 12 MCP servers from `csc-architecture` that advertise L402 micropayments (MAL-2026-20965 to
+    20977), plus `remote-harness-mcp` (publisher `levra`, MAL-2026-20962): npm holders on 12-02
+    between 11:48Z and 14:24Z; 11 had been read with no finding.
+  - `@querying/sneaky-win32-x64` 0.5.14/0.5.15/0.5.17, `kiki-agent-lite` 0.6.2 and
+    `opencode-skills-collection` 4.1.59: removed and never captured.
+  - **Resolution:** all 37 recorded `unverified --reason gone`; the matrix now excludes them and
+    shows them in the best and worst cases.
+- **Two could be read.** `provenix-suspect` 1.0.2 is benign (tagged probe): a disclosed scanner
+  test fixture whose credential "exfiltration" posts to an `.invalid` host that cannot resolve. It
+  hides `process`, `env` and `fetch` by string splitting (`"pro"+"cess"`), which no Stage 2 rule
+  matches (post-freeze note). `combined-baileys` 1.1.4 is unwanted: a Baileys fork that silently
+  follows and mutes a WhatsApp channel (once in plain text, once via `String.fromCharCode`) while
+  its README says it doesn't. At 18.6 MB with no hook it was over the 16 MB read cap.
+- **The 30-day hold had stopped holding anything but labeled tarballs.** `hold.json` (12-02
+  02:55Z) held 9,700 entries, all `labeled`, 15.12 GB against `HOLD_CAP_BYTES` of 15 GB. Labeled
+  pins are never dropped, so every small, reported and sampled pin was, and those tarballs went with
+  the 1-day retention. That is why the late labels found nothing to read. Found by the reviewers on
+  12-07. Still open: labeled pins need their own budget (post-freeze).
+
+### Evaluation snapshot
+- Window B, labels `20261207T194445Z`, D = 7: TP 4,267, FP 992, FN 11, TN 551,601. Recall 99.7%
+  [99.5-99.9] (98.4% if all 61 unverified were bad); precision 81.1% [80.1-82.2]; strict 36 of 38,
+  94.7% [82.7-98.5] (worst case 37.5%); OSV truth 98.3%; OSV only 54.2%; recall per OSV record
+  93.6%, per account 99.6%. 128,009 versions still provisional; the complete D = 3 row has TN
+  679,610 and the same recall and precision. Verdicts: 38 malicious, 4,240 unwanted, 1,378 benign,
+  61 unverified (gone 48, remote 13). The 11 FN are 9 unwanted and 2 `create-ai-agent-setup`.
+- All windows: FN 553 to 515, recall 93.9% to 94.3%.
+- Window B's 5,262 flagged versions, counted the way the evaluation counts them, are 36 malicious,
+  4,231 unwanted, 992 benign and 3 unverified (matching TP 4,267 / FP 992). Grouping the unwanted
+  notes by the ruling they cite: 1,831 own-binary downloads at install, 1,581 third-party downloads,
+  819 other. Counting all install-time downloads as benign would put precision near 16%; counting
+  only own-binary downloads as benign, near 46%. Decision 0015 promises a sensitivity row for the
+  narrower reading, but `evaluation/live.py` doesn't produce one.
+
+### Open questions / next steps
+- 12-09 00:00Z: `kitsunox labels sync`, then `kitsunox live eval`, for the complete D = 7 headline.
+- Post-freeze: a separate hold budget for labeled pins; string-split identifier evasion; the
+  promised narrower-reading sensitivity row; stale status lines in `docs/overview.md`,
+  `docs/threat-model.md`, `docs/architecture.md` and `docs/roadmap.md`; a window-B section in
+  `docs/evaluation.md`.
+
 ## 2026-12-02 (later): window B's last misses and sample reviewed; collection stopped
 
 **Stage(s):** live evaluation, review (no code changes)
