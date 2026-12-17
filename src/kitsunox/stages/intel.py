@@ -19,8 +19,10 @@ outside data, run in Stage 1 right after the metadata rules (step 3 W4, decision
   packages Stage 3 found loaded without being declared (`npm.undeclared.missing`), planned
   after these under the same caps, and reuses Stage 1's recorded answer for a name both need.
 - **Output:** the findings are added to each `Candidate` before `triage.jsonl` and the batches
-  are written, so Stages 2-4 carry them. Stage 1's decision (`forwarded`, `flagged`) is still
-  the metadata rules' alone in this step: routing doesn't change until the funnel (W5).
+  are written, so Stages 2-4 carry them. Gate 1 (`triage.gated`, decision 0030) then decides
+  over the metadata and intel findings together, so a MEDIUM intel finding (or LOW findings
+  scoring `funnel.GATE_SCORE`) routes a version to Stage 2; Stage 1's `flagged` stays the
+  metadata rules' alone (what `wants_repo` and the ledger's `s1` read).
   `triage.json` records what the intel used and the lookup counts (like `correlate.json`).
 
 So Stage 1 is no longer a pure function of `changes.jsonl` and `as_of`: it reads the label set,
@@ -467,6 +469,8 @@ def run_triage_stage(
         return out
 
     try:
-        return triage_run(run_dir, RuleContext(as_of=manifest.as_of), intel=step)
+        return triage_run(
+            run_dir, RuleContext(as_of=manifest.as_of), intel=step, salt=data.audit_salt()
+        )
     finally:
         fetcher.close()

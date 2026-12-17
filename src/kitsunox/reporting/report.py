@@ -24,7 +24,15 @@ from urllib.parse import quote
 
 from pydantic import Field, model_validator
 
-from kitsunox.core.models import Candidate, Finding, Persisted, Record, Severity
+from kitsunox.core.models import (
+    Candidate,
+    Finding,
+    Persisted,
+    Record,
+    Severity,
+    StageDecision,
+    Via,
+)
 from kitsunox.core.run import RunManifest
 from kitsunox.core.scoring import GENERIC_LOW, GENERIC_LOW_CAP, combine, score
 from kitsunox.stages.correlate import CORRELATE_INFO, CandidateFile
@@ -111,6 +119,13 @@ class ReportEntry(Record):
     findings: tuple[Finding, ...]
     stages: tuple[str, ...] = Field(description="Stage of each finding, same order.")
     links: Links
+    via: Via | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How enforce mode would reach this report (`StageDecision.via`, decision "
+        "0030): through the funnel, the follow-on pass, or only an audit draw. None: Stage 4 "
+        "ran before the funnel.",
+    )
 
 
 class Report(Persisted):
@@ -281,14 +296,20 @@ def _entry(rank: int, candidate: Candidate) -> ReportEntry:
         findings=findings,
         stages=tuple(stage_of(f.rule_id) for f in findings),
         links=_links(candidate),
+        via=_stage4(candidate).via,
     )
 
 
-def _stage4_reason(candidate: Candidate) -> str:
-    """Why Stage 4 reported it (its last decision; reports from before decision 0022 may hold
-    a Stage 5 decision after Stage 4's)."""
+def _stage4(candidate: Candidate) -> StageDecision:
+    """Stage 4's decision (its last; reports from before decision 0022 may hold a Stage 5
+    decision after Stage 4's)."""
     decisions = [d for d in candidate.history if d.stage == CORRELATE_STAGE]
-    return (decisions or list(candidate.history))[-1].reason
+    return (decisions or list(candidate.history))[-1]
+
+
+def _stage4_reason(candidate: Candidate) -> str:
+    """Why Stage 4 reported it."""
+    return _stage4(candidate).reason
 
 
 def _links(candidate: Candidate) -> Links:

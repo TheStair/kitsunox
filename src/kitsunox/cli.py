@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Final
 
@@ -283,6 +284,30 @@ PopularityOption = Annotated[
     PopularityMode,
     typer.Option(help="watchlist: prebuilt list (fast). api: per-package lookups (slow)."),
 ]
+
+
+class FunnelChoice(StrEnum):
+    """`--funnel` (decision 0030): `shadow` computes and records every gate and drops
+    nothing; `enforce` (step 3 W9) is not built yet and is refused."""
+
+    SHADOW = "shadow"
+    ENFORCE = "enforce"
+
+
+def _funnel(choice: FunnelChoice) -> FunnelChoice:
+    if choice is not FunnelChoice.SHADOW:
+        raise typer.BadParameter("only `shadow` until enforce mode is built (decision 0030)")
+    return choice
+
+
+FunnelOption = Annotated[
+    FunnelChoice,
+    typer.Option(
+        "--funnel",
+        callback=_funnel,
+        help="The funnel's mode: shadow records every gate and drops nothing (decision 0030).",
+    ),
+]
 WatchlistOption = Annotated[
     str | None, typer.Option(help="Watchlist id. Default: newest built before --as-of.")
 ]
@@ -329,6 +354,7 @@ def run_cmd(
     workers: WorkersOption = 8,
     popularity: PopularityOption = PopularityMode.WATCHLIST,
     watchlist: WatchlistOption = None,
+    funnel: FunnelOption = FunnelChoice.SHADOW,
 ) -> None:
     """The whole pipeline once: record a run (as `ingest record`), then Stages 1-4 and its
     report. Like `ingest record` without --since-seq/--until-seq, it moves the change-feed
@@ -342,7 +368,7 @@ def run_cmd(
         with data.lock():
             manifest = _record(data, request)
             _print_summary(manifest, data_dir)
-            summary, _ = run_stages(data, manifest.run_id, lambda: None)
+            summary, _ = run_stages(data, manifest.run_id, lambda: None, funnel=funnel.value)
     except DataDirBusyError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -937,6 +963,7 @@ def collect_cmd(
             "(plus 30 minutes) is named as missed ticks in the daily summaries.",
         ),
     ] = DEFAULT_INTERVAL_MINUTES,
+    funnel: FunnelOption = FunnelChoice.SHADOW,
 ) -> None:
     """One unattended collection tick: refresh watchlist/labels when stale, record a chained
     ingest run, run Stages 1-4 and the report, prune old runs, then post the daily summary when
@@ -972,6 +999,7 @@ def collect_cmd(
                     now=started,
                     policy=policy,
                     log=log,
+                    funnel=funnel.value,
                 )
             except Exception as exc:
                 elapsed = datetime.now(UTC) - started
@@ -1496,6 +1524,7 @@ def schedule_system(
     keep_tarball_days: KeepTarballDaysOption = None,
     keep_small_tarball_days: KeepSmallTarballDaysOption = None,
     unit_dir: Annotated[Path, typer.Option(help="Where to write the units.")] = SYSTEM_UNIT_DIR,
+    funnel: FunnelOption = FunnelChoice.SHADOW,
 ) -> None:
     """Write the isolated deployment's system service and timer (decision 0027): `kitsunox
     collect` every INTERVAL_MINUTES as a system user that can write only the data paths.
@@ -1516,6 +1545,7 @@ def schedule_system(
         home=home,
         retention=tuple(retention),
         interval_minutes=interval_minutes,
+        funnel=funnel.value,
     )
     try:
         units = system_units(service)

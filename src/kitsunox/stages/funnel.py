@@ -44,15 +44,22 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol, cast, get_args
 
-from kitsunox.core.models import Candidate, Entered, Finding, PackageVersionRef, Severity
+from kitsunox.core.models import (
+    Candidate,
+    Entered,
+    Finding,
+    PackageVersionRef,
+    Severity,
+    StageDecision,
+    Via,
+)
 from kitsunox.core.rules import NOT_EVALUATED
-from kitsunox.core.scoring import score
+from kitsunox.core.scoring import at_least, score
 from kitsunox.ecosystems.npm.gitdep import read_manifest
 from kitsunox.ecosystems.npm.install import gyp_commands, install_commands, install_sources
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.lang.javascript import language_for
 from kitsunox.rules.partial import omitted_files
-from kitsunox.stages.triage import at_least
 from kitsunox.util.hashing import sha256_hex
 
 # The one bar every gate uses (`signal`): a score of 4 is a weak MEDIUM plus a LOW, or LOWs
@@ -119,6 +126,16 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
     ("g3", "low"): 0.05,
     ("g3", "no-finding"): 0.01,
 }
+
+# The gate definitions' version, in the `gates` fingerprint (`gates_fingerprint`): 1 is step 3's
+# shadow funnel (W5).
+GATES_VERSION: Final = 1
+# Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
+# this many a run, after every funnel version (step-3 brief, W5 and W9).
+MAX_AUDIT_COMPARISONS: Final = 10
+# The salt of tests and of a caller without a data directory: a live data directory has its
+# own secret one (`DataDir.audit_salt`), so a publisher can't tell which versions are audited.
+TEST_SALT: Final = b"kitsunox test audit salt, not a secret"
 
 # What loading a package runs and what installing it runs, as its manifest declares them.
 ENTRY_FIELDS: Final = ("main", "module", "exports", "imports", "bin", "browser", "type", "gypfile")
@@ -285,6 +302,82 @@ def _exit_stratum(missing: Missing) -> str:
     return "fetch-failed"
 
 
+@dataclass(frozen=True, slots=True)
+class CodeFacts:
+    """What gate 2 needs of one release's files, worked out once per tree (`code_facts`): its
+    runnable files (`runnable_index`), the code its install runs (`install_sources`, hashed),
+    its hook commands and gyp commands, the entry points its own `package.json` names, and
+    whether it was read partially (decision 0021)."""
+
+    runnable: Mapping[str, str]
+    install: Mapping[str, str]
+    commands: Mapping[str, str]
+    gyp: tuple[str, ...]
+    entries: Mapping[str, Any]
+    partial: bool
+
+
+def code_facts(tree: Tree, install: Mapping[str, bytes] | None = None) -> CodeFacts:
+    """`tree`'s `CodeFacts`. `install`: `install_sources(tree)`, when the caller has it."""
+    sources = install_sources(tree) if install is None else install
+    return CodeFacts(
+        runnable=runnable_index(tree, sources),
+        install={path: sha256_hex(content) for path, content in sorted(sources.items())},
+        commands=install_commands(tree),
+        gyp=tuple(gyp_commands(tree)),
+        entries=_tarball_entries(tree),
+        partial=bool(omitted_files(tree)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CodeDiff:
+    """Gate 2's view of a release's files against its previous release's (`code_diff`), small
+    enough to keep for every version of a batch until its findings are known: the install
+    sources, whether they (and the hook and gyp commands) equal the previous release's, why
+    there is no usable base (None: there is one), whether a manifest entry point changed and
+    how many runnable files did."""
+
+    install: tuple[str, ...]
+    install_unchanged: bool
+    no_base: str | None
+    manifest_entry: bool
+    changed: int
+
+
+def code_diff(candidate: Candidate, facts: CodeFacts, base: CodeFacts | Missing | None) -> CodeDiff:
+    """`facts` (the version's files) against `base` (its `change.previous`'s files, the base
+    Stage 3 diffs against; None: none was read)."""
+    change = candidate.change
+    previous = change.previous
+    usable = base if isinstance(base, CodeFacts) else None
+    no_base: str | None = None
+    if previous is None:
+        no_base = "new package"
+    elif facts.partial:
+        no_base = "read partially"
+    elif base is None:
+        no_base = "previous release not read"
+    elif usable is None:
+        no_base = f"previous release unavailable: {cast(Missing, base).reason}"
+    elif usable.partial:
+        no_base = "previous release read partially"
+    if no_base is not None or usable is None or previous is None:
+        return CodeDiff(tuple(facts.install), False, no_base or "no base", False, 0)
+    unchanged = (
+        facts.install == usable.install
+        and facts.commands == usable.commands
+        and facts.gyp == usable.gyp
+    )
+    entry = (
+        entry_manifest(change.new.manifest) != entry_manifest(previous.manifest)
+        or facts.entries != usable.entries
+    )
+    new, old = facts.runnable, usable.runnable
+    changed = sum(new.get(p) != old.get(p) for p in new.keys() | old.keys())
+    return CodeDiff(tuple(facts.install), unchanged, None, entry, changed)
+
+
 def gate2(
     candidate: Candidate,
     tree: Tree | Missing,
@@ -293,58 +386,35 @@ def gate2(
     """Gate 2, on a version Stage 2 has read (`candidate` with Stages 1-2's findings), with its
     files and those of the release it is diffed against in Stage 3 (`change.previous`; not
     Stage 2's batch base). `base_tree` None: no previous release, or none was read."""
+    if not isinstance(tree, Mapping):
+        return gate2_diff(candidate, tree)
+    base = code_facts(base_tree) if isinstance(base_tree, Mapping) else base_tree
+    return gate2_diff(candidate, code_diff(candidate, code_facts(tree), base))
+
+
+def gate2_diff(candidate: Candidate, diff: CodeDiff | Missing) -> GateDecision:
+    """Gate 2 from the version's `CodeDiff` (or why its files are missing): the bar over
+    Stages 1-2's findings, then a missing version exits, then install code (changed or not:
+    owner option B; stratum `unchanged` when it and the hook and gyp commands equal the
+    previous release's), no usable base, a changed manifest entry point, a changed runnable
+    file; anything else drops."""
     findings = candidate.findings
     if signal(findings):
         return GateDecision("g2", True, "signal", detail=_signal_detail(findings))
-    if not isinstance(tree, Mapping):
-        return GateDecision("g2", False, "no-files", _exit_stratum(tree), tree.reason)
-    base = base_tree if isinstance(base_tree, Mapping) else None
-    usable = (
-        candidate.change.previous is not None
-        and base is not None
-        and not omitted_files(tree)
-        and not omitted_files(base)
-    )
-    install = install_sources(tree)
-    if install:
-        unchanged = (
-            usable
-            and base is not None
-            and install == install_sources(base)
-            and install_commands(tree) == install_commands(base)
-            and gyp_commands(tree) == gyp_commands(base)
-        )
-        return GateDecision(
-            "g2", True, "install-code", "unchanged" if unchanged else None, ", ".join(install)
-        )
-    if not usable or base is None:
-        return GateDecision("g2", True, "no-base", detail=_no_base(candidate, tree, base_tree))
-    change = candidate.change
-    previous = change.previous
-    if (
-        previous is not None
-        and entry_manifest(change.new.manifest) != entry_manifest(previous.manifest)
-    ) or _tarball_entries(tree) != _tarball_entries(base):
+    if not isinstance(diff, CodeDiff):
+        return GateDecision("g2", False, "no-files", _exit_stratum(diff), diff.reason)
+    if diff.install:
+        stratum = "unchanged" if diff.install_unchanged else None
+        return GateDecision("g2", True, "install-code", stratum, ", ".join(diff.install))
+    if diff.no_base is not None:
+        return GateDecision("g2", True, "no-base", detail=diff.no_base)
+    if diff.manifest_entry:
         return GateDecision("g2", True, "manifest-entry")
-    new, old = runnable_index(tree, install), runnable_index(base)
-    if new != old:
-        changed = sorted(p for p in new.keys() | old.keys() if new.get(p) != old.get(p))
-        return GateDecision("g2", True, "code-changed", detail=f"{len(changed)} files")
+    if diff.changed:
+        return GateDecision("g2", True, "code-changed", detail=f"{diff.changed} files")
     return GateDecision(
         "g2", False, "no-code-change", _stratum(findings), f"score {score(findings):g}"
     )
-
-
-def _no_base(candidate: Candidate, tree: Tree, base_tree: Tree | Missing | None) -> str:
-    if candidate.change.previous is None:
-        return "new package"
-    if omitted_files(tree):
-        return "read partially"
-    if base_tree is None:
-        return "previous release not read"
-    if not isinstance(base_tree, Mapping):
-        return f"previous release unavailable: {base_tree.reason}"
-    return "previous release read partially"
 
 
 def gate3(candidate: Candidate) -> GateDecision:
@@ -412,3 +482,73 @@ def audit_rate(gate: Gate, stratum: str | None) -> float:
     if stratum is None:
         return 0.0
     return AUDIT_RATES.get((gate, stratum), 0.0)
+
+
+def audited(gate: GateDecision, salt: bytes, ref: PackageVersionRef) -> float | None:
+    """The rate (pi) enforce mode audits this drop at, when the version's draw falls below it,
+    so enforce would carry the drop on; None for a pass, an exit, or a drop not drawn."""
+    if gate.verb != "drop":
+        return None
+    rate = audit_rate(gate.gate, gate.audit_stratum)
+    return rate if rate > 0 and audit_draw(salt, ref) < rate else None
+
+
+def recorded(
+    decision: StageDecision, gate: GateDecision, candidate: Candidate, salt: bytes
+) -> StageDecision:
+    """`decision` (the stage's own) with its gate's outcome: `forwarded` = the gate passed, the
+    gate's `code`, the `score` of the findings so far (the pre-Stage-4 score) and, for a drop
+    an audit draw would carry on in enforce mode, its rate (`audit`). Shadow mode drops
+    nothing whatever this says."""
+    return decision.model_copy(
+        update={
+            "forwarded": gate.passed,
+            "code": gate.encode(),
+            "score": score(candidate.findings),
+            "audit": audited(gate, salt, candidate.change.new.ref),
+        }
+    )
+
+
+def stage4_exit(candidate: Candidate) -> GateDecision | None:
+    """Where enforce mode stops a version that doesn't enter Stage 4: its first drop no audit
+    draw carries on, or its exit without files. None when nothing stops it (or its history has
+    no codes). Every version therefore has exactly one of `stage4_entry` and this, except one
+    whose gates all passed before gate 3 had run (none, in a finished run)."""
+    for decision in candidate.history:
+        if decision.code is None:
+            continue
+        gate = GateDecision.parse(decision.code)
+        if gate.gate == "g4" or gate.passed:
+            continue
+        if gate.verb == "drop" and decision.audit is not None:
+            continue
+        return gate
+    return None
+
+
+def report_via(entered: Entered | None, *, follow_on_audit: bool = False) -> Via:
+    """How enforce mode would reach a report Stage 4 made: `funnel` for a version that entered
+    through the gates or a git dependency, `follow-on` for one only the follow-on pass let in,
+    `audit` for any other (a dropped version: enforce reports it only when an audit draw
+    carries it on, else not at all). `follow_on_audit`: the report rests on the follow-on of a
+    release reported only `via` an audit, so the chain is the audit's too."""
+    if follow_on_audit:
+        return "audit"
+    if entered in ("gates", "git-dependency"):
+        return "funnel"
+    if entered == "follow-on":
+        return "follow-on"
+    return "audit"
+
+
+def gates_fingerprint(salt: bytes, mode: FunnelMode) -> dict[str, object]:
+    """What decided a run's gates, for `correlate.json`: the bar, the definitions' version,
+    the audit rates, the salt's SHA-256 (never the salt) and the mode."""
+    return {
+        "version": GATES_VERSION,
+        "gate_score": GATE_SCORE,
+        "audit_rates": {f"{gate}:{stratum}": rate for (gate, stratum), rate in AUDIT_RATES.items()},
+        "salt_sha256": sha256_hex(salt),
+        "mode": mode,
+    }

@@ -535,3 +535,106 @@ def test_audit_draw_is_uniform() -> None:
     assert chi2 < 43.82
     below = sum(audit_draw(salt, ref(i)) < 0.05 for i in range(10_000))
     assert 400 <= below <= 600  # a 5% rate audits about 5%
+
+
+def salt_drawing(ref: PackageVersionRef, below: float, *, drawn: bool = True) -> bytes:
+    """A salt whose draw for `ref` is below `below` (or, `drawn` False, not)."""
+    for i in range(100_000):
+        salt = f"salt-{i}".encode()
+        if (audit_draw(salt, ref) < below) == drawn:
+            return salt
+    raise AssertionError("no such salt")
+
+
+def test_audited_is_the_rate_of_a_drawn_drop_only() -> None:
+    drop = GateDecision("g1", False, "no-signal", "clean")
+    rate = AUDIT_RATES[("g1", "clean")]
+    assert funnel.audited(drop, salt_drawing(UPDATE.ref, rate), UPDATE.ref) == rate
+    assert funnel.audited(drop, salt_drawing(UPDATE.ref, rate, drawn=False), UPDATE.ref) is None
+    always = b"any salt"
+    assert funnel.audited(GateDecision("g1", True, "new"), always, UPDATE.ref) is None
+    exit_ = GateDecision("g2", False, "no-files", "size-cap")
+    assert funnel.audited(exit_, salt_drawing(UPDATE.ref, 0.5), UPDATE.ref) is None  # no rate
+    below = GateDecision("g3", False, "below-gate", "low")
+    assert funnel.audited(below, salt_drawing(UPDATE.ref, 0.05), UPDATE.ref) == 0.05
+
+
+def test_recorded_puts_the_gate_on_the_stages_decision() -> None:
+    low = finding("npm.publisher.unfamiliar", Severity.LOW, 1.0)
+    version = candidate(UPDATE, PREVIOUS, (low,))
+    own = StageDecision(stage="static", forwarded=False, reason="no signal", flagged=False)
+    drop = GateDecision("g2", False, "no-code-change", "low")
+    salt = salt_drawing(UPDATE.ref, 0.05)
+    decided = funnel.recorded(own, drop, version, salt)
+    assert decided == own.model_copy(
+        update={"code": "g2:drop:no-code-change:low", "score": 1.0, "audit": 0.05}
+    )
+    passed = funnel.recorded(own, GateDecision("g2", True, "code-changed"), version, salt)
+    assert passed.forwarded and passed.audit is None and passed.flagged is False
+
+
+def test_stage4_exit_is_where_enforce_stops_a_version() -> None:
+    def stop(*history: StageDecision) -> str | None:
+        found = funnel.stage4_exit(candidate(UPDATE, PREVIOUS, history=history))
+        return found.encode() if found is not None else None
+
+    legacy = StageDecision(stage="triage", forwarded=False, reason="no signal")
+    assert stop(legacy) is None
+    passes = (coded("g1:pass:watched"), coded("g2:pass:code-changed"), coded("g3:pass:signal"))
+    assert stop(*passes) is None
+    assert stop(coded("g1:drop:no-signal:clean")) == "g1:drop:no-signal:clean"
+    audited = coded("g1:drop:no-signal:low", audit=0.05)
+    assert stop(audited) is None
+    assert stop(audited, coded("g2:drop:no-code-change:low")) == "g2:drop:no-code-change:low"
+    assert stop(coded("g1:pass:new"), coded("g2:exit:no-files:transient")) == (
+        "g2:exit:no-files:transient"
+    )
+    # Exactly one of an entry and an exit, for every history of a finished run.
+    histories = [
+        (coded("g1:drop:no-signal:clean"),),
+        (audited,),
+        (audited, coded("g2:pass:no-base"), coded("g3:drop:no-finding")),
+        (coded("g1:pass:new"), coded("g2:pass:no-base"), coded("g3:pass:lookup")),
+        (coded("g1:pass:new"), coded("g2:exit:no-files:size-cap"), coded("g3:pass:signal")),
+    ]
+    for history in histories:
+        version = candidate(UPDATE, PREVIOUS, history=history)
+        entered = stage4_entry(version)
+        assert (entered is None) != (funnel.stage4_exit(version) is None), history
+
+
+def test_report_via() -> None:
+    assert funnel.report_via("gates") == "funnel"
+    assert funnel.report_via("git-dependency") == "funnel"
+    assert funnel.report_via("follow-on") == "follow-on"
+    assert funnel.report_via("audit") == "audit"
+    assert funnel.report_via(None) == "audit"  # a drop: enforce reports it only if audited
+    assert funnel.report_via("gates", follow_on_audit=True) == "audit"
+
+
+def test_gates_fingerprint_names_the_salt_only_by_its_hash() -> None:
+    salt = b"a secret salt"
+    found = funnel.gates_fingerprint(salt, "shadow")
+    assert found["salt_sha256"] == hashlib.sha256(salt).hexdigest()
+    assert salt.decode() not in json.dumps(found)
+    assert found["gate_score"] == GATE_SCORE and found["mode"] == "shadow"
+    assert found["audit_rates"] == {f"{g}:{s}": r for (g, s), r in AUDIT_RATES.items()}
+
+
+def test_code_diff_keeps_what_gate2_needs_from_two_trees() -> None:
+    update = candidate(UPDATE, PREVIOUS)
+    hooked = BASE | {"package.json": package_json("1.0.1", scripts={"postinstall": "node x.js"})}
+    hooked |= {"x.js": b"1"}
+    facts = funnel.code_facts(hooked)
+    base_facts = funnel.code_facts(BASE)
+    diff = funnel.code_diff(update, facts, base_facts)
+    assert diff.install == ("x.js",) and not diff.install_unchanged and diff.no_base is None
+    # The tarball's manifest gained a hook and lost `main`; x.js is the one runnable file added.
+    assert diff.manifest_entry is True and diff.changed == 1
+    assert funnel.gate2_diff(update, diff) == gate2(update, hooked, BASE)
+    missing = Unavailable(reason="gone", transient=True)
+    assert funnel.code_diff(update, facts, missing).no_base == "previous release unavailable: gone"
+    assert funnel.code_diff(update, facts, None).no_base == "previous release not read"
+    new = candidate(UPDATE)
+    assert funnel.code_diff(new, facts, None).no_base == "new package"
+    assert funnel.gate2_diff(update, missing).encode() == "g2:exit:no-files:transient"

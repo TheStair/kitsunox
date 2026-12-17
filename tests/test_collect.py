@@ -1,7 +1,9 @@
 """`kitsunox collect`: one unattended tick against a mocked registry."""
 
+import hashlib
 import json
 import os
+from collections import Counter
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -12,6 +14,9 @@ import pytest
 from typer.testing import CliRunner
 
 import kitsunox.collect
+import kitsunox.stages.ast
+import kitsunox.stages.static
+import kitsunox.stages.triage
 from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
 from kitsunox.cli import app
 from kitsunox.collect import (
@@ -25,6 +30,8 @@ from kitsunox.collect import (
 from kitsunox.core.models import Candidate, Finding, PackageBatch, Severity, StageDecision
 from kitsunox.core.retention import INTERMEDIATE_OUTPUTS, RetentionPolicy
 from kitsunox.core.run import (
+    AUDIT_SALT,
+    AUDIT_SALT_BYTES,
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
     MAX_RUN_FEED_SPAN,
@@ -44,6 +51,7 @@ from kitsunox.ecosystems.npm.registry import (
 from kitsunox.evaluation.labels import LabelSet, label_store
 from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.stages.capture import read_triage
+from kitsunox.stages.funnel import FunnelMode, GateDecision
 from kitsunox.stages.intel import TRIAGE_INFO
 from kitsunox.stages.static import STAGE_ID as STATIC_STAGE
 from kitsunox.stages.static import WILL_RETRY
@@ -615,11 +623,13 @@ def test_a_catch_up_stopped_by_the_blob_floor_is_given_up(
         run_id: str,
         client: Callable[[], httpx.Client | None],
         start: int = 1,
+        *,
+        funnel: FunnelMode = "shadow",
     ) -> tuple[str, Report]:
         too_big[:] = too_big or [run_id]  # the first run's tarballs don't fit (250k changes)
         if run_id == too_big[0]:
             raise disk.DiskSpaceError("blob store: 10.0 GB free, below the 10.0 GB floor")
-        return real(data, run_id, client, start)
+        return real(data, run_id, client, start, funnel=funnel)
 
     monkeypatch.setattr(kitsunox.collect, "run_stages", floor_for_the_first_run)
     log: list[str] = []
@@ -831,3 +841,115 @@ def test_a_failed_capture_leaves_the_stages_running_but_a_full_disk_stops_them(
     with pytest.raises(DiskSpaceError):
         run_stages(data, first.run_id, registry.client, start=1)
     assert not (run_dir / "ast.jsonl").exists()  # Stage 3 didn't start: resumed later
+
+
+FUNNEL_FIELDS = ("code", "score", "audit", "entered", "via", "compare", "would_compare")
+
+
+def correlated_lines(run_dir: Path) -> list[Candidate]:
+    return [
+        Candidate.model_validate_json(line)
+        for line in (run_dir / "correlate.jsonl").read_bytes().splitlines()
+    ]
+
+
+def test_a_shadow_tick_records_every_gate_and_one_entry_or_exit_per_version(
+    tmp_path: Path, registry: Router
+) -> None:
+    """Decision 0030: Stages 1-3 record their gates, Stage 4 records how enforce mode would
+    let each version in or where it would stop, and `correlate.json` counts them."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    triaged = list(read_triage(run_dir))
+    assert all((c.history[-1].code or "").startswith("g1:") for c in triaged)
+    versions = correlated_lines(run_dir)
+    assert len(versions) == len(triaged)
+    entered: Counter[str] = Counter()
+    exits: Counter[str] = Counter()
+    for version in versions:
+        stages = [d.stage for d in version.history]
+        decision = version.history[-1]
+        gates = [d.code for d in version.history[:-1]]
+        if stages[1:2] == ["static"]:  # read by Stages 2 and 3: a gate each
+            assert [g and g[:2] for g in gates] == ["g1", "g2", "g3"]
+        assert decision.code is not None and decision.score is not None
+        gate = GateDecision.parse(decision.code)
+        # Exactly one of an entry and an exit.
+        if decision.entered is not None:
+            assert gate.encode() == f"g4:pass:{decision.entered}"
+            entered[decision.entered] += 1
+        else:
+            assert not gate.passed and gate.gate in ("g1", "g2", "g3")
+            exits[gate.encode()] += 1
+        assert (decision.via is not None) == decision.forwarded
+        assert decision.would_compare is not None
+    info = json.loads((run_dir / "correlate.json").read_bytes())["funnel"]
+    assert info["mode"] == "shadow"
+    assert sum(info["entered"].values()) + sum(
+        n for codes in info["exits"].values() for n in codes.values()
+    ) == len(versions)
+    assert info["entered"] == {e: entered[e] for e in info["entered"]}
+    assert set(info["timings"]) == {"triage", "static", "capture", "ast", "correlate"}
+    salt = (tmp_path / "state" / AUDIT_SALT).read_bytes()
+    assert info["gates"]["salt_sha256"] == hashlib.sha256(salt).hexdigest()
+    report = Report.model_validate_json((run_dir / REPORT_DIR / "report.json").read_bytes())
+    assert report.reported and all(e.via is not None for e in report.entries)
+    # The salt is made once, by the first tick: the next one keeps it.
+    mode = (tmp_path / "state" / AUDIT_SALT).stat().st_mode & 0o777
+    assert len(salt) == AUDIT_SALT_BYTES and mode == 0o640
+    feed_from(registry, 200)
+    collect(data, now=AS_OF + timedelta(hours=1), log=lambda _: None, clients=registry.client)
+    assert (tmp_path / "state" / AUDIT_SALT).read_bytes() == salt
+
+
+def test_shadow_mode_only_adds_fields_to_the_findings_and_the_report(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The funnel in shadow mode changes no finding, no Stage 4 decision and no report entry
+    (apart from `via`): the same tick with every gate's recording turned off gives the same."""
+
+    def tick(directory: Path) -> Path:
+        data = DataDir(directory)
+        save_watchlist(data, AS_OF - timedelta(hours=1))
+        save_labels(data)
+        feed_from(registry, 0)
+        manifest = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+        assert manifest is not None
+        return data.run_dir(manifest.run_id)
+
+    shadow = tick(tmp_path / "shadow")
+    with monkeypatch.context() as patch:  # the stages as they were before the funnel (W4)
+        patch.setattr(kitsunox.stages.triage, "gated", lambda candidates, salt: tuple(candidates))
+        patch.setattr(kitsunox.stages.static, "recorded", lambda decision, *_: decision)
+        patch.setattr(kitsunox.stages.ast, "recorded", lambda decision, *_: decision)
+        before = tick(tmp_path / "before")
+
+    def stage4(candidate: Candidate) -> StageDecision:
+        return candidate.history[-1].model_copy(update=dict.fromkeys(FUNNEL_FIELDS))
+
+    new, old = correlated_lines(shadow), correlated_lines(before)
+    assert [c.findings for c in new] == [c.findings for c in old]
+    assert [stage4(c) for c in new] == [stage4(c) for c in old]
+
+    def report(run_dir: Path) -> dict[str, object]:
+        data = json.loads((run_dir / REPORT_DIR / "report.json").read_bytes())
+        for entry in data["entries"]:
+            entry.pop("via", None)
+        data["correlation"].pop("funnel")
+        return dict(data)
+
+    assert report(shadow) == report(before)
+
+
+def test_collect_refuses_enforce_until_it_is_built(tmp_path: Path) -> None:
+    result = CliRunner().invoke(
+        app, ["collect", "--data-dir", str(tmp_path), "--funnel", "enforce", "--no-notify"]
+    )
+    assert result.exit_code == 2 and "only `shadow`" in result.output
+    with pytest.raises(ValueError, match="not built yet"):
+        run_stages(DataDir(tmp_path), "x", lambda: None, funnel="enforce")

@@ -23,8 +23,11 @@ the candidate, so per-stage metrics can be computed.
 `triage()` is a pure function of the change and `as_of`. Since step 3 (W4, decision 0029)
 `triage_run` also runs Stage 1's intel after it when given one (`stages/intel.py`: known
 malware, provenance and the dependency rules, with the label set, the watchlist and registry
-lookups), so Stage 1 as a whole is no longer a pure function of `changes.jsonl` and `as_of`. The
-intel adds findings only; the forward decision is still the metadata rules'.
+lookups), so Stage 1 as a whole is no longer a pure function of `changes.jsonl` and `as_of`.
+Since W5 (decision 0030) the forward decision is gate 1's (`gated`, `stages/funnel.gate1`): a
+signal from the metadata or intel findings, the routes above, an incomplete intel lookup, or a
+batch sibling; `flagged` stays the metadata rules'. In shadow mode it drops nothing the routes
+didn't already leave out.
 
 Forwarded work is handed to Stage 2 as `PackageBatch`es: one per package per run, holding every
 version of that package in the run (also the unflagged ones: they are cheap once the package is
@@ -47,12 +50,14 @@ from kitsunox.core.models import (
     VersionSnapshot,
 )
 from kitsunox.core.rules import Rule, RuleContext, run_rules
+from kitsunox.core.scoring import SEVERITY_ORDER as SEVERITY_ORDER
+from kitsunox.core.scoring import at_least as at_least
 from kitsunox.ecosystems.npm.rules.metadata import RULES as NPM_RULES
 from kitsunox.ecosystems.npm.rules.metadata import has_install_hook
+from kitsunox.stages.funnel import TEST_SALT, batch_sibling, gate1, recorded
 from kitsunox.stages.ingest import changes_file, read_changes, write_jsonl
 
 STAGE_ID: Final = "triage"
-SEVERITY_ORDER: Final = tuple(Severity)
 DEFAULT_THRESHOLD: Final = Severity.MEDIUM
 # Payloads are added code: 71% of malicious updates (DataDog, first releases) grew by at least
 # 64 KiB of declared unpacked size, against 8% of benign ones (2026-10-27).
@@ -60,11 +65,8 @@ MIN_GROWTH_BYTES: Final = 64 * 1024
 # Updates this small (declared unpacked size) are read whatever they changed (reason 6).
 SMALL_UPDATE_BYTES: Final = 64 * 1024
 SMALL_UPDATE: Final = "small update"
+BATCH_SIBLING: Final = "batch sibling"  # the reason of a version read only as a batch sibling
 RULES_BY_ECOSYSTEM: Final[dict[str, Sequence[Rule]]] = {"npm": NPM_RULES}
-
-
-def at_least(severity: Severity, threshold: Severity) -> bool:
-    return SEVERITY_ORDER.index(severity) >= SEVERITY_ORDER.index(threshold)
 
 
 def triage(
@@ -144,17 +146,63 @@ IntelStep = Callable[[Sequence[Candidate]], Sequence[Candidate]]
 
 
 def triage_run(
-    run_dir: Path, ctx: RuleContext, *, intel: IntelStep | None = None
+    run_dir: Path,
+    ctx: RuleContext,
+    *,
+    intel: IntelStep | None = None,
+    salt: bytes = TEST_SALT,
 ) -> tuple[tuple[Candidate, ...], tuple[PackageBatch, ...]]:
     """Triage every change of a recorded run. Writes `triage.jsonl` (one Candidate per change,
     in the run's change order) and `batches.jsonl` (the forwarded PackageBatches, by package).
     `ctx.as_of` should be the run's `as_of`. `intel` (Stage 1's intel, decision 0029) adds its
-    findings to the triaged candidates before the batches are formed and anything is written;
-    it doesn't change the decisions."""
+    findings to the triaged candidates first. Then gate 1 (`gated`, decision 0030) decides
+    what Stage 2 reads, over the metadata and intel findings together; `salt` is the audit
+    draw's (`DataDir.audit_salt`)."""
     candidates = tuple(triage(c, ctx) for c in read_changes(changes_file(run_dir)))
     if intel is not None:
         candidates = tuple(intel(candidates))
+    candidates = gated(candidates, salt)
     batches = batch_forwarded(candidates)
     write_jsonl(run_dir / "triage.jsonl", candidates)
     write_jsonl(run_dir / "batches.jsonl", batches)
     return candidates, batches
+
+
+def gated(candidates: Sequence[Candidate], salt: bytes = TEST_SALT) -> tuple[Candidate, ...]:
+    """Gate 1 (`funnel.gate1`) on triaged candidates, in order: Stage 1's decision becomes the
+    gate's (`forwarded` = passed, its code, the score, an audit draw's rate on a drop; its
+    `flagged` stays the metadata rules'). A version that passes on more than the route Stage 1
+    recorded (a signal from its intel or its LOW findings' score, or an incomplete lookup) says
+    so in its reason. Then every other version of a package with a passing version is a batch
+    sibling (`funnel.batch_sibling`, reason `BATCH_SIBLING`): Stage 2 reads it with its batch."""
+    decided = []
+    for candidate in candidates:
+        *earlier, decision = candidate.history
+        gate = gate1(candidate)
+        if gate.passed and not decision.forwarded:
+            detail = f": {gate.detail}" if gate.detail else ""
+            decision = decision.model_copy(update={"reason": f"{gate.code}{detail}"})
+        decision = recorded(decision, gate, candidate, salt)
+        decided.append(candidate.model_copy(update={"history": (*earlier, decision)}))
+    passing = {_package(c) for c in decided if c.history[-1].forwarded}
+    sibling = batch_sibling()
+    out = []
+    for candidate in decided:
+        *earlier, decision = candidate.history
+        if not decision.forwarded and _package(candidate) in passing:
+            decision = decision.model_copy(
+                update={
+                    "forwarded": True,
+                    "reason": BATCH_SIBLING,
+                    "code": sibling.encode(),
+                    "audit": None,
+                }
+            )
+            candidate = candidate.model_copy(update={"history": (*earlier, decision)})
+        out.append(candidate)
+    return tuple(out)
+
+
+def _package(candidate: Candidate) -> tuple[str, str]:
+    ref = candidate.change.new.ref
+    return (ref.ecosystem, ref.name)

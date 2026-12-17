@@ -90,7 +90,8 @@ class UnitValueError(ValueError):
 class SystemService:
     """What the system service runs and may write. `retention` is the `--keep-*` options,
     written in full so the unit says exactly how long data is kept: a code update never changes
-    retention by itself."""
+    retention by itself. `funnel` is written too (`collect --funnel`, decision 0030), so the
+    unit says whether the funnel drops anything."""
 
     data_dir: Path = DATA_DIR
     executable: Path = EXECUTABLE
@@ -101,6 +102,7 @@ class SystemService:
     env_file: Path = ENV_FILE
     retention: tuple[str, ...] = field(default_factory=tuple)
     interval_minutes: int = 60
+    funnel: str = "shadow"
 
     @property
     def argv(self) -> tuple[str, ...]:
@@ -113,6 +115,8 @@ class SystemService:
             *mounts,
             "--interval-minutes",
             str(self.interval_minutes),
+            "--funnel",
+            self.funnel,
             *self.retention,
         )
 

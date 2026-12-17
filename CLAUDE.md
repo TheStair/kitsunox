@@ -121,6 +121,7 @@ uv run kitsunox ingest record --since-seq N --until-seq M --window-hours 2   # s
 uv run kitsunox ingest replay <run_id>             # offline replay; must print "identical"
 uv run kitsunox labels sync                        # OSV malware labels (~220 MB)
 uv run kitsunox collect                            # hourly tick: refresh lists, chained ingest, prune
+                                                   # --funnel shadow (default; decision 0030): gates recorded, nothing dropped; enforce refused until built
 uv run kitsunox data prune                         # retention by data class (decision 0023; takes the data-dir lock)
                                                    # --keep-packument-days 3, --keep-small-tarball-days 30 (<= 1 MiB),
                                                    # --keep-tarball-days 7, --keep-repo-days 1 (archives), --keep-days 7 (the rest)

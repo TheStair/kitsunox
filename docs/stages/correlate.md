@@ -90,6 +90,46 @@ uv run kitsunox eval run <dataset> --predictor pipeline+4   # end to end: what w
   `correlate-snapshot.json`, so a run that has it has finished Stage 4 (see
   [architecture](../architecture.md#stage-outputs-are-atomic)).
 
+## The funnel in shadow mode (decision 0030; stage version 31)
+
+Since step 3 W5 ([decision 0030](../decisions/0030-funnel-gates-and-audit-sample.md)) Stages 1-3
+record their gates on their decisions, and Stage 4 records, on its own, how enforce mode would
+have treated each version. Shadow mode (`--funnel shadow`, the only one built) correlates every
+version as before: no finding, no decision and no report changes.
+
+- **Entry or exit, exactly one per version** (`_funnel_plan`, one pass after the lookups are
+  planned): `entered` is `funnel.stage4_entry`: `gates` (passed gate 3 with no drop on the way),
+  else `git-dependency` (the run's git-dependency plan reads one of its GitHub dependencies,
+  within today's caps of 200 a run and 10 a package: `SourceDependencyLookup.planned`), else
+  `audit` (every drop on the way was drawn by the audit). A version none of these let in, which
+  the follow-on pass re-correlates, is `follow-on`. Stage 4's `code` is `g4:pass:<entered>`, or
+  for a version enforce would stop, the code of the gate that stops it (its first undrawn drop,
+  or its no-files exit: `funnel.stage4_exit`). A run whose Stage 1 ran before the funnel has no
+  codes: every version enters as `gates`, as it did.
+- **`score`:** Stage 4's score. The gates' decisions carry the score each gate saw.
+- **`via`** (reported versions only, `funnel.report_via`): `funnel` for a version that entered
+  through the gates or a git dependency, `follow-on` for one only the follow-on pass let in,
+  `audit` for any other: enforce mode reports it only if an audit draw carries it on, so in
+  shadow mode `via=audit` lists the reports the gates would lose. A report that rests on the
+  follow-on of a release reported only `via` audit is `audit` too (its chain is the audit's):
+  `ReportedRelease.via` in `follow-on.jsonl` and `FollowOn.previous_via` carry it. The report's
+  entries copy it (`ReportEntry.via`).
+- **`compare`** (`compare_outcome`), for each version `wants_repo` picked: `ok`,
+  `none:<reason>` (`no-github-repository`, `repository-not-found`, `no-commit`, `archive`,
+  `no-manifest`, `empty-directory`, `partial-read`, `package-files`, `other`), `over-budget` or
+  `network`. **`would_compare`**: enforce mode would compare it: it entered through the gates
+  with a signal, or it is one of the run's first `MAX_AUDIT_COMPARISONS` (10) audited versions
+  in triage order. `wants_repo` and `plan_comparisons` are unchanged.
+- **`correlate.json` `funnel`:** `version` (the gate definitions', 1), `mode`; `entered` by
+  value; `exits` by gate and code (`{"g1": {"no-signal:clean": n}, ...}`); `would_audit` by
+  gate and stratum (drops whose draw is below their rate); `would_compare`; `compare` by
+  outcome; `reports_via`; `timings` (seconds of each stage `collect` ran in this call, Stage 4
+  measured up to writing `correlate.json`: measurements, never decisions, and the one part
+  of `correlate.json` a re-run changes); `gates`: the fingerprint (`GATE_SCORE`, the
+  definitions' version, `AUDIT_RATES`, the SHA-256 of the deployment's audit salt, never the
+  salt, and the mode). The counts are over the final lines (a line the follow-on pass replaces
+  is counted once).
+
 ## Comparison budget
 
 An hourly run wants ~500 comparisons. After a long gap one run can want far more: the 4-day

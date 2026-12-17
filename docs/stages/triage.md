@@ -91,9 +91,10 @@ watchlist and the lookups; no repository comparison, follow-on or git dependenci
   (`dependency_lookups`); the lookups' requests are in `triage-snapshot.json` (one of the stage
   snapshots retention keeps by class). Both are written before `triage.jsonl`. Stage 4 copies
   `triage.json` into `correlate.json` as `intel`.
-- **The decision doesn't change in this step:** `forwarded`, the reason and `flagged` are still
-  the metadata rules'. An intel finding at MEDIUM or above doesn't route a version to Stage 2
-  (it still reports in Stage 4, as before). Gate 1 of the funnel (step 3 W5) will count it.
+- **Routing:** since gate 1 (step 3 W5, [below](#gate-1-decision-0030)) an intel finding at
+  MEDIUM or above routes the version to Stage 2. `flagged` stays the metadata rules' alone.
+  (In W4 the decision was still the metadata rules' only, and such a version reached Stage 4
+  without its files read.)
 - **Re-score:** `rescore_run` seeds the lookups with the run's `triage-snapshot.json`; a run
   from before decision 0029 with the registry records of its `correlate-snapshot.json`
   (`registry_records`). A pending run from before it whose Stage 4 hasn't run is resumed from
@@ -101,6 +102,32 @@ watchlist and the lookups; no repository comparison, follow-on or git dependenci
 - **Measured** (acceptance, decision 0029): offline, from each run's recorded lookups, Stage 1's
   intel findings equal those of the live Stage 4 on all 86,119 versions of the 16 runs of
   2026-12-17 (957 intel findings, every moved rule among them).
+
+## Gate 1 (decision 0030)
+
+Since step 3 W5 ([decision 0030](../decisions/0030-funnel-gates-and-audit-sample.md)),
+`triage_run` puts gate 1 (`stages/funnel.gate1`) on Stage 1's decision after the intel, before
+the batches are formed and anything is written (`triage.gated`):
+
+- **The bar first:** `signal` over the metadata and intel findings (any finding at MEDIUM or
+  above, or a score of at least `GATE_SCORE` = 4), code `g1:pass:signal`. Then the route the
+  forward policy above recorded (`watched`, `new`, `hook`, `grown`, `size-unknown`, `small`;
+  unchanged, decision 0008), then `intel-incomplete` (a dependency lookup still failed, or was
+  over the caps: never read as clean, decision 0009). Anything else drops:
+  `g1:drop:no-signal:low` (a LOW finding) or `:clean`.
+- **The decision:** `forwarded` is the gate's, `code` its code, `score` the score it saw, and on
+  a drop `audit` the rate enforce mode would audit it at, when the version's keyed draw is
+  below it. `flagged` stays the metadata rules'. A version gate 1 passes beyond its route (a
+  signal from the intel or from LOW findings, an incomplete lookup) has the reason
+  `signal: <rules>`, `signal: score N` or `intel-incomplete`; the others keep their reason.
+- **Batch siblings:** every other version of a package with a passing version is coded
+  `g1:pass:batch-sibling`, `forwarded`, reason `batch sibling`: Stage 2 reads it with its
+  batch, as before. The batches hold the same versions as without the gate.
+- **Shadow mode drops nothing:** the versions gate 1 drops are the ones Stage 1 never routed
+  before (they still reach Stage 4, as before); the only change to Stage 2's input is the few
+  versions the intel's signal, a score of 4 or an incomplete lookup now route.
+- **Measured** on the 16 runs of 2026-12-17 (replayed offline from W4's lookups,
+  `/srv/kitsunox/notes/step3/w5-gate1.json`): see the decision note.
 
 ## Bursty packages and the Stage 2 contract
 

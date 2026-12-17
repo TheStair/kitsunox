@@ -495,3 +495,23 @@ def test_a_full_disk_is_never_taken_for_an_unreadable_dependency(
     free_disk.free = 0
     with pytest.raises(DiskSpaceError):
         correlate_run(run_dir, CTX, CORRELATION_RULES, sources=NpmGitDependencyLookup(http))
+
+
+def test_a_git_dependency_within_the_caps_enters_stage4(tmp_path: Path, router: Router) -> None:
+    """Decision 0030: a version gate 1 dropped still enters Stage 4 when the run's caps read
+    one of its git dependencies (`planned`); over the cap it doesn't."""
+    serve_repo(router, "o/d", DECODER)
+    serve_repo(router, "o/e", DECODER)
+    dropped = StageDecision(
+        stage="triage", forwarded=False, reason="no signal", code="g1:drop:no-signal:clean"
+    )
+    candidates = [
+        release({"d": "o/d"}, name="first").model_copy(update={"history": (dropped,)}),
+        release({"e": "o/e"}, name="second").model_copy(update={"history": (dropped,)}),
+    ]
+    results, _ = run_all(tmp_path, candidates, router.client(), cap=1)
+    assert [r.history[-1].entered for r in results] == ["git-dependency", None]
+    assert [r.history[-1].code for r in results] == [
+        "g4:pass:git-dependency",
+        "g1:drop:no-signal:clean",
+    ]

@@ -109,10 +109,12 @@ def test_reverted_payload_is_attributed_to_the_version_that_had_it(tmp_path: Pat
         ContentCache(tmp_path / "static.sqlite", RULES),
     )
     bad, clean = result.versions
-    assert bad.history[-1].forwarded and bad.findings[0].evidence[0].path == "lib/x.js"
-    assert not clean.history[-1].forwarded and clean.findings == ()
-    # `flagged` is the stage's own MEDIUM, the same as `forwarded` until the funnel gates.
-    assert [c.history[-1].flagged for c in (bad, clean)] == [True, False]
+    assert bad.history[-1].flagged and bad.findings[0].evidence[0].path == "lib/x.js"
+    assert not clean.history[-1].flagged and clean.findings == ()
+    # `forwarded` is gate 2's (decision 0030): the clean version has no previous release (a new
+    # package's), so gate 2 passes it with nothing to diff against.
+    assert [c.history[-1].code for c in (bad, clean)] == ["g2:pass:signal", "g2:pass:no-base"]
+    assert [c.history[-1].forwarded for c in (bad, clean)] == [True, True]
     assert clean.history[-1].reason == "no signal"
 
 
@@ -193,7 +195,7 @@ def test_static_run_reads_batches_and_writes_results(tmp_path: Path, base: str |
         lambda s: TREES[s.ref.version],
         ContentCache(tmp_path / "cache" / "static.sqlite", RULES),
     )
-    assert [c.history[-1].forwarded for c in result.versions] == [True, False]
+    assert [c.history[-1].flagged for c in result.versions] == [True, False]
     assert PackageBatch.load_json((tmp_path / "static.jsonl").read_bytes()) == result
 
 
@@ -290,7 +292,7 @@ def test_record_static_fetches_verifies_and_records(tmp_path: Path, router: Rout
     )
     (result,) = record_static(data, "r1", NpmEcosystem, client=router.client())
     (version,) = result.versions
-    assert version.history[-1].forwarded
+    assert version.history[-1].flagged
     assert (run_dir / "static-snapshot.json").exists()
     assert (run_dir / "static.jsonl").exists()
     # A second pass is served from the immutable blob store, not the network.
@@ -673,8 +675,8 @@ def test_a_later_version_is_compared_with_its_own_previous_release() -> None:
         ContentCache(None, RULES),
     )
     first, rebuilt = result.versions
-    assert first.history[-1].forwarded
-    assert not rebuilt.history[-1].forwarded and rebuilt.history[-1].reason == "no signal"
+    assert first.history[-1].flagged
+    assert not rebuilt.history[-1].flagged and rebuilt.history[-1].reason == "no signal"
     assert {f.severity for f in rebuilt.findings} == {Severity.LOW}
     assert all(f.explanation.endswith("not new in this release.") for f in rebuilt.findings)
 
@@ -688,7 +690,7 @@ def test_a_match_new_against_the_own_previous_release_stays() -> None:
         lambda s: trees[s.ref.version],
         ContentCache(None, RULES),
     )
-    assert result.versions[1].history[-1].forwarded
+    assert result.versions[1].history[-1].flagged
 
 
 def test_a_previous_release_outside_the_batch_is_read() -> None:
@@ -709,12 +711,12 @@ def test_a_previous_release_outside_the_batch_is_read() -> None:
 
     lines = chain_batch("5.0.0", ("1.0.5", "1.0.4"), ("5.0.1", "5.0.0"))
     staging, _ = analyse_batch(lines, files, ContentCache(None, RULES)).versions
-    assert not staging.history[-1].forwarded
+    assert not staging.history[-1].flagged
     assert staging.history[-1].reason.startswith("no signal; base unavailable: declared")
     assert read == ["5.0.0", "1.0.5", "1.0.4", "5.0.1"]
     trees["1.0.4"] = Unavailable(reason="TransientFetchError: x", transient=True)
     staging, _ = analyse_batch(lines, files, ContentCache(None, RULES)).versions
-    assert staging.history[-1].forwarded
+    assert staging.history[-1].flagged
     assert staging.history[-1].reason.endswith(
         "; previous 1.0.4 unavailable, will retry: TransientFetchError: x"
     )
@@ -731,7 +733,7 @@ def test_a_new_package_burst_compares_later_versions_with_earlier_ones() -> None
         ContentCache(None, RULES),
     )
     first, second = result.versions
-    assert first.history[-1].forwarded and not second.history[-1].forwarded
+    assert first.history[-1].flagged and not second.history[-1].flagged
 
 
 # --- partial reads (decision 0021) --------------------------------------------------------------
@@ -938,13 +940,13 @@ def test_a_partially_read_base_is_no_base_for_a_version_read_whole() -> None:
     )
     whole = analyse_batch(one, ModeTrees(trees, {"1.0.0"}), ContentCache(None, RULES))
     (version,) = whole.versions
-    assert version.history[-1].forwarded
+    assert version.history[-1].flagged
     assert version.history[-1].reason.endswith(
         "; base unavailable: declared unpacked size 50000000 bytes"
     )
     partial = analyse_batch(one, ModeTrees(trees, {"1.0.0", "1.0.1"}), ContentCache(None, RULES))
     (version,) = partial.versions
-    assert not version.history[-1].forwarded  # the same files as its base: nothing new
+    assert not version.history[-1].flagged  # the same files as its base: nothing new
     assert version.history[-1].reason == "no signal"
 
 
@@ -958,3 +960,50 @@ def test_partial_base_needs_a_reader_that_knows_read_modes() -> None:
     assert not partial_base(lambda s: {}, small, large)
     plain = ArtifactFiles(FakeEcosystem(), max_bytes=1000, hook_max_bytes=2000)  # type: ignore[arg-type]
     assert plain.read_mode(large) is None
+
+
+def test_gate2_decides_each_version_against_its_own_previous_release() -> None:
+    """Gate 2 (decision 0030) diffs each version with its `change.previous`: the batch's base,
+    the version read before it, or a release outside the batch; `forwarded` is the gate's,
+    `flagged` Stage 2's own."""
+    manifest = b'{"name": "kx", "main": "index.js"}'
+    same = {"package.json": manifest, "index.js": b"module.exports = 1", "README.md": b"a"}
+    docs = same | {"README.md": b"b"}  # only documentation changed
+    code = same | {"index.js": b"module.exports = 2"}
+    trees: dict[str, dict[str, bytes] | Unavailable] = {
+        "1.0.0": same,
+        "1.0.1": docs,
+        "1.0.2": code,
+        "0.9.0": code,
+        "0.9.1": code,
+        "1.0.3": Unavailable(reason="gone"),
+    }
+
+    def version(new: str, previous: str, minutes: int) -> Candidate:
+        return Candidate(change=Change(new=snapshot(new, minutes), previous=snapshot(previous)))
+
+    result = analyse_batch(
+        PackageBatch(
+            ecosystem="npm",
+            name="kx",
+            base=snapshot("1.0.0"),
+            versions=(
+                version("1.0.1", "1.0.0", 1),  # against the base: documentation only
+                version("1.0.2", "1.0.1", 2),  # against the version before it: code changed
+                version("0.9.1", "0.9.0", 3),  # another line, its previous outside the batch
+                version("1.0.3", "1.0.2", 4),  # no files
+            ),
+        ),
+        lambda s: trees[s.ref.version],
+        ContentCache(None, RULES),
+    )
+    decisions = [c.history[-1] for c in result.versions]
+    assert [d.code for d in decisions] == [
+        "g2:drop:no-code-change:clean",
+        "g2:pass:code-changed",
+        "g2:drop:no-code-change:clean",
+        "g2:exit:no-files:fetch-failed",
+    ]
+    assert [d.forwarded for d in decisions] == [False, True, False, False]
+    assert [d.flagged for d in decisions] == [False, False, False, False]
+    assert decisions[3].reason.startswith("files unavailable: gone")  # unchanged reasons

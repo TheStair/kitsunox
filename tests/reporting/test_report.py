@@ -33,7 +33,14 @@ from kitsunox.reporting.markdown import (
     text,
 )
 from kitsunox.reporting.publish import publish_report
-from kitsunox.reporting.report import Report, ScoreTerm, build_report, score_rule, stage_of
+from kitsunox.reporting.report import (
+    Report,
+    ReportEntry,
+    ScoreTerm,
+    build_report,
+    score_rule,
+    stage_of,
+)
 from kitsunox.stages.ingest import write_jsonl
 
 T0 = datetime(2026, 10, 28, tzinfo=UTC)
@@ -383,3 +390,12 @@ def test_a_report_written_under_the_old_low_cap_still_says_so() -> None:
     )
     new = old.model_copy(update={"score": 7.0})
     assert score_rule(new) == "Each rule counts once, at its largest weight."
+
+
+def test_via_is_left_out_of_a_report_written_before_the_funnel() -> None:
+    """A report entry from before decision 0030 has no `via`: it reads and writes as before."""
+    old = report_entry(1, "kx", "1.0.0", 7.0, Severity.HIGH)
+    assert old.via is None and "via" not in json.loads(old.model_dump_json())
+    new = old.model_copy(update={"via": "audit"})
+    assert json.loads(new.model_dump_json())["via"] == "audit"
+    assert ReportEntry.model_validate_json(new.model_dump_json()) == new

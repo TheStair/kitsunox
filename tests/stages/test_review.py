@@ -336,7 +336,9 @@ def test_the_output_does_not_depend_on_thread_timing(tmp_path: Path, router: Rou
         directory = tmp_path / str(i)
         run_all(directory, versions, clients[i % 3](), workers=(1, 8)[i % 2])
         outputs.add((directory / "run" / "correlate.jsonl").read_bytes())
-        infos.add((directory / "run" / CORRELATE_INFO).read_bytes())
+        info = json.loads((directory / "run" / CORRELATE_INFO).read_bytes())
+        assert set(info["funnel"].pop("timings")) == {"correlate"}  # measured: they vary
+        infos.add(json.dumps(info))
     assert len(outputs) == 1 and len(infos) == 1
 
 

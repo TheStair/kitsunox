@@ -701,3 +701,63 @@ def test_the_rule_says_a_carried_dependency_is_still_declared() -> None:
         release("2.0.9", 60), CorrelationContext(as_of=T0, follow_on=follow)
     )
     assert "(npm.dependency.missing, still declared)" in finding.explanation
+
+
+def coded(candidate: Candidate, *codes: str) -> Candidate:
+    """`candidate` with a history of funnel gate codes (decision 0030), none audited."""
+    history = tuple(
+        StageDecision(stage=stage, forwarded=":pass:" in code, reason="r", code=code)
+        for stage, code in zip(("triage", "static", "ast"), codes, strict=False)
+    )
+    return candidate.model_copy(update={"history": history})
+
+
+@pytest.mark.parametrize(
+    ("leader", "vias"),
+    [
+        # The leader entered through the gates: its follow-ons are the follow-on pass's.
+        (("g1:pass:watched", "g2:pass:signal", "g3:pass:signal"), ["funnel", "follow-on"]),
+        # Gate 1 dropped the leader and no audit carried it on: enforce reports it only if an
+        # audit draws it, and its chain is that audit's too.
+        (("g1:drop:no-signal:clean",), ["audit", "audit"]),
+    ],
+)
+def test_the_follow_on_pass_enters_dropped_followers_and_chains_via(
+    tmp_path: Path, leader: tuple[str, ...], vias: list[str]
+) -> None:
+    by_version = stealer_run(tmp_path, "2.0.1", "2.0.2", "2.0.3", "other")
+    lines = [
+        coded(by_version["2.0.1"], *leader),
+        coded(by_version["2.0.2"], "g1:drop:no-signal:clean"),
+        coded(by_version["2.0.3"], "g1:drop:no-signal:clean"),
+        coded(by_version["other"], "g1:drop:no-signal:clean"),
+    ]
+    write_jsonl(tmp_path / "triage.jsonl", lines)
+    out = correlate_run(tmp_path, CTX, RULES, follow_on=lookup(TREES))
+    first, second, third, other = (c.history[-1] for c in out)
+    assert [first.via, second.via, third.via] == [vias[0], vias[1], vias[1]]
+    assert second.entered == third.entered == "follow-on"
+    assert second.code == "g4:pass:follow-on"
+    assert other.entered is None and other.code == "g1:drop:no-signal:clean"
+    assert other.via is None and not other.forwarded
+    index = [
+        ReportedRelease.model_validate_json(line)
+        for line in (tmp_path / FOLLOW_ON_INDEX).read_bytes().splitlines()
+    ]
+    assert [r.via for r in index] == [vias[0], vias[1], vias[1]]
+    funnel = json.loads((tmp_path / CORRELATE_INFO).read_text())["funnel"]
+    assert funnel["entered"]["follow-on"] == 2
+    assert sum(funnel["reports_via"].values()) == 3
+    assert funnel["exits"] == (
+        {"g1": {"no-signal:clean": 1}}
+        if leader[0].startswith("g1:pass")
+        else {"g1": {"no-signal:clean": 2}}
+    )
+    out.close()
+
+
+def test_a_follow_on_knows_how_its_earlier_release_was_reported() -> None:
+    entry = reported_stealer().model_copy(update={"via": "audit"})
+    later = release("2.0.2", 15, previous=entry.release)
+    follow = lookup(TREES)(entry, later)
+    assert follow is not None and follow.previous_via == "audit"

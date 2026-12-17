@@ -23,8 +23,14 @@ human should review.
   signal), or when the score reaches `REPORT_SCORE`, whatever the findings' severities. See
   `docs/stages/correlate.md` for the numbers.
 
+- **Funnel** (step 3, decision 0030): Stages 1-3 record their gates (`stages/funnel.py`) and
+  Stage 4 records, per version, how enforce mode would have let it in or where it would have
+  stopped, and counts them in `correlate.json` (`funnel`). In shadow mode, the only one built
+  so far, every version is still correlated: the gates change no finding and no decision.
+
 Like the other stages, nothing here reads the clock: "known by" means known by the run's
-`as_of`, so a re-run with a later label set doesn't change an old run's answers.
+`as_of`, so a re-run with a later label set doesn't change an old run's answers. (Stage 4's
+own running time is measured for `correlate.json`'s `funnel.timings`; nothing depends on it.)
 """
 
 from __future__ import annotations
@@ -33,6 +39,8 @@ import json
 import os
 import re
 import threading
+import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -40,12 +48,13 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
-from typing import Final, Protocol, overload
+from typing import Final, Protocol, get_args, overload
 
 from pydantic import Field
 
 from kitsunox.core.models import (
     Candidate,
+    Entered,
     Evidence,
     EvidenceKind,
     Finding,
@@ -54,6 +63,7 @@ from kitsunox.core.models import (
     Severity,
     StageDecision,
     VersionSnapshot,
+    Via,
 )
 from kitsunox.core.rules import NOT_EVALUATED as NOT_EVALUATED
 from kitsunox.core.rules import rules_fingerprint
@@ -63,6 +73,18 @@ from kitsunox.core.scoring import WEAK_ALONE as WEAK_ALONE
 from kitsunox.core.scoring import _severe as _severe
 from kitsunox.core.scoring import score as score
 from kitsunox.core.watchlist import Watchlist
+from kitsunox.stages.funnel import (
+    GATES_VERSION,
+    MAX_AUDIT_COMPARISONS,
+    TEST_SALT,
+    FunnelMode,
+    GateDecision,
+    gates_fingerprint,
+    report_via,
+    signal,
+    stage4_entry,
+    stage4_exit,
+)
 from kitsunox.stages.ingest import dump_jsonl
 from kitsunox.stages.repo import NetworkRequests, RepoComparison
 from kitsunox.stages.triage import at_least
@@ -126,8 +148,12 @@ STAGE_ID: Final = "correlate"
 # and their lookups moved to Stage 1 (`stages/intel.py`); Stage 4 looks up only the packages
 # Stage 3 found loaded without being declared, and copies Stage 1's `triage.json` into
 # `correlate.json` (`intel`).
+# 31 (step 3 W5, decision 0030): the shadow funnel. No decision changes; each Stage 4 decision
+# records how enforce mode would let the version in (`entered`, `code`), its `score`, a
+# report's `via`, the comparison's outcome (`compare`) and `would_compare`; reported releases
+# carry `via` (`FOLLOW_ON_INDEX`); `correlate.json` gains a `funnel` block.
 # Output without the field is 1.
-STAGE_VERSION: Final = 30
+STAGE_VERSION: Final = 31
 CORRELATE_INFO: Final = "correlate.json"
 # Repository (and dependency) lookups that failed on the network are tried again after the
 # first pass, at most this many times, and only while a pass still recovers some (decision 0010
@@ -267,6 +293,12 @@ class ReportedRelease(Record):
     reason: str
     evidence: tuple[CarriedEvidence, ...]
     run_id: str | None = None
+    via: Via | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How enforce mode would reach the report (`StageDecision.via`); None: "
+        "written before the funnel (decision 0030).",
+    )
 
 
 class FollowOn(Record):
@@ -279,6 +311,7 @@ class FollowOn(Record):
     previous_reason: str
     hours: float
     previous_run: str | None = None
+    previous_via: Via | None = None
     carried: tuple[CarriedEvidence, ...] = ()
     unavailable: str | None = None
     transient: bool = False
@@ -332,6 +365,11 @@ class SourceDependencyLookup(Protocol):
         ...
 
     def __call__(self, candidate: Candidate, /) -> tuple[SourceDependency, ...]: ...
+
+    def planned(self, candidate: Candidate, /) -> bool:
+        """Whether `plan` chose to read any of this version's dependencies (within its caps):
+        such a version enters Stage 4 as `git-dependency` (`funnel.stage4_entry`)."""
+        ...
 
     def new_pass(self) -> None: ...
 
@@ -830,7 +868,10 @@ def reported_release(
     if not unique:
         return None
     return ReportedRelease(
-        release=candidate.change.new, reason=decision.reason, evidence=tuple(unique.values())
+        release=candidate.change.new,
+        reason=decision.reason,
+        evidence=tuple(unique.values()),
+        via=decision.via,
     )
 
 
@@ -901,11 +942,83 @@ class ReleaseFollowOn:
             previous=earlier.release.ref.version,
             previous_reason=earlier.reason,
             previous_run=earlier.run_id,
+            previous_via=earlier.via,
             hours=round((after - before) / timedelta(hours=1), 2),
             carried=tuple(carried),
             unavailable=f"files {unavailable.reason}"[:300] if unavailable else None,
             transient=bool(unavailable and unavailable.transient),
         )
+
+
+# A repository comparison that was not made, by the start of its reason
+# (`RepoComparison.unavailable`), as the `none:<reason>` of `StageDecision.compare`; anything
+# else is `none:other`. In order: the first that matches.
+COMPARE_NONE: Final = (
+    ("no GitHub repository", "no-github-repository"),
+    ("repository ", "repository-not-found"),
+    ("no commit or tag", "no-commit"),
+    ("archive: ", "archive"),
+    ("the repository has no manifest", "no-manifest"),
+    ("directory ", "empty-directory"),
+    ("package files read partially", "partial-read"),
+    ("package files", "package-files"),
+)
+
+
+def compare_outcome(comparison: RepoComparison | None, over_budget: bool) -> str | None:
+    """How a version's repository comparison went, for `StageDecision.compare`: `ok` (made),
+    `none:<reason>` (`COMPARE_NONE`), `over-budget` (`MAX_REPO_COMPARISONS`) or `network` (a
+    request, or the release's files, failed on the network); None when none was wanted."""
+    if over_budget:
+        return "over-budget"
+    if comparison is None:
+        return None
+    if comparison.transient or comparison.files_transient:
+        return "network"
+    if comparison.unavailable is None:
+        return "ok"
+    reason = next(
+        (slug for start, slug in COMPARE_NONE if comparison.unavailable.startswith(start)),
+        "other",
+    )
+    return f"none:{reason}"
+
+
+@dataclass(frozen=True)
+class _FunnelPlan:
+    """How enforce mode would let each version of the run into Stage 4 (by index in triage
+    order): its `entered` value, else the code of the gate that stops it, and the versions it
+    would compare with their repository."""
+
+    entered: list[Entered | None]
+    exits: list[str | None]
+    would_compare: frozenset[int]
+
+
+def _funnel_plan(
+    versions: Sequence[Candidate], sources: SourceDependencyLookup | None
+) -> _FunnelPlan:
+    """One pass over the run: `funnel.stage4_entry` (a git dependency the run's caps read
+    lets a version in), `funnel.stage4_exit` for the rest, and `would_compare`: the versions
+    that entered through the gates with a signal, then the first `MAX_AUDIT_COMPARISONS`
+    audited ones in triage order."""
+    entered: list[Entered | None] = []
+    exits: list[str | None] = []
+    would: set[int] = set()
+    audits = 0
+    for i in range(len(versions)):
+        candidate = versions[i]
+        git = sources is not None and sources.planned(candidate)
+        entry = stage4_entry(candidate, git_dependency=git)
+        entered.append(entry)
+        stop = stage4_exit(candidate) if entry is None else None
+        exits.append(stop.encode() if stop is not None else None)
+        if entry == "gates" and signal(candidate.findings):
+            would.add(i)
+        elif entry == "audit" and audits < MAX_AUDIT_COMPARISONS:
+            would.add(i)
+            audits += 1
+    return _FunnelPlan(entered, exits, frozenset(would))
 
 
 def correlate_run(
@@ -923,6 +1036,9 @@ def correlate_run(
     sources: SourceDependencyLookup | None = None,
     intel: Mapping[str, object] | None = None,
     finish: Callable[[], None] | None = None,
+    salt: bytes = TEST_SALT,
+    mode: FunnelMode = "shadow",
+    timings: Mapping[str, float] | None = None,
 ) -> CandidateFile:
     """Stage 4 over a run Stage 3 has processed. Reads every triaged version
     (`triage.jsonl`), taking Stages 2-3's version of those routed to them (`ast.jsonl`); writes
@@ -951,6 +1067,17 @@ def correlate_run(
     `intel`: what Stage 1's intel recorded (`triage.json`, decision 0029), copied into
     `correlate.json` as `intel`; its label set is `known_bad` there when `ctx` has none.
 
+    The funnel (decision 0030): each version's Stage 4 decision records how enforce mode
+    would let it in (`entered`, from the gates' codes on its history, `funnel.stage4_entry`;
+    `follow-on` for one only the follow-on pass re-correlates), else the code of the gate
+    that stops it (`code`: `g4:pass:<entered>` or that gate's), Stage 4's `score`, for a
+    report `via` (`funnel.report_via`), the repository comparison's outcome (`compare`,
+    `compare_outcome`) and `would_compare`. In shadow `mode` (the only one so far) nothing is
+    dropped: every version is correlated as before. `correlate.json` gets a `funnel` block:
+    the counts of entries, exits, audit draws, comparisons and reports by `via`, the stage
+    `timings` (the caller's, plus Stage 4's own) and the gates' fingerprint (with the SHA-256
+    of `salt`, the deployment's audit salt).
+
     With `sources`, every version's dependencies installed from source are read after the
     repository comparisons (`SourceDependencyLookup.plan` first, with every version), retried
     the same way, and handed to the rules as `ctx.source_dependencies`; `correlate.json` counts
@@ -966,6 +1093,7 @@ def correlate_run(
     and renamed last, after `correlate.json` and after `finish` (the caller saves its request
     snapshot there), so a run that has it has all of Stage 4's outputs, and a tick killed
     before that redoes Stage 4."""
+    started = time.monotonic()  # a measurement for `correlate.json`, never a decision
     versions = RunVersions(run_dir / "triage.jsonl", run_dir / "ast.jsonl")
     plan = (
         plan_comparisons(versions, max_comparisons)
@@ -999,11 +1127,40 @@ def correlate_run(
             rules,
             report_score=report_score,
         )
+        *earlier, decision = candidate.history
         if i in plan.over_budget:
-            *earlier, decision = candidate.history
-            noted = decision.model_copy(update={"reason": decision.reason + BUDGET_UNCOMPARED})
-            candidate = candidate.model_copy(update={"history": (*earlier, noted)})
-        return candidate
+            decision = decision.model_copy(update={"reason": decision.reason + BUDGET_UNCOMPARED})
+        entered = funnel.entered[i]
+        if entered is None and follow is not None:
+            entered = "follow-on"
+        via: Via | None = None
+        if decision.forwarded:
+            # A report that rests on a follow-on of a release enforce reaches only by an audit
+            # is that audit's too (its chain carries `via` audit).
+            chained = (
+                follow is not None
+                and follow.previous_via == "audit"
+                and not decide(
+                    [f for f in candidate.findings if f.rule_id != FOLLOW_ON],
+                    report_score=report_score,
+                ).forwarded
+            )
+            via = report_via(entered, follow_on_audit=chained)
+        decision = decision.model_copy(
+            update={
+                "code": (
+                    GateDecision("g4", True, entered).encode()
+                    if entered is not None
+                    else funnel.exits[i]
+                ),
+                "entered": entered,
+                "score": score(candidate.findings),
+                "via": via,
+                "compare": compare_outcome(comparison, i in plan.over_budget),
+                "would_compare": i in funnel.would_compare,
+            }
+        )
+        return candidate.model_copy(update={"history": (*earlier, decision)})
 
     def one(i: int) -> Candidate:
         candidate = correlated(i)
@@ -1059,6 +1216,7 @@ def correlate_run(
                             retry_passes,
                         ),
                     }
+                funnel = _funnel_plan(versions, sources)
                 dump_jsonl(tmp, _in_order(pool, one, len(versions)))
                 if follow_on is not None:
                     follow_info, used = _follow_ons(
@@ -1129,6 +1287,16 @@ def correlate_run(
             info["follow_on"] = follow_info
         if intel is not None:
             info["intel"] = dict(intel)
+        info["funnel"] = {
+            "version": GATES_VERSION,
+            "mode": mode,
+            **totals.funnel(),
+            "timings": {
+                **{stage: round(seconds, 1) for stage, seconds in (timings or {}).items()},
+                STAGE_ID: round(time.monotonic() - started, 1),
+            },
+            "gates": gates_fingerprint(salt, mode),
+        }
         atomic_write(run_dir / CORRELATE_INFO, json.dumps(info, indent=2).encode())
         if finish is not None:
             finish()
@@ -1146,18 +1314,71 @@ def _in_order[R](pool: ThreadPoolExecutor, fn: Callable[[int], R], count: int) -
 
 
 class _Totals:
-    """What `correlate.json` counts over the output, gathered as it is written (thread-safe)."""
+    """What `correlate.json` counts over the output, gathered as it is written (thread-safe):
+    a line the follow-on pass replaces is taken back (`sign` -1) and its new one added."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.network_uncompared = 0
         self.not_evaluated = 0
+        self._funnel: Counter[tuple[str, ...]] = Counter()
 
     def add(self, candidate: Candidate, sign: int = 1) -> None:
         uncompared, unchecked = repo_network_failures([candidate]), unevaluated([candidate])
+        counts = _funnel_counts(candidate)
         with self._lock:
             self.network_uncompared += sign * uncompared
             self.not_evaluated += sign * unchecked
+            for key in counts:
+                self._funnel[key] += sign
+
+    def funnel(self) -> dict[str, object]:
+        """The `funnel` block's counts: versions by `entered`, the rest by the gate and code
+        that stop them (`exits`), drops an audit draw would carry on by gate and stratum
+        (`would_audit`), `would_compare`, comparisons by outcome, and reports by `via`."""
+        with self._lock:
+            counts = +self._funnel  # drops what the follow-on pass took back to zero
+
+        def block(kind: str) -> dict[str, int]:
+            return {key[1]: n for key, n in sorted(counts.items()) if key[0] == kind}
+
+        exits: dict[str, dict[str, int]] = {}
+        for key, n in sorted(counts.items()):
+            if key[0] == "exits":
+                exits.setdefault(key[1], {})[key[2]] = n
+        return {
+            "entered": {e: counts[("entered", e)] for e in get_args(Entered)},
+            "exits": exits,
+            "would_audit": block("would_audit"),
+            "would_compare": counts[("would_compare",)],
+            "compare": block("compare"),
+            "reports_via": block("via"),
+        }
+
+
+def _funnel_counts(candidate: Candidate) -> list[tuple[str, ...]]:
+    """What one correlated version adds to the `funnel` block (`_Totals.funnel`)."""
+    decision = candidate.history[-1]
+    keys: list[tuple[str, ...]] = []
+    if decision.entered is not None:
+        keys.append(("entered", decision.entered))
+    elif decision.code is not None:
+        gate = GateDecision.parse(decision.code)
+        code = gate.code if gate.stratum is None else f"{gate.code}:{gate.stratum}"
+        keys.append(("exits", gate.gate, code))
+    else:
+        keys.append(("exits", "none", "no-code"))
+    for earlier in candidate.history:
+        if earlier.audit is not None and earlier.code is not None:
+            gate = GateDecision.parse(earlier.code)
+            keys.append(("would_audit", f"{gate.gate}:{gate.audit_stratum}"))
+    if decision.would_compare:
+        keys.append(("would_compare",))
+    if decision.compare is not None:
+        keys.append(("compare", decision.compare))
+    if decision.via is not None:
+        keys.append(("via", decision.via))
+    return keys
 
 
 class _RunReleases:

@@ -43,6 +43,7 @@ from kitsunox.lang.javascript import (
     analyse_source,
     language_for,
 )
+from kitsunox.stages.funnel import TEST_SALT, gate3, recorded
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.static import ArtifactFiles, Unavailable, partial_base
 from kitsunox.stages.triage import at_least
@@ -236,6 +237,7 @@ def analyse_batch(
     build_commands: BuildCommands | None = None,
     load_entries: LoadEntries | None = None,
     threshold: Severity = DEFAULT_THRESHOLD,
+    salt: bytes = TEST_SALT,
 ) -> PackageBatch:
     """Run Stage 3 on a batch. Each version is compared with its `change.previous` (the base,
     or an earlier version in the batch), so a capability is attributed to the version that
@@ -245,7 +247,11 @@ def analyse_batch(
     neither the base nor in the batch is fetched (`@bike4mind/cli` publishes snapshots of many
     branches at once, each following its own branch's last snapshot; without its files every
     capability of their install code counted as new). A previous whose files are unavailable
-    leaves nothing to compare with, so `before` is None as well."""
+    leaves nothing to compare with, so `before` is None as well.
+
+    Each decision is gate 3's (`funnel.gate3`, decision 0030) over the version's Stage 1-3
+    findings: `forwarded` is the gate's, `flagged` says whether Stage 3's own findings reached
+    `threshold`. `salt`: the audit draw's."""
     profiles: dict[str, tuple[Profile, Profile | None, dict[str, bytes]]] = {}
     unavailable: set[str] = set()
 
@@ -287,7 +293,7 @@ def analyse_batch(
                 reason=f"files unavailable: {tree.reason}",
                 flagged=False,
             )
-            updated.append(_with(candidate, (), decision))
+            updated.append(_gated(_with(candidate, (), decision), salt))
             continue
         after = profile(tree, cache)
         install = _install_profile(tree, cache, install_entries)
@@ -313,7 +319,7 @@ def analyse_batch(
             reason=f"rules: {', '.join(flagged)}" if flagged else "no signal",
             flagged=bool(flagged),
         )
-        updated.append(_with(candidate, findings, decision))
+        updated.append(_gated(_with(candidate, findings, decision), salt))
         profiles[snapshot.ref.version] = (after, install, files)
     return batch.model_copy(update={"versions": tuple(updated)})
 
@@ -375,6 +381,13 @@ def _with(
     )
 
 
+def _gated(candidate: Candidate, salt: bytes) -> Candidate:
+    """`candidate` (with Stage 3's decision last) with gate 3's outcome on that decision."""
+    *earlier, decision = candidate.history
+    decision = recorded(decision, gate3(candidate), candidate, salt)
+    return candidate.model_copy(update={"history": (*earlier, decision)})
+
+
 def ast_run(
     run_dir: Path,
     files: Callable[[VersionSnapshot], Tree | Unavailable],
@@ -385,10 +398,12 @@ def ast_run(
     build_commands: BuildCommands | None = None,
     load_entries: LoadEntries | None = None,
     workers: int = 8,
+    salt: bytes = TEST_SALT,
 ) -> tuple[PackageBatch, ...]:
     """Stage 3 over a run that Stage 2 has processed: reads `static.jsonl`, writes `ast.jsonl`
-    (the same batches in the same order, with Stage 3 findings and decisions). `files` must be
-    thread-safe; parsers are per thread."""
+    (the same batches in the same order, with Stage 3 findings and decisions, gate 3's
+    included). `files` must be thread-safe; parsers are per thread. `salt`: the audit
+    draw's."""
     lines = [line for line in (run_dir / "static.jsonl").read_bytes().splitlines() if line]
     with ThreadPoolExecutor(max_workers=workers) as pool:
         batches = tuple(
@@ -401,6 +416,7 @@ def ast_run(
                     install_entries=install_entries,
                     build_commands=build_commands,
                     load_entries=load_entries,
+                    salt=salt,
                 ),
                 lines,
             )
@@ -442,6 +458,7 @@ def record_ast(
             build_commands=build_commands,
             load_entries=load_entries,
             workers=workers,
+            salt=data.audit_salt(),
         )
     finally:
         cache.close()

@@ -101,6 +101,37 @@ uv run kitsunox eval run <dataset> --predictor pipeline   # end to end: what the
 - **Output:** the batch's candidates with Stage 2 findings and a `StageDecision`. A batch is
   forwarded if any finding is MEDIUM or above.
 
+## Gate 2 (decision 0030)
+
+Since step 3 W5 ([decision 0030](../decisions/0030-funnel-gates-and-audit-sample.md)), each
+version's Stage 2 decision is gate 2's (`stages/funnel.gate2_diff`): `forwarded` is the gate's,
+`flagged` whether Stage 2's own findings reached MEDIUM, `code`, `score` (Stages 1-2's) and
+`audit` as in Stage 1. The reason is unchanged (`rules: ...`, `no signal`, `files
+unavailable: ...` with its notes). In order:
+
+1. `g2:pass:signal`: the bar over Stages 1-2's findings.
+2. A version without files exits: `g2:exit:no-files:{size-cap,fetch-failed,transient,no-artifact}`
+   (an operational loss, not a gate; only `transient` is retried next tick, as before).
+3. `g2:pass:install-code`: the version has install code (`install_sources`), changed or not
+   (owner option B); stratum `unchanged` when it, the hook commands and the gyp commands equal
+   the previous release's (option A, measured only).
+4. `g2:pass:no-base`: a new package, a previous release unavailable or read partially, or the
+   version read partially.
+5. `g2:pass:manifest-entry`: a manifest entry point (`main`, `module`, `exports`, `imports`,
+   `bin`, `browser`, `type`, `gypfile`, the install hook commands) differs, in the registry's
+   metadata or the tarball's `package.json`.
+6. `g2:pass:code-changed`: a runnable file (JS/TS, gyp files, what installing runs) was added,
+   deleted or changed.
+7. Otherwise `g2:drop:no-code-change:{low,clean}`.
+
+The diff is against the version's `change.previous`, the base Stage 3 uses, not the batch's
+base: the batch's base, the version read before it, or a release fetched on its own (the same
+trees Stage 2 already reads for its own comparisons). Each tree's `CodeFacts` (runnable index,
+hashed install sources, hook and gyp commands, tarball entry points) are worked out once, and
+the install sources are shared with `LoadedFiles`; only a small `CodeDiff` is kept per version
+until its findings are known, so a burst of versions doesn't hold every index. In shadow mode
+gate 2 drops nothing: Stage 3 still reads every version Stage 2 wrote.
+
 ## Partial reads of large hooked versions (decision 0021)
 
 A version that declares an install hook (`has_hook`) and more than 32 MB unpacked, up to

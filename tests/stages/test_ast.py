@@ -121,6 +121,14 @@ def test_batch_attributes_gains_to_the_version_that_made_them(tmp_path: Path) ->
     assert not reverted.history[-1].forwarded
     assert gone.history[-1].reason == "files unavailable: gone"
     assert [c.history[-1].flagged for c in (gained, reverted, gone)] == [True, False, False]
+    # `forwarded` is gate 3's (decision 0030), over Stages 1-3's findings.
+    assert [c.history[-1].code for c in (gained, reverted, gone)] == [
+        "g3:pass:signal",
+        "g3:drop:no-finding",
+        "g3:drop:no-finding",
+    ]
+    assert (gained.history[-1].score or 0) > 0
+    assert [c.history[-1].score for c in (reverted, gone)] == [0, 0]
     assert (tmp_path / "ast.jsonl").exists()
 
 

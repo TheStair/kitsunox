@@ -63,6 +63,7 @@ import json
 import os
 import pathlib
 import shutil
+import time
 import traceback
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -124,6 +125,7 @@ from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.stages.capture import CaptureTarget, capture_run, capture_targets, read_triage
 from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.correlate import repo_network_failures, repo_over_budget
+from kitsunox.stages.funnel import FunnelMode
 from kitsunox.stages.intel import TRIAGE_INFO, registry_records, run_triage_stage
 from kitsunox.stages.review import run_correlate_stage
 from kitsunox.stages.static import WILL_RETRY, needs_retry, record_static
@@ -166,9 +168,11 @@ def collect(
     policy: RetentionPolicy = DEFAULT_RETENTION,
     log: Log,
     clients: Callable[[], httpx.Client] | None = None,
+    funnel: FunnelMode = "shadow",
 ) -> Tick:
     """`clients` makes a fresh HTTP client per step (each step closes its own); tests pass a
-    mock. Default: a real client per step. Returns what the tick did: the new run's manifest
+    mock. Default: a real client per step. `funnel`: the funnel's mode (decision 0030; only
+    `shadow` until enforce mode is built). Returns what the tick did: the new run's manifest
     (None if the registry couldn't be read), the reports written, and the steps that failed."""
 
     def client() -> httpx.Client | None:
@@ -257,7 +261,7 @@ def collect(
 
     def stages(run_id: str, start: int = 1) -> Callable[[], str]:
         def action() -> str:
-            summary, report = run_stages(data, run_id, client, start)
+            summary, report = run_stages(data, run_id, client, start, funnel=funnel)
             reports.append(report)
             staged.append(run_id)
             return summary
@@ -325,6 +329,7 @@ def run_stages(
     start: int = 1,
     *,
     seeded: bool = False,
+    funnel: FunnelMode = "shadow",
 ) -> tuple[str, Report]:
     """Stages 1-4 and the report on one run, from Stage `start` (a catch-up resumes where
     outputs are missing; `REPORT_ONLY` redoes just the report), with the capture of dropped
@@ -334,8 +339,13 @@ def run_stages(
     capture from the run's own snapshots, so what they recorded is served as it was then. A run
     from before Stage 1 had its intel (decision 0029) has no `triage-snapshot.json`: its Stage 1
     is seeded with the registry records of its `correlate-snapshot.json`, which holds the same
-    dependency requests (Stage 4 made them then)."""
+    dependency requests (Stage 4 made them then). `funnel`: the funnel's mode (decision
+    0030); only `shadow` is built, and it drops nothing. Each stage's seconds go to
+    `correlate.json` (`funnel.timings`; those of this call only)."""
+    if funnel != "shadow":
+        raise ValueError(f"funnel mode {funnel!r} is not built yet; only 'shadow'")
     run_dir = data.run_dir(run_id)
+    timings: dict[str, float] = {}
 
     def seed(name: str) -> Snapshot | None:
         path = run_dir / name
@@ -355,14 +365,18 @@ def run_stages(
         stage1_seed = seed(TRIAGE_SNAPSHOT)
         if seeded and stage1_seed is None and (legacy := seed(CORRELATE_SNAPSHOT)) is not None:
             stage1_seed = registry_records(legacy)
+        clock = time.monotonic()
         candidates, forwarded = run_triage_stage(data, run_id, client=client(), seed=stage1_seed)
+        timings["triage"] = time.monotonic() - clock
         triaged = len(candidates)
         stage1 = sum(c.history[-1].is_flagged() for c in candidates)
         targets = capture_targets(candidates)
         del candidates, forwarded
+        clock = time.monotonic()
         batches = record_static(
             data, run_id, NpmEcosystem, client=client(), seed=seed(STATIC_SNAPSHOT)
         )
+        timings["static"] = time.monotonic() - clock
         read = stage2 = missing = 0
         for decision in (c.history[-1] for b in batches for c in b.versions):
             read += 1
@@ -377,9 +391,13 @@ def run_stages(
     # Right after Stage 2, before tarballs of dropped versions can be deleted. A run resumed
     # past Stage 2 (a tick stopped after it) captures if it hasn't yet.
     if start <= 2 or (start <= 4 and not (run_dir / CAPTURE_SNAPSHOT).exists()):
+        clock = time.monotonic()
         parts.append(_capture(data, run_id, targets, client, seed(CAPTURE_SNAPSHOT)))
+        timings["capture"] = time.monotonic() - clock
     if start <= 3:
+        clock = time.monotonic()
         coded = run_code_stage(data, run_id, client=client())
+        timings["ast"] = time.monotonic() - clock
         stage3 = sum(c.history[-1].is_flagged() for b in coded for c in b.versions)
         del coded
         parts.append(f"{stage3} flagged by Stage 3")
@@ -391,6 +409,8 @@ def run_stages(
             client=client(),
             seed=seed(CORRELATE_SNAPSHOT),
             github_token=env_value(TOKEN_ENV),
+            funnel=funnel,
+            timings=timings,
         )
         compared = sum(
             any(

@@ -40,6 +40,7 @@ from kitsunox.stages.correlate import (
     ReportedRelease,
     correlate_run,
 )
+from kitsunox.stages.funnel import FunnelMode
 from kitsunox.stages.gitdeps import NpmGitDependencyLookup
 from kitsunox.stages.intel import NPM as NPM
 from kitsunox.stages.intel import NpmDependencyLookup, dependency_cap, intel_info
@@ -256,6 +257,8 @@ def run_correlate_stage(
     client: httpx.Client | None = None,
     seed: Snapshot | None = None,
     github_token: str | None = None,
+    funnel: FunnelMode = "shadow",
+    timings: Mapping[str, float] | None = None,
 ) -> CandidateFile:
     """Stage 4 on a run Stage 3 has processed, with the run's watchlist. Repository and
     dependency requests are recorded in `correlate-snapshot.json` next to the run (saved
@@ -268,8 +271,10 @@ def run_correlate_stage(
     looked up is answered from `triage-snapshot.json`. Stage 1's `triage.json` (its label set,
     rules and lookups) is copied into `correlate.json` as `intel`. A run whose Stage 1 had no
     intel (written before decision 0029) is refused: Stage 4 no longer runs those rules, so it
-    would lose their findings (`collect` resumes such a run from Stage 1). The caller holds the
-    lock."""
+    would lose their findings (`collect` resumes such a run from Stage 1). `funnel` is the
+    funnel's mode and `timings` the earlier stages' seconds, both for `correlate.json`'s
+    `funnel` block, with the deployment's audit salt's SHA-256 (decision 0030). The caller
+    holds the lock."""
     run_dir = data.run_dir(run_id)
     intel = intel_info(run_dir)
     if intel is None:
@@ -311,6 +316,9 @@ def run_correlate_stage(
                 intel=intel,
                 # Before `correlate.jsonl` is renamed into place: a run that has it has this.
                 finish=lambda: snapshot.save(run_dir / CORRELATE_SNAPSHOT),
+                salt=data.audit_salt(),
+                mode=funnel,
+                timings=timings,
             )
     finally:
         fetcher.close()

@@ -24,8 +24,8 @@ from collections.abc import Iterable
 from typing import Final
 
 from kitsunox.core.models import Finding, Severity
-from kitsunox.stages.triage import at_least
 
+SEVERITY_ORDER: Final = tuple(Severity)
 REPORT_SEVERITY: Final = Severity.MEDIUM
 # Measured on `day1`: LOW findings of Stages 1-3 summing to 3, 4 or 5 added 0.6, 0.2 and 0
 # points of recall on malicious updates for 2.0, 0.8 and 0.4 points of benign updates reported;
@@ -66,6 +66,11 @@ GENERIC_LOW_CAP: Final = 3.0
 WEAK_ALONE: Final = frozenset(
     {"npm.publish-method.downgrade", "code.capability-gained", "static.webhook-placeholder"}
 )
+
+
+def at_least(severity: Severity, threshold: Severity) -> bool:
+    """Whether `severity` is `threshold` or above (`SEVERITY_ORDER`)."""
+    return SEVERITY_ORDER.index(severity) >= SEVERITY_ORDER.index(threshold)
 
 
 def combine(terms: Iterable[tuple[str, bool, float]]) -> float:

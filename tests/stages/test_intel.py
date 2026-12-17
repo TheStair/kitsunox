@@ -683,7 +683,11 @@ def test_each_moved_rule_gives_identical_findings_in_stage_1(
         moved = [f for f in before.findings if f.rule_id in INTEL_RULE_IDS]
         assert [f for f in after.findings if f.rule_id in INTEL_RULE_IDS] == moved
         assert sorted(after.findings, key=repr) == sorted(before.findings, key=repr)
-        assert after.history == before.history
+        # `would_compare` reads the findings Stage 4 starts with (decision 0030): the intel's
+        # are among them now, so enforce mode would compare more of these versions.
+        assert [d.model_copy(update={"would_compare": None}) for d in after.history] == [
+            d.model_copy(update={"would_compare": None}) for d in before.history
+        ]
         fired.update(f.rule_id for f in moved)
     assert fired == INTEL_RULE_IDS  # every moved rule was compared on a version it fires on
     assert any(f.rule_id == "npm.undeclared.missing" for f in new[-1].findings)

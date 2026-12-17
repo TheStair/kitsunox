@@ -648,3 +648,28 @@ def test_release_files_failing_on_the_network_are_left_to_stage_2(tmp_path: Path
     network = json.loads((tmp_path / CORRELATE_INFO).read_text())["repo_network"]
     assert network["first_pass"] == 1 and network["still_failing"] == 1
     assert network["package_files_network"] == 1
+
+
+def test_compare_outcome_is_structured() -> None:
+    from kitsunox.stages.correlate import compare_outcome
+    from kitsunox.stages.review import PARTIAL_NOT_COMPARED
+
+    assert compare_outcome(None, False) is None  # not wanted
+    assert compare_outcome(None, True) == "over-budget"
+    assert compare_outcome(RepoComparison(code_files=3, identical=3), False) == "ok"
+    assert compare_outcome(RepoComparison(unavailable="x", transient=True), False) == "network"
+    assert compare_outcome(RepoComparison(unavailable="y", files_transient=True), False) == (
+        "network"
+    )
+    for reason, slug in [
+        ("no GitHub repository", "no-github-repository"),
+        ("repository o/r not found", "repository-not-found"),
+        ("no commit or tag for this version", "no-commit"),
+        ("archive: too large", "archive"),
+        ("the repository has no manifest for this package", "no-manifest"),
+        ("directory 'pkg' is empty", "empty-directory"),
+        (PARTIAL_NOT_COMPARED, "partial-read"),
+        ("package files no artifact", "package-files"),
+        ("something new", "other"),
+    ]:
+        assert compare_outcome(RepoComparison(unavailable=reason), False) == f"none:{slug}"

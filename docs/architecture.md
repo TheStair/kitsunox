@@ -141,7 +141,7 @@ class Stage(Protocol):  # proposed: stages/ (Stage 1 is a function, stages/triag
 | Stage | Input | Fetches | Output / forward criteria |
 |---|---|---|---|
 | 0 Ingest | change window | `_changes` page(s), packuments, popularity | One `Change` per new version in the window, with the previous version resolved |
-| 1 Metadata + intel | `Change` | OSV labels, the run's watchlist, packuments of added dependencies (since [0029](decisions/0029-intel-in-stage-1.md); `triage-snapshot.json`) | Manifest and publish-info rules, then the intel rules (known malware, provenance, dependency reputation, revived-with-new-dependency). Forward on a metadata rule's MEDIUM+ or watched package; emit `PackageBatch` per package per run ([stages/triage.md](stages/triage.md)) |
+| 1 Metadata + intel | `Change` | OSV labels, the run's watchlist, packuments of added dependencies (since [0029](decisions/0029-intel-in-stage-1.md); `triage-snapshot.json`) | Manifest and publish-info rules, then the intel rules (known malware, provenance, dependency reputation, revived-with-new-dependency). Gate 1 ([0030](decisions/0030-funnel-gates-and-audit-sample.md)): forward on a signal (MEDIUM+ or score ≥ 4, intel included) or Stage 1's routes; emit `PackageBatch` per package per run ([stages/triage.md](stages/triage.md)) |
 | 2 Static | `PackageBatch` (all versions of one package in a run + base) | tarballs (every version + base) | Each distinct file content not in the base is analysed once (cached by content hash + rule versions across runs); findings are attributed to the first version containing them. Entropy, blob, URL/IP and keyword rules |
 | 3 AST | `Candidate` | nothing new | tree-sitter parse of changed JS/TS; per-file capability sets; **capability delta** findings |
 | 4 Correlate | every triaged `Candidate` (Stages 2-3's version where they ran) | repo refs + archive at `gitHead`/tag; with `GITHUB_TOKEN`, repository facts for clean comparisons and the previous release's commit against the release's (REST API); packuments of packages loaded without being declared | Tarball-vs-repo diff, undeclared-and-missing, follow-ons, git dependencies, score; report on MEDIUM+ or score ≥ `REPORT_SCORE` ([stages/correlate.md](stages/correlate.md)) |
@@ -157,13 +157,16 @@ when unset, so a decision written before them reads and writes byte for byte as 
 | Field | Meaning |
 |---|---|
 | `stage` | `triage`, `static`, `ast` or `correlate` |
-| `forwarded` | Passed this stage's gate. Stage 1: routed on (decision 0008). Stages 2 and 3: the same as `flagged` until the shadow funnel records their gates (step 3, W5). Stage 4: reported. |
+| `forwarded` | Passed this stage's gate (decision 0030). Stage 1: gate 1 (its routes, decision 0008, plus a signal from the intel or the score, an incomplete lookup, or a batch sibling). Stages 2 and 3: gates 2 and 3 (before step 3's shadow funnel: the same as `flagged`). Stage 4: reported. In shadow mode a version whose gate dropped it is still carried on. |
 | `reason` | Why, for people (`rules: ...`, the route, `score X; ...`) |
-| `flagged` | The stage's own findings reached MEDIUM (Stage 1's routes are not flags). Stage 4: reported, like `forwarded`. None on decisions written before the field. |
+| `flagged` | The stage's own findings reached MEDIUM (Stage 1: its metadata rules'; its routes and its intel's findings are not flags). Stage 4: reported, like `forwarded`. None on decisions written before the field. |
 | `code` | The funnel's code, `<gate>:<pass\|drop\|exit>:<code>[:<stratum>]`, e.g. `g1:pass:watched`, `g2:drop:no-code-change:low`, `g2:exit:no-files:size-cap`. Only `stages/funnel.py` writes and parses it. |
-| `score` | Stage 4's score, and the pre-Stage-4 score of a line a gate dropped |
-| `audit` | The audit rate (π) when an audit draw carried a dropped version on |
-| `entered` | Stage 4 only: how the version entered it (`gates`, `git-dependency`, `follow-on`, `audit`) |
+| `score` | The score of the findings so far: on a gate's decision (Stages 1-3) the score the gate saw, on Stage 4's its score |
+| `audit` | On a drop: the audit rate (π) enforce mode would use, set only when the version's draw is below it (enforce would carry the drop on). Undrawn drops leave it out; their π is the run's `AUDIT_RATES` (`correlate.json`, `funnel.gates`) |
+| `entered` | Stage 4 only: how enforce mode would let the version in (`gates`, `git-dependency`, `follow-on`, `audit`); None when a gate would stop it, and then `code` is that gate's |
+| `via` | Stage 4 only, on a reported version: how enforce mode would reach the report (`funnel`, `follow-on`, `audit`: only an audit draw, if any, would) |
+| `compare` | Stage 4 only: the repository comparison's outcome for a version it wanted compared (`ok`, `none:<reason>`, `over-budget`, `network`) |
+| `would_compare` | Stage 4 only: enforce mode would compare it (entered through the gates with a signal, or one of the run's first `MAX_AUDIT_COMPARISONS` audits) |
 
 Readers that mean "this stage flagged it" (Stage 4's repository choice `wants_repo`, the
 ledger's `s2`/`s3`, the stage counts `collect` and the CLI print) call
@@ -183,9 +186,16 @@ MEDIUM+ finding, `WEAK_ALONE` included, or a score of at least `GATE_SCORE` = 4)
 install code, no usable base, a changed manifest entry point (`entry_manifest`), a changed
 runnable file (`runnable_index`: JS/TS sources, gyp files and what installing runs); a version
 without files exits), `gate3` (the bar over Stages 1-3's raw findings, or a name Stage 4 must
-look up), `stage4_entry`, the keyed audit draw `audit_draw(salt, ref)` and the enforce-mode
-rates `AUDIT_RATES`. In this change nothing calls the gates yet: the stages fill `flagged`
-and behave as before.
+look up), `stage4_entry` and `stage4_exit`, the keyed audit draw `audit_draw(salt, ref)` and
+the enforce-mode rates `AUDIT_RATES`. Since step 3 W5 the stages call them in **shadow mode**
+(decision 0030): Stage 1 records gate 1 (`triage.gated`), Stage 2 gate 2 per version against
+its `change.previous` (`funnel.code_facts` once per tree, a small `CodeDiff` per version),
+Stage 3 gate 3, and Stage 4 each version's entry or exit with `via`, `compare` and
+`would_compare`, counted in `correlate.json`'s `funnel` block. Nothing is dropped: Stage 2
+reads gate 1's survivors (today's routes plus the few the intel's signal adds), Stage 3 and
+Stage 4 read what they read before, and no finding or Stage 4 decision changes. The audit
+salt is `data/state/audit-salt` (`DataDir.audit_salt`). `collect`, `run` and `schedule system`
+take `--funnel shadow` (the default; `enforce` is refused until it is built).
 
 ### Stage outputs are atomic
 

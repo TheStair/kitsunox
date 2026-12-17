@@ -181,6 +181,9 @@ class Finding(Record):
 
 # How a version entered Stage 4 (`StageDecision.entered`, `stages/funnel.stage4_entry`).
 Entered = Literal["gates", "git-dependency", "follow-on", "audit"]
+# How enforce mode would reach a report (`StageDecision.via`, `stages/funnel.report_via`): the
+# funnel's gates (or a git dependency), the follow-on pass, or an audit draw of a drop.
+Via = Literal["funnel", "follow-on", "audit"]
 
 
 def _unset(value: object) -> bool:
@@ -190,12 +193,14 @@ def _unset(value: object) -> bool:
 class StageDecision(Record):
     """What one stage decided about a candidate, kept so per-stage metrics can be computed.
 
-    `forwarded` means "passed this stage's gate": Stage 1 routed the version on, Stages 2 and 3
-    pass their funnel gates (from step 3's shadow funnel on; until then it is the same as
-    `flagged`), and Stage 4 reported it. `flagged` says whether the stage's own findings
-    reached MEDIUM (Stage 4: whether it reported the version). The funnel fields are None on
-    decisions written before them and are then left out on disk, so old files read the same
-    and new ones stay compact; read `is_flagged()`, which falls back to the old meaning."""
+    `forwarded` means "passed this stage's gate": Stage 1 routed the version on (gate 1, its
+    batch siblings included), Stages 2 and 3 passed their funnel gates (since step 3's shadow
+    funnel, decision 0030; before, it was the same as `flagged`), and Stage 4 reported it.
+    `flagged` says whether the stage's own findings reached MEDIUM (Stage 1: its metadata
+    rules'; Stage 4: whether it reported the version). The funnel fields are None on decisions
+    written before them and are then left out on disk, so old files read the same and new ones
+    stay compact; read `is_flagged()`, which falls back to the old meaning. `entered`, `via`,
+    `compare` and `would_compare` are Stage 4's only."""
 
     stage: str
     forwarded: bool
@@ -215,7 +220,8 @@ class StageDecision(Record):
     score: float | None = Field(
         default=None,
         exclude_if=_unset,
-        description="Stage 4's score, and the pre-Stage-4 score on lines a gate dropped.",
+        description="The score of the findings so far: Stage 4's score, and on a gate's "
+        "decision (Stages 1-3) the score the gate saw.",
     )
     audit: float | None = Field(
         default=None,
@@ -224,6 +230,23 @@ class StageDecision(Record):
     )
     entered: Entered | None = Field(
         default=None, exclude_if=_unset, description="Stage 4 only: how the version entered it."
+    )
+    via: Via | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="Stage 4 only, on a reported version: how enforce mode would report it "
+        "(`audit`: only through an audit draw of a dropped version, if at all).",
+    )
+    compare: str | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="Stage 4 only: the repository comparison's outcome for a version it wanted "
+        "compared: `ok`, `none:<reason>`, `over-budget` or `network`.",
+    )
+    would_compare: bool | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="Stage 4 only: enforce mode would compare it with its repository.",
     )
 
     def is_flagged(self) -> bool:
