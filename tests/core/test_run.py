@@ -233,6 +233,14 @@ def test_data_dir_lock_is_exclusive(tmp_path: Path) -> None:
         pass
 
 
+@pytest.mark.usefixtures("service_umask")
+def test_data_dir_lock_file_follows_the_umask(tmp_path: Path) -> None:
+    # Group-writable under the service's umask, so the reviewer's commands can take it too.
+    with DataDir(tmp_path).lock():
+        pass
+    assert (tmp_path / ".lock").stat().st_mode & 0o777 == 0o664
+
+
 def test_network_skips_are_retried_by_the_next_run(tmp_path: Path, registry: Router) -> None:
     registry.add_json(
         f"{REPLICATE_URL}/_changes?since=200&limit={FEED_PAGE_LIMIT}", {"results": []}

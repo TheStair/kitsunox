@@ -220,7 +220,9 @@ class DataDir:
         """Exclusive, non-blocking lock on the data directory. Pruning deletes blobs that no run
         references, so it must never overlap a run that is still writing them."""
         self.root.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.root / ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+        # 0666 less the umask, like any file: under the system service (UMask=0002) the lock
+        # stays group-writable, so the reviewer's commands can take it too (decision 0027).
+        fd = os.open(self.root / ".lock", os.O_RDWR | os.O_CREAT, 0o666)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

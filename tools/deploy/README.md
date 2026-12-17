@@ -1,0 +1,129 @@
+# Isolated deployment (decision 0027)
+
+These scripts run Kitsunox's hourly collector as its own system user, from read-only code,
+writing only its data. Why, and how storage is split across the VM's disks:
+[docs/decisions/0027-isolated-deployment-and-storage-tiers.md](../../docs/decisions/0027-isolated-deployment-and-storage-tiers.md).
+
+| File | What it is |
+|---|---|
+| `install.sh` | The whole deployment, as root. Idempotent: run it again to change anything. |
+| `update.sh` | A code update between two ticks, as root. |
+| `lib.sh` | Shared by the two (the layout, the lock, the build). |
+| `kitsunox-nvme-mount`, `kitsunox-nvme.service` | Mounts the ephemeral NVMe at boot (formats it only when blank) and gives `/mnt/nvme/kitsunox` to the `kitsunox` user. Installed to `/usr/local/sbin` and `/etc/systemd/system`. |
+| `github_known_hosts` | GitHub's SSH host keys, pinned for the reports push (checked against GitHub's published fingerprints by `tests/test_deploy.py`). |
+
+## What it sets up
+
+| Path | Owner, mode | What |
+|---|---|---|
+| `/opt/kitsunox/app` | root, read-only | A clone of the code at the deployed commit (detached). |
+| `/opt/kitsunox/venv` | root, read-only | `uv sync --frozen --no-dev --no-editable --compile-bytecode`: a copy of the code and its locked dependencies, so the clone can change without changing what runs. |
+| `/opt/kitsunox/python`, `bin/uv`, `uv-cache` | root | uv's own Python build, the uv binary given with `--uv`, uv's cache (root only). |
+| `/opt/kitsunox/DEPLOYED` | root | The deployed commit, when, and the ref asked for. |
+| `/srv/kitsunox/data`, `/srv/kitsunox/reports`, `/mnt/nvme/kitsunox` | `kitsunox:kitsunox`, group-writable, setgid directories | The data directory, the private reports clone and the cache disk. The reviewer is in the group, so they read everything and record verdicts; setgid keeps new files in the group. |
+| `/var/lib/kitsunox` | `kitsunox`, 0750 | The user's home and the service's working directory (read-only to the service). |
+| `/etc/kitsunox/env` | `root:kitsunox` 0640 | The service's environment: `KITSUNOX_REPORTS_REPO`, `GIT_SSH_COMMAND`, and `GITHUB_TOKEN` / `KITSUNOX_DISCORD_WEBHOOK` if imported. |
+| `/etc/kitsunox/reports_deploy_key` | `kitsunox` 0400 | The SSH key that pushes daily summaries; created if missing. |
+| `/etc/kitsunox/known_hosts` | `root:kitsunox` 0644 | From `github_known_hosts`. |
+| `/etc/systemd/system/kitsunox-collect.{service,timer}` | root | Written by `kitsunox schedule system` from the deployed code. |
+
+The service runs `/opt/kitsunox/venv/bin/kitsunox collect --data-dir /srv/kitsunox/data` with
+every `--keep-*` option written out, as `User=kitsunox`, `UMask=0002`, hourly
+(`OnBootSec=5min`, `OnUnitActiveSec=60min`), with `ProtectSystem=strict`, `ProtectHome=yes`,
+`ReadWritePaths=` the three data paths, `PrivateTmp=yes`,
+`NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, the kernel protections, `MemoryHigh=11G`,
+`MemoryMax=13G`, `Nice=10`, `IOSchedulingClass=idle`, only when `/srv/kitsunox` and `/mnt/nvme`
+are mounted, logging to `/srv/kitsunox/data/logs/collect.log`. See it with
+`systemctl cat kitsunox-collect.service`.
+
+## Install
+
+From a checkout at the commit you deploy (the scripts and the NVMe files are taken from the
+directory `install.sh` is in; the code from `--repo` at `--ref`):
+
+```sh
+sudo tools/deploy/install.sh \
+  --repo /home/azureuser/kitsunox --ref step2-storage-isolation \
+  --uv "$HOME/.local/bin/uv" --reviewer azureuser \
+  --uninstall-user-timer --secrets-from /home/azureuser/kitsunox/.env
+```
+
+It does, in order:
+
+1. **Stops the old collector.** If the reviewer's systemd user timer `kitsunox-collect.timer`
+   is enabled or running, `--uninstall-user-timer` disables it (`systemctl --user -M
+   azureuser@ disable --now`, or removes its link when the user manager isn't running); a
+   tick it already started finishes. Without the flag the script stops here and changes
+   nothing: two collectors must never run, and once the data belongs to `kitsunox` the old
+   one couldn't write it anyway. The unit files stay in `~/.config/systemd/user/`.
+2. Creates the `kitsunox` system group and user (no login shell, home `/var/lib/kitsunox`)
+   and adds the reviewer to the group.
+3. Installs the NVMe mount script and unit. Stops if `/srv/kitsunox` isn't mounted.
+4. **Waits for the data lock** (`/srv/kitsunox/data/.lock`, the `flock` every writing
+   `kitsunox` command takes; `--lock-wait-minutes`, 180), then, holding it, runs the NVMe
+   script (mounts if needed, gives `/mnt/nvme/kitsunox` to `kitsunox`; stops if `/mnt/nvme`
+   still isn't mounted), clones `--repo` into `/opt/kitsunox/app` (without hard links to the reviewer's objects) or
+   fetches, checks out `--ref` (a branch of the source repository first, then a tag, then a
+   commit), installs uv's Python and builds the environment, and checks that `kitsunox` can
+   run `kitsunox --version`. A failed build rebuilds the previously deployed commit.
+5. Hands the three data paths to `kitsunox:kitsunox` (only what differs, so a re-run is quick):
+   directories `g+rwxs`, files `g+rw`, nothing world-writable.
+6. Writes `/etc/kitsunox` (above). `--secrets-from FILE` copies `GITHUB_TOKEN` and
+   `KITSUNOX_DISCORD_WEBHOOK` from that `.env` when the env file doesn't have them yet; values
+   are never printed. Other settings you add to `/etc/kitsunox/env` by hand are kept.
+7. Points the reports clone's `origin` from `https://github.com/O/R` to `git@github.com:O/R.git`,
+   so it pushes with the deploy key. No GitHub token is ever needed.
+8. Writes the units with the deployed `kitsunox schedule system` and reloads systemd.
+9. Releases the lock and enables `kitsunox-collect.timer` (it refuses if the user timer came
+   back). Prints the deploy key's public half.
+
+Retention: pass `--keep-days`, `--keep-repo-days`, `--keep-packument-days`,
+`--keep-tarball-days`, `--keep-small-tarball-days` to change it (decision 0023); the unit always
+lists all five, defaults included, so a code update never changes how long data is kept.
+
+### After installing
+
+- **Deploy key:** add the printed public key to the reports repository (GitHub: Settings >
+  Deploy keys) **with write access**. Until then each tick logs `reports repo: FAILED` and
+  retries on the next.
+- **The reviewer** gets the `kitsunox` group at their next login (or `newgrp kitsunox`). Keep
+  the umask at `0002` (Ubuntu's default) so files you write in the data directory stay
+  group-writable. Git refuses a clone another user owns: to use git in the reports clone, run
+  `git config --global --add safe.directory /srv/kitsunox/reports`.
+- **Check it:** `systemctl list-timers kitsunox-collect.timer`, `systemctl status
+  kitsunox-collect.service`, `tail -f /srv/kitsunox/data/logs/collect.log`. A tick now:
+  `sudo systemctl start --no-block kitsunox-collect.service`.
+
+## Update the code
+
+```sh
+sudo /opt/kitsunox/app/tools/deploy/update.sh step2-storage-isolation   # a branch, tag or commit
+```
+
+It waits for a running tick to finish (the data lock), then fetches from the repository
+`install.sh` cloned, checks out the ref, rebuilds the environment and checks it runs, all while
+holding the lock, so a tick never runs half-updated code (a tick that starts meanwhile logs
+`collect: skipped` and the next one runs normally). If the new build doesn't run, the previous
+commit is rebuilt and the script fails. It doesn't touch the units: if a release changes them
+(or you want other retention), run `install.sh` again.
+
+## Undo
+
+```sh
+sudo systemctl disable --now kitsunox-collect.timer
+systemctl --user enable --now kitsunox-collect.timer   # the reviewer's old timer, if wanted
+```
+
+The old user timer can only write the data again once the reviewer owns it
+(`sudo chown -R azureuser:azureuser /srv/kitsunox/data /srv/kitsunox/reports /mnt/nvme/kitsunox`)
+or has the `kitsunox` group in their user manager (a restart of `user@UID.service`).
+
+## Tested, and not
+
+`tests/test_deploy.py` checks the unit text, that systemd accepts it (`systemd-analyze
+verify`), that the scripts parse, are `shellcheck` clean and refuse to run without root, that
+the scripts' lock is the same lock `DataDir.lock` takes, ref resolution, and the pinned host
+keys. The build path (`deploy_code`: clone, check out, uv Python, `uv sync`, run, roll back) was
+run without root into a temporary prefix. The rest needs root and was not run before the first
+real install: users and groups, ownership, the units in place, the user-timer step and the
+push with the deploy key.

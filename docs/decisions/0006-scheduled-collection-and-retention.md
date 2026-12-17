@@ -267,3 +267,13 @@ The per-file caches of the 2026-11-24 addendum are replaced by one SQLite databa
 shard or a SQLite file" alternative listed there. Each row records the UTC day it was last
 used, and `prune_caches` deletes rows unused for more than `CACHE_KEEP_DAYS` whole days; the
 first prune of the new code deletes the old per-file directories.
+
+## Addendum (2026-12-17, step 2): a system service as its own user
+
+The hourly tick moves from the reviewer's systemd user timer to a system service and timer of
+the same name, run as the `kitsunox` system user from read-only code in `/opt/kitsunox`, able
+to write only the data directory, the reports clone and the NVMe cache
+([0027](0027-isolated-deployment-and-storage-tiers.md), `tools/deploy/`). The interval, the
+oneshot service and the data-dir lock are unchanged; the deployment scripts take the same lock
+before they change code or ownership, so they never overlap a tick. `kitsunox schedule
+systemd` (the user timer) stays for a plain checkout.

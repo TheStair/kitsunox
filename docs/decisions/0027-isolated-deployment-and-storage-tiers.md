@@ -1,0 +1,129 @@
+# 0027: Isolated deployment and storage tiers
+
+**Date:** 2026-12-17
+**Status:** Accepted (the owner's step 2 brief, item W6). Scripts written and tested without
+root; the first install is run by the coordinator.
+**Builds on:** [0006](0006-scheduled-collection-and-retention.md) (the hourly tick, the data-dir
+lock), [0023](0023-retention-by-data-class.md) (retention by data class),
+[0025](0025-sqlite-caches.md) (caches in SQLite on the NVMe),
+[0026](0026-daily-summaries-in-a-private-reports-repository.md) (the reports repository).
+**Code:** `tools/deploy/` (`install.sh`, `update.sh`, `lib.sh`, the NVMe mount script and unit,
+the pinned GitHub host keys, README), `src/kitsunox/deploy.py` and `kitsunox schedule system`
+(the system units).
+
+## Context
+
+Until now the collector ran as the reviewer (`azureuser`): a systemd user timer started
+`uv run` in the reviewer's live checkout, and the process could read and write everything that
+user can: their home, the code it was running, their SSH keys and git credentials, the dev
+worktree. Kitsunox never runs package code, but it parses hostile input all day (tarballs,
+packuments, repository archives, JavaScript through tree-sitter), and a bug in any parser or
+archive reader runs with those rights. The code it runs could also be changed underneath a tick
+by ordinary work in the checkout.
+
+The machine is a 2 vCPU / 16 GB Azure VM with three disks of very different worth:
+
+| Disk | Size | Survives | Holds |
+|---|---|---|---|
+| OS disk | 30 GB | yes | the system, code, units, secrets |
+| SSD, `/srv/kitsunox` | 1 TB | yes | the data directory and the reports clone |
+| Ephemeral NVMe, `/mnt/nvme` | 110 GB | **no**: wiped when Azure deallocates the VM | Stage 2/3 caches |
+
+Measured over the first 8.5 hours of live runs (brief): 16.5 GB of compressed tarballs, 5.3 GB
+of packuments, 21.5 GB of GitHub archives, ~220 MB per hourly run directory, and 7 GB of Stage
+2/3 cache in millions of tiny files.
+
+## Decision
+
+**A system user runs the collector from read-only code** (`tools/deploy/install.sh`):
+
+- a `kitsunox` system user and group (no login shell, home `/var/lib/kitsunox`); the reviewer
+  is added to the group;
+- the code is a root-owned clone in `/opt/kitsunox/app` and a root-owned environment in
+  `/opt/kitsunox/venv`, built with `uv sync --frozen --no-dev --no-editable --compile-bytecode`
+  on uv's own Python (`/opt/kitsunox/python`). Not editable: the environment holds a copy of
+  the code, so nothing the collector or the reviewer does to a checkout changes what runs;
+- a **system** service and timer (`kitsunox schedule system`), hourly as before, as
+  `User=kitsunox` with `UMask=0002`, `ProtectSystem=strict` (everything read-only except the
+  data directory, the reports clone and the NVMe directory), `ProtectHome=yes` (no `/home`, so
+  no reviewer keys, checkouts or credentials), `PrivateTmp=yes`,
+  `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, the kernel protections, `MemoryHigh=11G` /
+  `MemoryMax=13G` (the 16 GB VM has no swap: a runaway tick is throttled, then killed, before the
+  machine goes down), `Nice=10`, `IOSchedulingClass=idle`, and it starts only when both data
+  disks are mounted (`RequiresMountsFor=`, `ConditionPathIsMountPoint=`);
+- secrets move from the reviewer's `.env` to `/etc/kitsunox/env` (`root:kitsunox` 0640), read
+  by systemd (`EnvironmentFile=`). The reports clone pushes over SSH with a deploy key that can
+  write to that repository only (`/etc/kitsunox/reports_deploy_key`, `kitsunox` 0400), with
+  `IdentitiesOnly=yes` and GitHub's host keys pinned (`/etc/kitsunox/known_hosts`,
+  `StrictHostKeyChecking=yes`). No GitHub token is used for pushing.
+
+**The reviewer shares the data through the group.** The three data paths belong to
+`kitsunox:kitsunox`; directories are group-writable and setgid, so new files stay in the group,
+and the service's `UMask=0002` keeps what it writes group-writable. The reviewer reads
+everything and records verdicts in the same directory, as before. Three files were created
+with a fixed `0644` and would have locked the reviewer out; they now follow the umask like
+every other file: the data directory's `.lock`, the verdict log, and the SQLite caches
+(SQLite creates a database and its `-wal`/`-shm` files `0644`; `util/sqlite_cache.connect` now
+creates the file first). The service can't make set-group-ID files itself, but a directory
+created inside a setgid directory inherits the bit from the kernel, which
+`RestrictSUIDSGID=` doesn't block.
+
+**One collector at a time.** The install stops if the reviewer's old user timer is still on,
+unless `--uninstall-user-timer` disables it; then it waits for the data lock, so a tick the old
+timer started finishes first. Code updates (`update.sh REF`) also take the data lock (the same
+`flock` `DataDir.lock` takes: a test holds one and checks the other waits), so a tick never
+runs half-updated code; a build that doesn't run is rolled back to the previous commit.
+
+**Retention is written into the unit.** `kitsunox schedule system` writes all five `--keep-*`
+options, defaults included: deleting data is a deployment decision, and a code update that
+changed a default must not shorten what is kept without anyone deciding it.
+
+**Storage tiers**, by what losing the data would cost:
+
+| Tier | Where | What | If lost |
+|---|---|---|---|
+| Code and configuration | OS disk: `/opt/kitsunox`, `/etc/kitsunox`, units | the deployed commit, uv's Python, secrets | redeploy (`install.sh`) |
+| Evidence and state | SSD: `/srv/kitsunox/data` | blobs (by data class, decision 0023), runs, reports, ledgers, labels, verdicts, `state/` | lost evidence: kept on the durable 1 TB disk |
+| Results for the owner | SSD: `/srv/kitsunox/reports` | the private reports clone (decision 0026) | re-cloned; GitHub keeps the history |
+| Pure caches | NVMe: `/mnt/nvme/kitsunox/cache` (`data/cache` links there) | Stage 2/3 SQLite caches (decision 0025) | recomputed; a missing or damaged database is a miss |
+
+The OS disk holds nothing that grows: a full OS disk crashed the VM twice (2026-11-03), so the
+collector can't write there at all (`ProtectSystem=strict`). The NVMe holds only what is safe
+to lose, since Azure wipes it on deallocation; the mount script formats it only when it has no
+signature at all and now hands `/mnt/nvme/kitsunox` to `kitsunox` on every boot.
+
+## Options considered
+
+- **Keep the user timer, tighten the user unit.** A user service gets only part of systemd's
+  sandboxing, can't hide the home its own code lives in, and would still run with the
+  reviewer's rights and credentials. Rejected.
+- **A container (Docker or podman).** Strong isolation, but another runtime to maintain on a
+  2 vCPU VM, image builds for every update, and volume permissions that come back to the
+  same user/group question. systemd's sandbox gives what is needed here with nothing new to
+  install. Kept as an option if Kitsunox ever runs package code again (it doesn't: decision
+  0022).
+- **`DynamicUser=yes`.** A fresh UID on each run with state in `StateDirectory=`; but the data
+  lives on its own disk and must stay readable by the reviewer, which a dynamic user makes
+  awkward. A fixed system user is simpler and the same strength here.
+- **Editable install from the clone.** Cheaper updates, but then changing the clone changes
+  the running code, and a half-finished checkout could be imported mid-tick. Rejected for
+  `--no-editable` plus the data lock.
+- **An HTTPS token for the reports push.** A token can usually do much more than write one
+  repository, and it would sit in the environment of a process that parses malware. A deploy
+  key is limited to that repository by GitHub.
+
+## Consequences
+
+- The collector can no longer read the reviewer's home, change its own code, or write outside
+  the three data paths (and `/tmp`, private to it).
+- The reviewer must be in the `kitsunox` group (from their next login) and keep the umask at
+  `0002` when writing in the data directory; git in the reports clone needs a `safe.directory`
+  entry. The README lists this.
+- The reviewer's group can read `/etc/kitsunox/env` (the GitHub token, the Discord webhook);
+  that user is the owner and has sudo anyway. The deploy key is readable by `kitsunox` only.
+- `install.sh` is idempotent and is how units, retention or the reviewer change; `update.sh`
+  changes code only.
+- Not verified before the first real install (needs root): the user and group creation,
+  ownership, the units in place, the user-timer step and the deploy-key push. The build path,
+  the unit text (`systemd-analyze verify`), the lock and the scripts' syntax and `shellcheck`
+  were checked (tests/test_deploy.py).

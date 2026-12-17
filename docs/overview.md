@@ -24,7 +24,7 @@ uv sync                              # create .venv and install locked dependenc
 uv run kitsunox --help
 uv run kitsunox ingest record        # Stage 0: collect the last 24h of npm releases
 uv run kitsunox ingest replay <run>  # re-run a recorded run offline, check output is identical
-uv run kitsunox collect              # one unattended tick (run hourly by a systemd timer, see stages/ingest.md)
+uv run kitsunox collect              # one unattended tick (hourly by a systemd timer; on the VM an isolated system service, tools/deploy/README.md)
 uv run kitsunox run --data-dir data-demo --window-hours 1   # the whole pipeline once, into its own data dir
 uv run kitsunox queue                # the review queue across runs, by package (data/queue/index.md)
 uv run kitsunox view                 # browse the queue and reports at http://127.0.0.1:8000 (read-only)

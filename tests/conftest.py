@@ -11,7 +11,7 @@ import os
 import re
 import tarfile
 import zipfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
@@ -172,6 +172,17 @@ def free_disk(monkeypatch: pytest.MonkeyPatch) -> Disk:
     monkeypatch.setattr(disk, "free_bytes", fake)
     monkeypatch.setattr(kitsunox.collect, "free_bytes", fake)
     return fake
+
+
+@pytest.fixture
+def service_umask() -> Iterator[None]:
+    """The system service's `UMask=0002` (decision 0027) for one test: files that follow the
+    umask come out group-writable."""
+    previous = os.umask(0o002)
+    try:
+        yield
+    finally:
+        os.umask(previous)
 
 
 @pytest.fixture

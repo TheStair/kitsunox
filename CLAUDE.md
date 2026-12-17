@@ -30,9 +30,17 @@ unless the user asks.
 
 ### Resources
 
-Collection and development run on an Ubuntu VM with 4 vCPUs, 30 GB RAM and ~360 GB disk (the
-earlier laptop had 8 cores and 64 GB). Compute and runtime are not major constraints;
-correctness and output quality are. Parallelism within a stage is fine.
+Collection and development run on an Azure Ubuntu VM with 2 vCPUs and 16 GB RAM (no swap)
+since step 2 (earlier: a 4 vCPU / 30 GB VM, and a laptop with 8 cores and 64 GB). Its disks are
+tiers (decision 0027): a 30 GB OS disk (system, code, secrets; nothing that grows), a 1 TB SSD
+at `/srv/kitsunox` (the data directory and the reports clone) and a 110 GB ephemeral NVMe at
+`/mnt/nvme`, wiped when Azure deallocates the VM (only the pure Stage 2/3 caches;
+`data/cache` links there). The collector runs as the `kitsunox` system user from read-only code
+in `/opt/kitsunox` (`tools/deploy/`, decision 0027); the reviewer (`azureuser`) is in the
+`kitsunox` group and shares the data directory. Memory is the tight resource: a tick is capped
+at `MemoryMax=13G`, and Stage 4 and the report must stream runs from disk. Prefix long side
+jobs with `nice -n 10`. Correctness and output quality still come first; parallelism within a
+stage is fine.
 
 ---
 
@@ -116,7 +124,11 @@ uv run kitsunox collect                            # hourly tick: refresh lists,
 uv run kitsunox data prune                         # retention by data class (decision 0023; takes the data-dir lock)
                                                    # --keep-packument-days 3, --keep-small-tarball-days 30 (<= 1 MiB),
                                                    # --keep-tarball-days 7, --keep-repo-days 1 (archives), --keep-days 7 (the rest)
-uv run kitsunox schedule systemd --keep-days 1 --keep-repo-days 1 # write the hourly systemd user timer (see stages/ingest.md; same --keep-* options)
+sudo tools/deploy/install.sh --repo ~/kitsunox --ref REF --uv ~/.local/bin/uv --reviewer azureuser --uninstall-user-timer
+                                                   # the isolated system service (decision 0027, tools/deploy/README.md): kitsunox user,
+                                                   # code in /opt/kitsunox, units from `kitsunox schedule system`; idempotent
+sudo /opt/kitsunox/app/tools/deploy/update.sh REF  # deploy another commit between ticks (waits for the data lock; rolls back a bad build)
+uv run kitsunox schedule systemd --keep-days 1 --keep-repo-days 1 # the earlier hourly systemd *user* timer (stages/ingest.md; same --keep-* options)
                                                    # collect posts a daily Discord summary if KITSUNOX_DISCORD_WEBHOOK is in .env,
                                                    # and pushes daily/YYYY-MM-DD.md + latest.md to the clone KITSUNOX_REPORTS_REPO names
 uv run kitsunox samples datadog --intent 2000      # DataDog malware samples (encrypted, metadata only)
@@ -164,6 +176,7 @@ src/kitsunox/
   cli.py            # typer app; entry point `kitsunox`
 tests/              # mirrors src/ layout; fixtures/ holds inert samples
 docs/               # Markdown + Mermaid; see Documentation
+tools/deploy/       # the isolated deployment: install.sh, update.sh, NVMe mount (decision 0027)
 data/               # caches, raw downloads, results, malicious samples (gitignored, created at runtime)
 ```
 
@@ -342,8 +355,12 @@ Key invariants:
   stream, keeps its text and code and only hashes the rest; it shares `extract_tar_gz`'s
   guards and never writes or runs anything.
 - Stage 0 must never crash on one package: per-package errors go to `skipped.jsonl`.
-- A systemd user timer (`kitsunox-collect.timer`, from `kitsunox schedule systemd`; launchd's
-  `schedule plist` on macOS) runs `kitsunox collect` hourly against `data/`:
+- A systemd timer runs `kitsunox collect` hourly. On the VM it is the isolated system service
+  (`kitsunox-collect.timer` as the `kitsunox` user against `/srv/kitsunox/data`,
+  `tools/deploy/install.sh`, decision 0027: read-only code, `ProtectSystem=strict`, writes
+  only the data paths, `UMask=0002` so the reviewer's group shares them; never run a second
+  collector next to it). Elsewhere: `kitsunox schedule systemd` (a user timer) or launchd's
+  `schedule plist` on macOS, against `data/`. A tick is:
   ingest, then Stages 1-4; Stage 2 captures tarballs (~14 GB/day) before npm deletes them,
   and right after it the tarballs of small versions (<= 1 MiB declared) Stage 1 dropped are
   captured as data, never read (`stages/capture.py`, `capture-snapshot.json`, decision 0024).

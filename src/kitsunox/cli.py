@@ -44,6 +44,19 @@ from kitsunox.core.run import (
     replay_ingest,
 )
 from kitsunox.core.watchlist import MONTHLY_CUTOFF
+from kitsunox.deploy import (
+    DATA_DIR,
+    EXECUTABLE,
+    HOME,
+    MOUNTS,
+    READ_WRITE,
+    SYSTEM_UNIT_DIR,
+    USER,
+    SystemService,
+    UnitValueError,
+    system_units,
+    write_units,
+)
 from kitsunox.ecosystems.npm.packument import ECOSYSTEM as NPM
 from kitsunox.ecosystems.npm.packument import is_security_holder
 from kitsunox.ecosystems.npm.registry import ECOSYSTEMS_REGISTRY, NpmEcosystem, packument_url
@@ -1331,6 +1344,64 @@ def schedule_systemd(
     for name, content in ((f"{SYSTEMD_UNIT}.service", service), (f"{SYSTEMD_UNIT}.timer", timer)):
         (unit_dir / name).write_text(content, encoding="utf-8")
         typer.echo(f"wrote {unit_dir / name}")
+
+
+@schedule_app.command("system")
+def schedule_system(
+    data_dir: Annotated[Path, typer.Option(help="The data directory (absolute).")] = DATA_DIR,
+    executable: Annotated[
+        Path, typer.Option(help="The installed `kitsunox` (absolute).")
+    ] = EXECUTABLE,
+    read_write: Annotated[
+        list[Path] | None,
+        typer.Option(
+            help="Another path the service may write, besides the data directory (repeat; "
+            f"default {' '.join(map(str, READ_WRITE))})."
+        ),
+    ] = None,
+    mount: Annotated[
+        list[Path] | None,
+        typer.Option(
+            help="A mount point the service needs; it doesn't start without it (repeat; "
+            f"default {' '.join(map(str, MOUNTS))})."
+        ),
+    ] = None,
+    user: Annotated[str, typer.Option(help="The system user (and group) it runs as.")] = USER,
+    home: Annotated[Path, typer.Option(help="That user's home: the working directory.")] = HOME,
+    interval_minutes: Annotated[int, typer.Option(min=10)] = 60,
+    keep_days: KeepDaysOption = None,
+    keep_repo_days: KeepRepoDaysOption = None,
+    keep_packument_days: KeepPackumentDaysOption = None,
+    keep_tarball_days: KeepTarballDaysOption = None,
+    keep_small_tarball_days: KeepSmallTarballDaysOption = None,
+    unit_dir: Annotated[Path, typer.Option(help="Where to write the units.")] = SYSTEM_UNIT_DIR,
+) -> None:
+    """Write the isolated deployment's system service and timer (decision 0027): `kitsunox
+    collect` every INTERVAL_MINUTES as a system user that can write only the data paths.
+    `tools/deploy/install.sh` runs this as root; then: systemctl daemon-reload && systemctl
+    enable --now kitsunox-collect.timer. Every --keep-* option is written, defaults included,
+    so a code update never changes retention by itself."""
+    policy, _ = _retention(
+        keep_days, keep_repo_days, keep_packument_days, keep_tarball_days, keep_small_tarball_days
+    )
+    retention = [a for o, f in RETENTION_OPTIONS for a in (o, str(getattr(policy, f)))]
+    service = SystemService(
+        data_dir=data_dir,
+        executable=executable,
+        read_write=READ_WRITE if read_write is None else tuple(read_write),
+        mounts=MOUNTS if mount is None else tuple(mount),
+        user=user,
+        home=home,
+        retention=tuple(retention),
+        interval_minutes=interval_minutes,
+    )
+    try:
+        units = system_units(service)
+    except UnitValueError as exc:
+        typer.echo(f"refused: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    for path, changed in write_units(units, unit_dir):
+        typer.echo(f"{'wrote' if changed else 'unchanged'} {path}")
 
 
 @dataclass(frozen=True, slots=True)
