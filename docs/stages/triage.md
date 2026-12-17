@@ -49,6 +49,10 @@ uv run kitsunox eval run <dataset> --predictor stage1         # full forward pol
 - **Handoff to Stage 2: `PackageBatch`** (`runs/<id>/batches.jsonl`). There is one batch per
   package per run. It holds every version of that package in the run, oldest first, plus the
   base (the earliest version's previous version). Unflagged sibling versions are included too.
+- **Dropped versions** (no batch holds them) are not read, but since 2026-12-17 `collect`
+  captures the tarball of each one that declares at most 1 MiB unpacked, as data, after
+  Stage 2 ([0024](../decisions/0024-capture-dropped-tarballs.md)): a late label can then still
+  be read.
 
 ## Bursty packages and the Stage 2 contract
 

@@ -113,3 +113,10 @@ with size, hash and first 512 bytes, and the kept subset stored as a small re-pa
 the tarball. Hookless versions keep the 16 MB cap. On 2026-11-11 this reads 832 more hooked
 versions (28.7 GB downloaded, 5.9 GB of re-packs stored); reports and verdicts are measured in
 [partial-reads-round11-O](../proposals/partial-reads-round11-O.md).
+
+## Addendum (2026-12-17): small dropped versions are captured too
+
+Routing is unchanged, but the tarballs of the versions Stage 1 drops (no batch holds them)
+that declare at most 1 MiB unpacked are now fetched right after Stage 2, verified and stored as
+data, never read, so a late OSV label can still be read. See
+[0024](0024-capture-dropped-tarballs.md).

@@ -338,7 +338,9 @@ Key invariants:
 - Stage 0 must never crash on one package: per-package errors go to `skipped.jsonl`.
 - A systemd user timer (`kitsunox-collect.timer`, from `kitsunox schedule systemd`; launchd's
   `schedule plist` on macOS) runs `kitsunox collect` hourly against `data/`:
-  ingest, then Stages 1-4; Stage 2 captures tarballs (~14 GB/day) before npm deletes them.
+  ingest, then Stages 1-4; Stage 2 captures tarballs (~14 GB/day) before npm deletes them,
+  and right after it the tarballs of small versions (<= 1 MiB declared) Stage 1 dropped are
+  captured as data, never read (`stages/capture.py`, `capture-snapshot.json`, decision 0024).
   Network failures are retried, never silently skipped (decision 0009): don't catch
   `TransientFetchError` as if it were a missing package.
   Anything that writes runs or deletes blobs takes `DataDir.lock()`. Don't hand-edit

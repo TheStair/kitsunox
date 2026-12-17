@@ -22,7 +22,7 @@ from kitsunox.core.retention import (
     RetentionPolicy,
     prune,
 )
-from kitsunox.core.run import CORRELATE_SNAPSHOT, STATIC_SNAPSHOT, DataDir
+from kitsunox.core.run import CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT, STATIC_SNAPSHOT, DataDir
 from kitsunox.ecosystems.npm.registry import REGISTRY_URL, packument_url
 from kitsunox.githost.github import is_archive_url
 from kitsunox.stages.correlate import FOLLOW_ON_INDEX
@@ -97,6 +97,8 @@ CLASSES = [
     ("packument", "snapshot.json", PACKUMENT, 10, 3),
     ("small-tarball", STATIC_SNAPSHOT, TARBALL, MIB, 30),  # exactly 1 MiB is small
     ("tarball", STATIC_SNAPSHOT, TARBALL, MIB + 1, 7),
+    ("small-tarball", CAPTURE_SNAPSHOT, TARBALL, MIB, 30),  # dropped versions (decision 0024)
+    ("tarball", CAPTURE_SNAPSHOT, TARBALL, MIB + 1, 7),
     ("archive", CORRELATE_SNAPSHOT, ARCHIVE, 10, 1),
     ("other", CORRELATE_SNAPSHOT, API, 10, 7),
     ("other", CORRELATE_SNAPSHOT, PACKUMENT, 10, 7),  # Stage 4's metadata lookups

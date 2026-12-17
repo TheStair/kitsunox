@@ -104,7 +104,7 @@ backfill can't know them, so it is empty). Then one row per version that entered
 | `s2`, `s3` | Stages 2 and 3: `unread`, `no-files` (size cap or fetch error), `clear`, `flagged` |
 | `score`, `forwarded`, `rank` | Stage 4's score and decision; the rank in the run's report (empty: not reported) |
 | `rules` | `rule_id@version:severity` of every finding above INFO |
-| `tarball`, `tarball_size`, `base_tarball`, `base_tarball_size` | SHA-256 and size of the tarballs Stage 2 captured |
+| `tarball`, `tarball_size`, `base_tarball`, `base_tarball_size` | SHA-256 and size of the tarballs Stage 2 captured; since 2026-12-17 also, for a version Stage 2 didn't read, the tarball captured for a small dropped version (`capture-snapshot.json`, decision 0024) |
 
 A re-scored run (`kitsunox rescore`) is ledgered as the tick scored it (`before-rescore/`); its
 current outputs go to `<run_id>.rescored.jsonl.zst`, used only for a secondary recall figure.

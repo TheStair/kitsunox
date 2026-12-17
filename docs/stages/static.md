@@ -1222,12 +1222,26 @@ The rest were:
 These are the expected cost of HIGH-recall rules; Stage 3 and Stage 4 scoring are where they
 should be separated.
 
+## Capture of dropped versions (decision 0024)
+
+Stage 2 reads only what Stage 1 routes to it. Right after it, `collect` captures the tarballs
+of the small versions Stage 1 dropped, so a late OSV label on one of them still finds the
+code: every version that no batch holds (its package had no forwarded version) with a declared
+unpacked size of at most 1 MiB (`stages/capture.py`, `CAPTURE_MAX_UNPACKED`). They are fetched
+and integrity-checked like Stage 2's, into the same blob store and immutable index, and
+recorded in the run's `capture-snapshot.json` (`capture.json`: counts and what wasn't
+captured). Nothing is extracted or analysed. Network failures are retried once in the tick,
+then left; a full disk stops the capture like a stage. The live decision ledger takes the
+`tarball` of these versions from the capture. See
+[0024](../decisions/0024-capture-dropped-tarballs.md).
+
 ## Tarball retention
 
 Tarballs fetched by the pipeline go into `data/blobs` and follow
 [0023](../decisions/0023-retention-by-data-class.md): 30 days after the newest run that fetched
 them when the stored blob is at most 1 MiB, 7 days when larger, and indefinitely for packages
-named in OSV records (pruning pins them from the run's `static-snapshot.json`); the label hold
+named in OSV records (pruning pins them from the run's `static-snapshot.json` and
+`capture-snapshot.json`); the label hold
 keeps reported, sampled and labeled versions' tarballs longer. A
 partial read's re-pack is recorded under the tarball's URL, so it is kept, pinned and held
 the same way (decision 0021). The

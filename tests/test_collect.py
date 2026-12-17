@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 import kitsunox.collect
-from conftest import AS_OF, Disk, Router, save_watchlist
+from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
 from kitsunox.collect import (
     GIVEN_UP,
     REPORT_ONLY,
@@ -23,14 +23,16 @@ from kitsunox.collect import (
 )
 from kitsunox.core.models import Candidate, Finding, PackageBatch, Severity, StageDecision
 from kitsunox.core.retention import INTERMEDIATE_OUTPUTS, RetentionPolicy
-from kitsunox.core.run import MAX_RUN_FEED_SPAN, Checkpoint, DataDir
-from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REPLICATE_URL
+from kitsunox.core.run import CAPTURE_SNAPSHOT, MAX_RUN_FEED_SPAN, Checkpoint, DataDir
+from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REGISTRY_URL, REPLICATE_URL
 from kitsunox.evaluation.labels import LabelSet, label_store
 from kitsunox.reporting.report import Report
+from kitsunox.stages.capture import read_triage
 from kitsunox.stages.static import STAGE_ID as STATIC_STAGE
 from kitsunox.stages.static import WILL_RETRY
 from kitsunox.util import disk
-from kitsunox.util.disk import GIB
+from kitsunox.util.disk import GIB, DiskSpaceError
+from kitsunox.util.http import Snapshot, request_key
 
 
 def save_labels(data: DataDir) -> None:
@@ -491,3 +493,129 @@ def test_live_eval_waits_for_a_label_set(tmp_path: Path, registry: Router) -> No
     (tmp_path / "state").mkdir()
     (tmp_path / "state" / "live-eval.json").write_text("{}")
     assert _last_live_eval(data) is None
+
+
+QUIET_SIZE = 100_000  # declared unpacked: over Stage 1's small-update route, under 1 MiB
+
+
+def quiet_package(registry: Router) -> tuple[str, bytes]:
+    """Feed (0, 150] also lists `kx-quiet`, an unwatched update with no signal that Stage 1
+    drops. Returns its new version's tarball URL and bytes, which the registry serves."""
+    body = make_tar_gz([TarEntry("package/index.js", b"module.exports = 1\n")])
+    versions = {}
+    for version in ("1.0.0", "1.0.1"):
+        url = f"{REGISTRY_URL}/kx-quiet/-/kx-quiet-{version}.tgz"
+        versions[version] = {
+            "name": "kx-quiet",
+            "version": version,
+            "_npmUser": {"name": "alice"},
+            "maintainers": [{"name": "alice"}],
+            "dist": {"tarball": url, "integrity": sri_sha512(body), "unpackedSize": QUIET_SIZE},
+        }
+    registry.add_json(
+        f"{REGISTRY_URL}/kx-quiet",
+        {
+            "name": "kx-quiet",
+            "time": {
+                "created": "2026-01-01T00:00:00.000Z",
+                "modified": "2026-10-27T11:15:00.000Z",
+                "1.0.0": "2026-01-01T00:00:00.000Z",
+                "1.0.1": "2026-10-27T11:15:00.000Z",
+            },
+            "versions": versions,
+        },
+    )
+    registry.add_json(
+        f"{REPLICATE_URL}/_changes?since=0&limit={FEED_PAGE_LIMIT}",
+        {"results": [{"seq": 140, "id": "kx-quiet"}, {"seq": 150, "id": "kx-fixture"}]},
+    )
+    feed_from(registry, 150)
+    url = f"{REGISTRY_URL}/kx-quiet/-/kx-quiet-1.0.1.tgz"
+    registry.add_bytes(url, body)
+    return url, body
+
+
+def test_a_tick_captures_the_tarballs_of_small_versions_stage1_dropped(
+    tmp_path: Path, registry: Router
+) -> None:
+    """Decision 0024: fetched after Stage 2, recorded in `capture-snapshot.json`, logged, and
+    in the version's ledger row."""
+    from kitsunox.evaluation.ledger import LIVE_DIR, ledgers
+
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    url, body = quiet_package(registry)
+    log: list[str] = []
+    tick = collect(data, now=AS_OF, log=log.append, clients=registry.client)
+    assert tick.manifest is not None and tick.failed == ()
+    run_dir = data.run_dir(tick.manifest.run_id)
+    triaged = {c.change.new.ref.name: c.history[0] for c in read_triage(run_dir) if c.history}
+    assert triaged["kx-quiet"].reason == "no signal"  # dropped by Stage 1
+    stages = next(line for line in log if line.startswith("stages: "))
+    assert "; capture: 1 of 1 tarballs of small versions Stage 1 dropped (0.0 MB)" in stages
+    assert stages.index("read by Stage 2") < stages.index("capture: ") < stages.index("Stage 3")
+    entry = Snapshot.load(run_dir / CAPTURE_SNAPSHOT).entries[request_key(url, None)]
+    assert data.blobs.get(entry.sha256) == body
+    (ledger,) = ledgers(tmp_path / LIVE_DIR)
+    quiet = next(row for row in ledger.rows() if row.name == "kx-quiet")
+    assert (quiet.s2, quiet.tarball, quiet.tarball_size) == ("unread", entry.sha256, len(body))
+
+
+def test_a_run_resumed_after_stage2_captures_if_it_has_not(
+    tmp_path: Path, registry: Router
+) -> None:
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    url, _ = quiet_package(registry)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    # As if the tick had stopped between Stage 2 and the capture.
+    (run_dir / CAPTURE_SNAPSHOT).unlink()
+    (run_dir / "ast.jsonl").unlink()
+    registry.requests.clear()
+    log: list[str] = []
+    collect(data, now=AS_OF + timedelta(hours=1), log=log.append, clients=registry.client)
+    (line,) = [line for line in log if "catch-up" in line]
+    assert "from Stage 3" in line and "capture: 1 of 1" in line, line
+    assert (run_dir / CAPTURE_SNAPSHOT).exists()
+    assert url not in registry.requests  # stored already: the immutable index serves it
+
+    # A finished run without a capture (written before it existed) is not resumed for it, and
+    # a report-only resume doesn't capture.
+    (run_dir / CAPTURE_SNAPSHOT).unlink()
+    assert _resume_from(run_dir) is None
+    (run_dir / "report" / "index.md").unlink()
+    summary, _ = run_stages(data, first.run_id, registry.client, REPORT_ONLY)
+    assert "capture" not in summary and not (run_dir / CAPTURE_SNAPSHOT).exists()
+
+
+def test_a_failed_capture_leaves_the_stages_running_but_a_full_disk_stops_them(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    quiet_package(registry)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+
+    def broken(*_: object, **__: object) -> NoReturn:
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(kitsunox.collect, "capture_run", broken)
+    summary, _ = run_stages(data, first.run_id, registry.client, start=1)
+    assert "; capture: FAILED (RuntimeError: a bug) at " in summary
+    assert "flagged by Stage 3" in summary and (run_dir / "report" / "index.md").exists()
+
+    def full(*_: object, **__: object) -> NoReturn:
+        raise DiskSpaceError("blob store: below the floor")
+
+    monkeypatch.setattr(kitsunox.collect, "capture_run", full)
+    (run_dir / "ast.jsonl").unlink()
+    with pytest.raises(DiskSpaceError):
+        run_stages(data, first.run_id, registry.client, start=1)
+    assert not (run_dir / "ast.jsonl").exists()  # Stage 3 didn't start: resumed later

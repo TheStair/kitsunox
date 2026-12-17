@@ -8,12 +8,15 @@ Each tick, in order:
 4. Triage the run (Stage 1), run Stage 2 on its batches, then Stage 3 on the same versions,
    then Stage 4 (correlation, repository comparison, score) and the run's report. Stage 2 is
    what captures tarballs: npm deletes malicious ones, often within hours, so they are fetched
-   in the same tick. Runs from the last `STAGES_CATCH_UP` with unfinished stages are resumed
-   first, oldest first, from the first stage whose output is missing (from Stage 1 if Stage 2
-   hit network failures; cached tarballs and results make this cheap). A catch-up whose
-   stages hit the blob store's floor is given up (`GIVEN_UP` in its run directory): the disk
-   can't hold it, and retrying it every tick re-fetched and pruned ~22 GB an hour and kept
-   every later run's stages waiting (the last slice of the 4-day catch-up, 2026-11-24).
+   in the same tick. Right after Stage 2, the tarballs of the small versions Stage 1 dropped
+   (declared unpacked size at most 1 MiB) are captured as data, unread, for labels that arrive
+   later (`stages/capture.py`, decision 0024). Runs from the last `STAGES_CATCH_UP` with
+   unfinished stages are resumed first, oldest first, from the first stage whose output is
+   missing (from Stage 1 if Stage 2 hit network failures; cached tarballs and results make
+   this cheap). A catch-up whose stages hit the blob store's floor is given up (`GIVEN_UP` in
+   its run directory): the disk can't hold it, and retrying it every tick re-fetched and
+   pruned ~22 GB an hour and kept every later run's stages waiting (the last slice of the
+   4-day catch-up, 2026-11-24).
 5. Prune by data class (`RetentionPolicy`, decision 0023: packuments 3 days, tarballs 30 days
    up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), with the cache
    entries unused for `CACHE_KEEP_DAYS` (`prune_caches`), if the last prune is older than
@@ -77,6 +80,7 @@ from kitsunox.core.retention import (
 )
 from kitsunox.core.rules import RuleContext
 from kitsunox.core.run import (
+    CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
     STATIC_SNAPSHOT,
     DataDir,
@@ -112,6 +116,7 @@ from kitsunox.notify import Tick
 from kitsunox.reporting.publish import publish_report
 from kitsunox.reporting.queue import build_queue, write_queue
 from kitsunox.reporting.report import REPORT_DIR, Report
+from kitsunox.stages.capture import CaptureTarget, capture_run, capture_targets, read_triage
 from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.correlate import repo_network_failures, repo_over_budget
 from kitsunox.stages.review import run_correlate_stage
@@ -313,9 +318,11 @@ def run_stages(
     seeded: bool = False,
 ) -> tuple[str, Report]:
     """Stages 1-4 and the report on one run, from Stage `start` (a catch-up resumes where
-    outputs are missing; `REPORT_ONLY` redoes just the report). Each fetching stage gets its own
-    client (fetchers close theirs). `seeded` (a re-score) starts Stages 2 and 4 from the run's
-    own snapshots, so what they recorded is served as it was then."""
+    outputs are missing; `REPORT_ONLY` redoes just the report), with the capture of dropped
+    versions' tarballs after Stage 2 (also on a run resumed at Stage 3 or 4 that has no
+    `capture-snapshot.json` yet). Each fetching stage gets its own
+    client (fetchers close theirs). `seeded` (a re-score) starts Stages 2 and 4 and the capture
+    from the run's own snapshots, so what they recorded is served as it was then."""
     run_dir = data.run_dir(run_id)
 
     def seed(name: str) -> Snapshot | None:
@@ -331,11 +338,13 @@ def run_stages(
     # next stage starts: a stage returns its whole output (Stage 1 ~33 KB a change), so holding
     # them all is what made Stage 3 of the 4-day catch-up start with ~21 GB already in use
     # (docs/proposals/streaming-stages.md).
+    targets: tuple[CaptureTarget, ...] | None = None
     if start <= 2:
         manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
         candidates, forwarded = triage_run(run_dir, RuleContext(as_of=manifest.as_of))
         triaged = len(candidates)
         stage1 = sum(c.history[-1].reason.startswith("rules:") for c in candidates)
+        targets = capture_targets(candidates)
         del candidates, forwarded
         batches = record_static(
             data, run_id, NpmEcosystem, client=client(), seed=seed(STATIC_SNAPSHOT)
@@ -351,6 +360,10 @@ def run_stages(
             f"{triaged} triaged, {stage1} flagged by Stage 1; {read} versions "
             f"read by Stage 2, {stage2} flagged, {missing} without files{retry}"
         )
+    # Right after Stage 2, before tarballs of dropped versions can be deleted. A run resumed
+    # past Stage 2 (a tick stopped after it) captures if it hasn't yet.
+    if start <= 2 or (start <= 4 and not (run_dir / CAPTURE_SNAPSHOT).exists()):
+        parts.append(_capture(data, run_id, targets, client, seed(CAPTURE_SNAPSHOT)))
     if start <= 3:
         coded = run_code_stage(data, run_id, client=client())
         stage3 = sum(c.history[-1].forwarded for b in coded for c in b.versions)
@@ -387,12 +400,33 @@ def run_stages(
     return "; ".join(parts), report
 
 
+def _capture(
+    data: DataDir,
+    run_id: str,
+    targets: tuple[CaptureTarget, ...] | None,
+    client: Callable[[], httpx.Client | None],
+    seed: Snapshot | None,
+) -> str:
+    """Capture the tarballs of the small versions Stage 1 dropped (`stages/capture.py`).
+    `targets` None: read them from `triage.jsonl`. Best-effort within the stages: a failure
+    other than a full disk is logged and Stages 3-4 still run."""
+    try:
+        if targets is None:
+            targets = capture_targets(read_triage(data.run_dir(run_id)))
+        return capture_run(data, run_id, targets, client=client(), seed=seed).describe()
+    except DiskSpaceError:
+        raise
+    except Exception as exc:  # the stages that score matter more than the capture
+        return f"capture: FAILED ({type(exc).__name__}: {exc}) at {where(exc)}"
+
+
 # What a re-score rewrites, kept once under `RESCORE_ORIGINALS` as the tick wrote it.
 RESCORED_OUTPUTS: Final = (
     "triage.jsonl",
     "batches.jsonl",
     "static.jsonl",
     STATIC_SNAPSHOT,
+    CAPTURE_SNAPSHOT,  # a re-score's capture adds to it (seeded); the ledger reads the tick's
     "ast.jsonl",
     "correlate.jsonl",
     "correlate.json",
