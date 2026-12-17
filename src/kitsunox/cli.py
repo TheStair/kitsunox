@@ -90,9 +90,11 @@ from kitsunox.notify import (
     summary_due,
     tick_record,
 )
+from kitsunox.reporting.daily import render_day
 from kitsunox.reporting.publish import publish_report
 from kitsunox.reporting.queue import QUEUE_DIR, Queue, build_queue, write_queue
 from kitsunox.reporting.report import REPORT_DIR, Report
+from kitsunox.reporting.reports_repo import publish_daily, reports_repo_setting
 from kitsunox.reporting.verdicts import (
     OWNER,
     REASONS,
@@ -503,10 +505,26 @@ def correlate_cmd(
 
 
 @app.command("report")
-def report_cmd(run_id: str, data_dir: DataDirOption = DEFAULT_DATA_DIR) -> None:
+def report_cmd(
+    run_id: Annotated[str, typer.Argument(metavar="RUN_ID|daily")],
+    day: Annotated[
+        str | None, typer.Argument(metavar="[DAY]", help="With `daily`: a UTC day, YYYY-MM-DD.")
+    ] = None,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+) -> None:
     """Write a run's report from Stage 4's output: report/report.json (canonical), plus
-    report/index.md and one Markdown page per reported version."""
+    report/index.md and one Markdown page per reported version.
+
+    `kitsunox report daily DAY` instead prints the daily summary of one UTC day (today: so
+    far) to stdout, as `collect` writes it to the reports repository (decision 0026). It only
+    reads."""
     data = DataDir(data_dir)
+    if run_id == "daily":
+        _daily_summary(data, day)
+        return
+    if day is not None:
+        typer.echo("DAY goes with `kitsunox report daily DAY` only", err=True)
+        raise typer.Exit(code=2)
     run_dir = data.run_dir(run_id)
     if not (run_dir / "correlate.jsonl").exists():
         typer.echo(
@@ -517,6 +535,20 @@ def report_cmd(run_id: str, data_dir: DataDirOption = DEFAULT_DATA_DIR) -> None:
         report = publish_report(run_dir)
     typer.echo(f"{report.versions} versions, {report.reported} to review")
     typer.echo(f"saved to {run_dir}/report/index.md")
+
+
+def _daily_summary(data: DataDir, day: str | None) -> None:
+    try:
+        wanted = date.fromisoformat(day or "")
+    except ValueError:
+        typer.echo("give the day as YYYY-MM-DD: kitsunox report daily 2026-12-17", err=True)
+        raise typer.Exit(code=2) from None
+    now = datetime.now(UTC)
+    if wanted > now.date():
+        typer.echo(f"{wanted} has not started yet (UTC)", err=True)
+        raise typer.Exit(code=2)
+    as_of = now if wanted == now.date() else None
+    typer.echo(render_day(data.root, wanted, as_of=as_of), nl=False)
 
 
 @app.command("queue")
@@ -850,8 +882,9 @@ def collect_cmd(
 ) -> None:
     """One unattended collection tick: refresh watchlist/labels when stale, record a chained
     ingest run, run Stages 1-4 and the report, prune old runs, then post the daily summary when
-    one is due. Exits 0 without doing anything (and without posting) if another tick is
-    running."""
+    one is due, and push the daily summaries to the private reports repository if
+    KITSUNOX_REPORTS_REPO (environment or .env) names a clone of it. Exits 0 without doing
+    anything (and without posting) if another tick is running."""
 
     def log(message: str) -> None:
         typer.echo(f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ} {message}")
@@ -891,6 +924,7 @@ def collect_cmd(
             if tick.disk_low:
                 _post_disk(data, webhook, render_disk(tick, started=started), log)
             _post_daily(data, webhook, log)
+            _publish_daily(data, log)
             log("collect: done")
     except DataDirBusyError as exc:
         log(f"collect: skipped, {exc}")
@@ -962,6 +996,22 @@ def _post_daily(data: DataDir, webhook: str | None, log: Callable[[str], None]) 
             save_state(state_dir, state.model_copy(update={"daily_posted": day}))
         except OSError as exc:
             log(f"notify: state not written ({type(exc).__name__})")
+
+
+def _publish_daily(data: DataDir, log: Callable[[str], None]) -> None:
+    """The daily summaries to the reports repository, if one is set (decision 0026).
+    Best-effort: a failure is logged, the tick is unaffected, the next tick tries again."""
+    try:
+        repo = reports_repo_setting()
+    except (OSError, UnicodeError) as exc:  # a broken .env must not stop collection
+        log(f"reports repo: off, .env unreadable ({type(exc).__name__})")
+        return
+    if repo is None:
+        return
+    try:
+        log(f"reports repo: {publish_daily(data.root, repo, now=datetime.now(UTC))}")
+    except Exception as exc:  # output only: never fails the tick
+        log(f"reports repo: FAILED ({type(exc).__name__}: {exc}); retried next tick")
 
 
 def _live(data: DataDir, live_dir: Path | None) -> tuple[Path, bool]:

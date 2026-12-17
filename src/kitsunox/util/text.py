@@ -116,3 +116,49 @@ def safe_url(url: str | None) -> str | None:
     if url is None or not url.isascii() or not _SAFE_URL.fullmatch(url):
         return None
     return None if _UNSAFE_URL_CHARS.intersection(url) else url
+
+
+# ------------------------------------------------------------------ defanging
+# Renderers turn some plain text into links: GitHub (GFM) links `http://`, `https://` and
+# `ftp://` after any letters run (`1https://x.example` links `https://x.example`), `www.` names
+# and `local@domain.tld` emails, with no markup at all. Escaping Markdown doesn't stop that.
+_URL: Final = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)?://([^\s/?#\\]*)")
+_HTTP: Final = re.compile(r"(?i)(h)tt(p)")
+_FTP: Final = re.compile(r"(?i)(f)t(p)")
+_WWW: Final = re.compile(r"(?i)(www)((?:\.[\w-]+)+)")
+_EMAIL: Final = re.compile(r"(?<=[\w.+-])@([\w-]+(?:\.[\w-]+)+)")
+_IPV4: Final = re.compile(r"(?<!\d)(\d{1,3}\.\d{1,3}\.\d{1,3})\.(\d{1,3})(?!\d)")
+_INERT_SCHEME: Final = re.compile(r"(?i)hxxp|fxp")  # defanged already: kept as it is
+_DOT: Final = re.compile(r"(?<!\[)\.(?!\])")
+_AT: Final = re.compile(r"(?<!\[)@(?!\])")
+
+
+def defang(value: str) -> str:
+    """`value` with every URL, `www.` name, email address and IPv4 address made inert, the
+    usual way for indicators of compromise: `https://evil.example/x` becomes
+    `hxxps://evil[.]example/x`, `www.evil.example` `www[.]evil[.]example`, `a@evil.example`
+    `a[@]evil[.]example`, `198.51.100.7` `198.51.100[.]7`. A scheme other than http and ftp
+    keeps its name and loses its colon (`ssh[:]//`). Nothing a GFM renderer links is left;
+    the text stays readable, and text defanged already is left as it is. Run it on text
+    with hidden characters already removed (`strip_hidden`), or a zero-width space could
+    split a scheme from this match and vanish later."""
+    out = _URL.sub(_defang_url, value)
+    out = _WWW.sub(lambda m: m[1] + _dots(m[2]), out)
+    out = _EMAIL.sub(lambda m: "[@]" + _dots(m[1]), out)
+    while True:  # overlapping runs (`1.2.3.4.5.6.7.8`) need another pass
+        done = _IPV4.sub(r"\1[.]\2", out)
+        if done == out:
+            return out
+        out = done
+
+
+def _defang_url(match: re.Match[str]) -> str:
+    scheme = match[1] or ""
+    safe = _FTP.sub(r"\1x\2", _HTTP.sub(r"\1xx\2", scheme))
+    inert = safe != scheme or _INERT_SCHEME.search(scheme) is not None
+    return safe + ("://" if inert else "[:]//") + _AT.sub("[@]", _dots(match[2]))
+
+
+def _dots(host: str) -> str:
+    """Every `.` not already defanged as `[.]`."""
+    return _DOT.sub("[.]", host)

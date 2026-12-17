@@ -22,6 +22,7 @@ import httpx
 import pytest
 from hypothesis import settings
 
+import kitsunox.cli
 import kitsunox.collect
 from kitsunox.core.models import (
     ArtifactRef,
@@ -108,6 +109,37 @@ class Router:
 
     def client(self) -> httpx.Client:
         return httpx.Client(transport=httpx.MockTransport(self.handler))
+
+
+@pytest.fixture(autouse=True)
+def no_reports_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`collect` pushes daily summaries only where a test asks: never to a clone named in the
+    developer's environment or `.env`."""
+    monkeypatch.delenv("KITSUNOX_REPORTS_REPO", raising=False)
+    monkeypatch.setattr(kitsunox.cli, "reports_repo_setting", lambda: None)
+
+
+# What a GFM renderer (GitHub) turns into a link with no markup: http(s):// and ftp:// after
+# any letters, `www.` names, `local@domain.tld` emails; plus bare IPv4 addresses, which
+# daily summaries defang as policy.
+GFM_LINKABLE = re.compile(
+    r"(?i)(?:https?|ftp)://"
+    r"|www\.[\w-]"
+    r"|[\w.+-]@[\w-]+\.[\w-]"
+    r"|(?<!\d)\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?!\d)"
+)
+
+
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+
+
+def linkable(document: str) -> list[str]:
+    return GFM_LINKABLE.findall(document)
+
+
+def prose(document: str) -> str:
+    """`document` without its inline code spans, inside which nothing is ever linked."""
+    return _CODE_SPAN.sub("", document)
 
 
 @pytest.fixture(autouse=True)

@@ -117,7 +117,8 @@ uv run kitsunox data prune                         # retention by data class (de
                                                    # --keep-packument-days 3, --keep-small-tarball-days 30 (<= 1 MiB),
                                                    # --keep-tarball-days 7, --keep-repo-days 1 (archives), --keep-days 7 (the rest)
 uv run kitsunox schedule systemd --keep-days 1 --keep-repo-days 1 # write the hourly systemd user timer (see stages/ingest.md; same --keep-* options)
-                                                   # collect posts a daily Discord summary if KITSUNOX_DISCORD_WEBHOOK is in .env
+                                                   # collect posts a daily Discord summary if KITSUNOX_DISCORD_WEBHOOK is in .env,
+                                                   # and pushes daily/YYYY-MM-DD.md + latest.md to the clone KITSUNOX_REPORTS_REPO names
 uv run kitsunox samples datadog --intent 2000      # DataDog malware samples (encrypted, metadata only)
 uv run kitsunox eval build <name> && uv run kitsunox eval run <name> --predictor stage1-rules
 uv run kitsunox triage <run_id>                    # Stage 1 on a recorded run
@@ -126,6 +127,7 @@ uv run kitsunox ast <run_id>                       # Stage 3 on a run Stage 2 pr
 uv run kitsunox correlate <run_id>                 # Stage 4: correlation, repo comparison, score
 uv run kitsunox report <run_id>                    # report.json + Markdown queue (data/runs/<id>/report/)
 uv run kitsunox queue                              # review queue across runs, by package (data/queue/)
+uv run kitsunox report daily 2026-12-17            # one UTC day's summary to stdout (collect pushes them, decision 0026)
 uv run kitsunox takedowns                          # npm takedowns seen in the feed (flags only, decision 0016)
 uv run kitsunox view                               # local web viewer on 127.0.0.1:8000: queue, runs, verdicts (docs/viewer.md)
 uv run kitsunox verdict <run_id> <rank> malicious --note "..." --by claude --expect NAME@VER   # record a verdict (--expect: ranks move when reports are rebuilt); `kitsunox verdicts` lists them
@@ -327,9 +329,13 @@ Stage 4 and the report stream a run's versions from disk (`CandidateFile`, `RunV
 never load a whole run's candidates into memory (a 110k-version run was OOM-killed at 21.6 GB).
 
 Key invariants:
-- All network access for analysis goes through `HttpFetcher`, so runs stay replayable. The one
-  exception is output: `collect`'s daily Discord summary (`notify.py`, decision 0011), posted with
-  httpx after the tick. The webhook URL is a secret, and package names in it are escaped.
+- All network access for analysis goes through `HttpFetcher`, so runs stay replayable. The
+  exceptions are output: `collect`'s daily Discord summary (`notify.py`, decision 0011), posted with
+  httpx after the tick (the webhook URL is a secret, and package names in it are escaped), and
+  the daily summaries pushed with git to the private reports repository
+  (`reporting/daily.py`, `reports_repo.py`, decision 0026): package text in them is defanged
+  (`util.text.defang`) and escaped, git runs without a shell and never with package text on its
+  command line, and reports never go into the code repository.
 - Analysis never reads the clock; it uses the run's `as_of`.
 - Tarballs are only ever extracted with `extract_tar_gz`. The one other reader is
   `stream_tar_gz` (decision 0021), which reads a hooked version over the 32 MB cap once as a

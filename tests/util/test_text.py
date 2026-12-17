@@ -5,10 +5,14 @@ from __future__ import annotations
 import unicodedata
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
+from conftest import linkable
 from kitsunox.util.text import (
     DEFAULT_IGNORABLE,
     HIDDEN_CATEGORIES,
+    defang,
     hidden_note,
     is_hidden,
     safe_url,
@@ -178,3 +182,53 @@ def test_a_cr_left_by_a_snippet_cut_at_the_newline_is_not_hidden() -> None:
         0,
     )
     assert strip_hidden("a\rb") == ("ab", 1)  # a lone CR inside the text still counts
+
+
+# ------------------------------------------------------------------ defang
+
+
+@pytest.mark.parametrize(
+    ("raw", "inert"),
+    [
+        ("https://example.com", "hxxps://example[.]com"),
+        ("see http://a.b.example/x.js?q=1.2", "see hxxp://a[.]b[.]example/x.js?q=1.2"),
+        ("HTTPS://Evil.Example/", "HxxPS://Evil[.]Example/"),
+        ("ftp://files.example/a", "fxp://files[.]example/a"),
+        ("git+https://github.com/a/b.git", "git+hxxps://github[.]com/a/b.git"),
+        ("1https://evil.example", "1hxxps://evil[.]example"),
+        ("_https://evil.example", "_hxxps://evil[.]example"),
+        ("https://user:pw@evil.example/", "hxxps://user:pw[@]evil[.]example/"),
+        ("ssh://git@host.example/x", "ssh[:]//git[@]host[.]example/x"),
+        ("://cdn.example/x", "[:]//cdn[.]example/x"),
+        ("www.evil.example/path", "www[.]evil[.]example/path"),
+        ("_www.evil.example", "_www[.]evil[.]example"),
+        ("mail a@evil.example now", "mail a[@]evil[.]example now"),
+        ("x@1.2.3", "x[@]1[.]2[.]3"),
+        ("198.51.100.7", "198.51.100[.]7"),
+        ("ip 198.51.100.7:8080", "ip 198.51.100[.]7:8080"),
+        ("1.2.3.4.5.6.7.8", "1.2.3[.]4.5.6[.]7[.]8"),
+        ("hxxps://a[.]example/x a[@]b[.]example", "hxxps://a[.]example/x a[@]b[.]example"),
+        # Left alone: nothing a renderer links.
+        (
+            "@scope/name 1.2.3 package.json lodash.merge",
+            "@scope/name 1.2.3 package.json lodash.merge",
+        ),
+        ("require('child_process').exec(x)", "require('child_process').exec(x)"),
+        ("1234.1.1.1", "1234.1.1.1"),
+    ],
+)
+def test_defang(raw: str, inert: str) -> None:
+    assert defang(raw) == inert
+    assert defang(inert) == inert  # defanging twice changes nothing
+    assert not linkable(defang(raw))
+
+
+@given(st.text(alphabet="htpsfwHTPW:/.@_-+19[] a\\", max_size=60))
+def test_defang_leaves_nothing_linkable(raw: str) -> None:
+    assert not linkable(defang(raw)), defang(raw)
+
+
+@given(st.text(max_size=80))
+def test_defang_leaves_nothing_linkable_in_any_text(raw: str) -> None:
+    clean = strip_hidden(raw)[0]
+    assert not linkable(defang(clean)), defang(clean)

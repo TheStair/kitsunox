@@ -33,7 +33,10 @@ Each tick, in order:
    `--keep-days` horizon), at least `QUEUE_DAYS`, of reports.
 
 The tick returns a `Tick` (manifest, reports written, failed steps); `kitsunox collect` posts it
-as a brief Discord update when a webhook is configured (`notify.py`, decision 0011).
+as a brief Discord update when a webhook is configured (`notify.py`, decision 0011). After
+recording the tick, the command also writes the daily summaries into the private reports
+repository and pushes them, when `KITSUNOX_REPORTS_REPO` names a clone
+(`reporting/reports_repo.py`, decision 0026; best-effort, retried the next tick).
 
 Steps 1, 2 and 4-7 are best-effort: a failure is logged, and the tick carries on with the
 previous watchlist or label set, because a missed ingest is lost data while a stale list is not.

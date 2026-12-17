@@ -28,12 +28,18 @@ uv run kitsunox collect              # one unattended tick (run hourly by a syst
 uv run kitsunox run --data-dir data-demo --window-hours 1   # the whole pipeline once, into its own data dir
 uv run kitsunox queue                # the review queue across runs, by package (data/queue/index.md)
 uv run kitsunox view                 # browse the queue and reports at http://127.0.0.1:8000 (read-only)
+uv run kitsunox report daily 2026-12-17   # one UTC day's summary, as `collect` pushes it to the reports repository
 ```
 
 Runs are written to `data/runs/<run_id>/`. See [stages/ingest.md](stages/ingest.md).
 
 Secrets (e.g. a read-only GitHub token) go in `.env` in the project root. Copy
 [`.env.example`](../.env.example) to start. `.env` is gitignored.
+
+With `KITSUNOX_REPORTS_REPO` set to a clone of a private repository, each `collect` tick
+writes the daily summaries into it (`daily/YYYY-MM-DD.md`, `latest.md`) and pushes them;
+package text in them is defanged so nothing is a link. Reports never go into this code
+repository. See [decision 0026](decisions/0026-daily-summaries-in-a-private-reports-repository.md).
 
 ## Development checks
 
