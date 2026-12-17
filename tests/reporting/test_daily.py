@@ -168,6 +168,23 @@ def test_missed_ticks_are_named(tmp_path: Path) -> None:
     assert "  - **no tick for 3.7 hours** (01:25-05:05 UTC): the machine was down" in text
     so_far = render_day(tmp_path, DAY, as_of=T0 + timedelta(hours=9))
     assert "**no tick for 7.3 hours** (01:25-05:05, 05:25-09:05 UTC)" in so_far
+    # While a process holds the data directory, a tick may be running that records itself
+    # only when it ends (a long catch-up): the time since the last one isn't counted.
+    running = render_day(tmp_path, DAY, as_of=T0 + timedelta(hours=9), running=True)
+    assert "**no tick for 3.7 hours** (01:25-05:05 UTC)" in running
+    assert (
+        "  - a kitsunox process holds the data directory now (a tick running, or a reviewer's "
+        "command): the time since the last recorded tick ended (05:25 UTC) is not counted"
+    ) in running
+    # A complete day has no `as_of`: nothing to leave out, nothing said.
+    assert "holds the data directory" not in render_day(tmp_path, DAY, running=True)
+
+
+def test_a_running_tick_before_any_recorded_one_today(tmp_path: Path) -> None:
+    append_tick(tmp_path / "state", tick(-3))
+    text = render_day(tmp_path, DAY, as_of=T0 + timedelta(hours=1), running=True)
+    assert "- No tick has ended yet: a kitsunox process holds the data directory now." in text
+    assert "no tick for" not in text
 
 
 def test_today_so_far_names_its_time(tmp_path: Path) -> None:

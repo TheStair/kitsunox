@@ -28,11 +28,13 @@ writing only its data. Why, and how storage is split across the VM's disks:
 | `/etc/systemd/system/kitsunox-collect.{service,timer}` | root | Written by `kitsunox schedule system` from the deployed code. |
 
 The service runs `/opt/kitsunox/venv/bin/kitsunox collect --data-dir /srv/kitsunox/data
---require-mount /srv/kitsunox --require-mount /mnt/nvme` with every `--keep-*` option written
-out, as `User=kitsunox`, `UMask=0002`, hourly (`OnBootSec=5min`, `OnUnitActiveSec=60min`), with
-`ProtectSystem=strict`, `ProtectHome=yes`, `ReadWritePaths=/srv/kitsunox/data
--/srv/kitsunox/reports -/mnt/nvme/kitsunox` (the data directory required; the other two
-optional, `-`), `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, the kernel
+--require-mount /srv/kitsunox --require-mount /mnt/nvme --interval-minutes 60` with every
+`--keep-*` option written out, as `User=kitsunox`, `UMask=0002`, hourly (`OnBootSec=5min`,
+`OnUnitActiveSec=60min`), after `srv-kitsunox.mount` and `mnt-nvme.mount` (`Wants=`, `After=`;
+never `Requires=`, so a missing disk still reaches `collect`), with `ProtectSystem=strict`,
+`ProtectHome=yes`, `ReadWritePaths=-/srv/kitsunox/data -/srv/kitsunox/reports
+-/mnt/nvme/kitsunox` (all optional, `-`: a missing one would stop the unit before `collect`
+runs), `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, the kernel
 protections, `MemoryHigh=11G`, `MemoryMax=13G`, `Nice=10`, `IOSchedulingClass=idle`, logging to
 the journal (`journalctl -u kitsunox-collect`). See it with `systemctl cat
 kitsunox-collect.service`.
@@ -41,8 +43,9 @@ kitsunox-collect.service`.
 
 | Missing | What happens |
 |---|---|
-| `/mnt/nvme` (or `/srv/kitsunox`) not mounted | `collect --require-mount` does nothing else, logs `collect: FAILED, not mounted: ...`, records the tick as crashed, posts the crash alert (once a day) if a Discord webhook is set, and exits 1: the unit is `failed` (`systemctl --failed`). |
-| `/srv/kitsunox/data` | systemd can't set up the sandbox: the unit fails with `226/NAMESPACE` before `collect` runs. |
+| `/mnt/nvme` not mounted | `collect --require-mount` does nothing else, logs `collect: FAILED, not mounted: ...`, records the tick as crashed, posts the crash alert (once a day) if a Discord webhook is set, and exits 1: the unit is `failed` (`systemctl --failed`). |
+| `/srv/kitsunox` not mounted | The tick first waits up to 60 s for the SSD's mount (its fstab `x-systemd.device-timeout`), then `collect` runs anyway: it logs `collect: FAILED, not mounted: /srv/kitsunox`, posts an alert every tick if a webhook is set (the data directory is on that disk: nothing can be recorded) and exits 1: the unit is `failed`. Missed ticks show in the summaries once the disk is back. |
+| `/srv/kitsunox/data` (the disk mounted) | `collect` can't create it (the file system is read-only outside the writable paths) and exits 1: the unit is `failed`. |
 | `/srv/kitsunox/reports` | Collection runs; each tick logs `reports repo: FAILED (...)` until the clone is there. |
 | Any tick that never recorded (the above, a tick killed at `MemoryMax`, the VM down) | The next daily summaries (`latest.md`, the day's file, the Discord summary) name the gap: "no tick for N hours (HH:MM-HH:MM UTC)". |
 
@@ -139,7 +142,8 @@ holding the lock, so a tick never runs half-updated code (a tick that starts mea
 `collect: skipped` and the next one runs normally). If the new build doesn't run, the previous
 commit is rebuilt and the script fails. It doesn't touch the units: if a release changes them
 (or you want other retention), run `install.sh` again. The ultrareview fixes of PR #1 did
-(`--require-mount`, optional writable paths): deploy them with `install.sh`.
+(`--require-mount`, `--interval-minutes`, optional writable paths, the mounts wanted rather
+than required): deploy them with `install.sh`.
 
 ## Undo
 
@@ -154,8 +158,9 @@ or has the `kitsunox` group in their user manager (a restart of `user@UID.servic
 
 ## Tested, and not
 
-`tests/test_deploy.py` checks the unit text (the required and optional writable paths, the
-mounts `collect --require-mount` checks, no silent `Condition...=`), that systemd accepts it
+`tests/test_deploy.py` checks the unit text (the optional writable paths, the mounts
+`collect --require-mount` checks, their mount units wanted and ordered but never required, no
+silent `Condition...=`), that systemd accepts it
 (`systemd-analyze verify`), that `install.sh` passes the paths the unit expects, that the
 scripts parse, are `shellcheck` clean and refuse to run without root, that
 the scripts' lock is the same lock `DataDir.lock` takes, ref resolution, and the pinned host

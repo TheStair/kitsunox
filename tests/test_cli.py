@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from conftest import AS_OF, Router
 from kitsunox import __version__, cli
 from kitsunox.cli import app
+from kitsunox.core import run as run_module
 from kitsunox.core.retention import DEFAULT_RETENTION, RetentionPolicy
 from kitsunox.core.run import DataDir, IngestRequest, PopularityMode, record_ingest
 from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REPLICATE_URL, NpmEcosystem
@@ -65,8 +66,20 @@ def test_schedule_plist_runs_collect(tmp_path: Path) -> None:
     result = runner.invoke(app, ["schedule", "plist", "--data-dir", str(tmp_path)])
     assert result.exit_code == 0, result.output
     agent = plistlib.loads(result.stdout_bytes)
-    assert agent["ProgramArguments"][-3:] == ["collect", "--data-dir", str(tmp_path.resolve())]
+    assert agent["ProgramArguments"][-5:] == [
+        "collect",
+        "--data-dir",
+        str(tmp_path.resolve()),
+        "--interval-minutes",
+        "60",
+    ]
     assert agent["StartInterval"] == 3600
+    result = runner.invoke(
+        app, ["schedule", "plist", "--data-dir", str(tmp_path), "--interval-minutes", "120"]
+    )
+    agent = plistlib.loads(result.stdout_bytes)
+    assert agent["StartInterval"] == 7200
+    assert agent["ProgramArguments"][-2:] == ["--interval-minutes", "120"]
 
 
 def test_schedule_refuses_paths_that_break_unit_files(tmp_path: Path) -> None:
@@ -101,7 +114,9 @@ def test_schedule_systemd_runs_collect(tmp_path: Path, monkeypatch: pytest.Monke
     exec_start = next(line for line in service.splitlines() if line.startswith("ExecStart="))
     # Quoted for systemd: the space would split the argument, `%` would be a specifier.
     escaped = str(data.resolve()).replace("%", "%%")
-    assert exec_start.endswith(f'collect --data-dir "{escaped}" --keep-days 2 --keep-repo-days 2')
+    assert exec_start.endswith(
+        f'collect --data-dir "{escaped}" --interval-minutes 60 --keep-days 2 --keep-repo-days 2'
+    )
     assert "Type=oneshot" in service
     assert f"WorkingDirectory={project.resolve()}\n" in service  # literal, no quotes
     assert f"StandardOutput=append:{escaped}/logs/collect.log\n" in service
@@ -262,6 +277,17 @@ def test_report_daily_prints_one_day(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert "- No tick is recorded for this day (the tick log starts" in result.stdout
     assert "Ticks: 0" not in result.stdout and "collection was down" not in result.stdout
     assert not (tmp_path / "runs").exists()  # it only reads
+    # Today, two hours after the last tick ended: missed ticks, unless a tick may be running
+    # (the data directory's lock is held), which records itself only when it ends.
+    append_tick(tmp_path / "state", TickRecord(started=now - timedelta(hours=2), minutes=3))
+    result = runner.invoke(app, ["report", "daily", today.isoformat(), *args])
+    assert "(00:02-21:59, 22:02-23:59 UTC)" in result.stdout
+    if Path(run_module.PROC_LOCKS).exists():
+        with DataDir(tmp_path).lock():
+            result = runner.invoke(app, ["report", "daily", today.isoformat(), *args])
+        assert result.exit_code == 0, result.output
+        assert "(00:02-21:59 UTC)" in result.stdout  # the gap before the last tick stays
+        assert "a kitsunox process holds the data directory now" in result.stdout
     tomorrow = (today + timedelta(days=1)).isoformat()
     for bad in (["daily"], ["daily", "17-12-2026"], ["daily", tomorrow], ["r1", "2026-12-17"]):
         result = runner.invoke(app, ["report", *bad, *args])
@@ -359,9 +385,10 @@ def test_collect_refuses_to_run_without_its_disks_loudly(
     assert record.crashed == f"not mounted: {nvme}" and record.run_id is None
     ((_, content),) = posted
     assert "Not mounted" in content and "tick failed" in content
-    result = runner.invoke(app, [*args, "--require-mount", str(nvme)])
+    result = runner.invoke(app, [*args, "--require-mount", str(nvme), "--interval-minutes", "120"])
     assert result.exit_code == 1 and len(posted) == 1  # alerted like a crash: once a day
-    assert len(read_ticks(data / "state")) == 2
+    # Recorded with the schedule's interval, which judges missed ticks after it.
+    assert [t.interval_minutes for t in read_ticks(data / "state")] == [60, 120]
 
     # The data directory on the missing disk: nothing is written there (it would land on the
     # disk below the mount point); the alert goes out every tick.

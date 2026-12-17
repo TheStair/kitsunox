@@ -147,7 +147,9 @@ the last 7 not written yet and `latest.md` (today so far), then commits with a f
 and pushes (`reporting/reports_repo.py`). A failed push is logged and retried on the next
 tick; a push refused because the remote moved on is rebuilt on the remote with this clone's
 `latest.md` and `daily/` (the tool owns them), never merged, so a remote edit can't wedge it
-(decision 0026). A summary names gaps of over 90 minutes between ticks as missed ticks, and a
+(decision 0026). A summary names gaps between ticks longer than the schedule's interval plus
+30 minutes (`collect --interval-minutes`, recorded per tick) as missed ticks (`kitsunox report
+daily` for today leaves out the time since the last tick while a tick may be running), and a
 day older than the tick log (14 days) says its tick data is no longer kept. Git runs without a shell, hooks, prompts or
 package text on its command line, and the code repository is refused as a target. Log lines
 start with `reports repo:`.

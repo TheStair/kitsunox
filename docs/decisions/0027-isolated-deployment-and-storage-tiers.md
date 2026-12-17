@@ -50,13 +50,14 @@ of packuments, 21.5 GB of GitHub archives, ~220 MB per hourly run directory, and
   `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, the kernel protections, `MemoryHigh=11G` /
   `MemoryMax=13G` (the 16 GB VM has no swap: a runaway tick is throttled, then killed, before the
   machine goes down), `Nice=10`, `IOSchedulingClass=idle`, and it runs only when both data
-  disks are mounted (`RequiresMountsFor=` for ordering, `collect --require-mount` for the
-  check: a missing disk fails the tick loudly, see "A missing disk is loud" below); it logs to
-  the journal (`journalctl -u kitsunox-collect`), not to `data/logs/collect.log` as the brief
-  asked: see "Root never follows the service's paths" below. Only the data directory is a
-  required writable path; the reports clone and the NVMe directory are optional
-  (`ReadWritePaths=/srv/kitsunox/data -/srv/kitsunox/reports -/mnt/nvme/kitsunox`), so a
-  missing reports clone costs the daily push, never the collection;
+  disks are mounted (`Wants=`/`After=` on their mount units for ordering, never `Requires=`;
+  `collect --require-mount` for the check: a missing disk fails the tick loudly, see "A
+  missing disk is loud" below); it logs to the journal (`journalctl -u kitsunox-collect`),
+  not to `data/logs/collect.log` as the brief asked: see "Root never follows the service's
+  paths" below. Every writable path is optional
+  (`ReadWritePaths=-/srv/kitsunox/data -/srv/kitsunox/reports -/mnt/nvme/kitsunox`), so a
+  missing reports clone costs the daily push, never the collection, and a missing data disk
+  reaches `collect`'s check instead of stopping the unit first (`226/NAMESPACE`);
 - secrets move from the reviewer's `.env` to `/etc/kitsunox/env` (`root:kitsunox` 0640), read
   by systemd (`EnvironmentFile=`). The reports clone pushes over SSH with a deploy key that can
   write to that repository only (`/etc/kitsunox/reports_deploy_key`, `kitsunox` 0400), with
@@ -108,14 +109,38 @@ does nothing else, records the tick as crashed (`not mounted: PATH`) when the da
 own disk is there, posts the crash alert (at most once a day) if a webhook is set, and exits 1,
 so the unit is `failed` (`systemctl --failed`). The data directory on a missing disk can't be
 written at all (it would land on the OS disk under the mount point); then the alert goes out
-every tick, with no state to rate-limit it. Under the sandbox that case doesn't reach
-`collect`: the required `ReadWritePaths=` entry fails the unit with `226/NAMESPACE` first.
+every tick, with no state to rate-limit it.
 
-Ticks that never ran or never recorded (the SSD missing, a tick killed at `MemoryMax`, the
-machine down, the data directory busy) are noticed without a webhook too: the daily summaries
-(`latest.md`, each day's file, `kitsunox report daily`) and the Discord summary name every gap
-of more than 90 minutes between one recorded tick's end and the next one's start
-(`notify.missed_ticks`, `MISSED_TICK_IDLE`; tuned for the hourly timer).
+*Follow-up (verification of those fixes).* That only works if systemd starts `collect` when a
+disk is missing, and the first version of the fix didn't for the SSD, the disk that matters
+most. `RequiresMountsFor=/srv/kitsunox` turns into `Requires=srv-kitsunox.mount` because the
+SSD has an fstab entry (`nofail`, `x-systemd.device-timeout=60`; the NVMe has none, so it got
+only `After=`): with the SSD absent the mount job times out, the tick's start job fails as a
+dependency, `collect` never runs, and the unit is left `inactive` with `Result=success`, not
+`failed` and not in `systemctl --failed` (reproduced with a user-manager unit that requires a
+failing one). And the required `ReadWritePaths=/srv/kitsunox/data` would have failed it with
+`226/NAMESPACE` before `collect` anyway. Now the unit only `Wants=` and is ordered `After=`
+each disk's mount unit (named as `systemd-escape --path --suffix=mount` names it): a tick
+waits for a mount in progress, asks for it again if the disk is back, and runs whether it
+mounted or not (checked: a unit that wants a failing one still runs, and fails on its own exit
+code). A mount unit that doesn't exist (`/mnt/nvme`, mounted by the script) is ignored. Every
+writable path is optional (`-`), so the missing SSD reaches `collect --require-mount`, which
+posts the alert (data directory on the missing disk: every tick) and exits 1. An `OnFailure=`
+unit would not have helped: it doesn't fire on a dependency failure.
+
+Ticks that never ran or never recorded (a tick killed at `MemoryMax`, the machine down, the
+data directory busy, the SSD missing without a webhook) are noticed without a webhook too:
+the daily summaries (`latest.md`, each day's file, `kitsunox report daily`) and the Discord
+summary name every gap between one recorded tick's end and the next one's start longer than
+the schedule's interval plus 30 minutes (`notify.missed_ticks`, `MISSED_TICK_SLACK`). The
+interval is the one the unit was written with: every `schedule` command passes
+`collect --interval-minutes N`, and each tick records it, so a 2-hour timer's ordinary gaps
+are not reported as missed (a fixed 90 minutes did, every day). Hourly records leave the field
+out, so code from before it still reads the log after a rollback. `kitsunox report daily` for
+today leaves out the time since the last recorded tick while the data directory's lock is
+held (a tick still running records itself only when it ends; a 2.5-hour catch-up read as
+missed ticks), and says so. It sees the lock in `/proc/locks` without taking it: even a
+moment's lock could make a tick that starts then skip.
 
 **One collector at a time.** The install stops if the reviewer's old user timer is still on,
 unless `--uninstall-user-timer` disables it; then it waits for the data lock, so a tick the old
@@ -173,9 +198,10 @@ signature at all and now hands `/mnt/nvme/kitsunox` to `kitsunox` on every boot.
 - The reviewer's group can read `/etc/kitsunox/env` (the GitHub token, the Discord webhook);
   that user is the owner and has sudo anyway. The deploy key is readable by `kitsunox` only.
 - `install.sh` is idempotent and is how units, retention or the reviewer change; `update.sh`
-  changes code only. The ultrareview fixes changed the unit (`--require-mount`, optional
-  writable paths): deploying them takes `install.sh`, not only `update.sh`. Old units keep
-  working with the new code (they pass no `--require-mount`), with the old silent skip.
+  changes code only. The ultrareview fixes changed the unit (`--require-mount`,
+  `--interval-minutes`, optional writable paths, `Wants=`/`After=` on the mounts instead of
+  `RequiresMountsFor=`): deploying them takes `install.sh`, not only `update.sh`. Old units
+  keep working with the new code (they pass no `--require-mount`), with the old silent skip.
 - A `kitsunox rescore` by the reviewer creates `before-rescore/` group-writable whatever their
   umask (an explicit `chmod`, and the command clears the umask's group bits while it runs):
   under umask 0022 the service could not delete the intermediates retention deletes there,

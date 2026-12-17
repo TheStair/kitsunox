@@ -18,9 +18,10 @@ Each tick, in order:
    pruned ~22 GB an hour and kept every later run's stages waiting (the last slice of the
    4-day catch-up, 2026-11-24).
 5. Prune by data class (`RetentionPolicy`, decision 0023: packuments 3 days, tarballs 30 days
-   up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), with the cache
-   rows unused for `CACHE_KEEP_DAYS` (`prune_caches`, SQLite, decision 0025), if the last
-   prune is older than `PRUNE_EVERY` or free disk space is below `PRUNE_BELOW`.
+   up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), after the cache
+   rows unused for `CACHE_KEEP_DAYS` (`prune_caches`, SQLite, decision 0025; a step of its
+   own, which no unreadable manifest stops), if the last prune is older than `PRUNE_EVERY`
+   or free disk space is below `PRUNE_BELOW`.
 5b. Live evaluation (decision 0019), before the prune: each run whose stages ran this tick
    gets its decision ledger (`evaluation/ledger.py`) with this process's rule versions; once
    every `LIVE_EVAL_EVERY`, missing ledgers are backfilled, the due review samples drawn, and
@@ -201,6 +202,10 @@ def collect(
     def prune_now(why: str) -> None:
         nonlocal pruned
         pruned = True
+        # The caches first, as a step of their own: they depend on no run, label set or
+        # manifest, so nothing that stops the run prune (`ManifestUnreadableError`) leaves
+        # them to fill the NVMe (~15 GB/day).
+        best_effort(f"cache-prune{why}", lambda: prune_caches(data, now=now).describe())
         best_effort(f"prune{why}", lambda: _prune(data, now, policy))
 
     def finish(manifest: RunManifest | None) -> Tick:
@@ -596,11 +601,10 @@ def _prune(data: DataDir, now: datetime, policy: RetentionPolicy) -> str:
         is_archive=is_archive_url,
         held=held,
     )
-    caches = prune_caches(data, now=now)
     path = data.root / "state" / "prune.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"last": now.isoformat()}) + "\n")
-    return f"{report.describe()}; {caches.describe()}; {hold}"
+    return f"{report.describe()}; {hold}"
 
 
 def is_npm_tarball(url: str) -> bool:

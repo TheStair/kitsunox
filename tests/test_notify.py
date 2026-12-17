@@ -338,6 +338,17 @@ def test_the_daily_summary_counts_a_version_two_runs_reported_once() -> None:
     ]
 
 
+def test_the_interval_is_written_only_when_it_is_not_the_default(tmp_path: Path) -> None:
+    # An hourly tick log stays readable by code from before the field (`update.sh` rolls a bad
+    # build back; its strict records would skip every line with an unknown field).
+    at = datetime(2026, 10, 29, 1, tzinfo=UTC)
+    append_tick(tmp_path, TickRecord(started=at, minutes=1))
+    append_tick(tmp_path, TickRecord(started=at, minutes=1, interval_minutes=120))
+    hourly, longer = (tmp_path / notify.TICKS_FILE).read_text().splitlines()
+    assert "interval_minutes" not in hourly and '"interval_minutes":120' in longer
+    assert [t.interval_minutes for t in read_ticks(tmp_path)] == [60, 120]
+
+
 def test_missed_ticks_are_gaps_in_the_tick_log() -> None:
     # A tick that never recorded anything (the unit failed before collect ran, the machine was
     # down, a tick killed at MemoryMax) is noticed by the gap it leaves, webhook or not.
@@ -360,6 +371,20 @@ def test_missed_ticks_are_gaps_in_the_tick_log() -> None:
         later,
     )
     assert missed_ticks(ticks[1:3], *day) == []  # an hourly rhythm misses nothing
+    # A longer schedule (`--interval-minutes 120`, recorded with each tick): gaps of up to
+    # its interval are its rhythm, not missed ticks; judged by the tick before the gap.
+    two_hourly = [
+        TickRecord(started=at + timedelta(hours=h), minutes=20, interval_minutes=120)
+        for h in (0, 2, 4, 9)
+    ]
+    assert missed_ticks(two_hourly[:3], *day) == []
+    assert missed_ticks(
+        [t.model_copy(update={"interval_minutes": 60}) for t in two_hourly[:3]], *day
+    )
+    assert missed_ticks(two_hourly, *day) == [
+        (at + timedelta(hours=4, minutes=20), at + timedelta(hours=9))
+    ]
+    assert missed_ticks(two_hourly[:3], *day, until=at + timedelta(hours=6, minutes=50)) == []
     message = render_daily(DAY, ticks, [])
     assert message[0]["color"] == RED
     assert any(

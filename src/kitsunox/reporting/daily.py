@@ -84,6 +84,9 @@ class DayInputs:
     log_full: bool = False
     # Spans of the day in which no tick ran (`notify.missed_ticks`).
     missed: tuple[tuple[datetime, datetime], ...] = ()
+    # Today so far, while a process holds the data directory (a tick running, not recorded
+    # yet): the time since the last recorded tick is left out of `missed`.
+    running_since: datetime | None = None
 
     @property
     def ticks_known(self) -> bool:
@@ -110,9 +113,11 @@ def day_inputs(
     ticks: Sequence[TickRecord] | None = None,
     *,
     as_of: datetime | None = None,
+    running: bool = False,
 ) -> DayInputs:
     """What the summary of `day` is built from. `ticks`: the tick log, if already read;
-    `as_of`: the time of a summary of today so far (a gap since the last tick counts)."""
+    `as_of`: the time of a summary of today so far (a gap since the last tick counts, unless
+    `running`: a tick may be under way that records itself only when it ends)."""
     if ticks is None:
         ticks = read_ticks(data_root / "state")
     midnight = datetime.combine(day, datetime.min.time(), tzinfo=UTC)
@@ -135,7 +140,16 @@ def day_inputs(
         kept=kept_tarballs(data_root, live),
         log_start=log_start,
         log_full=len(ticks) >= MAX_TICK_LINES,
-        missed=tuple(missed_ticks(ticks, midnight, midnight + timedelta(days=1), until=as_of)),
+        missed=tuple(
+            missed_ticks(
+                ticks, midnight, midnight + timedelta(days=1), until=None if running else as_of
+            )
+        ),
+        running_since=(
+            max((t.started + timedelta(minutes=t.minutes) for t in ticks), default=midnight)
+            if running and as_of is not None
+            else None
+        ),
     )
 
 
@@ -207,9 +221,12 @@ def _live_report(live_dir: Path, dataset: str) -> LiveReport | None:
         return None
 
 
-def render_day(data_root: Path, day: date, *, as_of: datetime | None = None) -> str:
-    """The summary of `day`; `as_of` for a day not over yet (today so far)."""
-    return render_daily(day_inputs(data_root, day, as_of=as_of), as_of=as_of)
+def render_day(
+    data_root: Path, day: date, *, as_of: datetime | None = None, running: bool = False
+) -> str:
+    """The summary of `day`; `as_of` for a day not over yet (today so far), and `running` if
+    a process holds the data directory now (`day_inputs`)."""
+    return render_daily(day_inputs(data_root, day, as_of=as_of, running=running), as_of=as_of)
 
 
 def render_daily(inputs: DayInputs, *, as_of: datetime | None = None) -> str:
@@ -244,6 +261,8 @@ def _collection(inputs: DayInputs) -> list[str]:
     if not inputs.ticks_known:
         return _without_ticks(inputs)
     if not ticks and not inputs.runs:
+        if inputs.running_since is not None:
+            return ["- No tick has ended yet: a kitsunox process holds the data directory now."]
         return ["- No tick ran: collection was down or not scheduled."]
     runs = [t for t in ticks if t.run_id is not None]
     crashed = Counter(t.crashed for t in ticks if t.crashed is not None)
@@ -271,6 +290,12 @@ def _collection(inputs: DayInputs) -> list[str]:
             f"({spans_text(inputs.missed)}): the machine was down, the unit failed before "
             "`collect` could record (a missing disk), a tick was killed at its memory cap, or "
             "the data directory was busy; see `journalctl -u kitsunox-collect`"
+        )
+    if inputs.running_since is not None:
+        out.append(
+            "  - a kitsunox process holds the data directory now (a tick running, or a "
+            "reviewer's command): the time since the last recorded tick ended "
+            f"({_since(inputs.running_since, inputs.day)}) is not counted as missed ticks"
         )
     if crashed:
         out.append(f"  - crashed: {_counts(crashed)}")
@@ -538,3 +563,8 @@ def complete_days(ticks: Sequence[TickRecord], today: date, *, back: int) -> lis
     first = min(t.started.astimezone(UTC).date() for t in ticks)
     start = max(first, today - timedelta(days=back))
     return [start + timedelta(days=i) for i in range((today - start).days)]
+
+
+def _since(moment: datetime, day: date) -> str:
+    moment = moment.astimezone(UTC)
+    return f"{moment:%H:%M} UTC" if moment.date() == day else f"{moment:%Y-%m-%d %H:%M} UTC"

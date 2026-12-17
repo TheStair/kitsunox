@@ -358,6 +358,34 @@ def test_a_blob_that_cant_be_deleted_never_stops_the_prune(tmp_path: Path) -> No
     assert report.not_deleted == (str(stuck),) and report.blobs_deleted == 1
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may delete anything")
+def test_an_index_entry_that_cant_be_deleted_keeps_its_blob(tmp_path: Path) -> None:
+    # An `http-immutable/xx/` directory a reviewer's command made under umask 0022: its entries
+    # can't be deleted, so neither are their blobs (an entry must never point at a deleted
+    # blob); both are retried next prune. Everything else still goes.
+    data = DataDir(tmp_path)
+    make_run(data, "r1", AS_OF, {})
+    stuck_sha, free_sha = "00" + "a" * 62, "ff" + "b" * 62
+    stuck_blob, free_blob = blob(data, stuck_sha, 10), blob(data, free_sha, 10)
+    indexed = []
+    for digest in (stuck_sha, free_sha):
+        path = data.immutable_index / digest[:2] / f"{digest}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(entry(f"https://x/{digest}", digest).model_dump_json())
+        indexed.append(path)
+    stuck_entry, free_entry = indexed
+    stuck_entry.parent.chmod(0o555)
+    try:
+        report = prune_at(data, AS_OF + timedelta(days=1))
+    finally:
+        stuck_entry.parent.chmod(0o755)
+    assert stuck_entry.exists() and stuck_blob.exists()
+    assert not free_entry.exists() and not free_blob.exists()
+    assert report.not_deleted == (str(stuck_entry),) and report.blobs_deleted == 1
+    report = prune_at(data, AS_OF + timedelta(days=1))  # writable again: both go
+    assert not stuck_entry.exists() and not stuck_blob.exists() and report.not_deleted == ()
+
+
 def test_a_manifest_that_is_there_but_unreadable_stops_the_prune(tmp_path: Path) -> None:
     # A manifest is written last and atomically: one that is there is whole. If it can't be
     # read (another schema, damage), its run can't be dated, so nothing is deleted at all.

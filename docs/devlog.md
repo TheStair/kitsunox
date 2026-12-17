@@ -2,6 +2,55 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-17: ultrareview follow-up: a missing SSD really reaches `collect`
+
+**Stage(s):** deployment, retention, the daily summaries. No rule or score changes.
+**Context:** Two verifiers checked the ultrareview fixes (the entry below) and found one
+blocking defect and five minor ones. Each was confirmed in the code or on the live unit before
+fixing.
+
+### Decisions
+- **The unit wants the disks' mount units instead of requiring them** (decision 0027,
+  follow-up): `RequiresMountsFor=/srv/kitsunox` is `Requires=srv-kitsunox.mount` on this VM
+  (`systemctl show -p Requires` on the deployed unit), because the SSD has an fstab entry. With
+  the SSD missing the start job failed as a dependency: `collect --require-mount` never ran,
+  and the unit was left `inactive` with `Result=success`, not in `systemctl --failed`. The
+  previous entry's "the unit is `failed`" was wrong for the disk that matters most. Now
+  `Wants=` + `After=` each mount unit (`deploy.mount_unit`, escaped as `systemd-escape` does;
+  a test compares with it) and every `ReadWritePaths=` entry is optional, so the data
+  directory's absence can't stop the unit with `226/NAMESPACE` first either. Checked with a
+  user-manager unit that wants a failing one: it still runs, and fails on its own exit code.
+  `OnFailure=` was not an option: it doesn't fire on a dependency failure.
+- **Missed ticks are judged by the schedule's interval**: every `schedule` command passes
+  `collect --interval-minutes N`, recorded per tick (left out when it is 60, so code from
+  before the field still reads an hourly log after a rollback); a gap is missed when it is
+  longer than the interval plus 30 minutes. A fixed 90 minutes reported every gap of a
+  2-hour timer as a missed tick.
+- **`report daily` for today doesn't count a running tick's time as missed**: while the data
+  directory's lock is held, the time since the last recorded tick is left out, and the
+  summary says so. The lock is seen in `/proc/locks` (`DataDir.in_use`), not taken: taking it
+  even briefly could make a tick that starts then skip.
+- **The cache prune is its own step, before the run prune** (decisions 0023, 0025): an
+  unreadable manifest stopped `prune_caches` too, and the NVMe caches grow ~15 GB a day
+  (100 GB free), so it would have filled within a week. `data prune` also prunes the caches
+  first.
+
+### Challenges
+- **Two parts of the umask fix had no failing test** (mutation by the verifier): dropping
+  `group_writable_umask()` from `rescore` and disabling the index-entry `OSError` handling or
+  the `stuck` blob guard left the suite green. New tests: the `rescore` command under umask
+  0022 after a tick under 0002 (files it makes anew must be group-writable; files rewritten
+  in place keep the tick's mode), and an index entry that can't be deleted keeps its blob.
+  - **Why it worked:** each mutation now fails its test (checked by hand); the other new tests
+    fail on the reviewed commit (10 failures there, plus two test modules that import the new
+    `mount_unit` / `in_use`). All gates pass (3,288 tests).
+
+### Open questions / next steps
+- The unit changed again: deploy with `install.sh`. Until then the deployed unit still has the
+  old `ConditionPathIsMountPoint=` lines.
+- A running tick that started after an outage hides that outage from `report daily` until it
+  records itself (the gap before it is unknown while it runs); `latest.md` is unaffected.
+
 ## 2026-12-17: ultrareview of PR #1: eight fixes, no silent failure left
 
 **Stage(s):** deployment, retention, the reports repository, the daily summaries. No rule or

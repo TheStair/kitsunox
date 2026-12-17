@@ -139,7 +139,10 @@ still read it.
   tick would have left its run unpruned for good and skipped its damaged snapshots, so their
   blobs could be collected. `collect` logs `prune: FAILED (ManifestUnreadableError: ...)` and
   counts the step as failed every tick until the directory is fixed (the daily summaries list
-  it), and the stage catch-up skips that run instead of crashing the tick.
+  it), and the stage catch-up skips that run instead of crashing the tick. The Stage 2/3 cache
+  prune (decision 0025) is a step of its own that runs first (`cache-prune:` in the log), so
+  an unreadable manifest never stops it: the caches on the NVMe grow ~15 GB a day and would
+  fill it within a week while the run prune is stopped.
 - **A file that can't be deleted never stops the prune** (ultrareview of PR #1). Deleting a
   pruned run's intermediates (also those in `before-rescore/`), a blob or an index entry
   treats an `OSError` on one file as logged and skipped (`not_deleted`, in the log line; a blob

@@ -107,6 +107,7 @@ STAGE_SNAPSHOTS = (STATIC_SNAPSHOT, CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT)
 # re-score, the ledger and retention all import.
 RESCORE_ORIGINALS = "before-rescore"
 RESCORE_INFO = "rescore.json"
+PROC_LOCKS = "/proc/locks"  # the file locks held now (`DataDir.in_use`)
 CHAIN_OVERLAP = timedelta(minutes=15)
 # A run catches up on a gap this long (the machine was off or offline). Matches retention.
 MAX_CHAIN_GAP = timedelta(days=7)
@@ -238,6 +239,26 @@ class DataDir:
             yield
         finally:
             os.close(fd)  # closing releases the lock
+
+    def in_use(self) -> bool | None:
+        """Whether a process holds `lock()` now (a tick running, or a reviewer's command), seen
+        without taking the lock: taking it even for a moment could make a tick that starts
+        then skip. Read from `PROC_LOCKS` (Linux); None where that can't be read."""
+        try:
+            found = (self.root / ".lock").stat()
+        except FileNotFoundError:
+            return False
+        try:
+            text = Path(PROC_LOCKS).read_text(encoding="ascii", errors="replace")
+        except OSError:
+            return None
+        # `1: FLOCK  ADVISORY  WRITE 1234 103:01:33816586 0 EOF`: the device's major and
+        # minor in hex, then the inode (`fs/locks.c`).
+        lock_id = f"{os.major(found.st_dev):02x}:{os.minor(found.st_dev):02x}:{found.st_ino}"
+        return any(
+            "FLOCK" in fields and lock_id in fields
+            for fields in (line.split() for line in text.splitlines())
+        )
 
 
 @dataclass(frozen=True)

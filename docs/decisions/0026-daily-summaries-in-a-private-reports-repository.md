@@ -56,7 +56,8 @@ clone:
 
 1. write `daily/YYYY-MM-DD.md` for every complete UTC day of the last 7 (from the first day in
    the tick log) whose file is not in the clone yet, and a day with no tick says collection was
-   down. Gaps of more than 90 minutes between recorded ticks are named as missed ticks (a
+   down. Gaps between recorded ticks longer than the schedule's interval plus 30 minutes (90
+   minutes for the hourly timer; decision 0027) are named as missed ticks (a
    failed unit, the machine down), and a day the tick log no longer covers (it keeps the last
    336 ticks) says so instead of "Ticks: 0". A day already written is rewritten only when its own runs' reports changed: each file
    ends with an HTML comment holding a fingerprint of them (`daily.reports_fingerprint`: each

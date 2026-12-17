@@ -361,14 +361,18 @@ Key invariants:
 - A systemd timer runs `kitsunox collect` hourly. On the VM it is the isolated system service
   (`kitsunox-collect.timer` as the `kitsunox` user against `/srv/kitsunox/data`,
   `tools/deploy/install.sh`, decision 0027: read-only code, `ProtectSystem=strict`, writes
-  only the data paths (only the data directory required: a missing reports clone never stops
-  a tick), `UMask=0002` so the reviewer's group shares them; logs to the journal,
+  only the data paths (all optional, `-`: a missing one would stop the unit before `collect`
+  runs), `UMask=0002` so the reviewer's group shares them; logs to the journal,
   `journalctl -u kitsunox-collect`; root never follows a path the service can write, and
   nobody runs git in the reports clone; never run a second collector next to it). A missing
-  disk is never a silent skip: `collect --require-mount` records the tick as crashed, alerts
-  like a crash and exits 1 (the unit is `failed`), and the daily summaries name every gap
-  between recorded ticks as missed ticks (`notify.missed_ticks`), webhook or not. Unit
-  changes deploy with `install.sh`; `update.sh` changes code only. Elsewhere:
+  disk is never a silent skip: the unit only wants and orders itself after the disks' mount
+  units, never `Requires=` them (`RequiresMountsFor=` made a missing SSD a silent dependency
+  failure), and `collect --require-mount` records the tick as crashed (or, with the data
+  directory on the missing disk, alerts every tick), alerts like a crash and exits 1 (the unit
+  is `failed`); the daily summaries name every gap between recorded ticks longer than the
+  schedule's interval (`collect --interval-minutes`, recorded per tick) plus 30 minutes as
+  missed ticks (`notify.missed_ticks`), webhook or not. Unit changes deploy with `install.sh`;
+  `update.sh` changes code only. Elsewhere:
   `kitsunox schedule systemd` (a user timer) or launchd's `schedule plist` on macOS, against
   `data/`. A tick is: ingest, then Stages 1-4; Stage 2 captures tarballs (~47 GB/day on this
   VM, measured 2026-12-17; ~122 GB/day of blobs in all) before npm deletes them, and right

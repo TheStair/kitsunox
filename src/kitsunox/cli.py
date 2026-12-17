@@ -86,6 +86,7 @@ from kitsunox.evaluation.metrics import render_markdown
 from kitsunox.evaluation.sample import find_row, ledger_verdict, read_samples, write_samples
 from kitsunox.githost.github import TOKEN_ENV, is_archive_url
 from kitsunox.notify import (
+    DEFAULT_INTERVAL_MINUTES,
     WEBHOOK_ENV,
     Message,
     TickRecord,
@@ -571,7 +572,10 @@ def _daily_summary(data: DataDir, day: str | None) -> None:
         typer.echo(f"{wanted} has not started yet (UTC)", err=True)
         raise typer.Exit(code=2)
     as_of = now if wanted == now.date() else None
-    typer.echo(render_day(data.root, wanted, as_of=as_of), nl=False)
+    # A tick under way records itself only when it ends: the time since the last recorded
+    # one isn't a missed tick while it runs. Seen without taking the lock (`in_use`).
+    running = as_of is not None and bool(data.in_use())
+    typer.echo(render_day(data.root, wanted, as_of=as_of, running=running), nl=False)
 
 
 @app.command("queue")
@@ -913,6 +917,14 @@ def collect_cmd(
             "done: the tick is recorded as crashed, alerted like a crash, and exits 1.",
         ),
     ] = None,
+    interval_minutes: Annotated[
+        int,
+        typer.Option(
+            min=1,
+            help="The schedule's interval, recorded with the tick: a longer gap between ticks "
+            "(plus 30 minutes) is named as missed ticks in the daily summaries.",
+        ),
+    ] = DEFAULT_INTERVAL_MINUTES,
 ) -> None:
     """One unattended collection tick: refresh watchlist/labels when stale, record a chained
     ingest run, run Stages 1-4 and the report, prune old runs, then post the daily summary when
@@ -936,7 +948,7 @@ def collect_cmd(
     data = DataDir(data_dir)
     missing = [m for m in require_mount or () if not os.path.ismount(m)]
     if missing:
-        _unmounted(data, missing, webhook, log)
+        _unmounted(data, missing, webhook, log, interval_minutes)
         raise typer.Exit(code=1)
     try:
         with data.lock():
@@ -951,13 +963,21 @@ def collect_cmd(
                 )
             except Exception as exc:
                 elapsed = datetime.now(UTC) - started
-                _record_tick(
-                    data, crash_record(exc, where(exc), started=started, elapsed=elapsed), log
+                crashed = crash_record(
+                    exc,
+                    where(exc),
+                    started=started,
+                    elapsed=elapsed,
+                    interval_minutes=interval_minutes,
                 )
+                _record_tick(data, crashed, log)
                 _post_crash(data, webhook, render_crash(exc, where(exc), started=started), log)
                 raise
             elapsed = datetime.now(UTC) - started
-            _record_tick(data, tick_record(tick, started=started, elapsed=elapsed), log)
+            record = tick_record(
+                tick, started=started, elapsed=elapsed, interval_minutes=interval_minutes
+            )
+            _record_tick(data, record, log)
             if notify_each_tick:
                 post_update(webhook, render_tick(tick, started=started, elapsed=elapsed), log)
             if tick.disk_low:
@@ -970,7 +990,11 @@ def collect_cmd(
 
 
 def _unmounted(
-    data: DataDir, missing: list[Path], webhook: str | None, log: Callable[[str], None]
+    data: DataDir,
+    missing: list[Path],
+    webhook: str | None,
+    log: Callable[[str], None],
+    interval_minutes: int = DEFAULT_INTERVAL_MINUTES,
 ) -> None:
     """A disk the tick needs is not mounted (decision 0027): do nothing else, but loudly. The
     tick is recorded as crashed and alerted like a crash (at most once a day), unless the data
@@ -989,7 +1013,14 @@ def _unmounted(
     try:
         with data.lock():
             _record_tick(
-                data, TickRecord(started=started, minutes=0, crashed=f"not mounted: {names}"), log
+                data,
+                TickRecord(
+                    started=started,
+                    minutes=0,
+                    crashed=f"not mounted: {names}",
+                    interval_minutes=interval_minutes,
+                ),
+                log,
             )
             _post_crash(data, webhook, message, log)
     except DataDirBusyError as exc:
@@ -1309,6 +1340,9 @@ def data_prune(
     try:
         with data.lock():
             now = datetime.now(UTC)
+            # The caches first: an unreadable manifest stops the run prune, never them.
+            caches = prune_caches(data, now=now)
+            typer.echo(caches.describe())
             held, hold = hold_now(data, now)
             report = prune(
                 data,
@@ -1320,14 +1354,13 @@ def data_prune(
                 is_archive=is_archive_url,
                 held=held,
             )
-            caches = prune_caches(data, now=now)
     except DataDirBusyError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
     except ManifestUnreadableError as exc:
         typer.echo(f"prune: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-    typer.echo(f"retention: {policy.describe()}\n{report.describe()}; {caches.describe()}; {hold}")
+    typer.echo(f"retention: {policy.describe()}\n{report.describe()}; {hold}")
 
 
 @schedule_app.command("plist")
@@ -1346,7 +1379,7 @@ def schedule_plist(
     _, retention = _retention(
         keep_days, keep_repo_days, keep_packument_days, keep_tarball_days, keep_small_tarball_days
     )
-    job = _collect_job(data_dir, retention)
+    job = _collect_job(data_dir, retention, interval_minutes)
     agent = {
         "Label": LAUNCHD_LABEL,
         "ProgramArguments": job.argv,
@@ -1380,7 +1413,7 @@ def schedule_systemd(
     _, retention = _retention(
         keep_days, keep_repo_days, keep_packument_days, keep_tarball_days, keep_small_tarball_days
     )
-    job = _collect_job(data_dir, retention)
+    job = _collect_job(data_dir, retention, interval_minutes)
     log = _systemd_path(job.log)
     service = (
         "[Unit]\n"
@@ -1489,9 +1522,10 @@ class _CollectJob:
     path: str  # PATH for the job: system binaries and uv
 
 
-def _collect_job(data_dir: Path, retention: list[str]) -> _CollectJob:
-    """The scheduled command line, shared by the launchd and systemd units, with the
-    `--keep-*` options given (`_retention`)."""
+def _collect_job(data_dir: Path, retention: list[str], interval_minutes: int) -> _CollectJob:
+    """The scheduled command line, shared by the launchd and systemd units, with the schedule's
+    interval (so missed ticks are judged by it) and the `--keep-*` options given
+    (`_retention`)."""
     uv = shutil.which("uv")
     if uv is None:
         typer.echo("uv not found on PATH", err=True)
@@ -1515,6 +1549,8 @@ def _collect_job(data_dir: Path, retention: list[str]) -> _CollectJob:
         "collect",
         "--data-dir",
         str(data),
+        "--interval-minutes",
+        str(interval_minutes),
         *retention,
     ]
     return _CollectJob(argv=argv, project=project, log=log, path=f"/usr/bin:/bin:{Path(uv).parent}")

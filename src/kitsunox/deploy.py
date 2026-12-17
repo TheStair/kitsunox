@@ -8,11 +8,12 @@ sandbox systemd builds from the unit:
 - the whole file system is read-only (`ProtectSystem=strict`) except the data directory and the
   paths given as writable (the reports clone, the NVMe cache directory); `/home`, `/root` and
   `/run/user` are hidden (`ProtectHome=yes`), so nothing the collector does can reach the
-  reviewer's checkout, keys or shell configuration; `/tmp` is private. The data directory is
-  required: without it systemd refuses to start the tick (`226/NAMESPACE`, a failed unit). The
-  other writable paths are optional (`ReadWritePaths=-PATH`): a missing reports clone only
-  fails the daily summaries' push (logged each tick), never the collection, and a missing
-  NVMe directory is reported by the mount check below;
+  reviewer's checkout, keys or shell configuration; `/tmp` is private. Every writable path is
+  optional (`ReadWritePaths=-PATH`): a required one that is missing makes systemd refuse the
+  tick (`226/NAMESPACE`) before `collect` runs, and nothing could alert. A missing data
+  directory is the data disk missing (the mount check below says so), or, on a mounted disk,
+  a tick that can't write and exits 1; a missing reports clone only fails the daily
+  summaries' push (logged each tick);
 - it can't gain privileges (`NoNewPrivileges=yes`), make set-user-ID or set-group-ID files
   (`RestrictSUIDSGID=yes`), change kernel settings or cgroups, read the kernel log or load
   modules. `PrivateDevices=` is left off: Stage 4's process pool needs `/dev/shm` for its
@@ -25,12 +26,18 @@ sandbox systemd builds from the unit:
 - it runs only when both data disks are mounted: without them a tick would fill the OS disk or
   lose its cache directory. `collect --require-mount PATH` checks each one first, and if one
   is missing it does nothing else and fails loudly: it records the tick as crashed (when the
-  data directory itself is mounted), posts the same Discord alert as a crash, if a webhook is
-  set, and exits 1, so the unit is `failed` (`systemctl --failed`). The check is in `collect`
-  rather than in systemd: a `Condition...=` that fails is a silent skip, and an `Assert...=`
-  leaves the unit inactive without starting anything that could record or alert. Ticks that
-  never ran at all (the machine down, the SSD missing, a tick killed at `MemoryMax`) show up
-  in the next tick's daily summary as missed ticks (`notify.missed_ticks`);
+  data directory itself is mounted) and posts the same Discord alert as a crash (at most once
+  a day), or, when the data directory is on the missing disk, posts an alert every tick (there
+  is nowhere to remember it), if a webhook is set; and it exits 1, so the unit is `failed`
+  (`systemctl --failed`). The check is in `collect` rather than in systemd: a
+  `Condition...=` that fails is a silent skip, and `RequiresMountsFor=` adds `Requires=` on a
+  disk's mount unit when it has one (the SSD's fstab entry), so a missing disk fails the
+  start job as a dependency: the service never runs, is left `inactive` rather than `failed`,
+  and nothing alerts. The unit only wants and orders itself after each disk's mount unit
+  (`Wants=`, `After=`): a tick waits for a mount in progress (and starts one again if the
+  disk is back), and runs whether it succeeds or not. Ticks that never ran at all (the
+  machine down, a tick killed at `MemoryMax`) show up in the next tick's daily summary as
+  missed ticks (`notify.missed_ticks`);
 - it logs to the journal (`journalctl -u kitsunox-collect`; the reviewer reads it as a member of
   `adm` or `systemd-journal`), never to a file the service can write: systemd opens an
   `append:` file as root before it drops privileges, and follows symlinks, so a service that
@@ -64,7 +71,8 @@ USER: Final = "kitsunox"
 HOME: Final = Path("/var/lib/kitsunox")
 ENV_FILE: Final = Path("/etc/kitsunox/env")
 # The unit that mounts the ephemeral NVMe (`tools/deploy/kitsunox-nvme.service`); wanted, so a
-# tick never starts before it, and harmless where it doesn't exist.
+# tick never starts before it, and harmless where it doesn't exist (so is a disk's mount unit
+# that doesn't exist: `/mnt/nvme` has none, the script mounts it).
 NVME_UNIT: Final = "kitsunox-nvme.service"
 MEMORY_HIGH: Final = "11G"
 MEMORY_MAX: Final = "13G"
@@ -103,6 +111,8 @@ class SystemService:
             "--data-dir",
             str(self.data_dir),
             *mounts,
+            "--interval-minutes",
+            str(self.interval_minutes),
             *self.retention,
         )
 
@@ -126,6 +136,26 @@ def _arg(value: str) -> str:
     return value
 
 
+def mount_unit(path: Path) -> str:
+    """The name of the mount unit for the mount point `path`, as `systemd-escape --path
+    --suffix=mount` writes it: `/srv/kitsunox` is `srv-kitsunox.mount`, `/` is `-.mount`;
+    `-`, `+` and a leading `.` are written `\\xNN` (unit files keep such escapes as they
+    are)."""
+    parts = [p for p in _path(path).split("/") if p not in ("", ".")]
+    text = "/".join(parts)
+    if not text:
+        return "-.mount"
+    escaped = "".join(
+        "-"
+        if c == "/"
+        else c
+        if (c.isascii() and c.isalnum()) or c in ":_" or (c == "." and i > 0)
+        else f"\\x{ord(c):02x}"
+        for i, c in enumerate(text)
+    )
+    return f"{escaped}.mount"
+
+
 def system_units(service: SystemService) -> dict[str, str]:
     """The service and timer unit files, by file name. Raises `UnitValueError` for a value that
     would need quoting (see the module docstring)."""
@@ -133,19 +163,19 @@ def system_units(service: SystemService) -> dict[str, str]:
         raise UnitValueError("the interval must be at least 10 minutes")
     user = _name(service.user)
     exec_start = " ".join(_path(Path(a)) if i == 0 else _arg(a) for i, a in enumerate(service.argv))
-    # The data directory is required; the other paths are optional (`-`: skipped if missing).
-    writable = " ".join([_path(service.data_dir), *(f"-{_path(p)}" for p in service.read_write)])
-    mounts = [_path(p) for p in service.mounts]
+    # Every path optional (`-`: skipped if missing), so a missing disk reaches `collect`.
+    writable = " ".join(f"-{_path(p)}" for p in (service.data_dir, *service.read_write))
+    # Never `Requires=` a disk (`RequiresMountsFor=`): `collect --require-mount` checks them,
+    # loudly, and a failed dependency is silent (module docstring).
+    after = " ".join(["network-online.target", NVME_UNIT, *map(mount_unit, service.mounts)])
     header = "# Written by `kitsunox schedule system` (tools/deploy/install.sh, decision 0027).\n"
     unit = "".join(
         [
             header,
             "[Unit]\n",
             "Description=Kitsunox collection tick (isolated system service)\n",
-            f"Wants=network-online.target {NVME_UNIT}\n",
-            f"After=network-online.target {NVME_UNIT}\n",
-            # Ordering only: `collect --require-mount` checks them, loudly (module docstring).
-            *([f"RequiresMountsFor={' '.join(mounts)}\n"] if mounts else []),
+            f"Wants={after}\n",
+            f"After={after}\n",
             "\n",
             "[Service]\n",
             "Type=oneshot\n",

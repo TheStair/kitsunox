@@ -129,9 +129,12 @@ TICKS_FILE: Final = "ticks.jsonl"  # in data/state/
 NOTIFY_STATE: Final = "notify.json"
 MAX_TICK_LINES: Final = 24 * 14  # two weeks of hourly ticks
 # A tick that never recorded anything (the machine down, the unit failing before `collect`
-# ran, a tick killed at its memory cap, the data directory busy) leaves a gap in the tick log:
-# more than this between one tick's end and the next one's start is a missed hourly tick.
-MISSED_TICK_IDLE: Final = timedelta(minutes=90)
+# ran, a tick killed at its memory cap, the data directory busy) leaves a gap in the tick log.
+# The timer counts from each tick's start, so one tick's end and the next one's start are at
+# most the schedule's interval apart (`collect --interval-minutes`, recorded with each tick);
+# more than that plus this slack is a missed tick.
+DEFAULT_INTERVAL_MINUTES: Final = 60
+MISSED_TICK_SLACK: Final = timedelta(minutes=30)
 CRASH_EVERY: Final = timedelta(days=1)  # at most one crash post this often
 DISK_ALERT_EVERY: Final = timedelta(hours=6)  # at most one low-disk post this often
 
@@ -152,6 +155,9 @@ class TickRecord(Record):
     disk_free_gb: float | None = None
     disk_lowest_gb: float | None = None
     disk_low: bool = False
+    # The schedule's interval (`collect --interval-minutes`); written only when it isn't the
+    # default, so an hourly log stays readable by code from before the field.
+    interval_minutes: int = DEFAULT_INTERVAL_MINUTES
 
 
 class NotifyState(Persisted):
@@ -162,7 +168,13 @@ class NotifyState(Persisted):
     disk_posted: datetime | None = None
 
 
-def tick_record(tick: Tick, *, started: datetime, elapsed: timedelta) -> TickRecord:
+def tick_record(
+    tick: Tick,
+    *,
+    started: datetime,
+    elapsed: timedelta,
+    interval_minutes: int = DEFAULT_INTERVAL_MINUTES,
+) -> TickRecord:
     manifest = tick.manifest
     return TickRecord(
         started=started,
@@ -176,16 +188,23 @@ def tick_record(tick: Tick, *, started: datetime, elapsed: timedelta) -> TickRec
         disk_free_gb=_gb(tick.disk_free),
         disk_lowest_gb=_gb(tick.disk_lowest),
         disk_low=tick.disk_low,
+        interval_minutes=interval_minutes,
     )
 
 
 def crash_record(
-    exc: BaseException, where: str, *, started: datetime, elapsed: timedelta
+    exc: BaseException,
+    where: str,
+    *,
+    started: datetime,
+    elapsed: timedelta,
+    interval_minutes: int = DEFAULT_INTERVAL_MINUTES,
 ) -> TickRecord:
     return TickRecord(
         started=started,
         minutes=round(elapsed.total_seconds() / 60, 1),
         crashed=f"{type(exc).__name__} at {where}",
+        interval_minutes=interval_minutes,
     )
 
 
@@ -196,7 +215,9 @@ def append_tick(state_dir: Path, record: TickRecord) -> None:
         lines = path.read_bytes().splitlines()
     except FileNotFoundError:
         lines = []
-    lines = [*lines, record.model_dump_json().encode()][-MAX_TICK_LINES:]
+    default = record.interval_minutes == DEFAULT_INTERVAL_MINUTES
+    line = record.model_dump_json(exclude={"interval_minutes"} if default else None)
+    lines = [*lines, line.encode()][-MAX_TICK_LINES:]
     atomic_write(path, b"\n".join(lines) + b"\n")
 
 
@@ -218,17 +239,21 @@ def read_ticks(state_dir: Path) -> list[TickRecord]:
 def missed_ticks(
     ticks: Sequence[TickRecord], start: datetime, end: datetime, *, until: datetime | None = None
 ) -> list[tuple[datetime, datetime]]:
-    """The spans of [start, end) in which no tick ran for more than `MISSED_TICK_IDLE`: from
-    one recorded tick's end to the next one's start, and, with `until`, from the last tick's
-    end to `until` (today so far). Judged on the whole gap, then cut to [start, end)."""
-    edges = sorted((t.started, t.started + timedelta(minutes=t.minutes)) for t in ticks)
-    gaps = [(a_end, b_start) for (_, a_end), (b_start, _) in pairwise(edges)]
+    """The spans of [start, end) in which a tick was missed: from one recorded tick's end to
+    the next one's start, and, with `until`, from the last tick's end to `until` (today so
+    far), when that is longer than the earlier tick's interval plus `MISSED_TICK_SLACK`.
+    Judged on the whole gap, then cut to [start, end)."""
+    edges = sorted(
+        (t.started, t.started + timedelta(minutes=t.minutes), t.interval_minutes) for t in ticks
+    )
+    gaps = [(a_end, b_start, every) for (_, a_end, every), (b_start, _, _) in pairwise(edges)]
     if until is not None and edges:
-        gaps.append((max(e for _, e in edges), until))
+        _, last_end, every = max(edges, key=lambda e: e[1])
+        gaps.append((last_end, until, every))
     return [
         (max(a, start), min(b, end))
-        for a, b in gaps
-        if b - a > MISSED_TICK_IDLE and min(b, end) > max(a, start)
+        for a, b, every in gaps
+        if b - a > timedelta(minutes=every) + MISSED_TICK_SLACK and min(b, end) > max(a, start)
     ]
 
 

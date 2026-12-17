@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from kitsunox.cli import RETENTION_OPTIONS, app
 from kitsunox.core.run import DataDir
-from kitsunox.deploy import SystemService, UnitValueError, system_units, write_units
+from kitsunox.deploy import SystemService, UnitValueError, mount_unit, system_units, write_units
 
 runner = CliRunner()
 DEPLOY = Path(__file__).resolve().parents[1] / "tools" / "deploy"
@@ -38,9 +38,9 @@ def test_service_is_isolated_as_the_brief_says(tmp_path: Path) -> None:
         "EnvironmentFile=-/etc/kitsunox/env",
         "ProtectSystem=strict",
         "ProtectHome=yes",
-        # The data directory is required; a missing reports clone or NVMe directory must not
-        # stop the tick (226/NAMESPACE): `-` makes them optional.
-        "ReadWritePaths=/srv/kitsunox/data -/srv/kitsunox/reports -/mnt/nvme/kitsunox",
+        # Every writable path optional (`-`): a missing one would stop the unit before
+        # `collect` runs (226/NAMESPACE), and a missing data disk must reach `collect`.
+        "ReadWritePaths=-/srv/kitsunox/data -/srv/kitsunox/reports -/mnt/nvme/kitsunox",
         "PrivateTmp=yes",
         "NoNewPrivileges=yes",
         "RestrictSUIDSGID=yes",
@@ -48,7 +48,10 @@ def test_service_is_isolated_as_the_brief_says(tmp_path: Path) -> None:
         "MemoryMax=13G",
         "Nice=10",
         "IOSchedulingClass=idle",
-        "RequiresMountsFor=/srv/kitsunox /mnt/nvme",
+        # Ordered after the disks' mounts (and wanting them), never requiring them: a failed
+        # `Requires=` skips the tick as a dependency failure, inactive and silent.
+        "Wants=network-online.target kitsunox-nvme.service srv-kitsunox.mount mnt-nvme.mount",
+        "After=network-online.target kitsunox-nvme.service srv-kitsunox.mount mnt-nvme.mount",
         "StandardOutput=journal",
         "StandardError=journal",
         "SyslogIdentifier=kitsunox-collect",
@@ -62,9 +65,10 @@ def test_service_is_isolated_as_the_brief_says(tmp_path: Path) -> None:
     # silent `Condition...=` skip.
     assert exec_start.startswith(
         "ExecStart=/opt/kitsunox/venv/bin/kitsunox collect --data-dir /srv/kitsunox/data "
-        "--require-mount /srv/kitsunox --require-mount /mnt/nvme --keep-days "
+        "--require-mount /srv/kitsunox --require-mount /mnt/nvme --interval-minutes 60 "
+        "--keep-days "
     )
-    assert not any(line.startswith(("Condition", "Assert")) for line in service)
+    assert not any(line.startswith(("Condition", "Assert", "Requires")) for line in service)
     timer = unit_lines((tmp_path / "kitsunox-collect.timer").read_text())
     for line in ("OnBootSec=5min", "OnUnitActiveSec=60min", "WantedBy=timers.target"):
         assert line in timer, line
@@ -132,17 +136,36 @@ def test_options_set_paths_user_and_interval(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     service = unit_lines((tmp_path / "kitsunox-collect.service").read_text())
-    assert "ReadWritePaths=/data/k -/data/reports" in service
-    assert "RequiresMountsFor=/data" in service
+    assert "ReadWritePaths=-/data/k -/data/reports" in service
+    assert "After=network-online.target kitsunox-nvme.service data.mount" in service
     assert any(
-        line.endswith("--data-dir /data/k --require-mount /data")
-        or "--data-dir /data/k --require-mount /data --keep-days" in line
+        "--data-dir /data/k --require-mount /data --interval-minutes 30 --keep-days" in line
         for line in service
         if line.startswith("ExecStart=")
     )
     assert "User=collector" in service and "WorkingDirectory=/var/lib/collector" in service
     assert any(line.startswith("ExecStart=/usr/local/bin/kitsunox collect") for line in service)
     assert "OnUnitActiveSec=30min" in (tmp_path / "kitsunox-collect.timer").read_text()
+
+
+@pytest.mark.parametrize(
+    ("path", "unit"),
+    [
+        ("/srv/kitsunox", "srv-kitsunox.mount"),
+        ("/mnt/nvme/", "mnt-nvme.mount"),
+        ("/", "-.mount"),
+        ("/a-b/./c+d/.e", "a\\x2db-c\\x2bd-.e.mount"),
+        ("/.hidden", "\\x2ehidden.mount"),
+    ],
+)
+def test_mount_unit_names_are_systemd_escaped(path: str, unit: str) -> None:
+    assert mount_unit(Path(path)) == unit
+    escape = shutil.which("systemd-escape")
+    if escape is not None:
+        found = subprocess.run(  # noqa: S603 - fixed argv
+            [escape, "--path", "--suffix=mount", path], capture_output=True, text=True, check=True
+        )
+        assert found.stdout.strip() == unit
 
 
 def test_units_are_rewritten_only_when_they_change(tmp_path: Path) -> None:
