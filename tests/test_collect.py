@@ -289,6 +289,31 @@ def test_an_interrupted_rerun_leaves_no_stale_report(
     assert _resume_from(run_dir) == REPORT_ONLY
 
 
+def test_a_stage_with_only_a_temp_output_is_redone(tmp_path: Path, registry: Router) -> None:
+    """A tick killed mid-write leaves `<output>.tmp`, never a torn output: the resume ignores
+    the temp file and redoes that stage, and the redo replaces it."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    feed_from(registry, 200)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    assert _resume_from(run_dir) is None
+    finished = {n: (run_dir / n).read_bytes() for n in ("static.jsonl", "ast.jsonl")}
+    finished["correlate.jsonl"] = (run_dir / "correlate.jsonl").read_bytes()
+    for name, stage in (("correlate.jsonl", 4), ("ast.jsonl", 3), ("static.jsonl", 1)):
+        output = run_dir / name
+        output.with_name(f"{name}.tmp").write_bytes(output.read_bytes()[:20])  # torn
+        output.unlink()
+        assert _resume_from(run_dir) == stage
+    run_stages(data, first.run_id, registry.client, start=1)
+    assert _resume_from(run_dir) is None
+    assert {n: (run_dir / n).read_bytes() for n in finished} == finished
+    assert not list(run_dir.glob("*.tmp"))
+
+
 def test_only_a_stage2_decision_to_retry_resumes_from_stage1(
     tmp_path: Path, registry: Router
 ) -> None:

@@ -195,6 +195,22 @@ def test_static_run_reads_batches_and_writes_results(tmp_path: Path, base: str |
     assert PackageBatch.load_json((tmp_path / "static.jsonl").read_bytes()) == result
 
 
+def test_static_run_finishes_before_its_output_appears(tmp_path: Path) -> None:
+    """`finish` (where `record_static` saves its snapshot) runs before `static.jsonl` exists:
+    a run that has the output has the snapshot too."""
+    write_jsonl(tmp_path / "batches.jsonl", [batch(None)])
+    seen: list[bool] = []
+    static_run(
+        tmp_path,
+        lambda s: TREES[s.ref.version],
+        ContentCache(tmp_path / "cache" / "static.sqlite", RULES),
+        finish=lambda: seen.append((tmp_path / "static.jsonl").exists()),
+    )
+    assert seen == [False]
+    assert (tmp_path / "static.jsonl").exists()
+    assert not (tmp_path / "static.jsonl.tmp").exists()
+
+
 def _rows(db: Path) -> list[tuple[str, str, bytes]]:
     with closing(sqlite3.connect(db)) as conn:
         return conn.execute("SELECT scope, key, value FROM entries ORDER BY scope, key").fetchall()

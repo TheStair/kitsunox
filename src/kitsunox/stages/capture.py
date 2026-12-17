@@ -184,7 +184,6 @@ def capture_run(
         if isinstance(outcome, CaptureFailure) and outcome.reason.startswith("IntegrityError"):
             # Recorded as fetched, but it is not the tarball the registry advertised.
             snapshot.entries.pop(request_key(target.artifact.url, None), None)
-    snapshot.save(run_dir / CAPTURE_SNAPSHOT)
     sizes = [o for o in outcomes.values() if isinstance(o, int)]
     result = CaptureResult(
         targets=len(targets),
@@ -194,6 +193,8 @@ def capture_run(
         failed=failed,
     )
     atomic_write(run_dir / CAPTURE_INFO, (result.model_dump_json(indent=2) + "\n").encode())
+    # Last: `collect` takes a run that has the snapshot as captured.
+    snapshot.save(run_dir / CAPTURE_SNAPSHOT)
     return result
 
 

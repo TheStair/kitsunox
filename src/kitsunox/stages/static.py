@@ -776,10 +776,13 @@ def static_run(
     *,
     workers: int = 8,
     artifact_rules: Sequence[ArtifactRule] = (),
+    finish: Callable[[], None] | None = None,
 ) -> tuple[PackageBatch, ...]:
     """Stage 2 over a triaged run: reads `batches.jsonl`, writes `static.jsonl` (the same
     batches in the same order, each version with Stage 2 findings and decision). `files` must
-    be thread-safe."""
+    be thread-safe. `finish` runs once every version is analysed, before `static.jsonl` is
+    written (atomically, `write_jsonl`): the caller saves its request snapshot there, so a
+    run that has `static.jsonl` has the snapshot too."""
     lines = (run_dir / "batches.jsonl").read_bytes().splitlines()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         batches = tuple(
@@ -790,6 +793,8 @@ def static_run(
                 [line for line in lines if line.strip()],
             )
         )
+    if finish is not None:
+        finish()
     write_jsonl(run_dir / "static.jsonl", batches)
     return batches
 
@@ -805,7 +810,8 @@ def record_static(
 ) -> tuple[PackageBatch, ...]:
     """Stage 2 on a recorded, triaged run, fetching live. Tarballs go into the data directory's
     blob store (immutable, so a tarball already fetched is not fetched again), and the requests
-    are recorded in `static-snapshot.json` next to the run. A `seed` (the run's own earlier
+    are recorded in `static-snapshot.json` next to the run (before `static.jsonl` is
+    written). A `seed` (the run's own earlier
     snapshot, when re-scoring) serves what it holds as recorded and keeps it. The caller holds
     `DataDir.lock()`."""
     run_dir = data.run_dir(run_id)
@@ -827,11 +833,11 @@ def record_static(
             cache,
             workers=workers,
             artifact_rules=ARTIFACT_RULES_BY_ECOSYSTEM.get(ecosystem.name, ()),
+            finish=lambda: snapshot.save(run_dir / STATIC_SNAPSHOT),
         )
     finally:
         cache.close()
         fetcher.close()
-    snapshot.save(run_dir / STATIC_SNAPSHOT)
     return batches
 
 

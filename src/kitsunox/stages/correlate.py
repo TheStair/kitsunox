@@ -51,10 +51,10 @@ from kitsunox.core.models import (
 )
 from kitsunox.core.rules import rules_fingerprint
 from kitsunox.core.watchlist import Watchlist
-from kitsunox.stages.ingest import write_jsonl
+from kitsunox.stages.ingest import dump_jsonl
 from kitsunox.stages.repo import NetworkRequests, RepoComparison
 from kitsunox.stages.triage import at_least
-from kitsunox.util.files import LineFile, atomic_write, sync_file
+from kitsunox.util.files import LineFile, atomic_output, atomic_write, sync_file
 
 STAGE_ID: Final = "correlate"
 # Stage 4's own behaviour, apart from its rules (whose versions `rules_fingerprint` covers),
@@ -952,6 +952,7 @@ def correlate_run(
     follow_on: FollowOnLookup | None = None,
     history: Mapping[tuple[str, str], ReportedRelease] | None = None,
     sources: SourceDependencyLookup | None = None,
+    finish: Callable[[], None] | None = None,
 ) -> CandidateFile:
     """Stage 4 over a run Stage 3 has processed. Reads every triaged version
     (`triage.jsonl`), taking Stages 2-3's version of those routed to them (`ast.jsonl`); writes
@@ -986,7 +987,12 @@ def correlate_run(
     correlated, never all held at once: a 110k-version run's candidates take ~4 GB as objects,
     and Stage 4 holding them (with its input and output) was OOM-killed at 21.6 GB on the VM on
     2026-10-30. Only the repository comparisons and dependency records stay in memory. Returns
-    the output, read on demand."""
+    the output, read on demand.
+
+    `correlate.jsonl` is atomic (`atomic_output`): it is streamed to `correlate.jsonl.tmp`
+    and renamed last, after `correlate.json` and after `finish` (the caller saves its request
+    snapshot there), so a run that has it has all of Stage 4's outputs, and a tick killed
+    before that redoes Stage 4."""
     versions = RunVersions(run_dir / "triage.jsonl", run_dir / "ast.jsonl")
     plan = (
         plan_comparisons(versions, max_comparisons)
@@ -1033,115 +1039,124 @@ def correlate_run(
             releases.add(i, candidate)
         return candidate
 
-    try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            names = list(deps.plan(versions, ctx)) if deps is not None else []
-            records = list(pool.map(deps, names)) if deps is not None else []
-            comparisons = list(pool.map(lookup, indices))
-            network = {
-                "lookups": sum(c is not None for c in comparisons),
-                **_retry_transient(
-                    pool,
-                    lookup,
-                    lambda c: c is not None and c.transient,
-                    repo,
-                    indices,
-                    comparisons,
-                    retry_passes,
-                ),
-            }
-            # After the repository passes: the registry gets those minutes to recover too.
-            dependency_network = (
-                _retry_transient(
-                    pool, deps, lambda r: r.transient, deps, names, records, retry_passes
-                )
-                if deps is not None
-                else {}
-            )
-            from_source: list[tuple[SourceDependency, ...]] = []
-            source_network: dict[str, object] = {}
-            if sources is not None:
-                planned = sources.plan(versions, ctx)
-                from_source = list(pool.map(source_lookup, indices))
-                source_network = {
-                    "planned": planned,
+    # Streamed to `correlate.jsonl.tmp` and renamed once Stage 4 is complete (follow-ons,
+    # `correlate.json` and `finish` included): `collect` takes a `correlate.jsonl` that
+    # exists as a finished Stage 4.
+    output = run_dir / "correlate.jsonl"
+    with atomic_output(output) as tmp:
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                names = list(deps.plan(versions, ctx)) if deps is not None else []
+                records = list(pool.map(deps, names)) if deps is not None else []
+                comparisons = list(pool.map(lookup, indices))
+                network = {
+                    "lookups": sum(c is not None for c in comparisons),
                     **_retry_transient(
                         pool,
-                        source_lookup,
-                        lambda found: any(d.transient for d in found),
-                        sources,
+                        lookup,
+                        lambda c: c is not None and c.transient,
+                        repo,
                         indices,
-                        from_source,
+                        comparisons,
                         retry_passes,
                     ),
                 }
-            write_jsonl(run_dir / "correlate.jsonl", _in_order(pool, one, len(versions)))
-            if follow_on is not None:
-                follow_info, used = _follow_ons(
-                    pool,
-                    follow_on,
-                    releases,
-                    lambda i: versions[i],
-                    correlated,
-                    totals,
-                    retry_passes,
-                    history or {},
+                # After the repository passes: the registry gets those minutes to recover too.
+                dependency_network = (
+                    _retry_transient(
+                        pool, deps, lambda r: r.transient, deps, names, records, retry_passes
+                    )
+                    if deps is not None
+                    else {}
                 )
-                if follow_info.pop("replaced"):
-                    _replace_lines(run_dir / "correlate.jsonl", releases.replaced)
-                _write_records(run_dir / FOLLOW_ON_HISTORY, [(history or {})[k] for k in used])
-                _write_records(
-                    run_dir / FOLLOW_ON_INDEX,
-                    [
-                        r.model_copy(update={"run_id": run_dir.name})
-                        for _, r in sorted(releases.reported.items())
-                    ],
-                )
-    finally:
-        versions.close()
-    errors = network.pop("errors")  # last in `repo_network`, after the counts
-    info = {
-        "as_of": ctx.as_of.isoformat(),
-        "known_bad": ctx.known_bad.id if ctx.known_bad else None,
-        "watchlist": ctx.watchlist.id if ctx.watchlist else None,
-        "stage_version": STAGE_VERSION,
-        "rules": rules_fingerprint(rules),
-        "report_score": report_score,
-        "repo_network": {
-            **network,
-            "still_failing": totals.network_uncompared,
-            "package_files_network": sum(c is not None and c.files_transient for c in comparisons),
-            "errors": errors,
-        },
-        "repo_budget": plan.counts(max_comparisons),
-    }
-    if deps is not None:
-        stats = dict(deps.stats())
-        # The error of every name whose lookup still failed (network or not), not only the
-        # network failures of the last pass.
-        dependency_errors = stats.pop("errors", {})
-        dependency_network.pop("errors")
-        info["dependency_lookups"] = {
-            **stats,
-            **dependency_network,
-            "still_failing": sum(r.transient for r in records),
-            "versions_not_evaluated": totals.not_evaluated,
-            "errors": dependency_errors,
+                from_source: list[tuple[SourceDependency, ...]] = []
+                source_network: dict[str, object] = {}
+                if sources is not None:
+                    planned = sources.plan(versions, ctx)
+                    from_source = list(pool.map(source_lookup, indices))
+                    source_network = {
+                        "planned": planned,
+                        **_retry_transient(
+                            pool,
+                            source_lookup,
+                            lambda found: any(d.transient for d in found),
+                            sources,
+                            indices,
+                            from_source,
+                            retry_passes,
+                        ),
+                    }
+                dump_jsonl(tmp, _in_order(pool, one, len(versions)))
+                if follow_on is not None:
+                    follow_info, used = _follow_ons(
+                        pool,
+                        follow_on,
+                        releases,
+                        lambda i: versions[i],
+                        correlated,
+                        totals,
+                        retry_passes,
+                        history or {},
+                    )
+                    if follow_info.pop("replaced"):
+                        _replace_lines(tmp, releases.replaced)
+                    _write_records(run_dir / FOLLOW_ON_HISTORY, [(history or {})[k] for k in used])
+                    _write_records(
+                        run_dir / FOLLOW_ON_INDEX,
+                        [
+                            r.model_copy(update={"run_id": run_dir.name})
+                            for _, r in sorted(releases.reported.items())
+                        ],
+                    )
+        finally:
+            versions.close()
+        errors = network.pop("errors")  # last in `repo_network`, after the counts
+        info = {
+            "as_of": ctx.as_of.isoformat(),
+            "known_bad": ctx.known_bad.id if ctx.known_bad else None,
+            "watchlist": ctx.watchlist.id if ctx.watchlist else None,
+            "stage_version": STAGE_VERSION,
+            "rules": rules_fingerprint(rules),
+            "report_score": report_score,
+            "repo_network": {
+                **network,
+                "still_failing": totals.network_uncompared,
+                "package_files_network": sum(
+                    c is not None and c.files_transient for c in comparisons
+                ),
+                "errors": errors,
+            },
+            "repo_budget": plan.counts(max_comparisons),
         }
-    if sources is not None:
-        source_stats = dict(sources.stats())
-        source_errors = source_stats.pop("errors", {})
-        source_network.pop("errors")
-        info["git_dependencies"] = {
-            **source_stats,
-            **source_network,
-            "still_failing": sum(any(d.transient for d in found) for found in from_source),
-            "errors": source_errors,
-        }
-    if follow_on is not None:
-        info["follow_on"] = follow_info
-    atomic_write(run_dir / CORRELATE_INFO, json.dumps(info, indent=2).encode())
-    return CandidateFile(run_dir / "correlate.jsonl")
+        if deps is not None:
+            stats = dict(deps.stats())
+            # The error of every name whose lookup still failed (network or not), not only the
+            # network failures of the last pass.
+            dependency_errors = stats.pop("errors", {})
+            dependency_network.pop("errors")
+            info["dependency_lookups"] = {
+                **stats,
+                **dependency_network,
+                "still_failing": sum(r.transient for r in records),
+                "versions_not_evaluated": totals.not_evaluated,
+                "errors": dependency_errors,
+            }
+        if sources is not None:
+            source_stats = dict(sources.stats())
+            source_errors = source_stats.pop("errors", {})
+            source_network.pop("errors")
+            info["git_dependencies"] = {
+                **source_stats,
+                **source_network,
+                "still_failing": sum(any(d.transient for d in found) for found in from_source),
+                "errors": source_errors,
+            }
+        if follow_on is not None:
+            info["follow_on"] = follow_info
+        atomic_write(run_dir / CORRELATE_INFO, json.dumps(info, indent=2).encode())
+        if finish is not None:
+            finish()
+    return CandidateFile(output)
 
 
 # Versions correlated per batch of the final pass: what is held in memory before writing.

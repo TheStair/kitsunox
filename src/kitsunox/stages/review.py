@@ -483,7 +483,8 @@ def run_correlate_stage(
     github_token: str | None = None,
 ) -> CandidateFile:
     """Stage 4 on a run Stage 3 has processed, with the run's watchlist. Repository and
-    dependency requests are recorded in `correlate-snapshot.json` next to the run; a `seed`
+    dependency requests are recorded in `correlate-snapshot.json` next to the run (saved
+    before `correlate.jsonl` appears, `correlate_run`'s `finish`); a `seed`
     (the run's own earlier snapshot, when re-scoring) serves what it holds as recorded. With a
     `github_token`, clean comparisons get repository facts from the API (`NpmRepoLookup`). The
     caller holds the lock."""
@@ -516,8 +517,9 @@ def run_correlate_stage(
                 follow_on=follow_on_lookup(fetcher),
                 history=follow_on_history(data, run_id, manifest, reuse=seed is not None),
                 sources=NpmGitDependencyLookup(fetcher, pool=pool),
+                # Before `correlate.jsonl` is renamed into place: a run that has it has this.
+                finish=lambda: snapshot.save(run_dir / CORRELATE_SNAPSHOT),
             )
     finally:
         fetcher.close()
-    snapshot.save(run_dir / CORRELATE_SNAPSHOT)
     return candidates

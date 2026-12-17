@@ -71,7 +71,10 @@ uv run kitsunox eval run <dataset> --predictor pipeline+4   # end to end: what w
   remembered per request, 4 since the watchlist and dependency lookups, 5 since dependency
   lookups are retried and limited per release; absent means 1), rule
   fingerprint and report score used, `repo_network` (see below) and `dependency_lookups`
-  (see [Dependency lookups](#dependency-lookups)).
+  (see [Dependency lookups](#dependency-lookups)). `correlate.jsonl` is streamed to
+  `correlate.jsonl.tmp` and renamed into place last, after `correlate.json` and
+  `correlate-snapshot.json`, so a run that has it has finished Stage 4 (see
+  [architecture](../architecture.md#stage-outputs-are-atomic)).
 
 ## Comparison budget
 
@@ -418,7 +421,7 @@ or in `history` (earlier runs' reported releases, part C):
    lists each file or field. Its carried evidence becomes its own payload evidence, so a
    chain of follow-ons (2.0.1 → 2.0.2 → 2.0.3) carries it on. A version already reported gets
    the finding too, as context.
-4. Those lines of `correlate.jsonl` are replaced (streamed through a synced temp file);
+4. Those lines of `correlate.jsonl.tmp` are replaced (streamed through a synced temp file);
    `correlate.json` counts the pass under `follow_on`: `in_run` and `earlier_runs` (versions
    whose previous release is in the run, or only in an earlier run's index), `checked`,
    `carried`, `reported`, `newly_reported`, `not_evaluated`, `retry_passes`, and `errors` by

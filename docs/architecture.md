@@ -145,6 +145,28 @@ class Stage(Protocol):  # proposed: stages/ (Stage 1 is a function, stages/triag
 | 4 Correlate | every triaged `Candidate` (Stages 2-3's version where they ran) | repo refs + archive at `gitHead`/tag; with `GITHUB_TOKEN`, repository facts for clean comparisons and the previous release's commit against the release's (REST API); OSV labels | Tarball-vs-repo diff, known-malware dependencies, combination rules, score; report on MEDIUM+ or score ≥ `REPORT_SCORE` ([stages/correlate.md](stages/correlate.md)) |
 | Report | final candidates + ledger | n/a | `report.json` (canonical) → per-candidate Markdown + `index.md`; a daily summary per UTC day, pushed to a private reports repository ([0026](decisions/0026-daily-summaries-in-a-private-reports-repository.md)) |
 
+### Stage outputs are atomic
+
+A run's stage outputs are whole or absent, never torn. `collect` resumes a pending run from the
+first stage whose output is missing (`_resume_from`), so a truncated `static.jsonl` would count
+as a finished Stage 2, and the later stages would fail on it every tick for the 48 hours a run
+stays pending (`STAGES_CATCH_UP`).
+
+- **JSONL outputs** (`changes`, `skipped`, `triage`, `batches`, `static`, `ast`, `correlate`)
+  go through `write_jsonl`: streamed to `<name>.tmp` next to the target, synced to disk, then
+  renamed into place (`util/files.atomic_output`). An error removes the temp file and leaves
+  the target as it was; a temp file left by a killed tick is not an output (the resume ignores
+  it) and the next attempt overwrites it.
+- **`correlate.jsonl`** stays streamed (never held in memory): it is written to
+  `correlate.jsonl.tmp`, the follow-on pass rewrites lines there, and it is renamed last, after
+  `correlate.json`, the follow-on index and `correlate-snapshot.json`. A run that has it has
+  all of Stage 4's outputs.
+- **JSON files** (`manifest.json`, the stage snapshots, `correlate.json`, `capture.json`,
+  `rescore.json`, `stages-given-up.json`, the report) are written whole with `atomic_write`.
+  The file that marks a step as done is written last: `static.jsonl` after Stage 2's
+  snapshot, `capture-snapshot.json` (which `collect` takes as "captured") after
+  `capture.json`, and `correlate.jsonl` after Stage 4's snapshot.
+
 Ingest volume, measured once on 2026-10-27: about 6,000 distinct packages changed in roughly
 80 minutes of `_changes` sequence. That's on the order of 100k package changes per day, so
 Stage 0 and Stage 1 must cope with all of them. Tarballs are fetched only from Stage 2 on:

@@ -346,6 +346,52 @@ def test_run_streams_in_order_across_write_windows(
     out.close()
 
 
+class Interrupt:
+    """Stops the tick (as a kill would) at the version after its first `after`."""
+
+    id = "stop"
+    version = 1
+
+    def __init__(self, after: int) -> None:
+        self.left = after
+
+    def evaluate_candidate(self, c: Candidate, ctx: CorrelationContext) -> Sequence[Finding]:
+        self.left -= 1
+        if self.left < 0:
+            raise KeyboardInterrupt
+        return []
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_run_output_appears_only_once_stage4_is_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier: bool
+) -> None:
+    """`correlate.jsonl` is streamed to a temp file and renamed last, after `correlate.json`
+    and `finish`: `collect` takes a run that has it as finished with Stage 4."""
+    write_jsonl(tmp_path / "triage.jsonl", [candidate(f"1.0.{i}") for i in range(4)])
+    (tmp_path / "ast.jsonl").write_bytes(b"")
+    output, tmp = tmp_path / "correlate.jsonl", tmp_path / "correlate.jsonl.tmp"
+    old = b"an earlier attempt's output\n"
+    if earlier:
+        output.write_bytes(old)
+    monkeypatch.setattr(correlate_module, "WRITE_WINDOW", 1)  # lines reach the temp file early
+    with pytest.raises(KeyboardInterrupt):
+        correlate_run(tmp_path, CTX, [Interrupt(2)], workers=1)
+    assert (output.read_bytes() if output.exists() else None) == (old if earlier else None)
+    assert not tmp.exists() and not (tmp_path / CORRELATE_INFO).exists()
+
+    seen: list[tuple[bool, bool, bool]] = []
+
+    def finish() -> None:
+        info = tmp_path / CORRELATE_INFO
+        seen.append((output.exists() and output.read_bytes() != old, tmp.exists(), info.exists()))
+
+    out = correlate_run(tmp_path, CTX, [Echo("x")], workers=1, finish=finish)
+    assert seen == [(False, True, True)]  # complete in the temp file, not yet in place
+    assert len(out) == 4 and not tmp.exists()
+    out.close()
+
+
 def flagged(name: str) -> Candidate:
     """A version Stage 2 flagged, so Stage 4 compares it with its repository."""
     decision = StageDecision(stage="static", forwarded=True, reason="rules: s2")

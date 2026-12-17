@@ -1,4 +1,5 @@
-"""atomic_write: whole files only, and never a file whose bytes didn't read back intact."""
+"""atomic_write and atomic_output: whole files only, and never a file whose bytes didn't read
+back intact."""
 
 import os
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from kitsunox.util import files
-from kitsunox.util.files import LineFile, atomic_write
+from kitsunox.util.files import LineFile, atomic_output, atomic_write
 
 
 def test_writes_and_replaces(tmp_path: Path) -> None:
@@ -61,6 +62,55 @@ def test_the_data_is_synced_before_the_rename(
     monkeypatch.setattr(os, "replace", replace)
     atomic_write(tmp_path / "x.json", b"[]")
     assert events == ["fsync", "replace"]
+
+
+def test_atomic_output_renames_a_synced_temp_file_into_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "a" / "out.jsonl"
+    events: list[str] = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def fsync(fd: int) -> None:
+        events.append("fsync")
+        real_fsync(fd)
+
+    def replace(src: Path, dst: Path) -> None:
+        events.append(f"replace {Path(src).name}")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace)
+    with atomic_output(target) as tmp:
+        assert tmp == target.with_name("out.jsonl.tmp")
+        tmp.write_bytes(b"1\n")
+        assert not target.exists()  # nothing under the final name while it is written
+    assert events == ["fsync", "replace out.jsonl.tmp"]
+    assert target.read_bytes() == b"1\n"
+    assert [p.name for p in target.parent.iterdir()] == ["out.jsonl"]
+
+
+@pytest.mark.parametrize("old", [None, b"old\n"])
+def test_atomic_output_interrupted_leaves_the_old_file_or_none(
+    tmp_path: Path, old: bytes | None
+) -> None:
+    target = tmp_path / "out.jsonl"
+    if old is not None:
+        target.write_bytes(old)
+    with pytest.raises(KeyboardInterrupt), atomic_output(target) as tmp:
+        tmp.write_bytes(b"half a li")
+        raise KeyboardInterrupt  # as if the tick were stopped mid-write
+    assert (target.read_bytes() if target.exists() else None) == old
+    assert [p.name for p in tmp_path.iterdir()] == ([] if old is None else ["out.jsonl"])
+
+
+def test_atomic_output_overwrites_a_temp_file_a_kill_left(tmp_path: Path) -> None:
+    target = tmp_path / "out.jsonl"
+    target.with_name("out.jsonl.tmp").write_bytes(b"torn by a killed tick, much longer")
+    with atomic_output(target) as tmp, tmp.open("w") as handle:
+        handle.write("new\n")
+    assert target.read_bytes() == b"new\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["out.jsonl"]
 
 
 def test_line_file_reads_non_empty_lines_on_demand(tmp_path: Path) -> None:
