@@ -2,6 +2,239 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-17: step 2: a smaller VM's baseline, blobs kept by data class, Stage 5 removed, the collector isolated
+
+**Stage(s):** collection, retention, a capture after Stage 2, the Stage 2/3 caches, reporting,
+deployment; Stage 5 removed. No rule or score changes: pipeline fingerprints are unchanged.
+**Context:** Collection moved to a smaller VM: 2 vCPUs and 16 GB RAM, data on a 1 TB SSD
+(`/srv/kitsunox/data`), and `data/cache` a symlink to a 110 GB ephemeral NVMe that Azure wipes
+on deallocation. The next round of work (a real funnel, better recall, less noise) starts here.
+Step 1 measured a baseline with the rules of `a9d80db` and restarted hourly collection, so that
+labelled misses build up while the code changes. Step 2 (`e38c7d9` to `cc4019d` on
+`step2-storage-isolation`) fixes what made evidence disappear and what the new machine can't
+carry. The owner's calls behind it:
+- the sandbox is out, because the machine is too small;
+- reports never go into the code repository;
+- false negatives and false positives both matter;
+- the "unwanted" category goes later, not in this step.
+
+### Step 1 baseline (rules of `a9d80db`)
+Dataset `baseline-1217` has two parts:
+- DataDog commit `c8768edd47d3`: 3,444 malware samples. This is the set the old `vm-day1`
+  evaluation used, so the rules were tuned on it. Read the numbers as an upper bound, not a
+  forecast.
+- 1,306 benign releases from the first three live runs, most with provisional labels.
+
+The tables are in the VM's notes (`/srv/kitsunox/notes/baseline/`), outside the repository.
+
+| Cell | Stage 1 rules | Stages 1-3 (`pipeline`) | End to end (`pipeline+4`) |
+|---|---|---|---|
+| A, first malicious release (965) | 80.1% | 93.2% | 99.0% |
+| A, follow-on (481) | 2.7% | 85.7% | 97.5% |
+| B, first release (905) | 58.2% | 67.7% | 74.6% |
+| B, follow-on (1,093) | 21.6% | 51.6% | 69.9% |
+| All (3,444) | 45.0% | 72.2% | **83.1%** |
+
+- **Benign pass-through:** none of the 349 benign releases with settled labels passed, at any
+  depth. End to end, 4 of the 729 provisional ones in cell A passed (0.5% re-weighted).
+- **OSV's share:** at most 70 end-to-end catches could rest on the package's own OSV record
+  (Stage 4 only, with OSV knowing the package before the release). Without them, end-to-end
+  recall is at least 81.1%.
+- **Misses:** 581 (A 10, A follow-on 12, B 230, B follow-on 329). 96% are new malicious
+  packages. Which gate loses each one needs step 3's drop logging.
+- **Against live data:** the old live week caught 51 of 80 OSV-labelled releases (64%).
+- **Cost on 2 vCPUs:**
+  - The manual first run took 1 hour of feed (4,061 changes) in 17.7 min, with 3.5 GB peak RSS
+    and 18 reports.
+  - A tick alone did 22 min of feed in 9 min.
+  - With an evaluation sharing the CPU, a tick took 33 min for 1 hour of feed (4,454 changes).
+    Long evaluations must not overlap ticks.
+  - Reports: 43 in the first ~5,300 releases (0.8%), on pace for ~430 a day.
+- **Bypasses confirmed on inert samples:**
+  - a NUL byte in a file's first 8 KB skips every Stage 2 file rule;
+  - files named `history.js` or `security*.js` are downgraded as docs;
+  - a package over 16 MB with no install hook is never read;
+  - identifiers can be hidden by splitting strings (`"pro"+"cess"`);
+  - every polyglot passes, except plain JavaScript under a binary name;
+  - the amount of encoded text is ignored: 200 and 2,000,000 characters both score one LOW.
+
+  These are for step 4.
+
+### Storage measured (first ~8.5 h of live runs)
+- **Compressed blobs per 8.5 h:**
+  - tarballs 16.5 GB in 34,688 files. Those of at most 1 MiB are 88% of the files but 20% of
+    the bytes; those of at most 4 MiB hold 60% of the bytes; the largest is ~21 MB.
+  - packuments 5.3 GB;
+  - GitHub archives 21.5 GB.
+
+  That is ~122 GB a day, so keeping everything for a week would fill most of the SSD.
+- **Run directories:** ~220 MB per hourly run (`changes`, `triage` and `correlate` `.jsonl`
+  ~50 MB each).
+- **Stage 2/3 caches:** 7 GB per 8.5 h, in millions of tiny files on the NVMe.
+- **What Stage 1 drops:** 24,383 of 51,169 versions. Of those, 14,005 declared an unpacked size
+  of at most 1 MiB (4.86 GB unpacked). None of the dropped releases was ever fetched, which is
+  why late labels found nothing to read (entry of 2026-12-07).
+
+### Decisions
+- **Stage 5 removed** (`e38c7d9`, [decision 0022](decisions/0022-stage5-removed.md)):
+  - **Why:** a privileged package-analysis container per job, up to 20 minutes each, would
+    compete with the hourly tick for both CPUs and the 16 GB. It never ran on this VM.
+  - **What it showed on the old VM:** it added score to 21 versions, all benign when reviewed,
+    and gave none of the 3 malicious versions it ran a finding.
+  - **Removed:** about 16,800 lines. The `v0.2.0-capstone` tag keeps them.
+  - **Alternatives:** keeping the code switched off would still cost every gate and review; a
+    separate analysis VM isn't available and isn't justified by those numbers.
+  - **Old reports:** a `report.json` holds a `sandbox: {}` key, and `Report` forbids unknown
+    fields, so a "before" validator drops the key on load. The queue, the viewer and rescore
+    still read old reports.
+- **Retention by data class** (`dfabed1`, [decision 0023](decisions/0023-retention-by-data-class.md)):
+  - **Lifetimes,** measured from the newest referencing run's `as_of`, in one frozen
+    `RetentionPolicy`:
+    - packuments: 3 days (the replay window);
+    - npm tarballs stored at 1 MiB or less: 30 days;
+    - larger tarballs: 7 days;
+    - GitHub archives: 1 day;
+    - everything else: 7 days.
+  - **Why classes:** run age alone makes every class pay the longest lifetime; 30 days of
+    archives alone would be ~1.8 TB. Size and kind decide what costs disk and what is worth
+    keeping, not the stage that fetched it.
+  - **Run pruning:** a run is pruned once its packuments expire, and it loses `triage`,
+    `batches`, `static` and `ast` `.jsonl`. Every reader was checked first: the ledger backfill,
+    queue, viewer, live eval, follow-on and rescore don't need them on a pruned run.
+  - **The hold fix:** labeled pins get their own 100 GB budget (`HOLD_LABELED_CAP_BYTES`): over
+    it, a warning, but they are never dropped. The 15 GB cap now counts only reported and
+    sampled pins.
+  - **`small` hold reason removed,** since the 30-day class covers it. The live `hold.json` had
+    2,241 such entries (32 MB); old files drop them on load.
+  - **Estimated steady state:** ~650-700 GB of the 1 TB SSD.
+- **Capture the tarballs of small releases Stage 1 drops** (`5dcd852`,
+  [decision 0024](decisions/0024-capture-dropped-tarballs.md)):
+  - **What:** right after Stage 2, every version no Stage 2 batch holds, whose declared unpacked
+    size is known and at most 1 MiB, is fetched as data. It is integrity-checked and recorded in
+    `capture-snapshot.json`, one of `STAGE_SNAPSHOTS`. Retention therefore keeps those tarballs
+    30 days, and the ledger's `tarball` field shows whether a live miss was captured.
+  - **Why packages, not versions:** the targets are chosen by package, not by each version's
+    `forwarded` decision. A batch holds every version of a forwarded package, so selecting by
+    version would fetch tarballs Stage 2 already has.
+  - **Why not route more to Stage 2:** that would add findings to review. Capturing keeps the
+    bytes without adding noise.
+- **Caches in SQLite** (`fcc2d23`, [decision 0025](decisions/0025-sqlite-caches.md)):
+  - **What:** `static.sqlite` and `ast.sqlite` replace one file per entry. They use WAL, one
+    connection per cache behind a lock, and a 10 s busy timeout for a second process. A row's
+    last-used day is rewritten at most once a day.
+  - **Speed:** ~0.1 ms a write and ~4 µs a hit, against ~0.8 ms per synced file before.
+  - **`synchronous=OFF` rejected:** it was ~6x faster, but a power loss could leave damaged rows
+    in a cache that must never be wrong.
+  - **Damage:** a missing or damaged database is recreated and counts as a miss.
+- **Daily summaries in a private reports repository** (`be243eb`,
+  [decision 0026](decisions/0026-daily-summaries-in-a-private-reports-repository.md)):
+  - **What:** one capped Markdown file per UTC day, plus `latest.md`, committed and pushed by
+    `collect` as a best-effort last step.
+  - **Untrusted text:** package text is defanged (`hxxps://`, `[.]`, `[@]`). GitHub links
+    `https://`, `www.` and `a@b.c` in plain text with no markup, so escaping alone wasn't enough.
+  - **Git:** runs without a shell, hooks or prompts, and never has package text on its command
+    line.
+  - **Why not the code repository:** the owner refused it; reports are data about third-party
+    packages, not project history.
+- **An isolated collector** (`cc4019d`,
+  [decision 0027](decisions/0027-isolated-deployment-and-storage-tiers.md)):
+  - **What:** `tools/deploy/install.sh` sets up a `kitsunox` system user, code in `/opt/kitsunox`
+    (root-owned, not editable), and a system timer.
+  - **The timer's sandbox:** `ProtectSystem=strict`, `ProtectHome=yes`, `ReadWritePaths=` only
+    the three data paths, and `MemoryMax=13G`.
+  - **Pushing:** the reports clone pushes with a deploy key for that repository only, with
+    GitHub's host keys pinned.
+  - **Why:** the collector parses hostile input all day. Before this, it ran as the reviewer, in
+    the reviewer's checkout, with the reviewer's keys and credentials in reach.
+  - **Retention is written into the unit:** all five `--keep-*` options, so a code update never
+    changes what is kept.
+  - **Storage tiers:**
+    - the OS disk holds only code and configuration (a full OS disk crashed the VM twice on
+      2026-11-03);
+    - the SSD holds evidence and state;
+    - the NVMe holds only pure caches.
+
+### Challenges
+- **Old `report.json` files would no longer load** once the `sandbox` field was deleted, because
+  `Report` forbids unknown fields. Every live report has `"sandbox": {}`.
+  - **Resolution:** the field is gone and a "before" validator drops the key on load.
+  - **Why it worked:** tests load an old report through both `load_json` and `model_validate`.
+    The live checkout's old code still reads new reports, because the field had a default.
+- **A capture in an outage would stall the tick.** The fetcher's usual five attempts with
+  back-off would cost minutes per tarball, across ~1,650 tarballs an hour.
+  - **Resolution:** one attempt per pass and two passes. What still fails is recorded as
+    transient and left. A `DiskSpaceError` still propagates.
+  - **Why it worked:** `tests/stages/test_capture.py` checks exactly one retry and the
+    propagation.
+- **Three files were created with a fixed mode 0644:** the data directory's `.lock`, the verdict
+  log, and SQLite's database with its `-wal` and `-shm` files. With the data owned by the
+  service, that would have locked the reviewer out.
+  - **Resolution:** all three now follow the umask, so they come out 0664 under the unit's
+    `UMask=0002`. `sqlite_cache.connect` creates the file before SQLite does.
+- **The first trial build picked Python 3.15, which tree-sitter has no wheel for.** It was a
+  build without root into a temporary prefix. With `UV_NO_CONFIG`, uv ignores
+  `.python-version`.
+  - **Resolution:** the install passes the Python version explicitly.
+  - **Why it worked:** the build path then ran end to end: clone, Python, sync, run check,
+    update, a bad ref, rollback.
+- **Telling a damaged cache from a busy one:** "database is locked" must never be taken for
+  damage, or a second process would delete a healthy cache.
+  - **Resolution:** damage is recognised only by SQLite's error codes (`SQLITE_CORRUPT`,
+    `SQLITE_NOTADB`).
+  - **Why it worked:** tests cover both cases, and a real second process wrote while 4 threads
+    wrote, with every row landing.
+
+### Removed / abandoned
+- **Stage 5:** the sandbox, its runner, its rules, the `sandbox` command,
+  `KITSUNOX_SANDBOX_RESULTS` and the report's Stage 5 group. About 16,800 lines; reasons above.
+- **Run-age retention:** `--keep-days` for everything. `--keep-days` now sets only the "other"
+  class and the queue horizon. `--keep-repo-days` defaults to 1 day instead of to `--keep-days`.
+- **The hold's `small` reason and its single 15 GB cap.**
+- **Per-file Stage 2/3 caches:** ~14 files and ~56 KB of blocks per change. The first prune of
+  the new code deletes `cache/static/` and `cache/ast/`, which held about 485K inodes on 12-17.
+- **Collecting as the reviewer:** the user timer running `uv run` in the live checkout.
+  `install.sh --uninstall-user-timer` replaces it.
+
+### Evaluation snapshot
+- No rule, score or fingerprint changes, so the step 1 baseline above stands as the reference:
+  end-to-end recall 83.1% on `baseline-1217` (an upper bound) and 0 of 349 settled benign
+  releases passed.
+- Tests: 3,136 passed after W1, and 3,261 after W6, with shellcheck on PATH.
+
+### Open questions / next steps
+- **Before installing, decide on `GITHUB_TOKEN` for the collector.** The plan said the isolated
+  collector should not have the owner's token, which has full `repo` and `workflow` scopes.
+  `install.sh --secrets-from` copies `GITHUB_TOKEN` into `/etc/kitsunox/env` if it is present.
+  Use a fine-grained token with no repository permissions (it is only for Stage 4's API rate
+  limit), or leave it out.
+- **The first install needs root (the coordinator's job).** Not yet verified:
+  - user and group creation;
+  - ownership;
+  - the units in place;
+  - the user-timer step;
+  - the deploy-key push, which needs the key added to the reports repository with write access;
+  - the reviewer's group membership, which takes effect from the next login.
+
+  Until the install, the live checkout's old code keeps collecting (`--keep-days 7
+  --keep-repo-days 1`), and the new retention, capture and caches don't apply.
+- **Disk:** the ~650-700 GB steady state comes from 8.5 hours of data. Watch the first 30 days.
+  `--keep-tarball-days` is the first lever.
+- **Capture cost:** the capture's cost on a tick (~1,650 more tarballs an hour) is unmeasured
+  live.
+- **Garbage collection:** it now reads 32 days of stage snapshots and keeps one digest set for
+  all live blobs (millions at steady state). Its time and memory on 16 GB are unmeasured.
+- **Does the capture work?** It will show when OSV labels its first dropped release: the
+  ledger's `tarball` is filled, and the release can be read after npm removes it.
+- **A gap in the daily summaries:** a catch-up run whose report lands after the first tick of
+  the next day is not in its day's file. The report and the queue have it.
+- **Runtime behaviour** (threat model, row 11) is no longer covered by anything.
+- **Next steps:**
+  - step 3 is the funnel: each stage sees only the previous stage's survivors, drops are logged
+    per gate, and LOW findings are capped below the report bar;
+  - step 4 is the rules: the bypasses above, import-time flows, string folding, file type
+    against contents, and encoded volume;
+  - the "unwanted" category goes later.
+
 ## 2026-12-07: late OSV labels adjudicated; the 30-day hold had been keeping only labeled tarballs
 
 **Stage(s):** live evaluation, review, retention (no code changes; collection stopped since 12-02)
