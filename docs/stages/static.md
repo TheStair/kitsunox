@@ -130,7 +130,10 @@ trees Stage 2 already reads for its own comparisons). Each tree's `CodeFacts` (r
 hashed install sources, hook and gyp commands, tarball entry points) are worked out once, and
 the install sources are shared with `LoadedFiles`; only a small `CodeDiff` is kept per version
 until its findings are known, so a burst of versions doesn't hold every index. In shadow mode
-gate 2 drops nothing: Stage 3 still reads every version Stage 2 wrote.
+gate 2 drops nothing: Stage 3 still reads every version Stage 2 wrote. In enforce mode (W9)
+Stage 3 analyses only gate 2's survivors and the drops an audit draw carries on, and Stage 2's
+input also holds the audited gate-1 drops, in batches of their own
+([triage.md](triage.md#gate-1-decision-0030)).
 
 ## Partial reads of large hooked versions (decision 0021)
 

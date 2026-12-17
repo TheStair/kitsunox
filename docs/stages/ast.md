@@ -103,6 +103,12 @@ damaged database is a miss, never an error).
   finding Stage 4 must look up), else `g3:drop:no-finding` (score 0) or
   `g3:drop:below-gate:low`. A version without files gets gate 3 on its findings too (gate 2
   already recorded its exit). In shadow mode nothing is dropped: Stage 4 reads every version.
+- **Enforce mode** (W9, `--funnel enforce`): a version an earlier gate stopped
+  (`funnel.stage4_exit`: a drop no audit draw carries on, or a no-files exit) is not analysed.
+  It passes through into `ast.jsonl` as it came, with no Stage 3 decision, so the ledger reads
+  it as `s3` = `unread`. Its files are still loaded (lazily, as any previous release) when a
+  later version of the batch diffs against it, so that version's delta is the same as in
+  shadow mode.
 
 ## Rules
 

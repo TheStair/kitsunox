@@ -440,6 +440,10 @@ class NpmGitDependencyLookup:
                 self.as_of = ctx.as_of
         return len(allowed)
 
+    def wants(self, candidate: Candidate) -> bool:
+        """Whether the version has a GitHub dependency `plan` could choose (before the caps)."""
+        return any(github_spec(spec) is not None for _, spec in wanted(candidate.change))
+
     def planned(self, candidate: Candidate) -> bool:
         """Whether the plan reads any of this version's GitHub dependencies (any, without a
         plan): the version enters Stage 4 as `git-dependency` (decision 0030)."""

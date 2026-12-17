@@ -25,8 +25,12 @@ human should review.
 
 - **Funnel** (step 3, decision 0030): Stages 1-3 record their gates (`stages/funnel.py`) and
   Stage 4 records, per version, how enforce mode would have let it in or where it would have
-  stopped, and counts them in `correlate.json` (`funnel`). In shadow mode, the only one built
-  so far, every version is still correlated: the gates change no finding and no decision.
+  stopped, and counts them in `correlate.json` (`funnel`). In shadow mode every version is
+  still correlated: the gates change no finding and no decision. In enforce mode Stage 4
+  works only on the versions that enter it (through the gates, a git dependency, an audit
+  draw, or the follow-on pass); every other line is written through with one appended
+  decision that names the gate that stopped it, so `correlate.jsonl` still has one line per
+  triaged version.
 
 Like the other stages, nothing here reads the clock: "known by" means known by the run's
 `as_of`, so a re-run with a later label set doesn't change an old run's answers. (Stage 4's
@@ -40,6 +44,7 @@ import os
 import re
 import threading
 import time
+from array import array
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -54,6 +59,7 @@ from pydantic import Field
 
 from kitsunox.core.models import (
     Candidate,
+    Change,
     Entered,
     Evidence,
     EvidenceKind,
@@ -151,7 +157,8 @@ STAGE_ID: Final = "correlate"
 # 31 (step 3 W5, decision 0030): the shadow funnel. No decision changes; each Stage 4 decision
 # records how enforce mode would let the version in (`entered`, `code`), its `score`, a
 # report's `via`, the comparison's outcome (`compare`) and `would_compare`; reported releases
-# carry `via` (`FOLLOW_ON_INDEX`); `correlate.json` gains a `funnel` block.
+# carry `via` (`FOLLOW_ON_INDEX`); `correlate.json` gains a `funnel` block. Enforce mode (step 3
+# W9) keeps 31: shadow output is unchanged, and `funnel.mode` says which mode wrote a run.
 # Output without the field is 1.
 STAGE_VERSION: Final = 31
 CORRELATE_INFO: Final = "correlate.json"
@@ -365,6 +372,11 @@ class SourceDependencyLookup(Protocol):
         ...
 
     def __call__(self, candidate: Candidate, /) -> tuple[SourceDependency, ...]: ...
+
+    def wants(self, candidate: Candidate, /) -> bool:
+        """Whether the version has a dependency `plan` could choose to read (before its caps):
+        enforce mode plans only those versions (`correlate_run`)."""
+        ...
 
     def planned(self, candidate: Candidate, /) -> bool:
         """Whether `plan` chose to read any of this version's dependencies (within its caps):
@@ -1021,6 +1033,154 @@ def _funnel_plan(
     return _FunnelPlan(entered, exits, frozenset(would))
 
 
+def dropped_decision(code: str, score_pre: float) -> StageDecision:
+    """Enforce mode's Stage 4 decision on a version it doesn't work on: not reported, the code
+    of the gate that stopped it (`funnel.stage4_exit`) and the score its findings had then."""
+    gate = GateDecision.parse(code)
+    what = gate.code if gate.stratum is None else f"{gate.code}:{gate.stratum}"
+    verb = "dropped" if gate.verb == "drop" else "exited"
+    return StageDecision(
+        stage=STAGE_ID,
+        forwarded=False,
+        reason=f"score {score_pre:g}; {verb} at {gate.gate}: {what}",
+        code=code,
+        flagged=False,
+        score=score_pre,
+    )
+
+
+def _dropped(candidate: Candidate, code: str, score_pre: float) -> Candidate:
+    decision = dropped_decision(code, score_pre)
+    return candidate.model_copy(update={"history": (*candidate.history, decision)})
+
+
+def appended(line: bytes, decision: StageDecision) -> bytes:
+    """`line` (one `Candidate` as JSON, as `model_dump_json` wrote it: `history` is its last
+    field) with `decision` appended to its history, without parsing it. ValueError for a
+    line that doesn't end with its history."""
+    body = line.rstrip()
+    if not body.endswith(b"]}"):
+        raise ValueError("not a Candidate line ending with its history")
+    comma = b"" if body.endswith(b'"history":[]}') else b","
+    return body[:-2] + comma + decision.model_dump_json().encode() + b"]}"
+
+
+class _Subset(Sequence[Candidate]):
+    """Some versions of a run, in a given order, read from it on demand (`RunVersions`)."""
+
+    def __init__(self, versions: Sequence[Candidate], indices: Sequence[int]) -> None:
+        self._versions = versions
+        self._indices = indices
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+    @overload
+    def __getitem__(self, index: int) -> Candidate: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[Candidate]: ...
+
+    def __getitem__(self, index: int | slice) -> Candidate | Sequence[Candidate]:
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        return self._versions[self._indices[index]]
+
+
+@dataclass(frozen=True)
+class _Enforced:
+    """Enforce mode's plan of a run, from one pass over it (`_enforce_plan`): the funnel plan
+    (`entered`, `exits`, `would_compare`), the work set (the versions Stage 4 correlates, in
+    triage order), the order its lookups are planned in (audits last, so they never displace a
+    funnel version under a cap), each version's pre-Stage-4 score, whether Stages 2-3 read it
+    (its line is in `ast.jsonl`), the repository comparison plan and the git dependencies
+    planned (None: no `sources`)."""
+
+    funnel: _FunnelPlan
+    work: list[int]
+    order: list[int]
+    score_pre: array[float]
+    analysed: bytearray
+    comparisons: ComparisonPlan
+    git_planned: int | None
+
+
+def _enforce_plan(
+    versions: RunVersions,
+    ctx: CorrelationContext,
+    sources: SourceDependencyLookup | None,
+    max_comparisons: int,
+    totals: _Totals,
+    releases: _RunReleases | None,
+) -> _Enforced:
+    """One pass over the run: each version's entry (`funnel.stage4_entry`) or the code of the
+    gate that stops it (`funnel.stage4_exit`; its dropped line is counted in `totals` now),
+    where it sits for the follow-on pass (`releases`), and what the plans need. Then the git
+    dependencies are planned over the versions that want one (audits last); a planned one lets
+    its version in as `git-dependency`. The repository comparisons: the versions that entered
+    through the gates with a signal, flagged first, then by pre-Stage-4 score (highest first),
+    then in triage order; then the first `MAX_AUDIT_COMPARISONS` audits; at most
+    `max_comparisons` in all (the rest are over the budget)."""
+    count = len(versions)
+    entered: list[Entered | None] = [None] * count
+    exits: list[str | None] = [None] * count
+    score_pre = array("d", bytes(8 * count))
+    analysed = bytearray(count)
+    codes: dict[str, str] = {}  # one string per distinct exit code
+    gated: list[tuple[bool, float, int]] = []
+    flagged = 0
+    audits: list[int] = []
+    git: list[int] = []
+    for i in range(count):
+        candidate = versions[i]
+        analysed[i] = versions.analysed(candidate)
+        total = score_pre[i] = score(candidate.findings)
+        entry = entered[i] = stage4_entry(candidate)
+        if entry is None and (stop := stage4_exit(candidate)) is not None:
+            code = codes.setdefault(stop.encode(), stop.encode())
+            exits[i] = code
+            totals.add(_dropped(candidate, code, total))
+        if entry == "gates" and signal(candidate.findings):
+            mine = _flagged(candidate)
+            flagged += mine
+            gated.append((not mine, -total, i))
+        elif entry == "audit":
+            audits.append(i)
+        if sources is not None and sources.wants(candidate):
+            git.append(i)
+        if releases is not None:
+            releases.place(i, candidate.change)
+    planned: int | None = None
+    if sources is not None:
+        order = [i for i in git if entered[i] != "audit"]
+        order += [i for i in git if entered[i] == "audit"]
+        planned = sources.plan(_Subset(versions, order), ctx)
+        for i in order:
+            if entered[i] == "gates":
+                continue
+            candidate = versions[i]
+            if not sources.planned(candidate):
+                continue
+            if (was := exits[i]) is not None:
+                totals.add(_dropped(candidate, was, score_pre[i]), -1)
+            entered[i], exits[i] = "git-dependency", None
+    compared = [i for *_, i in sorted(gated)]
+    compared += [i for i in audits if entered[i] == "audit"][:MAX_AUDIT_COMPARISONS]
+    work = [i for i in range(count) if entered[i] is not None or exits[i] is None]
+    order = [i for i in work if entered[i] != "audit"] + [i for i in work if entered[i] == "audit"]
+    return _Enforced(
+        funnel=_FunnelPlan(entered, exits, frozenset(compared)),
+        work=work,
+        order=order,
+        score_pre=score_pre,
+        analysed=analysed,
+        comparisons=ComparisonPlan(
+            frozenset(compared[:max_comparisons]), frozenset(compared[max_comparisons:]), flagged
+        ),
+        git_planned=planned,
+    )
+
+
 def correlate_run(
     run_dir: Path,
     ctx: CorrelationContext,
@@ -1072,8 +1232,14 @@ def correlate_run(
     `follow-on` for one only the follow-on pass re-correlates), else the code of the gate
     that stops it (`code`: `g4:pass:<entered>` or that gate's), Stage 4's `score`, for a
     report `via` (`funnel.report_via`), the repository comparison's outcome (`compare`,
-    `compare_outcome`) and `would_compare`. In shadow `mode` (the only one so far) nothing is
-    dropped: every version is correlated as before. `correlate.json` gets a `funnel` block:
+    `compare_outcome`) and `would_compare`. In shadow `mode` nothing is dropped: every version
+    is correlated as before. In enforce `mode` one pass over the run (`_enforce_plan`) finds
+    the versions that enter Stage 4 (the work set); the plans, lookups, repository
+    comparisons (the versions that entered through the gates with a signal, then up to
+    `MAX_AUDIT_COMPARISONS` audits) and the rules run on those only, and every other line is
+    written through as it came with one appended decision (`dropped_decision`), never
+    correlated nor parsed again. The follow-on pass still reads every line: a version it
+    correlates enters as `follow-on`. `correlate.json` gets a `funnel` block:
     the counts of entries, exits, audit draws, comparisons and reports by `via`, the stage
     `timings` (the caller's, plus Stage 4's own) and the gates' fingerprint (with the SHA-256
     of `salt`, the deployment's audit salt).
@@ -1095,11 +1261,32 @@ def correlate_run(
     before that redoes Stage 4."""
     started = time.monotonic()  # a measurement for `correlate.json`, never a decision
     versions = RunVersions(run_dir / "triage.jsonl", run_dir / "ast.jsonl")
-    plan = (
-        plan_comparisons(versions, max_comparisons)
-        if repo is not None
-        else ComparisonPlan(frozenset(), frozenset(), 0)
-    )
+    totals = _Totals()
+    releases = _RunReleases()
+    none = ComparisonPlan(frozenset(), frozenset(), 0)
+    enforced: _Enforced | None = None
+    if mode == "enforce":
+        enforced = _enforce_plan(
+            versions,
+            ctx,
+            sources,
+            max_comparisons,
+            totals,
+            releases if follow_on is not None else None,
+        )
+        plan = enforced.comparisons if repo is not None else none
+    else:
+        plan = plan_comparisons(versions, max_comparisons) if repo is not None else none
+    # The versions Stage 4 looks up and correlates (shadow: all), and where each one's lookups
+    # are in the lists that follow (None: at its own index).
+    todo: Sequence[int] = range(len(versions)) if enforced is None else enforced.work
+    slot = None if enforced is None else {i: k for k, i in enumerate(todo)}
+
+    def at[T](results: Sequence[T], i: int) -> T | None:
+        if not results:
+            return None
+        k = i if slot is None else slot.get(i)
+        return results[k] if k is not None else None
 
     def lookup(i: int) -> RepoComparison | None:
         if repo is None or i not in plan.compared:
@@ -1107,22 +1294,19 @@ def correlate_run(
         return repo(versions[i])
 
     deps = ctx.dependencies
-    indices = range(len(versions))
-    totals = _Totals()
-    releases = _RunReleases()
 
     def source_lookup(i: int) -> tuple[SourceDependency, ...]:
         return sources(versions[i]) if sources is not None else ()
 
     def correlated(i: int, follow: FollowOn | None = None) -> Candidate:
-        comparison = comparisons[i]
+        comparison = at(comparisons, i)
         candidate = correlate(
             versions[i],
             replace(
                 ctx,
                 repo=comparison,
                 follow_on=follow,
-                source_dependencies=from_source[i] if from_source else (),
+                source_dependencies=at(from_source, i) or (),
             ),
             rules,
             report_score=report_score,
@@ -1166,8 +1350,31 @@ def correlate_run(
         candidate = correlated(i)
         totals.add(candidate)
         if follow_on is not None:
-            releases.add(i, candidate)
+            if enforced is None:
+                releases.place(i, candidate.change)
+            releases.report(i, candidate)
         return candidate
+
+    def first(i: int) -> Candidate:
+        """What the first pass wrote for version `i` (the follow-on pass replaces it)."""
+        if enforced is None or slot is None or i in slot:
+            return correlated(i)
+        return _dropped(versions[i], stopped(i), enforced.score_pre[i])
+
+    def stopped(i: int) -> str:
+        """The exit code of a version outside the work set (it has one: `_enforce_plan`)."""
+        code = funnel.exits[i]
+        if code is None:
+            raise ValueError(f"version {i} of the run neither enters Stage 4 nor stops")
+        return code
+
+    def line(i: int) -> bytes:
+        """Enforce mode's line for version `i`: correlated, or written through as it came with
+        its `dropped_decision` (a version Stages 2-3 read is taken from `ast.jsonl`)."""
+        if enforced is None or slot is None or i in slot:
+            return one(i).model_dump_json().encode()
+        raw = versions[i].model_dump_json().encode() if enforced.analysed[i] else versions.line(i)
+        return appended(raw, dropped_decision(stopped(i), enforced.score_pre[i]))
 
     # Streamed to `correlate.jsonl.tmp` and renamed once Stage 4 is complete (follow-ons,
     # `correlate.json` and `finish` included): `collect` takes a `correlate.jsonl` that
@@ -1176,9 +1383,10 @@ def correlate_run(
     with atomic_output(output) as tmp:
         try:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                names = list(deps.plan(versions, ctx)) if deps is not None else []
+                planning = versions if enforced is None else _Subset(versions, enforced.order)
+                names = list(deps.plan(planning, ctx)) if deps is not None else []
                 records = list(pool.map(deps, names)) if deps is not None else []
-                comparisons = list(pool.map(lookup, indices))
+                comparisons = list(pool.map(lookup, todo))
                 network = {
                     "lookups": sum(c is not None for c in comparisons),
                     **_retry_transient(
@@ -1186,7 +1394,7 @@ def correlate_run(
                         lookup,
                         lambda c: c is not None and c.transient,
                         repo,
-                        indices,
+                        todo,
                         comparisons,
                         retry_passes,
                     ),
@@ -1202,8 +1410,12 @@ def correlate_run(
                 from_source: list[tuple[SourceDependency, ...]] = []
                 source_network: dict[str, object] = {}
                 if sources is not None:
-                    planned = sources.plan(versions, ctx)
-                    from_source = list(pool.map(source_lookup, indices))
+                    planned = (
+                        sources.plan(versions, ctx)
+                        if enforced is None or enforced.git_planned is None
+                        else enforced.git_planned
+                    )
+                    from_source = list(pool.map(source_lookup, todo))
                     source_network = {
                         "planned": planned,
                         **_retry_transient(
@@ -1211,13 +1423,17 @@ def correlate_run(
                             source_lookup,
                             lambda found: any(d.transient for d in found),
                             sources,
-                            indices,
+                            todo,
                             from_source,
                             retry_passes,
                         ),
                     }
-                funnel = _funnel_plan(versions, sources)
-                dump_jsonl(tmp, _in_order(pool, one, len(versions)))
+                if enforced is None:
+                    funnel = _funnel_plan(versions, sources)
+                    dump_jsonl(tmp, _in_order(pool, one, len(versions)))
+                else:
+                    funnel = enforced.funnel
+                    _dump_lines(tmp, _in_order(pool, line, len(versions)))
                 if follow_on is not None:
                     follow_info, used = _follow_ons(
                         pool,
@@ -1225,6 +1441,7 @@ def correlate_run(
                         releases,
                         lambda i: versions[i],
                         correlated,
+                        first,
                         totals,
                         retry_passes,
                         history or {},
@@ -1313,6 +1530,14 @@ def _in_order[R](pool: ThreadPoolExecutor, fn: Callable[[int], R], count: int) -
         yield from pool.map(fn, range(start, min(start + WRITE_WINDOW, count)))
 
 
+def _dump_lines(path: Path, lines: Iterable[bytes]) -> None:
+    """`dump_jsonl` for lines already serialized."""
+    with path.open("wb") as handle:
+        for one in lines:
+            handle.write(one)
+            handle.write(b"\n")
+
+
 class _Totals:
     """What `correlate.json` counts over the output, gathered as it is written (thread-safe):
     a line the follow-on pass replaces is taken back (`sign` -1) and its new one added."""
@@ -1394,15 +1619,20 @@ class _RunReleases:
         self._reported_at: dict[tuple[str, str], int] = {}
         self.replaced: dict[int, Candidate] = {}
 
-    def add(self, i: int, candidate: Candidate) -> None:
-        change = candidate.change
+    def place(self, i: int, change: Change) -> None:
+        """Where the release of `change` is in the run (every version, before `report`)."""
         key = (change.new.ref.name, change.new.ref.version)
-        release = reported_release(candidate)
         with self._lock:
             # A version in the run twice (two batches) counts at its first place.
             self.index[key] = min(self.index.get(key, i), i)
             if change.previous is not None:
                 self.followers.append((i, *key, change.previous.ref.version))
+
+    def report(self, i: int, candidate: Candidate) -> None:
+        """Version `i` as correlated: a reported release with evidence to carry, if it is."""
+        key = (candidate.change.new.ref.name, candidate.change.new.ref.version)
+        release = reported_release(candidate)
+        with self._lock:
             if release is not None and self._reported_at.get(key, i) >= i:
                 self._reported_at[key] = i
                 self.reported[key] = release
@@ -1414,6 +1644,7 @@ def _follow_ons(
     releases: _RunReleases,
     version_at: Callable[[int], Candidate],
     correlated: Callable[[int, FollowOn | None], Candidate],
+    first: Callable[[int], Candidate],
     totals: _Totals,
     retry_passes: int,
     history: Mapping[tuple[str, str], ReportedRelease],
@@ -1476,7 +1707,7 @@ def _follow_ons(
                 errors[f"{key[0]}@{key[1]}"] = follow.unavailable
             if not follow.carried and follow.unavailable is None:
                 continue
-            old, new = correlated(i, None), correlated(i, follow)
+            old, new = first(i), correlated(i, follow)
             totals.add(old, -1)
             totals.add(new)
             releases.replaced[i] = new
@@ -1568,6 +1799,15 @@ class RunVersions(CandidateFile):
         if where is None:
             return candidate
         return self._batch(where[0]).versions[where[1]]
+
+    def analysed(self, candidate: Candidate) -> bool:
+        """Whether Stages 2-3 read the version: its line comes from `ast.jsonl`."""
+        return str(candidate.change.new.ref) in self._analysed
+
+    def line(self, index: int) -> bytes:
+        """The version's `triage.jsonl` line, unparsed (what Stage 4 reads for a version
+        Stages 2-3 didn't: `analysed` False)."""
+        return self._lines[index]
 
     def close(self) -> None:
         super().close()

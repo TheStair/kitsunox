@@ -73,7 +73,7 @@ from typing import Final
 import httpx
 
 from kitsunox import __version__
-from kitsunox.core.models import PackageBatch
+from kitsunox.core.models import Candidate, PackageBatch
 from kitsunox.core.retention import (
     DEFAULT_RETENTION,
     RetentionPolicy,
@@ -124,7 +124,7 @@ from kitsunox.reporting.queue import build_queue, write_queue
 from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.stages.capture import CaptureTarget, capture_run, capture_targets, read_triage
 from kitsunox.stages.code import run_code_stage
-from kitsunox.stages.correlate import repo_network_failures, repo_over_budget
+from kitsunox.stages.correlate import CORRELATE_INFO, repo_network_failures, repo_over_budget
 from kitsunox.stages.funnel import FunnelMode
 from kitsunox.stages.intel import TRIAGE_INFO, registry_records, run_triage_stage
 from kitsunox.stages.review import run_correlate_stage
@@ -171,9 +171,10 @@ def collect(
     funnel: FunnelMode = "shadow",
 ) -> Tick:
     """`clients` makes a fresh HTTP client per step (each step closes its own); tests pass a
-    mock. Default: a real client per step. `funnel`: the funnel's mode (decision 0030; only
-    `shadow` until enforce mode is built). Returns what the tick did: the new run's manifest
-    (None if the registry couldn't be read), the reports written, and the steps that failed."""
+    mock. Default: a real client per step. `funnel`: the funnel's mode (decision 0030: `shadow`
+    records the gates and drops nothing, `enforce` drops). Returns what the tick did: the new
+    run's manifest (None if the registry couldn't be read), the reports written, and the steps
+    that failed."""
 
     def client() -> httpx.Client | None:
         return clients() if clients else None
@@ -340,10 +341,10 @@ def run_stages(
     from before Stage 1 had its intel (decision 0029) has no `triage-snapshot.json`: its Stage 1
     is seeded with the registry records of its `correlate-snapshot.json`, which holds the same
     dependency requests (Stage 4 made them then). `funnel`: the funnel's mode (decision
-    0030); only `shadow` is built, and it drops nothing. Each stage's seconds go to
-    `correlate.json` (`funnel.timings`; those of this call only)."""
-    if funnel != "shadow":
-        raise ValueError(f"funnel mode {funnel!r} is not built yet; only 'shadow'")
+    0030): `shadow` drops nothing; `enforce` has Stage 2 read the audited gate-1 drops too,
+    Stage 3 analyse only what gate 2 or an audit let through, and Stage 4 work only on the
+    versions that enter it. Each stage's seconds go to `correlate.json` (`funnel.timings`;
+    those of this call only)."""
     run_dir = data.run_dir(run_id)
     timings: dict[str, float] = {}
 
@@ -366,7 +367,9 @@ def run_stages(
         if seeded and stage1_seed is None and (legacy := seed(CORRELATE_SNAPSHOT)) is not None:
             stage1_seed = registry_records(legacy)
         clock = time.monotonic()
-        candidates, forwarded = run_triage_stage(data, run_id, client=client(), seed=stage1_seed)
+        candidates, forwarded = run_triage_stage(
+            data, run_id, client=client(), seed=stage1_seed, funnel=funnel
+        )
         timings["triage"] = time.monotonic() - clock
         triaged = len(candidates)
         stage1 = sum(c.history[-1].is_flagged() for c in candidates)
@@ -396,7 +399,7 @@ def run_stages(
         timings["capture"] = time.monotonic() - clock
     if start <= 3:
         clock = time.monotonic()
-        coded = run_code_stage(data, run_id, client=client())
+        coded = run_code_stage(data, run_id, client=client(), funnel=funnel)
         timings["ast"] = time.monotonic() - clock
         stage3 = sum(c.history[-1].is_flagged() for b in coded for c in b.versions)
         del coded
@@ -500,7 +503,7 @@ def rescore_run(
         share_with_group(staging)
         staging.rename(originals)
     before = Report.model_validate_json((originals / REPORT_DIR / "report.json").read_bytes())
-    summary, report = run_stages(data, run_id, client, seeded=True)
+    summary, report = run_stages(data, run_id, client, seeded=True, funnel=run_funnel(run_dir))
     info = {
         "rescored_at": now.isoformat(),
         "tool_version": __version__,
@@ -513,14 +516,15 @@ def rescore_run(
 
 def _resume_from(run_dir: pathlib.Path) -> int | None:
     """The first stage whose output is missing (or, for Stage 2, hit network failures). A run
-    whose Stage 1 had no intel (`triage.json`: written before decision 0029) and whose Stage 4
-    hasn't run starts again from Stage 1: Stage 4 no longer runs the intel rules, so resuming
-    it at Stage 3 or 4 would lose their findings."""
+    whose Stage 4 hasn't run starts again from Stage 1 when its Stage 1 had no intel
+    (`triage.json`: written before decision 0029; Stage 4 no longer runs the intel rules, so
+    resuming it at Stage 3 or 4 would lose their findings) or no funnel (`_before_funnel`), so
+    a run never continues under mixed semantics."""
     static = run_dir / "static.jsonl"
     if not static.exists() or _static_needs_retry(static):
         return 1
     correlated = (run_dir / "correlate.jsonl").exists()
-    if not correlated and not (run_dir / TRIAGE_INFO).exists():
+    if not correlated and (not (run_dir / TRIAGE_INFO).exists() or _before_funnel(run_dir)):
         return 1
     if not (run_dir / "ast.jsonl").exists():
         return 3
@@ -529,6 +533,29 @@ def _resume_from(run_dir: pathlib.Path) -> int | None:
     if not _report_complete(run_dir / REPORT_DIR):
         return REPORT_ONLY
     return None
+
+
+def _before_funnel(run_dir: pathlib.Path) -> bool:
+    """Whether Stage 1's decisions have no gate code (`triage.jsonl` written before decision
+    0030): its first line tells, since one Stage 1 run writes them all. A run with no versions
+    has nothing to mix."""
+    with (run_dir / "triage.jsonl").open("rb") as handle:
+        first = next((line for line in handle if line.strip()), None)
+    if first is None:
+        return False
+    decisions = Candidate.model_validate_json(first).history
+    return not decisions or decisions[-1].code is None
+
+
+def run_funnel(run_dir: pathlib.Path) -> FunnelMode:
+    """The funnel mode a run's Stage 4 recorded (`correlate.json`), so a re-score keeps it;
+    `shadow` for a run from before the funnel, whose Stage 4 read every version."""
+    try:
+        info = json.loads((run_dir / CORRELATE_INFO).read_bytes())
+    except OSError, ValueError:
+        return "shadow"
+    funnel = info.get("funnel") if isinstance(info, dict) else None
+    return "enforce" if isinstance(funnel, dict) and funnel.get("mode") == "enforce" else "shadow"
 
 
 def _static_needs_retry(path: pathlib.Path) -> bool:

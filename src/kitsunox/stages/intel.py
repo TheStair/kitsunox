@@ -68,6 +68,7 @@ from kitsunox.stages.correlate import (
     _retry_transient,
     unevaluated,
 )
+from kitsunox.stages.funnel import FunnelMode
 from kitsunox.stages.repo import NetworkRequests
 from kitsunox.stages.triage import triage_run
 from kitsunox.util.files import atomic_write
@@ -436,12 +437,14 @@ def run_triage_stage(
     seed: Snapshot | None = None,
     mode: FetchMode = FetchMode.RECORD,
     workers: int = 8,
+    funnel: FunnelMode = "shadow",
 ) -> tuple[tuple[Candidate, ...], tuple[PackageBatch, ...]]:
     """Stage 1 on a recorded run, with its intel: the metadata rules (`triage_run`), then the
     intel rules with the run's label set and watchlist and the dependency lookups, recorded in
     `triage-snapshot.json`. `triage.json` and the snapshot are written before `triage.jsonl`,
     so a run that has it has them. A `seed` (a re-score: the run's own earlier snapshot) serves
-    what it holds as recorded; `mode` REPLAY serves only the seed (a measurement offline). The
+    what it holds as recorded; `mode` REPLAY serves only the seed (a measurement offline).
+    `funnel`: the funnel's mode (enforce: Stage 2 also reads the audited gate-1 drops). The
     caller holds the lock."""
     run_dir = data.run_dir(run_id)
     manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
@@ -470,7 +473,11 @@ def run_triage_stage(
 
     try:
         return triage_run(
-            run_dir, RuleContext(as_of=manifest.as_of), intel=step, salt=data.audit_salt()
+            run_dir,
+            RuleContext(as_of=manifest.as_of),
+            intel=step,
+            salt=data.audit_salt(),
+            mode=funnel,
         )
     finally:
         fetcher.close()

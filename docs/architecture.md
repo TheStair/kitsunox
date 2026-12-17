@@ -197,7 +197,13 @@ Stage 3 gate 3, and Stage 4 each version's entry or exit with `via`, `compare` a
 reads gate 1's survivors (today's routes plus the few the intel's signal adds), Stage 3 and
 Stage 4 read what they read before, and no finding or Stage 4 decision changes. The audit
 salt is `data/state/audit-salt` (`DataDir.audit_salt`). `collect`, `run` and `schedule system`
-take `--funnel shadow` (the default; `enforce` is refused until it is built).
+take `--funnel shadow` (the default) or `--funnel enforce` (W9, built and tested, not deployed
+until the owner switches): Stage 2 also reads the audited gate-1 drops, Stage 3 analyses only
+what gate 2 or an audit let through, and Stage 4 works only on the versions that enter it,
+writing every other line through with one decision that names the gate that stopped it, so
+`correlate.jsonl` still has one line per triaged version
+([correlate.md](stages/correlate.md#the-funnel-in-enforce-mode-w9)). A pending run whose Stage 1
+has no gate codes is redone from Stage 1.
 
 ### Stage outputs are atomic
 

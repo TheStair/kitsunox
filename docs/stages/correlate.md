@@ -27,7 +27,9 @@
 > revived-with-new-dependency and declared-dependency rules, with their lookups, run in Stage 1
 > since step 3 W4 (2026-12-17, [decision 0029](../decisions/0029-intel-in-stage-1.md),
 > [triage.md](triage.md#intel-decision-0029)): Stage 4 keeps the undeclared lookups and copies
-> Stage 1's `triage.json` into `correlate.json`; `STAGE_VERSION` 30.
+> Stage 1's `triage.json` into `correlate.json`; `STAGE_VERSION` 30. The shadow funnel since
+> step 3 W5 (`STAGE_VERSION` 31); enforce mode, built and tested but not deployed, since W9
+> ([below](#the-funnel-in-enforce-mode-w9)).
 
 ## Purpose
 
@@ -60,7 +62,9 @@ uv run kitsunox eval run <dataset> --predictor funnel       # enforce mode, from
 
 - **Input:** every version Stage 1 triaged (`triage.jsonl`), with Stages 2-3's findings for
   those routed to them (`ast.jsonl`). Unrouted versions carry only Stage 1 findings, but those
-  can still combine.
+  can still combine. In enforce mode Stage 4 works only on the versions that enter it (gate
+  survivors, git dependencies, audits, follow-ons) and writes every other line through
+  ([below](#the-funnel-in-enforce-mode-w9)).
 - **Fetches:** for the versions `wants_repo` picks (any stage flagged it, or it updates a
   watched package), at most `MAX_REPO_COMPARISONS` (2,000) a run, flagged versions first
   (see [Comparison budget](#comparison-budget)): the repository's refs and one source archive
@@ -96,8 +100,8 @@ uv run kitsunox eval run <dataset> --predictor funnel       # enforce mode, from
 
 Since step 3 W5 ([decision 0030](../decisions/0030-funnel-gates-and-audit-sample.md)) Stages 1-3
 record their gates on their decisions, and Stage 4 records, on its own, how enforce mode would
-have treated each version. Shadow mode (`--funnel shadow`, the only one built) correlates every
-version as before: no finding, no decision and no report changes.
+have treated each version. Shadow mode (`--funnel shadow`, the default and the deployed mode)
+correlates every version as before: no finding, no decision and no report changes.
 
 - **Entry or exit, exactly one per version** (`_funnel_plan`, one pass after the lookups are
   planned): `entered` is `funnel.stage4_entry`: `gates` (passed gate 3 with no drop on the way),
@@ -131,6 +135,48 @@ version as before: no finding, no decision and no report changes.
   definitions' version, `AUDIT_RATES`, the SHA-256 of the deployment's audit salt, never the
   salt, and the mode). The counts are over the final lines (a line the follow-on pass replaces
   is counted once).
+
+## The funnel in enforce mode (W9)
+
+`--funnel enforce` (step 3 W9, [decision 0030](../decisions/0030-funnel-gates-and-audit-sample.md#enforce-mode-w9))
+is built and tested; the deployment stays in shadow mode until the owner switches. Stage 4 then:
+
+- **Indexes the run once** (`_enforce_plan`, one pass over `RunVersions(triage, ast)`): each
+  version's entry (`stage4_entry`) or the code of the gate that stops it (`stage4_exit`), its
+  pre-Stage-4 score, and whether Stages 2-3 read it. The **work set** is the versions with an
+  `entered` value: `gates`, `git-dependency` (the git-dependency plan, made first over the
+  versions that want one, `SourceDependencyLookup.wants`, funnel versions before audits),
+  `audit`, and later `follow-on`.
+- **Plans, looks up, compares and correlates the work set only.** The undeclared-dependency
+  plan sees the work set with the audits last; the repository comparisons are the versions
+  that entered through the gates with a signal, flagged first, then by pre-Stage-4 score
+  (highest first), then in triage order, then at most `MAX_AUDIT_COMPARISONS` (10) audits, all
+  within `MAX_REPO_COMPARISONS` (the rest `over-budget`). Unflagged watched-package updates are
+  no longer compared. Audits are planned last everywhere, so under a cap they never displace a
+  funnel version.
+- **Writes every other line through** as text (`appended`): the version's `triage.jsonl` line
+  unparsed, or its `ast.jsonl` version when Stages 2-3 read it, with one appended decision
+  (`dropped_decision`): not reported, `code` the stopping gate's, `score` the pre-Stage-4
+  score, reason `score X; dropped at gN: <code>[:<stratum>]` (`exited at g2:
+  no-files:<stratum>` for a version without files). `correlate.jsonl` keeps one line per
+  triaged version, in triage order, so the ledger, the report, the viewer and the follow-on
+  history read it as before. No list of the run's lines is held (a 13 GB `MemoryMax`): the
+  index keeps a few bytes per version (`tests/stages/test_enforce.py` checks that each line is
+  parsed once, plus the work set, and that the peak memory stays far below the run's size).
+- **Runs the follow-on pass over every line,** as in shadow mode: a dropped follower of a
+  reported release is checked (its tarball fetched if needed), correlated with the findings it
+  has plus `ctx.follow_on`, and enters as `follow-on`; a chain started by a `via=audit` report
+  carries `via=audit`.
+- **Reports a subset of shadow mode's reports** on the same run: equal when no dropped
+  version's full analysis reports and no report rests on a comparison enforce mode no longer
+  makes (an unflagged watched update, or a version that entered without a signal). The
+  difference is the reports shadow mode marks `via=audit` whose version no audit draw carried
+  on, plus any such comparison-only report (none in the 13 measured runs: no report rested on a
+  repository rule alone).
+
+A pending run whose Stage 1 decisions carry no gate code (written before the funnel) is redone
+from Stage 1 (`collect._resume_from`), and a re-score keeps the run's recorded mode
+(`collect.run_funnel`). `kitsunox correlate` on its own is always shadow.
 
 ## Comparison budget
 

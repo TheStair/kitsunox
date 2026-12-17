@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from kitsunox.core.models import (
     ArtifactRef,
     Candidate,
@@ -20,9 +22,17 @@ from kitsunox.core.models import (
     VersionSnapshot,
 )
 from kitsunox.core.rules import NOT_EVALUATED, RuleContext
+from kitsunox.stages import funnel
 from kitsunox.stages.funnel import AUDIT_RATES, TEST_SALT, GateDecision, audit_draw
 from kitsunox.stages.ingest import write_jsonl
-from kitsunox.stages.triage import BATCH_SIBLING, batch_forwarded, gated, triage, triage_run
+from kitsunox.stages.triage import (
+    BATCH_SIBLING,
+    batch_audited,
+    batch_forwarded,
+    gated,
+    triage,
+    triage_run,
+)
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
 CTX = RuleContext(as_of=T0)
@@ -135,3 +145,35 @@ def test_triage_run_writes_the_gated_candidates_and_batches(tmp_path: Path) -> N
         "g1:pass:signal",
         "g1:pass:batch-sibling",
     ]
+
+
+def test_enforce_reads_the_audited_gate1_drops_in_batches_of_their_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W9: in enforce mode Stage 2 also reads the gate-1 drops an audit draw carries on, each
+    package's in a batch of its own (its previous release fetched as usual)."""
+    # Every clean drop is drawn (pi = 1): the quiet version is audited.
+    monkeypatch.setattr(funnel, "AUDIT_RATES", {**AUDIT_RATES, ("g1", "clean"): 1.0})
+    write_jsonl(tmp_path / "changes.jsonl", [HOOKED, SIBLING, QUIET])
+    shadow, shadow_batches = triage_run(tmp_path, CTX)
+    assert [b.name for b in shadow_batches] == ["kx"]
+    triaged = (tmp_path / "triage.jsonl").read_bytes()
+    candidates, batches = triage_run(tmp_path, CTX, mode="enforce")
+    assert candidates == shadow and (tmp_path / "triage.jsonl").read_bytes() == triaged
+    assert [b.name for b in batches] == ["kx", "quiet"] and batches[0] == shadow_batches[0]
+    audited = batches[1]
+    assert audited.base == QUIET.previous and not audited.forwarded
+    (version,) = audited.versions
+    assert version.history[-1].code == "g1:drop:no-signal:clean"
+    assert version.history[-1].audit == 1.0
+    written = (tmp_path / "batches.jsonl").read_bytes().splitlines()
+    assert [PackageBatch.load_json(line) for line in written] == list(batches)
+
+
+def test_batch_audited_takes_only_drops_an_audit_draw_carries_on() -> None:
+    other = change("other", "1.0.3")
+    drawn, missed = (gated([triage(c, CTX)])[0] for c in (QUIET, other))
+    decision = drawn.history[-1]
+    drawn = drawn.model_copy(update={"history": (decision.model_copy(update={"audit": 0.005}),)})
+    (batch,) = batch_audited([drawn, missed, *gated([triage(HOOKED, CTX)])])
+    assert batch.name == "quiet" and batch.versions == (drawn,)

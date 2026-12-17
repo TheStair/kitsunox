@@ -23,6 +23,7 @@ from kitsunox.ecosystems.npm.rules.undeclared import RULES as NPM_UNDECLARED_RUL
 from kitsunox.rules.agents import RULES as AGENT_RULES
 from kitsunox.rules.capabilities import RULES as GENERIC_CODE_RULES
 from kitsunox.stages.ast import CodeRule, record_ast
+from kitsunox.stages.funnel import FunnelMode
 
 CODE_RULES: Final[tuple[CodeRule, ...]] = (
     *GENERIC_CODE_RULES,
@@ -39,7 +40,12 @@ CODE_RULES: Final[tuple[CodeRule, ...]] = (
 
 
 def run_code_stage(
-    data: DataDir, run_id: str, *, workers: int = 8, client: httpx.Client | None = None
+    data: DataDir,
+    run_id: str,
+    *,
+    workers: int = 8,
+    client: httpx.Client | None = None,
+    funnel: FunnelMode = "shadow",
 ) -> tuple[PackageBatch, ...]:
     return record_ast(
         data,
@@ -51,4 +57,5 @@ def run_code_stage(
         load_entries=load_sources,
         workers=workers,
         client=client,
+        mode=funnel,
     )

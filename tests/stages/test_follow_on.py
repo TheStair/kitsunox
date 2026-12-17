@@ -761,3 +761,41 @@ def test_a_follow_on_knows_how_its_earlier_release_was_reported() -> None:
     later = release("2.0.2", 15, previous=entry.release)
     follow = lookup(TREES)(entry, later)
     assert follow is not None and follow.previous_via == "audit"
+
+
+def test_enforce_rescues_a_dropped_follower(tmp_path: Path) -> None:
+    """W9: the follow-on pass still reads every line in enforce mode. A follower gate 1 dropped
+    (written through, never correlated) is correlated with what it still holds of the reported
+    release before it, and reported, entering Stage 4 as `follow-on`; a chain carries on."""
+    by_version = stealer_run(tmp_path, "2.0.1", "2.0.2", "2.0.3", "other")
+    drop = "g1:drop:no-signal:clean"
+    leader = ("g1:pass:watched", "g2:pass:signal", "g3:pass:signal")
+    lines = [
+        coded(by_version["2.0.1"], *leader),
+        coded(by_version["2.0.2"], drop),
+        coded(by_version["2.0.3"], drop),
+        coded(by_version["other"], drop),
+    ]
+    write_jsonl(tmp_path / "triage.jsonl", lines)
+    out = correlate_run(tmp_path, CTX, RULES, follow_on=lookup(TREES), mode="enforce")
+    first, second, third, other = (c.history[-1] for c in out)
+    assert [first.forwarded, second.forwarded, third.forwarded] == [True, True, True]
+    assert [first.via, second.via, third.via] == ["funnel", "follow-on", "follow-on"]
+    assert second.entered == third.entered == "follow-on"
+    assert other.reason == f"score 0; dropped at g1: {drop[len('g1:drop:') :]}"
+    assert not other.forwarded and other.entered is None
+    assert len((tmp_path / "correlate.jsonl").read_bytes().splitlines()) == 4
+    info = json.loads((tmp_path / CORRELATE_INFO).read_text())
+    assert info["follow_on"]["newly_reported"] == 2
+    funnel = info["funnel"]
+    assert funnel["entered"] == {"gates": 1, "git-dependency": 0, "follow-on": 2, "audit": 0}
+    assert funnel["exits"] == {"g1": {"no-signal:clean": 1}}
+    out.close()
+
+    # A dropped leader no audit carried on is not correlated in enforce mode, so its chain is
+    # lost: shadow mode reports it `via` audit (the test above), enforce reports none of it.
+    lines[0] = coded(by_version["2.0.1"], drop)
+    write_jsonl(tmp_path / "triage.jsonl", lines)
+    out = correlate_run(tmp_path, CTX, RULES, follow_on=lookup(TREES), mode="enforce")
+    assert not any(c.history[-1].forwarded for c in out)
+    out.close()

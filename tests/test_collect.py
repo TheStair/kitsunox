@@ -13,6 +13,7 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
+import kitsunox.cli
 import kitsunox.collect
 import kitsunox.stages.ast
 import kitsunox.stages.static
@@ -25,6 +26,7 @@ from kitsunox.collect import (
     _resume_from,
     collect,
     rescore_run,
+    run_funnel,
     run_stages,
 )
 from kitsunox.core.models import Candidate, Finding, PackageBatch, Severity, StageDecision
@@ -52,6 +54,7 @@ from kitsunox.evaluation.labels import LabelSet, label_store
 from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.stages.capture import read_triage
 from kitsunox.stages.funnel import FunnelMode, GateDecision
+from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.intel import TRIAGE_INFO
 from kitsunox.stages.static import STAGE_ID as STATIC_STAGE
 from kitsunox.stages.static import WILL_RETRY
@@ -961,10 +964,91 @@ def test_shadow_mode_only_adds_fields_to_the_findings_and_the_report(
     assert report(shadow) == report(before)
 
 
-def test_collect_refuses_enforce_until_it_is_built(tmp_path: Path) -> None:
-    result = CliRunner().invoke(
-        app, ["collect", "--data-dir", str(tmp_path), "--funnel", "enforce", "--no-notify"]
-    )
-    assert result.exit_code == 2 and "only `shadow`" in result.output
-    with pytest.raises(ValueError, match="not built yet"):
-        run_stages(DataDir(tmp_path), "x", lambda: None, funnel="enforce")
+def test_an_enforce_tick_keeps_one_line_per_version_and_a_rescore_keeps_the_mode(
+    tmp_path: Path, registry: Router
+) -> None:
+    """W9: `collect --funnel enforce` runs the stages in enforce mode (decision 0030): Stage 4
+    works only on the versions that enter it, and every other line is written through with the
+    gate that stopped it. The tick reports what shadow mode reports when no drop's full
+    analysis reports, and a re-score keeps the run's mode."""
+
+    def tick(directory: Path, funnel: FunnelMode) -> Path:
+        data = DataDir(directory)
+        save_watchlist(data, AS_OF - timedelta(hours=1))
+        save_labels(data)
+        (directory / "state").mkdir(parents=True, exist_ok=True)
+        (directory / "state" / AUDIT_SALT).write_bytes(b"s" * AUDIT_SALT_BYTES)  # same draws
+        feed_from(registry, 0)
+        manifest = collect(
+            data, now=AS_OF, log=lambda _: None, clients=registry.client, funnel=funnel
+        ).manifest
+        assert manifest is not None
+        return data.run_dir(manifest.run_id)
+
+    shadow, enforce = tick(tmp_path / "shadow", "shadow"), tick(tmp_path / "enforce", "enforce")
+    triaged = list(read_triage(enforce))
+    versions = correlated_lines(enforce)
+    assert len(versions) == len(triaged)
+    for version in versions:
+        decision = version.history[-1]
+        assert decision.stage == "correlate" and decision.code is not None
+        if decision.entered is None:  # written through: the gate that stopped it
+            assert not decision.forwarded and "at g" in decision.reason
+    info = json.loads((enforce / "correlate.json").read_bytes())["funnel"]
+    assert info["mode"] == info["gates"]["mode"] == "enforce"
+    reports = [
+        Report.model_validate_json((run / REPORT_DIR / "report.json").read_bytes())
+        for run in (shadow, enforce)
+    ]
+    assert [(e.name, e.version) for e in reports[1].entries] == [
+        (e.name, e.version) for e in reports[0].entries if e.via != "audit"
+    ]
+    assert run_funnel(enforce) == "enforce" and run_funnel(shadow) == "shadow"
+    rescore_run(DataDir(tmp_path / "enforce"), enforce.name, registry.client, AS_OF)
+    assert json.loads((enforce / "correlate.json").read_bytes())["funnel"]["mode"] == "enforce"
+
+
+def test_the_cli_passes_enforce_to_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+
+    def stop(*_: object, funnel: str, **__: object) -> NoReturn:
+        seen.append(funnel)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(kitsunox.cli, "collect", stop)
+    args = ["collect", "--data-dir", str(tmp_path), "--no-notify", "--funnel"]
+    CliRunner().invoke(app, [*args, "enforce"])
+    assert seen == ["enforce"]
+    assert CliRunner().invoke(app, [*args, "nonsense"]).exit_code == 2
+
+
+def test_a_pending_run_from_before_the_funnel_resumes_from_stage1(
+    tmp_path: Path, registry: Router
+) -> None:
+    """W9: a pending run whose Stage 1 decisions have no gate code was written before the
+    funnel; it is redone from Stage 1, so a run never continues under mixed semantics. A run
+    whose Stage 4 ran is left as it is."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    coded = (run_dir / "triage.jsonl").read_bytes()
+    legacy = [
+        c.model_copy(
+            update={"history": tuple(d.model_copy(update={"code": None}) for d in c.history)}
+        )
+        for c in read_triage(run_dir)
+    ]
+    write_jsonl(run_dir / "triage.jsonl", legacy)
+    assert _resume_from(run_dir) is None  # finished
+    (run_dir / "correlate.jsonl").unlink()
+    assert _resume_from(run_dir) == 1
+    (run_dir / "triage.jsonl").write_bytes(coded)
+    assert _resume_from(run_dir) == 4
+    (run_dir / "triage.jsonl").write_bytes(b"")  # no versions: nothing to mix
+    assert _resume_from(run_dir) == 4

@@ -291,24 +291,18 @@ PopularityOption = Annotated[
 
 class FunnelChoice(StrEnum):
     """`--funnel` (decision 0030): `shadow` computes and records every gate and drops
-    nothing; `enforce` (step 3 W9) is not built yet and is refused."""
+    nothing; `enforce` drops what the gates drop, except what an audit draw carries on."""
 
     SHADOW = "shadow"
     ENFORCE = "enforce"
-
-
-def _funnel(choice: FunnelChoice) -> FunnelChoice:
-    if choice is not FunnelChoice.SHADOW:
-        raise typer.BadParameter("only `shadow` until enforce mode is built (decision 0030)")
-    return choice
 
 
 FunnelOption = Annotated[
     FunnelChoice,
     typer.Option(
         "--funnel",
-        callback=_funnel,
-        help="The funnel's mode: shadow records every gate and drops nothing (decision 0030).",
+        help="The funnel's mode (decision 0030): shadow records every gate and drops nothing; "
+        "enforce drops what the gates drop, except an audit sample.",
     ),
 ]
 WatchlistOption = Annotated[

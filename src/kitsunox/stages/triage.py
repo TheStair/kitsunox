@@ -27,7 +27,8 @@ lookups), so Stage 1 as a whole is no longer a pure function of `changes.jsonl` 
 Since W5 (decision 0030) the forward decision is gate 1's (`gated`, `stages/funnel.gate1`): a
 signal from the metadata or intel findings, the routes above, an incomplete intel lookup, or a
 batch sibling; `flagged` stays the metadata rules'. In shadow mode it drops nothing the routes
-didn't already leave out.
+didn't already leave out. In enforce mode (W9) Stage 2 also reads the gate-1 drops an audit draw
+carries on (`batch_audited`), so their losses can be measured.
 
 Forwarded work is handed to Stage 2 as `PackageBatch`es: one per package per run, holding every
 version of that package in the run (also the unflagged ones: they are cheap once the package is
@@ -54,7 +55,7 @@ from kitsunox.core.scoring import SEVERITY_ORDER as SEVERITY_ORDER
 from kitsunox.core.scoring import at_least as at_least
 from kitsunox.ecosystems.npm.rules.metadata import RULES as NPM_RULES
 from kitsunox.ecosystems.npm.rules.metadata import has_install_hook
-from kitsunox.stages.funnel import TEST_SALT, batch_sibling, gate1, recorded
+from kitsunox.stages.funnel import TEST_SALT, FunnelMode, batch_sibling, gate1, recorded
 from kitsunox.stages.ingest import changes_file, read_changes, write_jsonl
 
 STAGE_ID: Final = "triage"
@@ -116,10 +117,13 @@ def _unpacked_size(snapshot: VersionSnapshot) -> int | None:
     return snapshot.artifact.unpacked_size if snapshot.artifact else None
 
 
-def batch_forwarded(candidates: Sequence[Candidate]) -> tuple[PackageBatch, ...]:
-    """Group candidates by package; keep packages with at least one forwarded version. Versions
-    are ordered by publish time (then version string); the base is the earliest version's
-    previous version, so nothing published since the last batch is skipped."""
+def batch_forwarded(
+    candidates: Sequence[Candidate], keep: Callable[[PackageBatch], bool] | None = None
+) -> tuple[PackageBatch, ...]:
+    """Group candidates by package; keep packages with at least one forwarded version (`keep`:
+    another test). Versions are ordered by publish time (then version string); the base is the
+    earliest version's previous version, so nothing published since the last batch is
+    skipped."""
     by_package: dict[tuple[str, str], list[Candidate]] = {}
     for candidate in candidates:
         ref = candidate.change.new.ref
@@ -130,9 +134,20 @@ def batch_forwarded(candidates: Sequence[Candidate]) -> tuple[PackageBatch, ...]
         batch = PackageBatch(
             ecosystem=ecosystem, name=name, base=group[0].change.previous, versions=tuple(group)
         )
-        if batch.forwarded:
+        if batch.forwarded if keep is None else keep(batch):
             batches.append(batch)
     return tuple(batches)
+
+
+def batch_audited(candidates: Sequence[Candidate]) -> tuple[PackageBatch, ...]:
+    """Enforce mode's other Stage 2 input (decision 0030): the gate-1 drops an audit draw
+    carries on (`StageDecision.audit` set), as batches of their own, one per package, each
+    version diffed against its own previous release as usual (Stage 2 fetches it). A package
+    with a passing version has none: its other versions are batch siblings."""
+    audited = [
+        c for c in candidates if not c.history[-1].forwarded and c.history[-1].audit is not None
+    ]
+    return batch_forwarded(audited, keep=lambda _: True)
 
 
 def _publish_order(candidate: Candidate) -> tuple[str, str]:
@@ -151,18 +166,24 @@ def triage_run(
     *,
     intel: IntelStep | None = None,
     salt: bytes = TEST_SALT,
+    mode: FunnelMode = "shadow",
 ) -> tuple[tuple[Candidate, ...], tuple[PackageBatch, ...]]:
     """Triage every change of a recorded run. Writes `triage.jsonl` (one Candidate per change,
     in the run's change order) and `batches.jsonl` (the forwarded PackageBatches, by package).
     `ctx.as_of` should be the run's `as_of`. `intel` (Stage 1's intel, decision 0029) adds its
     findings to the triaged candidates first. Then gate 1 (`gated`, decision 0030) decides
     what Stage 2 reads, over the metadata and intel findings together; `salt` is the audit
-    draw's (`DataDir.audit_salt`)."""
+    draw's (`DataDir.audit_salt`). In enforce `mode` the gate-1 drops an audit draw carries on
+    are batches too (`batch_audited`), in package order with the others."""
     candidates = tuple(triage(c, ctx) for c in read_changes(changes_file(run_dir)))
     if intel is not None:
         candidates = tuple(intel(candidates))
     candidates = gated(candidates, salt)
     batches = batch_forwarded(candidates)
+    if mode == "enforce":
+        batches = tuple(
+            sorted((*batches, *batch_audited(candidates)), key=lambda b: (b.ecosystem, b.name))
+        )
     write_jsonl(run_dir / "triage.jsonl", candidates)
     write_jsonl(run_dir / "batches.jsonl", batches)
     return candidates, batches

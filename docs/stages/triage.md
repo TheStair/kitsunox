@@ -126,6 +126,10 @@ the batches are formed and anything is written (`triage.gated`):
 - **Shadow mode drops nothing:** the versions gate 1 drops are the ones Stage 1 never routed
   before (they still reach Stage 4, as before); the only change to Stage 2's input is the few
   versions the intel's signal, a score of 4 or an incomplete lookup now route.
+- **Enforce mode** (W9, `--funnel enforce`): `triage.jsonl` is the same; `batches.jsonl` also
+  holds the gate-1 drops an audit draw carries on (`audit` set; `triage.batch_audited`), one
+  batch per package, each version diffed against its own previous release, so the audit can
+  measure what gate 1 loses.
 - **Measured** on the 16 runs of 2026-12-17 (replayed offline from W4's lookups,
   `/srv/kitsunox/notes/step3/w5-gate1.json`): see the decision note.
 

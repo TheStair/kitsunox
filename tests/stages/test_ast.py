@@ -13,6 +13,7 @@ from kitsunox.core.models import (
     PackageVersionRef,
     PublishInfo,
     Severity,
+    StageDecision,
     VersionSnapshot,
 )
 from kitsunox.ecosystems.npm.entry import load_sources
@@ -346,3 +347,54 @@ def test_a_partially_read_previous_is_no_base_for_a_version_read_whole() -> None
     whole, partial = seen
     assert whole.before is None and whole.install_files_before is None
     assert partial.before is not None
+
+
+def gates(*codes: tuple[str, str, float | None]) -> tuple[StageDecision, ...]:
+    """A history of funnel decisions: (stage, code, audit rate)."""
+    return tuple(
+        StageDecision(stage=stage, forwarded=":pass:" in code, reason="r", code=code, audit=audit)
+        for stage, code, audit in codes
+    )
+
+
+def test_enforce_analyses_only_what_gate2_or_an_audit_let_through() -> None:
+    """W9: a version an earlier gate stopped passes through Stage 3 unchanged, with no Stage 3
+    decision, but its files are still the next version's base."""
+    trees = {"1.0.0": BASE, "1.0.1": NEW, "1.0.2": NEW, "1.0.3": NEW}
+    g1 = ("triage", "g1:pass:new", None)
+    stopped = gates(g1, ("static", "g2:drop:no-code-change:clean", None))
+    audited = gates(g1, ("static", "g2:drop:no-code-change:low", 0.05))
+    passed = gates(g1, ("static", "g2:pass:code-changed", None))
+    batch = PackageBatch(
+        ecosystem="npm",
+        name="kx",
+        base=snap("1.0.0"),
+        versions=tuple(
+            Candidate(change=Change(new=snap(v), previous=snap(p)), history=h)
+            for v, p, h in (
+                ("1.0.1", "1.0.0", stopped),
+                ("1.0.2", "1.0.1", audited),
+                ("1.0.3", "1.0.2", passed),
+            )
+        ),
+    )
+    fetched: list[str] = []
+
+    def tree_of(s: VersionSnapshot) -> dict[str, bytes]:
+        fetched.append(s.ref.version)
+        return trees[s.ref.version]
+
+    shadow = analyse_batch(batch, tree_of, CapabilityCache(None), [GainedNetwork()])
+    assert [c.history[-1].stage for c in shadow.versions] == ["ast", "ast", "ast"]
+    assert shadow.versions[0].history[-1].flagged  # 1.0.1 gained the network
+    fetched.clear()
+    enforce = analyse_batch(
+        batch, tree_of, CapabilityCache(None), [GainedNetwork()], mode="enforce"
+    )
+    first, second, third = enforce.versions
+    assert first == batch.versions[0]  # passed through as it came
+    assert [c.history[-1].stage for c in (second, third)] == ["ast", "ast"]
+    # 1.0.1 was not analysed, but loaded as 1.0.2's base: 1.0.2 gained nothing.
+    assert second.history[-1].code == "g3:drop:no-finding" and not second.findings
+    assert third.history[-1].code == "g3:drop:no-finding"
+    assert fetched == ["1.0.0", "1.0.1", "1.0.2", "1.0.3"]
