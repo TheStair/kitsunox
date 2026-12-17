@@ -348,7 +348,10 @@ Key invariants:
   the daily summaries pushed with git to the private reports repository
   (`reporting/daily.py`, `reports_repo.py`, decision 0026): package text in them is defanged
   (`util.text.defang`) and escaped, git runs without a shell and never with package text on its
-  command line, and reports never go into the code repository.
+  command line, and reports never go into the code repository. The tool owns `latest.md` and
+  `daily/` in that clone: a push refused because the remote moved is rebuilt on the remote
+  with this clone's versions of them, never merged or rebased; the publish step logs any
+  failure (only a `DiskSpaceError` propagates).
 - Analysis never reads the clock; it uses the run's `as_of`.
 - Tarballs are only ever extracted with `extract_tar_gz`. The one other reader is
   `stream_tar_gz` (decision 0021), which reads a hooked version over the 32 MB cap once as a
@@ -358,9 +361,14 @@ Key invariants:
 - A systemd timer runs `kitsunox collect` hourly. On the VM it is the isolated system service
   (`kitsunox-collect.timer` as the `kitsunox` user against `/srv/kitsunox/data`,
   `tools/deploy/install.sh`, decision 0027: read-only code, `ProtectSystem=strict`, writes
-  only the data paths, `UMask=0002` so the reviewer's group shares them; logs to the journal,
+  only the data paths (only the data directory required: a missing reports clone never stops
+  a tick), `UMask=0002` so the reviewer's group shares them; logs to the journal,
   `journalctl -u kitsunox-collect`; root never follows a path the service can write, and
-  nobody runs git in the reports clone; never run a second collector next to it). Elsewhere:
+  nobody runs git in the reports clone; never run a second collector next to it). A missing
+  disk is never a silent skip: `collect --require-mount` records the tick as crashed, alerts
+  like a crash and exits 1 (the unit is `failed`), and the daily summaries name every gap
+  between recorded ticks as missed ticks (`notify.missed_ticks`), webhook or not. Unit
+  changes deploy with `install.sh`; `update.sh` changes code only. Elsewhere:
   `kitsunox schedule systemd` (a user timer) or launchd's `schedule plist` on macOS, against
   `data/`. A tick is: ingest, then Stages 1-4; Stage 2 captures tarballs (~47 GB/day on this
   VM, measured 2026-12-17; ~122 GB/day of blobs in all) before npm deletes them, and right
@@ -374,7 +382,12 @@ Key invariants:
   that references it (packuments 3 days, npm tarballs 30 days up to 1 MiB stored and 7 days
   above, GitHub archives 1 day, the rest `--keep-days`, 7), unless pinned (OSV-named) or held.
   Runs older than the packument lifetime are pruned: they can't be replayed and lose their
-  intermediate outputs (`triage`, `batches`, `static`, `ast` `.jsonl`). See
+  intermediate outputs (`triage`, `batches`, `static`, `ast` `.jsonl`). A run directory with
+  no manifest (a crashed tick) never stops the prune; a manifest that is there but can't be
+  read stops it before anything is deleted (`ManifestUnreadableError`, logged each tick); a
+  file it can't delete is logged and skipped. `kitsunox rescore` keeps what it writes
+  group-writable whatever the umask. `RESCORE_ORIGINALS` and `RESCORE_INFO` are defined once,
+  in `core/run.py`. See
   `docs/decisions/0006-scheduled-collection-and-retention.md` and `0023`. After a long gap a chained run
   reads at most `MAX_RUN_FEED_SPAN` of the feed, so the catch-up is split over several ticks
   (a single 4-day run of 405k changes peaked at 27.6 GB in Stage 0 on the 30 GB VM).

@@ -8,7 +8,11 @@ sandbox systemd builds from the unit:
 - the whole file system is read-only (`ProtectSystem=strict`) except the data directory and the
   paths given as writable (the reports clone, the NVMe cache directory); `/home`, `/root` and
   `/run/user` are hidden (`ProtectHome=yes`), so nothing the collector does can reach the
-  reviewer's checkout, keys or shell configuration; `/tmp` is private;
+  reviewer's checkout, keys or shell configuration; `/tmp` is private. The data directory is
+  required: without it systemd refuses to start the tick (`226/NAMESPACE`, a failed unit). The
+  other writable paths are optional (`ReadWritePaths=-PATH`): a missing reports clone only
+  fails the daily summaries' push (logged each tick), never the collection, and a missing
+  NVMe directory is reported by the mount check below;
 - it can't gain privileges (`NoNewPrivileges=yes`), make set-user-ID or set-group-ID files
   (`RestrictSUIDSGID=yes`), change kernel settings or cgroups, read the kernel log or load
   modules. `PrivateDevices=` is left off: Stage 4's process pool needs `/dev/shm` for its
@@ -18,8 +22,15 @@ sandbox systemd builds from the unit:
   `kitsunox` group) can read everything and record verdicts in the same data directory;
 - memory is capped below the VM's 16 GB (`MemoryHigh=11G`, `MemoryMax=13G`: the kernel kills a
   runaway tick before the machine runs out), CPU and I/O priority are low;
-- it starts only when both data disks are mounted (`ConditionPathIsMountPoint=`): without them
-  a tick would fill the OS disk or lose its cache directory;
+- it runs only when both data disks are mounted: without them a tick would fill the OS disk or
+  lose its cache directory. `collect --require-mount PATH` checks each one first, and if one
+  is missing it does nothing else and fails loudly: it records the tick as crashed (when the
+  data directory itself is mounted), posts the same Discord alert as a crash, if a webhook is
+  set, and exits 1, so the unit is `failed` (`systemctl --failed`). The check is in `collect`
+  rather than in systemd: a `Condition...=` that fails is a silent skip, and an `Assert...=`
+  leaves the unit inactive without starting anything that could record or alert. Ticks that
+  never ran at all (the machine down, the SSD missing, a tick killed at `MemoryMax`) show up
+  in the next tick's daily summary as missed ticks (`notify.missed_ticks`);
 - it logs to the journal (`journalctl -u kitsunox-collect`; the reviewer reads it as a member of
   `adm` or `systemd-journal`), never to a file the service can write: systemd opens an
   `append:` file as root before it drops privileges, and follows symlinks, so a service that
@@ -85,7 +96,15 @@ class SystemService:
 
     @property
     def argv(self) -> tuple[str, ...]:
-        return (str(self.executable), "collect", "--data-dir", str(self.data_dir), *self.retention)
+        mounts = [a for m in self.mounts for a in ("--require-mount", str(m))]
+        return (
+            str(self.executable),
+            "collect",
+            "--data-dir",
+            str(self.data_dir),
+            *mounts,
+            *self.retention,
+        )
 
 
 def _path(value: Path) -> str:
@@ -114,7 +133,8 @@ def system_units(service: SystemService) -> dict[str, str]:
         raise UnitValueError("the interval must be at least 10 minutes")
     user = _name(service.user)
     exec_start = " ".join(_path(Path(a)) if i == 0 else _arg(a) for i, a in enumerate(service.argv))
-    writable = " ".join(_path(p) for p in (service.data_dir, *service.read_write))
+    # The data directory is required; the other paths are optional (`-`: skipped if missing).
+    writable = " ".join([_path(service.data_dir), *(f"-{_path(p)}" for p in service.read_write)])
     mounts = [_path(p) for p in service.mounts]
     header = "# Written by `kitsunox schedule system` (tools/deploy/install.sh, decision 0027).\n"
     unit = "".join(
@@ -124,8 +144,8 @@ def system_units(service: SystemService) -> dict[str, str]:
             "Description=Kitsunox collection tick (isolated system service)\n",
             f"Wants=network-online.target {NVME_UNIT}\n",
             f"After=network-online.target {NVME_UNIT}\n",
+            # Ordering only: `collect --require-mount` checks them, loudly (module docstring).
             *([f"RequiresMountsFor={' '.join(mounts)}\n"] if mounts else []),
-            *(f"ConditionPathIsMountPoint={m}\n" for m in mounts),
             "\n",
             "[Service]\n",
             "Type=oneshot\n",

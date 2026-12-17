@@ -2,6 +2,7 @@ import json
 import plistlib
 import shutil
 import subprocess
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from kitsunox.core.retention import DEFAULT_RETENTION, RetentionPolicy
 from kitsunox.core.run import DataDir, IngestRequest, PopularityMode, record_ingest
 from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REPLICATE_URL, NpmEcosystem
 from kitsunox.notify import Message, Tick, TickRecord, append_tick, read_ticks
-from kitsunox.util.disk import GIB
+from kitsunox.util.disk import GIB, DiskSpaceError
 
 runner = CliRunner()
 
@@ -254,6 +255,12 @@ def test_report_daily_prints_one_day(tmp_path: Path, monkeypatch: pytest.MonkeyP
     today = now.date()
     result = runner.invoke(app, ["report", "daily", today.isoformat(), *args])
     assert result.stdout.startswith(f"# Kitsunox today so far: {today} (UTC), as of 23:59 UTC")
+    # A day before the tick log's first record: no tick counts, which read as an outage.
+    older = (yesterday - timedelta(days=20)).isoformat()
+    result = runner.invoke(app, ["report", "daily", older, *args])
+    assert result.exit_code == 0, result.output
+    assert "- No tick is recorded for this day (the tick log starts" in result.stdout
+    assert "Ticks: 0" not in result.stdout and "collection was down" not in result.stdout
     assert not (tmp_path / "runs").exists()  # it only reads
     tomorrow = (today + timedelta(days=1)).isoformat()
     for bad in (["daily"], ["daily", "17-12-2026"], ["daily", tomorrow], ["r1", "2026-12-17"]):
@@ -294,6 +301,77 @@ def test_collect_publishes_daily_summaries_best_effort(
     result = runner.invoke(app, args)
     assert result.exit_code == 0, result.output
     assert "reports repo: off, .env unreadable (UnicodeDecodeError)" in result.output
+
+    # A `~user` that doesn't exist: pathlib's RuntimeError escaped and failed every tick.
+    monkeypatch.undo()
+    monkeypatch.setattr(cli, "collect", lambda data, **_: Tick(manifest=None))
+    monkeypatch.setenv("KITSUNOX_REPORTS_REPO", "~no-such-user-kx/reports")
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "reports repo: off, KITSUNOX_REPORTS_REPO can't be expanded" in result.output
+
+    # Anything the publish step raises is logged; only a full disk propagates.
+    def failing(error: Exception) -> Callable[..., str]:
+        def publish(data_root: Path, repo: Path, *, now: datetime) -> str:
+            raise error
+
+        return publish
+
+    monkeypatch.setattr(cli, "reports_repo_setting", lambda: tmp_path / "reports")
+    monkeypatch.setattr(cli, "publish_daily", failing(RuntimeError("odd")))
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "reports repo: FAILED (RuntimeError: odd); retried next tick" in result.output
+    monkeypatch.setattr(cli, "publish_daily", failing(DiskSpaceError("full")))
+    result = runner.invoke(app, args)
+    assert isinstance(result.exception, DiskSpaceError)
+
+
+def test_collect_refuses_to_run_without_its_disks_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A missing disk was a silent skip (ConditionPathIsMountPoint=). Now the tick does nothing
+    # but fails: recorded as crashed, alerted like a crash, exit 1 (the unit is `failed`).
+    posted: list[tuple[str | None, str]] = []
+
+    def post(url: str | None, message: Message, log: object) -> bool:
+        posted.append((url, str(message)))
+        return url is not None
+
+    ran: list[DataDir] = []
+
+    def fake_collect(data: DataDir, **_: object) -> Tick:
+        ran.append(data)
+        return Tick(manifest=None)
+
+    monkeypatch.setattr(cli, "post_update", post)
+    monkeypatch.setattr(cli, "collect", fake_collect)
+    monkeypatch.setenv("KITSUNOX_DISCORD_WEBHOOK", "https://discord.com/api/webhooks/1/x")
+    nvme = tmp_path / "nvme"  # a directory, not a mount point
+    nvme.mkdir()
+    data = tmp_path / "data"
+    args = ["collect", "--data-dir", str(data), "--require-mount", "/"]
+    result = runner.invoke(app, [*args, "--require-mount", str(nvme)])
+    assert result.exit_code == 1
+    assert f"collect: FAILED, not mounted: {nvme}; nothing done" in result.output
+    assert ran == []
+    (record,) = read_ticks(data / "state")
+    assert record.crashed == f"not mounted: {nvme}" and record.run_id is None
+    ((_, content),) = posted
+    assert "Not mounted" in content and "tick failed" in content
+    result = runner.invoke(app, [*args, "--require-mount", str(nvme)])
+    assert result.exit_code == 1 and len(posted) == 1  # alerted like a crash: once a day
+    assert len(read_ticks(data / "state")) == 2
+
+    # The data directory on the missing disk: nothing is written there (it would land on the
+    # disk below the mount point); the alert goes out every tick.
+    under = nvme / "data"
+    result = runner.invoke(app, ["collect", "--data-dir", str(under), "--require-mount", str(nvme)])
+    assert result.exit_code == 1 and not under.exists() and len(posted) == 2
+
+    result = runner.invoke(app, args)  # every disk mounted: the tick runs
+    assert result.exit_code == 0, result.output
+    assert len(ran) == 1
 
 
 def test_there_is_no_sandbox_command(tmp_path: Path, router: Router) -> None:

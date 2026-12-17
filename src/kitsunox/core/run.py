@@ -102,6 +102,11 @@ STATIC_SNAPSHOT = "static-snapshot.json"
 CAPTURE_SNAPSHOT = "capture-snapshot.json"
 CORRELATE_SNAPSHOT = "correlate-snapshot.json"
 STAGE_SNAPSHOTS = (STATIC_SNAPSHOT, CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT)
+# A re-score (`collect.rescore_run`) keeps the tick's outputs once in this subdirectory of the
+# run, and records when it re-scored in `RESCORE_INFO`. Defined here, the lowest module the
+# re-score, the ledger and retention all import.
+RESCORE_ORIGINALS = "before-rescore"
+RESCORE_INFO = "rescore.json"
 CHAIN_OVERLAP = timedelta(minutes=15)
 # A run catches up on a gap this long (the machine was off or offline). Matches retention.
 MAX_CHAIN_GAP = timedelta(days=7)

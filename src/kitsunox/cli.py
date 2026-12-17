@@ -16,7 +16,6 @@ import typer
 from kitsunox import __version__
 from kitsunox.collect import (
     DEFAULT_KEEP_DAYS,
-    RESCORE_INFO,
     collect,
     hold_now,
     is_npm_tarball,
@@ -26,12 +25,14 @@ from kitsunox.collect import (
 )
 from kitsunox.core.retention import (
     DEFAULT_RETENTION,
+    ManifestUnreadableError,
     RetentionPolicy,
     prune,
     prune_caches,
 )
 from kitsunox.core.rules import RuleContext
 from kitsunox.core.run import (
+    RESCORE_INFO,
     DataDir,
     DataDirBusyError,
     IngestRequest,
@@ -99,6 +100,7 @@ from kitsunox.notify import (
     render_daily,
     render_disk,
     render_tick,
+    render_unmounted,
     save_state,
     summary_due,
     tick_record,
@@ -107,7 +109,7 @@ from kitsunox.reporting.daily import render_day
 from kitsunox.reporting.publish import publish_report
 from kitsunox.reporting.queue import QUEUE_DIR, Queue, build_queue, write_queue
 from kitsunox.reporting.report import REPORT_DIR, Report
-from kitsunox.reporting.reports_repo import publish_daily, reports_repo_setting
+from kitsunox.reporting.reports_repo import ReportsRepoError, publish_daily, reports_repo_setting
 from kitsunox.reporting.verdicts import (
     OWNER,
     REASONS,
@@ -127,7 +129,9 @@ from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.review import run_correlate_stage
 from kitsunox.stages.static import record_static
 from kitsunox.stages.triage import triage_run
+from kitsunox.util.disk import DiskSpaceError
 from kitsunox.util.env import env_value
+from kitsunox.util.files import group_writable_umask
 
 app = typer.Typer(help="Flag likely software supply chain attacks in recent npm releases.")
 ingest_app = typer.Typer(help="Stage 0: collect recent releases into Change records.")
@@ -636,9 +640,12 @@ def rescore_cmd(
     if not runs:
         typer.echo("no runs to re-score", err=True)
         raise typer.Exit(code=2)
+    # The reviewer runs this in the data directory the service shares (decision 0027): what it
+    # writes stays group-writable even under umask 0022 (`rescore_run` also sets the modes of
+    # the directory it creates, which retention deletes from).
     try:
         for run_id in runs:
-            with data.lock():
+            with data.lock(), group_writable_umask():
                 summary = rescore_run(data, run_id, lambda: None, datetime.now(UTC))
                 queue = build_queue(data, NPM, days=days)
                 if queue is not None:
@@ -898,12 +905,21 @@ def collect_cmd(
     notify_each_tick: Annotated[
         bool, typer.Option(help="Also post a brief update after every tick.")
     ] = False,
+    require_mount: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--require-mount",
+            help="A mount point the tick needs (repeat). If one is not mounted, nothing is "
+            "done: the tick is recorded as crashed, alerted like a crash, and exits 1.",
+        ),
+    ] = None,
 ) -> None:
     """One unattended collection tick: refresh watchlist/labels when stale, record a chained
     ingest run, run Stages 1-4 and the report, prune old runs, then post the daily summary when
     one is due, and push the daily summaries to the private reports repository if
     KITSUNOX_REPORTS_REPO (environment or .env) names a clone of it. Exits 0 without doing
-    anything (and without posting) if another tick is running."""
+    anything (and without posting) if another tick is running; exits 1 if a --require-mount
+    path is not mounted."""
 
     def log(message: str) -> None:
         typer.echo(f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ} {message}")
@@ -918,6 +934,10 @@ def collect_cmd(
         except (OSError, UnicodeError) as exc:  # a broken .env must not stop collection
             log(f"notify: off, .env unreadable ({type(exc).__name__})")
     data = DataDir(data_dir)
+    missing = [m for m in require_mount or () if not os.path.ismount(m)]
+    if missing:
+        _unmounted(data, missing, webhook, log)
+        raise typer.Exit(code=1)
     try:
         with data.lock():
             log("collect: start")
@@ -947,6 +967,33 @@ def collect_cmd(
             log("collect: done")
     except DataDirBusyError as exc:
         log(f"collect: skipped, {exc}")
+
+
+def _unmounted(
+    data: DataDir, missing: list[Path], webhook: str | None, log: Callable[[str], None]
+) -> None:
+    """A disk the tick needs is not mounted (decision 0027): do nothing else, but loudly. The
+    tick is recorded as crashed and alerted like a crash (at most once a day), unless the data
+    directory is on a missing disk itself: then nothing may be written there (it would go to
+    the disk below the mount point), and the alert is posted every tick, with no state to
+    remember it by. The caller exits 1, so systemd marks the unit failed."""
+    started = datetime.now(UTC)
+    names = ", ".join(map(str, missing))
+    log(f"collect: FAILED, not mounted: {names}; nothing done")
+    message = render_unmounted(missing, started=started)
+    root = data.root.resolve()
+    if any(root.is_relative_to(m.resolve()) for m in missing):
+        if webhook is not None:
+            post_update(webhook, message, log)
+        return
+    try:
+        with data.lock():
+            _record_tick(
+                data, TickRecord(started=started, minutes=0, crashed=f"not mounted: {names}"), log
+            )
+            _post_crash(data, webhook, message, log)
+    except DataDirBusyError as exc:
+        log(f"collect: not recorded, {exc}")
 
 
 def _record_tick(data: DataDir, record: TickRecord, log: Callable[[str], None]) -> None:
@@ -1019,16 +1066,28 @@ def _post_daily(data: DataDir, webhook: str | None, log: Callable[[str], None]) 
 
 def _publish_daily(data: DataDir, log: Callable[[str], None]) -> None:
     """The daily summaries to the reports repository, if one is set (decision 0026).
-    Best-effort: a failure is logged, the tick is unaffected, the next tick tries again."""
+    Best-effort, as `collect`'s steps: any failure, a bad setting included, is logged, the
+    tick is unaffected and the next tick tries again. Only a `DiskSpaceError` propagates (it
+    is never caught as one step's failure)."""
     try:
         repo = reports_repo_setting()
     except (OSError, UnicodeError) as exc:  # a broken .env must not stop collection
         log(f"reports repo: off, .env unreadable ({type(exc).__name__})")
         return
+    except ReportsRepoError as exc:  # a setting that can't be used: configuration
+        log(f"reports repo: off, {exc}")
+        return
+    except DiskSpaceError:
+        raise
+    except Exception as exc:  # anything else reading it: still never fails the tick
+        log(f"reports repo: off, setting unreadable ({type(exc).__name__}: {exc})")
+        return
     if repo is None:
         return
     try:
         log(f"reports repo: {publish_daily(data.root, repo, now=datetime.now(UTC))}")
+    except DiskSpaceError:
+        raise
     except Exception as exc:  # output only: never fails the tick
         log(f"reports repo: FAILED ({type(exc).__name__}: {exc}); retried next tick")
 
@@ -1265,6 +1324,9 @@ def data_prune(
     except DataDirBusyError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
+    except ManifestUnreadableError as exc:
+        typer.echo(f"prune: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     typer.echo(f"retention: {policy.describe()}\n{report.describe()}; {caches.describe()}; {hold}")
 
 
@@ -1354,26 +1416,34 @@ def schedule_systemd(
 
 @schedule_app.command("system")
 def schedule_system(
-    data_dir: Annotated[Path, typer.Option(help="The data directory (absolute).")] = DATA_DIR,
+    data_dir: Annotated[
+        Path, typer.Option(help="The data directory (absolute).", readable=False)
+    ] = DATA_DIR,
     executable: Annotated[
-        Path, typer.Option(help="The installed `kitsunox` (absolute).")
+        Path, typer.Option(help="The installed `kitsunox` (absolute).", readable=False)
     ] = EXECUTABLE,
     read_write: Annotated[
         list[Path] | None,
         typer.Option(
-            help="Another path the service may write, besides the data directory (repeat; "
-            f"default {' '.join(map(str, READ_WRITE))})."
+            help="Another path the service may write, besides the data directory; optional "
+            "(skipped if missing; repeat; "
+            f"default {' '.join(map(str, READ_WRITE))}).",
+            readable=False,
         ),
     ] = None,
     mount: Annotated[
         list[Path] | None,
         typer.Option(
-            help="A mount point the service needs; it doesn't start without it (repeat; "
-            f"default {' '.join(map(str, MOUNTS))})."
+            help="A mount point the service needs: `collect --require-mount` fails the tick, "
+            "loudly, without it (repeat; "
+            f"default {' '.join(map(str, MOUNTS))}).",
+            readable=False,
         ),
     ] = None,
     user: Annotated[str, typer.Option(help="The system user (and group) it runs as.")] = USER,
-    home: Annotated[Path, typer.Option(help="That user's home: the working directory.")] = HOME,
+    home: Annotated[
+        Path, typer.Option(help="That user's home: the working directory.", readable=False)
+    ] = HOME,
     interval_minutes: Annotated[int, typer.Option(min=10)] = 60,
     keep_days: KeepDaysOption = None,
     keep_repo_days: KeepRepoDaysOption = None,
@@ -1386,7 +1456,8 @@ def schedule_system(
     collect` every INTERVAL_MINUTES as a system user that can write only the data paths.
     `tools/deploy/install.sh` runs this as root; then: systemctl daemon-reload && systemctl
     enable --now kitsunox-collect.timer. Every --keep-* option is written, defaults included,
-    so a code update never changes retention by itself."""
+    so a code update never changes retention by itself. The paths are only written into the
+    units, never read: they may belong to the service user (its home is 0750)."""
     policy, _ = _retention(
         keep_days, keep_repo_days, keep_packument_days, keep_tarball_days, keep_small_tarball_days
     )

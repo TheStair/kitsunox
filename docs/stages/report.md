@@ -145,7 +145,10 @@ When `KITSUNOX_REPORTS_REPO` (environment or `.env`) names a clone of the privat
 repository, `collect` ends each tick by writing `daily/YYYY-MM-DD.md` for each complete day of
 the last 7 not written yet and `latest.md` (today so far), then commits with a fixed message
 and pushes (`reporting/reports_repo.py`). A failed push is logged and retried on the next
-tick; a remote that moved on is rebased onto once. Git runs without a shell, hooks, prompts or
+tick; a push refused because the remote moved on is rebuilt on the remote with this clone's
+`latest.md` and `daily/` (the tool owns them), never merged, so a remote edit can't wedge it
+(decision 0026). A summary names gaps of over 90 minutes between ticks as missed ticks, and a
+day older than the tick log (14 days) says its tick data is no longer kept. Git runs without a shell, hooks, prompts or
 package text on its command line, and the code repository is refused as a target. Log lines
 start with `reports repo:`.
 

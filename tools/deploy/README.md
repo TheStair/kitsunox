@@ -27,14 +27,24 @@ writing only its data. Why, and how storage is split across the VM's disks:
 | `/etc/kitsunox/known_hosts` | `root:kitsunox` 0644 | From `github_known_hosts`. |
 | `/etc/systemd/system/kitsunox-collect.{service,timer}` | root | Written by `kitsunox schedule system` from the deployed code. |
 
-The service runs `/opt/kitsunox/venv/bin/kitsunox collect --data-dir /srv/kitsunox/data` with
-every `--keep-*` option written out, as `User=kitsunox`, `UMask=0002`, hourly
-(`OnBootSec=5min`, `OnUnitActiveSec=60min`), with `ProtectSystem=strict`, `ProtectHome=yes`,
-`ReadWritePaths=` the three data paths, `PrivateTmp=yes`,
-`NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, the kernel protections, `MemoryHigh=11G`,
-`MemoryMax=13G`, `Nice=10`, `IOSchedulingClass=idle`, only when `/srv/kitsunox` and `/mnt/nvme`
-are mounted, logging to the journal (`journalctl -u kitsunox-collect`). See it with
-`systemctl cat kitsunox-collect.service`.
+The service runs `/opt/kitsunox/venv/bin/kitsunox collect --data-dir /srv/kitsunox/data
+--require-mount /srv/kitsunox --require-mount /mnt/nvme` with every `--keep-*` option written
+out, as `User=kitsunox`, `UMask=0002`, hourly (`OnBootSec=5min`, `OnUnitActiveSec=60min`), with
+`ProtectSystem=strict`, `ProtectHome=yes`, `ReadWritePaths=/srv/kitsunox/data
+-/srv/kitsunox/reports -/mnt/nvme/kitsunox` (the data directory required; the other two
+optional, `-`), `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, the kernel
+protections, `MemoryHigh=11G`, `MemoryMax=13G`, `Nice=10`, `IOSchedulingClass=idle`, logging to
+the journal (`journalctl -u kitsunox-collect`). See it with `systemctl cat
+kitsunox-collect.service`.
+
+**When something is missing, the tick fails loudly** (never a silent skip):
+
+| Missing | What happens |
+|---|---|
+| `/mnt/nvme` (or `/srv/kitsunox`) not mounted | `collect --require-mount` does nothing else, logs `collect: FAILED, not mounted: ...`, records the tick as crashed, posts the crash alert (once a day) if a Discord webhook is set, and exits 1: the unit is `failed` (`systemctl --failed`). |
+| `/srv/kitsunox/data` | systemd can't set up the sandbox: the unit fails with `226/NAMESPACE` before `collect` runs. |
+| `/srv/kitsunox/reports` | Collection runs; each tick logs `reports repo: FAILED (...)` until the clone is there. |
+| Any tick that never recorded (the above, a tick killed at `MemoryMax`, the VM down) | The next daily summaries (`latest.md`, the day's file, the Discord summary) name the gap: "no tick for N hours (HH:MM-HH:MM UTC)". |
 
 **Root never follows a path the service can change.** The service owns the data directory, the
 reports clone and `/mnt/nvme/kitsunox`, so it could plant a symbolic link in any of them, and
@@ -110,9 +120,12 @@ lists all five, defaults included, so a code update never changes how long data 
   refuses it by default for exactly this reason. Read the daily summaries on GitHub, in a clone
   of your own, or as plain files (`less /srv/kitsunox/reports/latest.md`).
 - **Check it:** `systemctl list-timers kitsunox-collect.timer`, `systemctl status
-  kitsunox-collect.service`, `journalctl -u kitsunox-collect -f` (as a member of `adm` or
-  `systemd-journal`, which Azure's default user is). A tick now:
+  kitsunox-collect.service`, `systemctl --failed`, `journalctl -u kitsunox-collect -f` (as a
+  member of `adm` or `systemd-journal`, which Azure's default user is). A tick now:
   `sudo systemctl start --no-block kitsunox-collect.service`.
+- **Re-scores** (`kitsunox rescore`) make what they write group-writable whatever your umask;
+  a prune that still can't delete a file logs `files could not be deleted` and goes on
+  (`chmod -R g+w` the directory it names).
 
 ## Update the code
 
@@ -125,7 +138,8 @@ It waits for a running tick to finish (the data lock), then fetches from the rep
 holding the lock, so a tick never runs half-updated code (a tick that starts meanwhile logs
 `collect: skipped` and the next one runs normally). If the new build doesn't run, the previous
 commit is rebuilt and the script fails. It doesn't touch the units: if a release changes them
-(or you want other retention), run `install.sh` again.
+(or you want other retention), run `install.sh` again. The ultrareview fixes of PR #1 did
+(`--require-mount`, optional writable paths): deploy them with `install.sh`.
 
 ## Undo
 
@@ -140,8 +154,10 @@ or has the `kitsunox` group in their user manager (a restart of `user@UID.servic
 
 ## Tested, and not
 
-`tests/test_deploy.py` checks the unit text, that systemd accepts it (`systemd-analyze
-verify`), that the scripts parse, are `shellcheck` clean and refuse to run without root, that
+`tests/test_deploy.py` checks the unit text (the required and optional writable paths, the
+mounts `collect --require-mount` checks, no silent `Condition...=`), that systemd accepts it
+(`systemd-analyze verify`), that `install.sh` passes the paths the unit expects, that the
+scripts parse, are `shellcheck` clean and refuse to run without root, that
 the scripts' lock is the same lock `DataDir.lock` takes, ref resolution, and the pinned host
 keys. The build path (`deploy_code`: clone, check out, uv Python, `uv sync`, run, roll back) was
 run without root into a temporary prefix. The rest needs root and was not run before the first

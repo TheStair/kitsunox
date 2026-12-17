@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import stat
 import threading
 import weakref
 from array import array
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 WRITE_ATTEMPTS = 3
@@ -45,6 +48,37 @@ def sync_file(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def group_writable_umask() -> Iterator[None]:
+    """Clear the umask's group bits meanwhile, so what is created is group-writable (see
+    `share_with_group`); the umask is restored after."""
+    previous = os.umask(0o022)
+    os.umask(previous & ~0o070)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+def share_with_group(root: Path) -> None:
+    """Make `root` and everything under it group-writable (directories `g+rwx`, files `g+rw`),
+    whatever the umask was when they were made. The data directory is shared by the service
+    user and the reviewer through their group (decision 0027): a directory one of them makes
+    under umask 0022 would keep the other from deleting or replacing what is in it. Links are
+    neither followed nor changed."""
+    for directory, _, files in os.walk(root):
+        _add_mode(Path(directory), 0o070)
+        for name in files:
+            _add_mode(Path(directory) / name, 0o060)
+
+
+def _add_mode(path: Path, bits: int) -> None:
+    mode = path.lstat().st_mode
+    if stat.S_ISLNK(mode) or mode & bits == bits:
+        return
+    path.chmod(stat.S_IMODE(mode) | bits)
 
 
 class LineFile:

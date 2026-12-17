@@ -39,7 +39,14 @@ from kitsunox.core.retention import read_hold
 from kitsunox.core.run import DataDir
 from kitsunox.evaluation.ledger import LIVE_DIR
 from kitsunox.evaluation.live import LiveReport, LogLine, Missed, live_paths, read_log
-from kitsunox.notify import TickRecord, read_ticks
+from kitsunox.notify import (
+    MAX_TICK_LINES,
+    TickRecord,
+    missed_hours,
+    missed_ticks,
+    read_ticks,
+    spans_text,
+)
 from kitsunox.reporting.markdown import code_span, hidden_flag, text
 from kitsunox.reporting.report import REPORT_DIR, Report, ReportEntry
 from kitsunox.util.text import defang, strip_hidden
@@ -71,6 +78,17 @@ class DayInputs:
     live: Live | None
     # `run_id name@version` of the misses whose tarball is in the label hold and on disk.
     kept: frozenset[str] = frozenset()
+    # The tick log's first record (None: empty), and whether it is full (`MAX_TICK_LINES`:
+    # older records were dropped). A day before that record has no tick data any more.
+    log_start: datetime | None = None
+    log_full: bool = False
+    # Spans of the day in which no tick ran (`notify.missed_ticks`).
+    missed: tuple[tuple[datetime, datetime], ...] = ()
+
+    @property
+    def ticks_known(self) -> bool:
+        """Whether the tick log still covers the day (at least from some time in it)."""
+        return self.log_start is not None and self.log_start.astimezone(UTC).date() <= self.day
 
 
 def runs_of_day(runs_root: Path, day: date) -> tuple[str, ...]:
@@ -86,10 +104,19 @@ def runs_of_day(runs_root: Path, day: date) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
-def day_inputs(data_root: Path, day: date, ticks: Sequence[TickRecord] | None = None) -> DayInputs:
-    """What the summary of `day` is built from. `ticks`: the tick log, if already read."""
+def day_inputs(
+    data_root: Path,
+    day: date,
+    ticks: Sequence[TickRecord] | None = None,
+    *,
+    as_of: datetime | None = None,
+) -> DayInputs:
+    """What the summary of `day` is built from. `ticks`: the tick log, if already read;
+    `as_of`: the time of a summary of today so far (a gap since the last tick counts)."""
     if ticks is None:
         ticks = read_ticks(data_root / "state")
+    midnight = datetime.combine(day, datetime.min.time(), tzinfo=UTC)
+    log_start = min((t.started for t in ticks), default=None)
     runs = runs_of_day(data_root / "runs", day)
     reports = []
     for run_id in runs:
@@ -106,6 +133,9 @@ def day_inputs(data_root: Path, day: date, ticks: Sequence[TickRecord] | None = 
         reports=tuple(reports),
         live=live,
         kept=kept_tarballs(data_root, live),
+        log_start=log_start,
+        log_full=len(ticks) >= MAX_TICK_LINES,
+        missed=tuple(missed_ticks(ticks, midnight, midnight + timedelta(days=1), until=as_of)),
     )
 
 
@@ -179,7 +209,7 @@ def _live_report(live_dir: Path, dataset: str) -> LiveReport | None:
 
 def render_day(data_root: Path, day: date, *, as_of: datetime | None = None) -> str:
     """The summary of `day`; `as_of` for a day not over yet (today so far)."""
-    return render_daily(day_inputs(data_root, day), as_of=as_of)
+    return render_daily(day_inputs(data_root, day, as_of=as_of), as_of=as_of)
 
 
 def render_daily(inputs: DayInputs, *, as_of: datetime | None = None) -> str:
@@ -211,6 +241,8 @@ def render_daily(inputs: DayInputs, *, as_of: datetime | None = None) -> str:
 
 def _collection(inputs: DayInputs) -> list[str]:
     ticks = inputs.ticks
+    if not inputs.ticks_known:
+        return _without_ticks(inputs)
     if not ticks and not inputs.runs:
         return ["- No tick ran: collection was down or not scheduled."]
     runs = [t for t in ticks if t.run_id is not None]
@@ -227,6 +259,19 @@ def _collection(inputs: DayInputs) -> list[str]:
         f"{offline:,} offline or an outage, nothing written" if offline else "",
     ]
     out = [f"- Ticks: {len(ticks):,}{_paren(problems)}"]
+    start = inputs.log_start
+    if inputs.log_full and start is not None and start.astimezone(UTC).date() == inputs.day:
+        out.append(
+            f"  - the tick log starts at {start.astimezone(UTC):%H:%M} UTC this day: earlier "
+            "ticks of the day are no longer kept"
+        )
+    if inputs.missed:
+        out.append(
+            f"  - **no tick for {missed_hours(inputs.missed):,.1f} hours** "
+            f"({spans_text(inputs.missed)}): the machine was down, the unit failed before "
+            "`collect` could record (a missing disk), a tick was killed at its memory cap, or "
+            "the data directory was busy; see `journalctl -u kitsunox-collect`"
+        )
     if crashed:
         out.append(f"  - crashed: {_counts(crashed)}")
     if failed:
@@ -261,6 +306,38 @@ def _collection(inputs: DayInputs) -> list[str]:
     else:
         out.append("- Disk free: not recorded")
     return out
+
+
+def _without_ticks(inputs: DayInputs) -> list[str]:
+    """A day the tick log doesn't cover: what the runs still kept say, and no tick counts,
+    which would read as a day collection was down. The log keeps the last `MAX_TICK_LINES`
+    ticks (two weeks): `kitsunox report daily` of an older day lands here."""
+    start = inputs.log_start
+    if start is None:
+        if not inputs.runs:
+            return ["- No tick ran: collection was down or not scheduled."]
+        head, why = "no tick is recorded for this day", "the tick log is empty"
+    elif inputs.log_full:
+        head = "tick data is no longer kept for this day"
+        why = (
+            f"the tick log keeps the last {MAX_TICK_LINES:,} ticks and now starts "
+            f"{start.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+        )
+    else:
+        head = "no tick is recorded for this day"
+        why = f"the tick log starts {start.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+    if not inputs.runs:
+        return [f"- {head[0].upper()}{head[1:]} ({why}), and no run of it is kept."]
+    best = _best(inputs.reports)
+    packages = len({e.name for e, _ in best})
+    return [
+        f"- Ticks: not known: {head} ({why})",
+        f"- Runs: {len(inputs.runs):,}, {len(inputs.reports):,} with a report",
+        f"- Releases seen: {sum(r.versions for r in inputs.reports):,} (in the reports kept)",
+        f"- Reported: {len(best):,} {_plural(len(best), 'version')} in {packages:,} "
+        f"{_plural(packages, 'package')}",
+        "- Disk free: not recorded",
+    ]
 
 
 def _reported(inputs: DayInputs) -> list[str]:

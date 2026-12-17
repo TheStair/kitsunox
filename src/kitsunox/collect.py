@@ -84,6 +84,8 @@ from kitsunox.core.rules import RuleContext
 from kitsunox.core.run import (
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
+    RESCORE_INFO,
+    RESCORE_ORIGINALS,
     STATIC_SNAPSHOT,
     DataDir,
     IngestDegradedError,
@@ -126,7 +128,7 @@ from kitsunox.stages.static import WILL_RETRY, needs_retry, record_static
 from kitsunox.stages.triage import triage_run
 from kitsunox.util.disk import GIB, DiskSpaceError, free_bytes, gib
 from kitsunox.util.env import env_value
-from kitsunox.util.files import atomic_write
+from kitsunox.util.files import atomic_write, share_with_group
 from kitsunox.util.http import FetchError, Snapshot
 
 WATCHLIST_MAX_AGE = timedelta(days=7)
@@ -270,7 +272,7 @@ def collect(
 
         return give_up_on_the_floor
 
-    for run_id, start in _stages_pending(data, now, exclude=manifest.run_id):
+    for run_id, start in _stages_pending(data, now, exclude=manifest.run_id, log=log):
         if not room(f"stages of {run_id}"):
             break
         resume = f"Stage {start}" if start < REPORT_ONLY else "the report"
@@ -435,8 +437,6 @@ RESCORED_OUTPUTS: Final = (
     CORRELATE_SNAPSHOT,
     REPORT_DIR,
 )
-RESCORE_ORIGINALS: Final = "before-rescore"
-RESCORE_INFO: Final = "rescore.json"
 
 
 def rescore_run(
@@ -462,6 +462,9 @@ def rescore_run(
                 shutil.copytree(source, staging / name)
             elif source.exists():
                 shutil.copy2(source, staging / name)
+        # The reviewer runs re-scores, maybe under umask 0022; the service must still be able
+        # to delete what retention deletes in here (decision 0023).
+        share_with_group(staging)
         staging.rename(originals)
     before = Report.model_validate_json((originals / REPORT_DIR / "report.json").read_bytes())
     summary, report = run_stages(data, run_id, client, seeded=True)
@@ -534,8 +537,12 @@ def _queue(data: DataDir, days: int) -> str:
     )
 
 
-def _stages_pending(data: DataDir, now: datetime, *, exclude: str) -> list[tuple[str, int]]:
-    """Recent runs with unfinished stages, oldest first, with the stage to resume from."""
+def _stages_pending(
+    data: DataDir, now: datetime, *, exclude: str, log: Log | None = None
+) -> list[tuple[str, int]]:
+    """Recent runs with unfinished stages, oldest first, with the stage to resume from. A run
+    whose manifest can't be read is skipped (and logged): it must not stop every tick. The
+    prune refuses to run past it, and says so (`ManifestUnreadableError`)."""
     runs = data.root / "runs"
     pending = []
     for run_dir in sorted(runs.iterdir()) if runs.exists() else ():
@@ -544,7 +551,15 @@ def _stages_pending(data: DataDir, now: datetime, *, exclude: str) -> list[tuple
             continue
         if (run_dir / "retention.json").exists() or (run_dir / GIVEN_UP).exists():
             continue
-        manifest = RunManifest.load_json(manifest_path.read_bytes())
+        try:
+            manifest = RunManifest.load_json(manifest_path.read_bytes())
+        except (OSError, ValueError) as exc:
+            if log is not None:
+                log(
+                    f"stages: {run_dir.name} skipped, its manifest can't be read "
+                    f"({type(exc).__name__})"
+                )
+            continue
         if now - manifest.as_of > STAGES_CATCH_UP:
             continue
         start = _resume_from(run_dir)

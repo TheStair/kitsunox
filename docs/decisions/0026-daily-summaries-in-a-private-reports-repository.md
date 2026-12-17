@@ -56,19 +56,31 @@ clone:
 
 1. write `daily/YYYY-MM-DD.md` for every complete UTC day of the last 7 (from the first day in
    the tick log) whose file is not in the clone yet, and a day with no tick says collection was
-   down. A day already written is rewritten only when its own runs' reports changed: each file
+   down. Gaps of more than 90 minutes between recorded ticks are named as missed ticks (a
+   failed unit, the machine down), and a day the tick log no longer covers (it keeps the last
+   336 ticks) says so instead of "Ticks: 0". A day already written is rewritten only when its own runs' reports changed: each file
    ends with an HTML comment holding a fingerprint of them (`daily.reports_fingerprint`: each
    run of the day and its `report.json` digest, or none yet). So a run of day D whose report is
    written after D's file (a catch-up resumed the next day, a run whose stages were skipped for
    disk, a rebuilt report) is added to D's file at the next tick;
 2. rewrite `latest.md` with today so far;
-3. `git add`, `git commit` (a fixed message, `Kitsunox daily summary`; only those paths) when
-   something changed, then `git push origin HEAD`.
+3. `git add` (only those paths, never a removal), `git commit` (a fixed message, `Kitsunox
+   daily summary`) when something changed, then `git push origin HEAD`.
 
 A failed push is logged and the commits wait in the clone: the next tick pushes them. A push
-rejected because the remote moved on (say a README added on GitHub) is rebased onto the remote
-once (`git pull --rebase`, aborted on a conflict) and pushed again. Anything else that fails is
-logged as `reports repo: FAILED (...)`; the tick is never affected.
+refused because the remote moved on (a README added on GitHub, an edit to `latest.md`, another
+clone's push) is rebuilt on the remote, never merged: `git fetch` of the branch, then
+`git reset --mixed` to it (the remote's history and tree in the index, this clone's files left
+in the work tree), the owned paths (`latest.md`, `daily/`) staged and committed over it,
+`git reset --hard HEAD` so the work tree matches, and one more push. The tool owns those files,
+so its versions win; everything else on the remote stays. Until the ultrareview of PR #1 this
+was `git pull --rebase`, aborted on a conflict: since every tick rewrites `latest.md`, one
+remote change to it conflicted again on every tick and the push never recovered. If the fetch
+fails, or the remote has nothing the clone lacks, the push simply failed and is retried.
+Anything else that fails is logged as `reports repo: FAILED (...)`; the tick is never
+affected. That covers every exception of the publish step, a `KITSUNOX_REPORTS_REPO` that
+can't be expanded (`~nosuchuser/...`, which raised `RuntimeError` and failed every tick)
+included; only a `DiskSpaceError` propagates, as everywhere in `collect`.
 
 Git runs as a subprocess with an argument list, never a shell; nothing from a package reaches
 a command line (the message is fixed, the paths are dates; a test records every command).
@@ -110,5 +122,9 @@ clone rather than at its top.
 - The misses listed are those of the newest live evaluation by the end of the day, from any
   run (labels arrive days after a release); "new" means labelled since the build before.
 - The tick log keeps 14 days, so at most 7 complete days are written back; older days are
-  never written.
+  never written. `kitsunox report daily` of a day older than the tick log says its tick data
+  is no longer kept (and lists what the kept runs and reports still say), instead of zero
+  ticks.
+- A file someone edits on GitHub is overwritten by the next tick's version: `latest.md` at
+  once, a day's file at its next rewrite. Notes belong in other files, which are kept.
 - Pushing is output, like the Discord post: it never affects what a run records.

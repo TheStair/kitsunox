@@ -49,10 +49,14 @@ of packuments, 21.5 GB of GitHub archives, ~220 MB per hourly run directory, and
   no reviewer keys, checkouts or credentials), `PrivateTmp=yes`,
   `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, the kernel protections, `MemoryHigh=11G` /
   `MemoryMax=13G` (the 16 GB VM has no swap: a runaway tick is throttled, then killed, before the
-  machine goes down), `Nice=10`, `IOSchedulingClass=idle`, and it starts only when both data
-  disks are mounted (`RequiresMountsFor=`, `ConditionPathIsMountPoint=`); it logs to the
-  journal (`journalctl -u kitsunox-collect`), not to `data/logs/collect.log` as the brief
-  asked: see "Root never follows the service's paths" below;
+  machine goes down), `Nice=10`, `IOSchedulingClass=idle`, and it runs only when both data
+  disks are mounted (`RequiresMountsFor=` for ordering, `collect --require-mount` for the
+  check: a missing disk fails the tick loudly, see "A missing disk is loud" below); it logs to
+  the journal (`journalctl -u kitsunox-collect`), not to `data/logs/collect.log` as the brief
+  asked: see "Root never follows the service's paths" below. Only the data directory is a
+  required writable path; the reports clone and the NVMe directory are optional
+  (`ReadWritePaths=/srv/kitsunox/data -/srv/kitsunox/reports -/mnt/nvme/kitsunox`), so a
+  missing reports clone costs the daily push, never the collection;
 - secrets move from the reviewer's `.env` to `/etc/kitsunox/env` (`root:kitsunox` 0640), read
   by systemd (`EnvironmentFile=`). The reports clone pushes over SSH with a deploy key that can
   write to that repository only (`/etc/kitsunox/reports_deploy_key`, `kitsunox` 0400), with
@@ -92,6 +96,26 @@ symbolic link anywhere in them, and anything root does there would act on the li
   the user running git. Git refuses another user's repository for exactly that reason
   (`safe.directory`), so the README says to read the summaries on GitHub, in a clone of one's
   own, or as plain files.
+
+**A missing disk is loud** (ultrareview of PR #1). The unit first had
+`ConditionPathIsMountPoint=` for both disks: a failed condition is a silent skip (the unit
+is not failed, nothing is posted, and every alert path lives inside `collect`). An
+`Assert...=` fails the start but leaves the unit inactive, without running anything that
+could record or alert, and an `OnFailure=` unit would need its own alert command and state.
+The simplest design that is never silent: `kitsunox schedule system` passes each mount to
+`collect --require-mount PATH`, which checks them before anything else. If one is missing it
+does nothing else, records the tick as crashed (`not mounted: PATH`) when the data directory's
+own disk is there, posts the crash alert (at most once a day) if a webhook is set, and exits 1,
+so the unit is `failed` (`systemctl --failed`). The data directory on a missing disk can't be
+written at all (it would land on the OS disk under the mount point); then the alert goes out
+every tick, with no state to rate-limit it. Under the sandbox that case doesn't reach
+`collect`: the required `ReadWritePaths=` entry fails the unit with `226/NAMESPACE` first.
+
+Ticks that never ran or never recorded (the SSD missing, a tick killed at `MemoryMax`, the
+machine down, the data directory busy) are noticed without a webhook too: the daily summaries
+(`latest.md`, each day's file, `kitsunox report daily`) and the Discord summary name every gap
+of more than 90 minutes between one recorded tick's end and the next one's start
+(`notify.missed_ticks`, `MISSED_TICK_IDLE`; tuned for the hourly timer).
 
 **One collector at a time.** The install stops if the reviewer's old user timer is still on,
 unless `--uninstall-user-timer` disables it; then it waits for the data lock, so a tick the old
@@ -149,7 +173,13 @@ signature at all and now hands `/mnt/nvme/kitsunox` to `kitsunox` on every boot.
 - The reviewer's group can read `/etc/kitsunox/env` (the GitHub token, the Discord webhook);
   that user is the owner and has sudo anyway. The deploy key is readable by `kitsunox` only.
 - `install.sh` is idempotent and is how units, retention or the reviewer change; `update.sh`
-  changes code only.
+  changes code only. The ultrareview fixes changed the unit (`--require-mount`, optional
+  writable paths): deploying them takes `install.sh`, not only `update.sh`. Old units keep
+  working with the new code (they pass no `--require-mount`), with the old silent skip.
+- A `kitsunox rescore` by the reviewer creates `before-rescore/` group-writable whatever their
+  umask (an explicit `chmod`, and the command clears the umask's group bits while it runs):
+  under umask 0022 the service could not delete the intermediates retention deletes there,
+  and the `PermissionError` stopped every prune (decision 0023's addendum).
 - Not verified before the first real install (needs root): the user and group creation,
   ownership, the units in place, the user-timer step and the deploy-key push. The build path,
   the unit text (`systemd-analyze verify`), the lock and the scripts' syntax and `shellcheck`

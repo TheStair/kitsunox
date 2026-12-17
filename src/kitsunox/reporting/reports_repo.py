@@ -8,9 +8,12 @@ changed since (a report written late: a catch-up, a run whose stages were skippe
 rebuilt report; each file ends with a fingerprint of them, `daily.reports_fingerprint`),
 rewrites `latest.md` with today so far,
 then `git add`, `git commit` with a fixed message and `git push origin HEAD`. A push that
-fails is logged and happens on the next tick (the commits wait in the clone); one rejected
-because the remote moved on (someone edited the repository on GitHub) is rebased once onto
-the remote and pushed again.
+fails is logged and happens on the next tick (the commits wait in the clone). One refused
+because the remote moved on (someone edited the repository on GitHub, another clone pushed)
+is rebuilt on the remote's history, never merged or rebased: the tool owns `latest.md` and
+`daily/`, so its versions of them are committed over the remote's and everything else the
+remote holds is kept (`push`). A remote edit to a generated file therefore never wedges the
+push.
 
 Like the Discord summary this is output, not input: it never affects a run. Git runs as a
 subprocess with an argument list, never a shell, and nothing from a package ever reaches a
@@ -55,9 +58,16 @@ class ReportsRepoError(Exception):
 
 
 def reports_repo_setting(dotenv: Path = DOTENV) -> Path | None:
-    """`KITSUNOX_REPORTS_REPO` from the environment or `.env`, if set."""
+    """`KITSUNOX_REPORTS_REPO` from the environment or `.env`, if set. Raises
+    `ReportsRepoError` for a value that can't be a path here (a `~user` that doesn't exist, or
+    `~` with no home directory)."""
     value = env_value(REPORTS_REPO_ENV, dotenv)
-    return Path(value).expanduser() if value else None
+    if not value:
+        return None
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as exc:  # pathlib: "Could not determine home directory"
+        raise ReportsRepoError(f"{REPORTS_REPO_ENV} can't be expanded ({exc})") from exc
 
 
 def run_git(args: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -152,25 +162,39 @@ def publish_daily(data_root: Path, repo: Path, *, now: datetime, runner: Runner 
         text = render_daily(day_inputs(data_root, day, ticks)) + f"\n{mark}\n"
         atomic_write(path, text.encode())
         written.append(f"{path.name} (updated)" if update else path.name)
-    latest = render_daily(day_inputs(data_root, today, ticks), as_of=now)
+    latest = render_daily(day_inputs(data_root, today, ticks, as_of=now), as_of=now)
     atomic_write(root / LATEST, latest.encode())
-    paths = [LATEST, *((DAILY_DIR,) if (root / DAILY_DIR).is_dir() else ())]
-    git.check("add", "--", *paths)
-    staged = git.run("diff", "--cached", "--quiet", "--", *paths)
-    if staged.returncode not in (0, 1):
-        raise ReportsRepoError(f"git diff failed: {problem(staged)}")
+    paths = owned_paths(root)
     wrote = f"wrote {', '.join(f'{DAILY_DIR}/{n}' for n in written)} and" if written else "wrote"
     summary = f"{wrote} {LATEST}"
-    if staged.returncode == 1:
-        identity: tuple[str, ...] = ()
-        if git.run("config", "user.email").returncode != 0:
-            name, email = COMMITTER
-            identity = ("-c", f"user.name={name}", "-c", f"user.email={email}")
-        git.check(*identity, "commit", "--quiet", "--no-verify", "-m", COMMIT_MESSAGE, "--", *paths)
-        summary += ", committed"
-    else:
-        summary += ", nothing new to commit"
-    return f"{summary}; {push(git)}"
+    summary += ", committed" if commit(git, paths) else ", nothing new to commit"
+    return f"{summary}; {push(git, paths)}"
+
+
+def owned_paths(root: Path) -> list[str]:
+    """The paths this tool writes and owns in the clone: `latest.md` and `daily/`."""
+    return [LATEST, *((DAILY_DIR,) if (root / DAILY_DIR).is_dir() else ())]
+
+
+def commit(git: Git, paths: Sequence[str]) -> bool:
+    """Stage `paths` as they are in the work tree and commit them, if that changes anything;
+    whether it committed. A file missing from the work tree is never staged as deleted (the
+    tool deletes nothing; a day someone added on the remote stays). Raises `ReportsRepoError`
+    if git fails."""
+    git.check("add", "--ignore-removal", "--", *paths)
+    staged = git.run("diff", "--cached", "--quiet")
+    if staged.returncode not in (0, 1):
+        raise ReportsRepoError(f"git diff failed: {problem(staged)}")
+    if staged.returncode == 0:
+        return False
+    identity: tuple[str, ...] = ()
+    if git.run("config", "user.email").returncode != 0:
+        name, email = COMMITTER
+        identity = ("-c", f"user.name={name}", "-c", f"user.email={email}")
+    # The index, not `-- paths`: a commit with paths takes them from the work tree, and would
+    # delete a file the remote added there (`push`).
+    git.check(*identity, "commit", "--quiet", "--no-verify", "-m", COMMIT_MESSAGE)
+    return True
 
 
 def _last_line(path: Path) -> str:
@@ -181,9 +205,15 @@ def _last_line(path: Path) -> str:
     return lines[-1] if lines else ""
 
 
-def push(git: Git) -> str:
-    """Push; if the remote moved on, rebase onto it once and push again. Never raises for a
-    push that fails: the commits stay in the clone for the next tick."""
+def push(git: Git, paths: Sequence[str] = (LATEST, DAILY_DIR)) -> str:
+    """Push. If the push is refused because the remote moved on (an edit on GitHub, another
+    clone's push), rebuild on top of it: take the remote's history and commit this clone's
+    versions of the files it owns (`paths`) over it, then push again. The work tree already
+    holds those versions, so no merge or rebase is ever needed and a remote change to
+    `latest.md` or a day's file can't wedge the push (it once could: `pull --rebase` hit the
+    same conflict every tick, since every tick rewrites `latest.md`). Anything else the remote
+    holds is kept. Never raises: a push that fails is retried on the next tick, the commits
+    waiting in the clone."""
     try:
         first = git.run("push", "--quiet", "origin", "HEAD")
         if first.returncode == 0:
@@ -191,15 +221,24 @@ def push(git: Git) -> str:
         branch = git.run("symbolic-ref", "--quiet", "--short", "HEAD")
         if branch.returncode != 0:
             return f"push FAILED ({problem(first)}; not on a branch), retried next tick"
-        pulled = git.run(
-            "pull", "--quiet", "--rebase", "--no-autostash", "origin", branch.stdout.strip()
-        )
-        if pulled.returncode != 0:
-            git.run("rebase", "--abort")
+        name = branch.stdout.strip()
+        remote = f"refs/remotes/origin/{name}"
+        fetched = git.run("fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{name}:{remote}")
+        if fetched.returncode != 0:  # unreachable, or no access: nothing to rebuild on
             return f"push FAILED ({problem(first)}), retried next tick"
+        moved = git.run("merge-base", "--is-ancestor", remote, "HEAD")
+        if moved.returncode != 1:  # 0: the remote has nothing this clone lacks
+            return f"push FAILED ({problem(first)}), retried next tick"
+        # The remote's commits become this branch's history; the index takes the remote's
+        # tree, while the work tree keeps this clone's files, which are then committed over it.
+        git.check("reset", "--quiet", "--mixed", remote)
+        commit(git, paths)
+        # Check out what the remote added or changed besides (a README): the work tree then
+        # matches the commit, so the next tick starts clean.
+        git.check("reset", "--quiet", "--hard", "HEAD")
         second = git.run("push", "--quiet", "origin", "HEAD")
         if second.returncode == 0:
-            return "pushed (after a rebase onto the remote)"
+            return "pushed (rebuilt on the remote's new commits)"
         return f"push FAILED ({problem(second)}), retried next tick"
-    except ReportsRepoError as exc:  # a timeout
+    except ReportsRepoError as exc:  # a timeout, or a step of the rebuild failed
         return f"push FAILED ({exc}), retried next tick"

@@ -2,6 +2,56 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-17: ultrareview of PR #1: eight fixes, no silent failure left
+
+**Stage(s):** deployment, retention, the reports repository, the daily summaries. No rule or
+score changes.
+**Context:** An ultrareview of PR #1 (step 2) found eight defects. Each was confirmed in the
+code, and each has a regression test that fails on the reviewed commit (checked by running the
+new tests against it).
+
+### Decisions
+- **A missing disk fails the tick loudly in `collect`, not in systemd** (decision 0027):
+  `ConditionPathIsMountPoint=` was a silent skip; `Assert...=` leaves the unit inactive with
+  nothing that could alert; an `OnFailure=` unit would need its own command and state. So the
+  unit passes `--require-mount` for each disk, and `collect` records a crashed tick, posts the
+  crash alert and exits 1. Ticks that never ran at all show as missed ticks (gaps of over 90
+  minutes in the tick log) in `latest.md`, the daily files and the Discord summary, so the
+  owner notices without a webhook too.
+- **The reports push rebuilds instead of rebasing** (decision 0026): the tool owns
+  `latest.md` and `daily/`, so a push refused because the remote moved resets the index to the
+  remote and commits this clone's files over it. `pull --rebase` conflicted on `latest.md`
+  every tick, forever, after one remote edit.
+- **Only a missing manifest is a crashed tick** (decision 0023): an unreadable one stops the
+  prune before anything is deleted, logged as a failed step every tick; the stage catch-up
+  skips that run instead of crashing the tick.
+
+### Challenges
+- **Optional writable paths:** a missing reports clone made `ReadWritePaths=` fail the whole
+  unit (226/NAMESPACE). Now `-` marks the reports clone and NVMe directory optional; the data
+  directory stays required.
+- **Re-scores under umask 0022:** `before-rescore/` was not writable by the service, and the
+  `PermissionError` on its intermediates stopped every prune. The re-score now sets the modes
+  (and clears the umask's group bits while it runs); the prune logs and skips any file it
+  can't delete (an intermediate, a blob, an index entry).
+- **`report daily` before the tick log:** printed "Ticks: 0" (or "collection was down"); now
+  says tick data is no longer kept and shows what the kept runs say.
+- **An unexpandable `KITSUNOX_REPORTS_REPO`** raised `RuntimeError` past the best-effort hook;
+  now a logged configuration error, and the publish step logs every exception but a
+  `DiskSpaceError`.
+- **`RESCORE_ORIGINALS` was defined three times**; now once in `core/run.py` (with
+  `RESCORE_INFO`), and a test checks the literal appears nowhere else.
+- **`schedule system` refused to run** for a user who can't read `/var/lib/kitsunox` (typer's
+  readability check on `--home`): four deploy tests failed in a session without the `kitsunox`
+  group. The paths are only written into the unit, so the check is off.
+  - **Why it worked:** all gates pass (3,278 tests); 25 of the new or changed tests fail on the
+    reviewed commit, at least one for each finding.
+
+### Open questions / next steps
+- The deployed unit predates these fixes: `install.sh` (not `update.sh`) writes the new one.
+- `MISSED_TICK_IDLE` assumes the hourly timer; a longer `--interval-minutes` would report
+  false gaps.
+
 ## 2026-12-17: step 2 review fixes: root never follows the service's links, honest disk figures
 
 **Stage(s):** deployment, retention, the capture, the daily summaries. No rule or score

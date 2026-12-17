@@ -28,6 +28,7 @@ from kitsunox.notify import (
     embed_chars,
     escape,
     is_webhook,
+    missed_ticks,
     post_update,
     read_ticks,
     render_crash,
@@ -280,8 +281,8 @@ def ticks_of_a_day() -> list[TickRecord]:
         TickRecord(started=at + timedelta(hours=2), minutes=1, crashed="ValueError at x.py:1"),
         TickRecord(started=at + timedelta(hours=3), minutes=0),  # offline
         TickRecord(
-            started=at - timedelta(hours=2), minutes=9, run_id="z", versions=7
-        ),  # day before
+            started=at - timedelta(minutes=90), minutes=9, run_id="z", versions=7
+        ),  # day before (and no tick missed in between)
     ]
 
 
@@ -335,6 +336,39 @@ def test_the_daily_summary_counts_a_version_two_runs_reported_once() -> None:
         "Runs: 1",
         "Versions checked: 20,000",
     ]
+
+
+def test_missed_ticks_are_gaps_in_the_tick_log() -> None:
+    # A tick that never recorded anything (the unit failed before collect ran, the machine was
+    # down, a tick killed at MemoryMax) is noticed by the gap it leaves, webhook or not.
+    at = datetime(2026, 10, 29, 1, tzinfo=UTC)
+    ticks = [
+        TickRecord(started=at - timedelta(hours=3), minutes=10),  # 22:00 the day before
+        TickRecord(started=at, minutes=20),
+        TickRecord(started=at + timedelta(hours=1), minutes=20),
+        TickRecord(started=at + timedelta(hours=5), minutes=20),  # 02:20 to 06:00: missed
+    ]
+    midnight = datetime(2026, 10, 29, tzinfo=UTC)
+    day = (midnight, midnight + timedelta(days=1))
+    assert missed_ticks(ticks, *day) == [
+        (midnight, at),  # 22:10 to 01:00, cut to the day
+        (at + timedelta(hours=1, minutes=20), at + timedelta(hours=5)),
+    ]
+    later = at + timedelta(hours=9)
+    assert missed_ticks(ticks, *day, until=later)[-1] == (
+        at + timedelta(hours=5, minutes=20),
+        later,
+    )
+    assert missed_ticks(ticks[1:3], *day) == []  # an hourly rhythm misses nothing
+    message = render_daily(DAY, ticks, [])
+    assert message[0]["color"] == RED
+    assert any(
+        line.startswith(
+            "🛑 Missed ticks: **No tick for 4.7 hours** (gaps: 00:00-01:00, 02:20-06:00 UTC): "
+            "the machine was down"
+        )
+        for line in lines(message)
+    )
 
 
 def test_the_tick_log_keeps_the_last_two_weeks_and_skips_damage(tmp_path: Path) -> None:

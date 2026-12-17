@@ -37,7 +37,8 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import ClassVar, Final
 
@@ -127,6 +128,10 @@ class Tick:
 TICKS_FILE: Final = "ticks.jsonl"  # in data/state/
 NOTIFY_STATE: Final = "notify.json"
 MAX_TICK_LINES: Final = 24 * 14  # two weeks of hourly ticks
+# A tick that never recorded anything (the machine down, the unit failing before `collect`
+# ran, a tick killed at its memory cap, the data directory busy) leaves a gap in the tick log:
+# more than this between one tick's end and the next one's start is a missed hourly tick.
+MISSED_TICK_IDLE: Final = timedelta(minutes=90)
 CRASH_EVERY: Final = timedelta(days=1)  # at most one crash post this often
 DISK_ALERT_EVERY: Final = timedelta(hours=6)  # at most one low-disk post this often
 
@@ -210,6 +215,23 @@ def read_ticks(state_dir: Path) -> list[TickRecord]:
     return records
 
 
+def missed_ticks(
+    ticks: Sequence[TickRecord], start: datetime, end: datetime, *, until: datetime | None = None
+) -> list[tuple[datetime, datetime]]:
+    """The spans of [start, end) in which no tick ran for more than `MISSED_TICK_IDLE`: from
+    one recorded tick's end to the next one's start, and, with `until`, from the last tick's
+    end to `until` (today so far). Judged on the whole gap, then cut to [start, end)."""
+    edges = sorted((t.started, t.started + timedelta(minutes=t.minutes)) for t in ticks)
+    gaps = [(a_end, b_start) for (_, a_end), (b_start, _) in pairwise(edges)]
+    if until is not None and edges:
+        gaps.append((max(e for _, e in edges), until))
+    return [
+        (max(a, start), min(b, end))
+        for a, b in gaps
+        if b - a > MISSED_TICK_IDLE and min(b, end) > max(a, start)
+    ]
+
+
 def load_state(state_dir: Path) -> NotifyState:
     try:
         return NotifyState.load_json((state_dir / NOTIFY_STATE).read_bytes())
@@ -258,7 +280,9 @@ def render_daily(
     skipped = sum(t.transient_skipped for t in runs)
     disk_low = [t for t in today if t.disk_low]
     measured = [t for t in today if t.disk_free_gb is not None]
-    serious = bool(crashed or gaps or disk_low)
+    midnight = datetime.combine(day, datetime.min.time(), tzinfo=UTC)
+    missed = missed_ticks(ticks, midnight, midnight + timedelta(days=1)) if today else []
+    serious = bool(crashed or gaps or disk_low or missed)
     if serious:
         status = "🛑 **Collection had a problem**: see *Needs attention* below."
     elif failed or offline or skipped:
@@ -296,6 +320,17 @@ def render_daily(
             _field(
                 f"🛑 {len(crashed)} crashed",
                 _lines([f"{escape(c, 200)} x{n}" for c, n in sorted(kinds.items())]),
+                inline=False,
+            )
+        )
+    if missed:
+        problems.append(
+            _field(
+                "🛑 Missed ticks",
+                f"**No tick for {missed_hours(missed):,.1f} hours** "
+                f"({_plural(len(missed), 'gap')}: {spans_text(missed)}): the machine was down, "
+                "the unit failed before collect could record (a missing disk), a tick was "
+                "killed at its memory cap, or the data directory was busy.",
                 inline=False,
             )
         )
@@ -450,6 +485,33 @@ def render_crash(exc: BaseException, where: str, *, started: datetime) -> Messag
             footer=LOG_HINT,
         )
     ]
+
+
+def render_unmounted(missing: Sequence[Path], *, started: datetime) -> Message:
+    """A tick that found a disk it needs unmounted (`collect --require-mount`): nothing was
+    done, and the unit is marked failed. Posted like a crash."""
+    paths = ", ".join(f"`{escape(str(p), 200)}`" for p in missing)
+    return [
+        _embed(
+            f"🛑 Kitsunox tick failed · {started:%Y-%m-%d %H:%M} UTC",
+            f"**Not mounted**: {paths}. Nothing was collected; every tick fails until the disk "
+            "is back (`systemctl status kitsunox-collect`).",
+            RED,
+            [],
+            footer=LOG_HINT,
+        )
+    ]
+
+
+def missed_hours(spans: Sequence[tuple[datetime, datetime]]) -> float:
+    return sum((b - a).total_seconds() for a, b in spans) / 3600
+
+
+def spans_text(spans: Sequence[tuple[datetime, datetime]], limit: int = 5) -> str:
+    """`02:10-05:00 UTC, ...`: the first `limit` spans, as times of day."""
+    shown = [f"{a.astimezone(UTC):%H:%M}-{b.astimezone(UTC):%H:%M}" for a, b in spans[:limit]]
+    more = f" and {len(spans) - limit} more" if len(spans) > limit else ""
+    return f"{', '.join(shown)} UTC{more}"
 
 
 def render_disk(tick: Tick, *, started: datetime) -> Message:

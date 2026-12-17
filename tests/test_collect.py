@@ -1,6 +1,7 @@
 """`kitsunox collect`: one unattended tick against a mocked registry."""
 
 import json
+import os
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -14,8 +15,6 @@ from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist,
 from kitsunox.collect import (
     GIVEN_UP,
     REPORT_ONLY,
-    RESCORE_INFO,
-    RESCORE_ORIGINALS,
     _resume_from,
     collect,
     rescore_run,
@@ -23,7 +22,14 @@ from kitsunox.collect import (
 )
 from kitsunox.core.models import Candidate, Finding, PackageBatch, Severity, StageDecision
 from kitsunox.core.retention import INTERMEDIATE_OUTPUTS, RetentionPolicy
-from kitsunox.core.run import CAPTURE_SNAPSHOT, MAX_RUN_FEED_SPAN, Checkpoint, DataDir
+from kitsunox.core.run import (
+    CAPTURE_SNAPSHOT,
+    MAX_RUN_FEED_SPAN,
+    RESCORE_INFO,
+    RESCORE_ORIGINALS,
+    Checkpoint,
+    DataDir,
+)
 from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REGISTRY_URL, REPLICATE_URL
 from kitsunox.evaluation.labels import LabelSet, label_store
 from kitsunox.reporting.report import Report
@@ -114,6 +120,34 @@ def test_a_tick_prunes_by_data_class(tmp_path: Path, registry: Router) -> None:
     assert not any((run_dir / name).exists() for name in INTERMEDIATE_OUTPUTS)
     assert (run_dir / "correlate.jsonl").exists() and (run_dir / "report/report.json").exists()
     assert any(line.startswith("queue: ") for line in log)
+
+
+def test_an_unreadable_manifest_fails_the_prune_loudly_every_tick(
+    tmp_path: Path, registry: Router
+) -> None:
+    # A manifest of another schema no longer reads as a crashed tick's directory (never
+    # pruned, its damaged snapshots skipped so their blobs went): the prune stops before
+    # deleting anything, and says so in every tick until the directory is fixed.
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    feed_from(registry, 200)
+    ignored: list[str] = []
+    first = collect(data, now=AS_OF, log=ignored.append, clients=registry.client).manifest
+    assert first is not None
+    manifest = data.run_dir(first.run_id) / "manifest.json"
+    manifest.write_text(manifest.read_text().replace('"run_id"', '"surprise": 1, "run_id"'))
+    for hours in (21, 22):
+        log: list[str] = []
+        later = AS_OF + timedelta(hours=hours)
+        tick = collect(data, now=later, log=log.append, clients=registry.client)
+        assert "prune" in tick.failed
+        line = next(line for line in log if line.startswith("prune: FAILED"))
+        assert "ManifestUnreadableError" in line and "nothing pruned" in line, line
+        # The stage catch-up, which reads recent manifests too, skips it rather than crash.
+        assert f"stages: {first.run_id} skipped, its manifest can't be read" in "\n".join(log)
+        assert tick.manifest is not None and "stages" not in tick.failed
 
 
 def test_a_catch_up_slice_is_logged(tmp_path: Path, registry: Router) -> None:
@@ -319,11 +353,21 @@ def test_a_rescore_redoes_the_stages_and_keeps_the_ticks_outputs(
     run_dir = data.run_dir(first.run_id)
     tick_output = (run_dir / "correlate.jsonl").read_bytes()
 
-    summary = rescore_run(data, first.run_id, registry.client, AS_OF + timedelta(days=1))
+    # The reviewer may re-score under umask 0022: what retention later deletes as the service
+    # user (`before-rescore/`'s intermediates) must still be group-writable.
+    previous = os.umask(0o022)
+    try:
+        summary = rescore_run(data, first.run_id, registry.client, AS_OF + timedelta(days=1))
+    finally:
+        os.umask(previous)
     assert "triaged" in summary and summary.endswith(
         "1 to review (report/index.md); was 1 to review"
     )
     originals = run_dir / RESCORE_ORIGINALS
+    made = [originals, *originals.rglob("*")]
+    assert len(made) > 5
+    assert all(p.stat().st_mode & 0o060 == 0o060 for p in made)
+    assert all(p.stat().st_mode & 0o070 == 0o070 for p in made if p.is_dir())
     assert (originals / "correlate.jsonl").read_bytes() == tick_output
     assert (originals / "report" / "index.md").exists()
     # The same rules on the same recorded inputs: the same Stage 4 output.

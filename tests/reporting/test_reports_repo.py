@@ -155,8 +155,47 @@ def test_a_remote_that_moved_on_is_rebased_onto(
     git("commit", "--quiet", "-m", "readme", cwd=other)
     git("push", "--quiet", "origin", "main", cwd=other)
     summary = publish_daily(data, clone, now=NOW + timedelta(hours=1))
-    assert summary.endswith("pushed (after a rebase onto the remote)")
+    assert summary.endswith("pushed (rebuilt on the remote's new commits)")
     assert "README.md" in remote_files(remote)
+    assert (clone / "README.md").read_text() == "Daily summaries\n"  # the work tree is clean
+    assert git("status", "--porcelain", cwd=clone) == ""
+
+
+def test_a_remote_edit_to_a_generated_file_never_wedges_the_push(
+    data: Path, clone: Path, remote: Path, tmp_path: Path
+) -> None:
+    # Every tick rewrites latest.md: a rebase of the tick's commit onto a remote that changed
+    # latest.md (or a day's file) conflicted, was aborted and conflicted again every tick.
+    publish_daily(data, clone, now=NOW)
+    other = tmp_path / "other"
+    git("clone", "--quiet", str(remote), str(other))
+    (other / LATEST).write_text("edited on GitHub\n")
+    (other / "daily" / "2026-12-15.md").write_text("edited too\n")
+    (other / "daily" / "notes.md").write_text("a file of someone else's\n")
+    git("add", "--all", cwd=other)
+    git("commit", "--quiet", "-m", "edit", cwd=other)
+    git("push", "--quiet", "origin", "main", cwd=other)
+    ours = (clone / "daily" / "2026-12-15.md").read_text()
+
+    summary = publish_daily(data, clone, now=NOW + timedelta(hours=1))
+    assert summary == "wrote latest.md, committed; pushed (rebuilt on the remote's new commits)"
+    shown = git("--git-dir", str(remote), "show", f"main:{LATEST}")
+    assert shown.startswith("# Kitsunox today so far: 2026-12-17 (UTC), as of 10:30 UTC")
+    # The tool owns its generated files: its versions win; the rest of the remote stays.
+    assert git("--git-dir", str(remote), "show", "main:daily/2026-12-15.md") == ours
+    assert "daily/notes.md" in remote_files(remote)
+    log = git("--git-dir", str(remote), "log", "--format=%s", "main").split("\n")
+    assert log[:2] == [COMMIT_MESSAGE, "edit"]
+    assert git("status", "--porcelain", cwd=clone) == ""
+    # And it stays unwedged: the next ticks push normally.
+    assert publish_daily(data, clone, now=NOW + timedelta(hours=2)).endswith("; pushed")
+    git("pull", "--quiet", "--no-rebase", cwd=other)
+    (other / LATEST).write_text("edited again\n")
+    git("commit", "--quiet", "-am", "again", cwd=other)
+    git("push", "--quiet", "origin", "main", cwd=other)
+    assert publish_daily(data, clone, now=NOW + timedelta(hours=3)).endswith(
+        "pushed (rebuilt on the remote's new commits)"
+    )
 
 
 def test_hooks_never_run(data: Path, clone: Path, tmp_path: Path) -> None:
@@ -238,6 +277,10 @@ def test_the_setting_comes_from_the_environment_or_dotenv(
     assert reports_repo_setting(dotenv) == Path("/srv/kitsunox/reports")
     monkeypatch.setenv("KITSUNOX_REPORTS_REPO", str(tmp_path))
     assert reports_repo_setting(dotenv) == tmp_path
+    # A `~user` that doesn't exist: pathlib raises RuntimeError, which escaped the tick.
+    monkeypatch.setenv("KITSUNOX_REPORTS_REPO", "~no-such-user-kx/reports")
+    with pytest.raises(ReportsRepoError, match="can't be expanded"):
+        reports_repo_setting(dotenv)
 
 
 def scripted(*codes: int) -> reports_repo.Runner:
@@ -255,10 +298,17 @@ def scripted(*codes: int) -> reports_repo.Runner:
 @pytest.mark.parametrize(
     ("codes", "outcome"),
     [
+        # push, symbolic-ref
         ((1, 1), "push FAILED (exit 1: rejected; not on a branch), retried next tick"),
-        ((1, 0, 1, 0), "push FAILED (exit 1: rejected), retried next tick"),  # the pull failed
-        ((1, 0, 0, 1), "push FAILED (exit 1: rejected), retried next tick"),
-        ((1, 0, 0), "push FAILED (git push timed out), retried next tick"),
+        # push, symbolic-ref, fetch (the remote can't be reached)
+        ((1, 0, 1), "push FAILED (exit 1: rejected), retried next tick"),
+        # ..., merge-base 0: the remote didn't move, the push failed for another reason
+        ((1, 0, 0, 0), "push FAILED (exit 1: rejected), retried next tick"),
+        # ..., merge-base 1, reset fails
+        ((1, 0, 0, 1, 1), "push FAILED (git reset failed: exit 1: rejected), retried next tick"),
+        # ..., reset, add, diff (staged), config, commit, reset --hard, push fails again
+        ((1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1), "push FAILED (exit 1: rejected), retried next tick"),
+        ((1, 0, 0, 1, 0, 0, 1, 0, 0, 0), "push FAILED (git push timed out), retried next tick"),
     ],
 )
 def test_push_failures_never_raise(codes: tuple[int, ...], outcome: str, tmp_path: Path) -> None:

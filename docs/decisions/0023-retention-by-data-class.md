@@ -129,9 +129,21 @@ still read it.
   under its class), and keeps one digest set for all live blobs (millions of small tarballs at
   steady state). A damaged stage snapshot of a run in that window stops the prune before
   anything is deleted, as before for unpruned runs; a damaged `snapshot.json` of a pruned run
-  is skipped (it can keep nothing alive). A run directory without a readable `manifest.json`
-  (a tick killed inside `_persist`, which writes it last, now atomically) no longer stops
-  every prune: nothing reads such a run, so it is never pruned itself, its readable snapshots
-  keep their blobs by class from the time in its run id, damaged ones are skipped, and the
-  prune log line names it for removal by hand.
+  is skipped (it can keep nothing alive). A run directory without a `manifest.json` (a tick
+  killed inside `_persist`, which writes it last, now atomically) no longer stops every prune:
+  nothing reads such a run, so it is never pruned itself, its readable snapshots keep their
+  blobs by class from the time in its run id, damaged ones are skipped, and the prune log line
+  names it for removal by hand. Only a *missing* manifest means that (ultrareview of PR #1): a
+  manifest that is there but can't be read (another schema, damage) stops the prune before
+  anything is deleted (`ManifestUnreadableError`), as before step 2. Treating it as a crashed
+  tick would have left its run unpruned for good and skipped its damaged snapshots, so their
+  blobs could be collected. `collect` logs `prune: FAILED (ManifestUnreadableError: ...)` and
+  counts the step as failed every tick until the directory is fixed (the daily summaries list
+  it), and the stage catch-up skips that run instead of crashing the tick.
+- **A file that can't be deleted never stops the prune** (ultrareview of PR #1). Deleting a
+  pruned run's intermediates (also those in `before-rescore/`), a blob or an index entry
+  treats an `OSError` on one file as logged and skipped (`not_deleted`, in the log line; a blob
+  whose index entry stayed stays with it), never as the end of the prune: a `before-rescore/` the reviewer's `kitsunox rescore` made under umask 0022 was not
+  writable by the service, and the `PermissionError` stopped every prune before garbage
+  collection. The re-score now makes that directory group-writable itself (decision 0027).
 - No rule or score changes: pipeline fingerprints are unchanged.

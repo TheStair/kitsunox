@@ -11,7 +11,7 @@ from kitsunox.core.retention import HeldBlob, Hold, hold_path
 from kitsunox.core.run import DataDir
 from kitsunox.evaluation.ledger import LIVE_DIR
 from kitsunox.evaluation.live import LiveReport, LogLine, Missed, live_paths
-from kitsunox.notify import TickRecord, append_tick
+from kitsunox.notify import MAX_TICK_LINES, TICKS_FILE, TickRecord, append_tick
 from kitsunox.reporting.daily import (
     MAX_MISSES,
     MAX_VERSIONS,
@@ -124,6 +124,50 @@ def test_a_day_without_ticks_says_collection_was_down(tmp_path: Path) -> None:
     text = render_day(tmp_path, DAY)
     assert "- No tick ran: collection was down or not scheduled." in text
     assert "## Reported versions\n\nNone." in text
+
+
+def test_a_day_older_than_the_tick_log_says_its_tick_data_is_gone(tmp_path: Path) -> None:
+    # The tick log keeps the last MAX_TICK_LINES ticks (two weeks). `report daily` of an older
+    # day said "Ticks: 0" (or "collection was down"): it was neither.
+    start = T0 + timedelta(days=1)
+    log = tmp_path / "state" / TICKS_FILE
+    log.parent.mkdir(parents=True)
+    log.write_text(
+        "".join(
+            TickRecord(started=start + timedelta(hours=i), minutes=20).model_dump_json() + "\n"
+            for i in range(MAX_TICK_LINES)
+        )
+    )
+    text = render_day(tmp_path, DAY)
+    assert (
+        "- Tick data is no longer kept for this day (the tick log keeps the last 336 ticks and "
+        "now starts 2026-12-17 00:05 UTC), and no run of it is kept." in text
+    )
+    assert "Ticks: 0" not in text and "collection was down" not in text
+    write_report(tmp_path, make_report(run_id(3), report_entry(1, "a", "1.0.0", 9, Severity.HIGH)))
+    text = render_day(tmp_path, DAY)
+    assert "- Ticks: not known: tick data is no longer kept for this day (the tick log" in text
+    assert "- Runs: 1, 1 with a report\n" in text and "- Reported: 1 version in 1 package" in text
+    assert "Ticks: 0" not in text
+    # The day the log starts in, part-way through: said so.
+    text = render_day(tmp_path, start.date())
+    assert "- Ticks: 24 (" in text and "the tick log starts at 00:05 UTC this day" in text
+    assert "no tick for" not in text  # an hourly rhythm misses nothing
+    # A log that isn't full never dropped anything: the day simply has no record.
+    log.write_text(TickRecord(started=start, minutes=20).model_dump_json() + "\n")
+    text = render_day(tmp_path, DAY)
+    assert "- Ticks: not known: no tick is recorded for this day (the tick log starts" in text
+
+
+def test_missed_ticks_are_named(tmp_path: Path) -> None:
+    # Ticks that never recorded anything (a missing disk failed the unit, the machine was
+    # down): the gap shows, with or without a webhook.
+    for hour in (0, 1, 5):
+        append_tick(tmp_path / "state", tick(hour))
+    text = render_day(tmp_path, DAY)
+    assert "  - **no tick for 3.7 hours** (01:25-05:05 UTC): the machine was down" in text
+    so_far = render_day(tmp_path, DAY, as_of=T0 + timedelta(hours=9))
+    assert "**no tick for 7.3 hours** (01:25-05:05, 05:25-09:05 UTC)" in so_far
 
 
 def test_today_so_far_names_its_time(tmp_path: Path) -> None:

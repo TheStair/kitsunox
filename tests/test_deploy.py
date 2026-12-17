@@ -38,7 +38,9 @@ def test_service_is_isolated_as_the_brief_says(tmp_path: Path) -> None:
         "EnvironmentFile=-/etc/kitsunox/env",
         "ProtectSystem=strict",
         "ProtectHome=yes",
-        "ReadWritePaths=/srv/kitsunox/data /srv/kitsunox/reports /mnt/nvme/kitsunox",
+        # The data directory is required; a missing reports clone or NVMe directory must not
+        # stop the tick (226/NAMESPACE): `-` makes them optional.
+        "ReadWritePaths=/srv/kitsunox/data -/srv/kitsunox/reports -/mnt/nvme/kitsunox",
         "PrivateTmp=yes",
         "NoNewPrivileges=yes",
         "RestrictSUIDSGID=yes",
@@ -47,8 +49,6 @@ def test_service_is_isolated_as_the_brief_says(tmp_path: Path) -> None:
         "Nice=10",
         "IOSchedulingClass=idle",
         "RequiresMountsFor=/srv/kitsunox /mnt/nvme",
-        "ConditionPathIsMountPoint=/srv/kitsunox",
-        "ConditionPathIsMountPoint=/mnt/nvme",
         "StandardOutput=journal",
         "StandardError=journal",
         "SyslogIdentifier=kitsunox-collect",
@@ -58,15 +58,19 @@ def test_service_is_isolated_as_the_brief_says(tmp_path: Path) -> None:
     # never log to a path it can write, or it could have root append to any file.
     assert not any("append:" in line or "file:" in line for line in service)
     exec_start = next(line for line in service if line.startswith("ExecStart="))
+    # A missing disk fails the tick loudly in collect (recorded, alerted, exit 1), never a
+    # silent `Condition...=` skip.
     assert exec_start.startswith(
         "ExecStart=/opt/kitsunox/venv/bin/kitsunox collect --data-dir /srv/kitsunox/data "
+        "--require-mount /srv/kitsunox --require-mount /mnt/nvme --keep-days "
     )
+    assert not any(line.startswith(("Condition", "Assert")) for line in service)
     timer = unit_lines((tmp_path / "kitsunox-collect.timer").read_text())
     for line in ("OnBootSec=5min", "OnUnitActiveSec=60min", "WantedBy=timers.target"):
         assert line in timer, line
     # Each setting once: a repeated one would silently override or extend the first.
     keys = [line.split("=", 1)[0] for line in service if "=" in line]
-    assert len(keys) - len(set(keys)) == 1  # ConditionPathIsMountPoint=, once per mount
+    assert len(keys) == len(set(keys))
 
 
 def test_every_retention_option_is_written(tmp_path: Path) -> None:
@@ -128,8 +132,14 @@ def test_options_set_paths_user_and_interval(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     service = unit_lines((tmp_path / "kitsunox-collect.service").read_text())
-    assert "ReadWritePaths=/data/k /data/reports" in service
-    assert "RequiresMountsFor=/data" in service and "ConditionPathIsMountPoint=/data" in service
+    assert "ReadWritePaths=/data/k -/data/reports" in service
+    assert "RequiresMountsFor=/data" in service
+    assert any(
+        line.endswith("--data-dir /data/k --require-mount /data")
+        or "--data-dir /data/k --require-mount /data --keep-days" in line
+        for line in service
+        if line.startswith("ExecStart=")
+    )
     assert "User=collector" in service and "WorkingDirectory=/var/lib/collector" in service
     assert any(line.startswith("ExecStart=/usr/local/bin/kitsunox collect") for line in service)
     assert "OnUnitActiveSec=30min" in (tmp_path / "kitsunox-collect.timer").read_text()
@@ -313,6 +323,18 @@ def test_known_hosts_pins_githubs_published_keys() -> None:
         digest = hashlib.sha256(base64.b64decode(key)).digest()
         found[kind] = base64.b64encode(digest).decode().rstrip("=")
     assert found == published
+
+
+def test_install_writes_units_that_match_its_layout() -> None:
+    # The units come from the deployed `kitsunox schedule system`: install.sh hands it the
+    # optional writable paths and the disks `collect --require-mount` checks.
+    text = (DEPLOY / "install.sh").read_text()
+    assert (
+        '--read-write "$reports" --read-write "$nvme" --mount /srv/kitsunox --mount /mnt/nvme'
+        in (text)
+    )
+    # A missing reports clone is a warning, not a failed install, and no longer fails ticks.
+    assert "daily summaries fail (logged each tick) until it is" in text
 
 
 def test_install_writes_the_env_file_the_service_reads() -> None:

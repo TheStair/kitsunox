@@ -7,11 +7,9 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from conftest import REPORT_AS_OF, LiveVersion, write_live_run
-from kitsunox import collect
 from kitsunox.cli import app
-from kitsunox.core import retention
 from kitsunox.core.models import Severity
-from kitsunox.core.run import CAPTURE_SNAPSHOT
+from kitsunox.core.run import CAPTURE_SNAPSHOT, RESCORE_INFO, RESCORE_ORIGINALS
 from kitsunox.evaluation import ledger as L
 from kitsunox.util.http import Snapshot, SnapshotEntry
 
@@ -133,14 +131,14 @@ def test_unfinished_run_gets_no_ledger(tmp_path: Path) -> None:
 def test_rescored_run_keeps_the_ticks_decisions(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     run_dir = write_live_run(runs, RUN, versions())
-    originals = run_dir / L.RESCORE_ORIGINALS
+    originals = run_dir / RESCORE_ORIGINALS
     originals.mkdir()
     for name in ("correlate.jsonl", "correlate.json", "static-snapshot.json"):
         shutil.copy2(run_dir / name, originals / name)
     shutil.copytree(run_dir / "report", originals / "report")
     # The re-score reports nothing.
     write_live_run(runs, RUN, [LiveVersion(v.name) for v in versions()], rules_hash="r2")
-    (run_dir / L.RESCORE_INFO).write_text(json.dumps({"rescored_at": "2026-11-01T00:00:00"}))
+    (run_dir / RESCORE_INFO).write_text(json.dumps({"rescored_at": "2026-11-01T00:00:00"}))
     live = tmp_path / "live"
     written = L.backfill(runs, live)
     assert [p.name for p in written] == [f"{RUN}.jsonl.zst", f"{RUN}.rescored.jsonl.zst"]
@@ -151,13 +149,17 @@ def test_rescored_run_keeps_the_ticks_decisions(tmp_path: Path) -> None:
     assert [(r.header.reported, r.header.stage4_rules) for r in rescored] == [(0, "r2")]
     assert sum(1 for _ in tick[0].rows()) == 4
     assert L.backfill(runs, live) == []  # nothing new
-    (run_dir / L.RESCORE_INFO).write_text(json.dumps({"rescored_at": "2026-11-02T00:00:00"}))
+    (run_dir / RESCORE_INFO).write_text(json.dumps({"rescored_at": "2026-11-02T00:00:00"}))
     assert L.backfill(runs, live) == [L.ledger_path(live, RUN, "rescored")]
 
 
-def test_constants_match_collect() -> None:
-    assert L.RESCORE_ORIGINALS == collect.RESCORE_ORIGINALS == retention.RESCORE_ORIGINALS
-    assert L.RESCORE_INFO == collect.RESCORE_INFO
+def test_rescore_names_are_defined_once() -> None:
+    # The re-score, the ledger and retention must agree on where a re-score keeps the tick's
+    # outputs: one definition (core/run.py), imported everywhere, never a copy.
+    src = Path(L.__file__).resolve().parents[1]
+    for literal in ('"before-rescore"', '"rescore.json"'):
+        defined = sorted(p.relative_to(src) for p in src.rglob("*.py") if literal in p.read_text())
+        assert defined == [Path("core/run.py")], literal
 
 
 def test_stage1_routes() -> None:
