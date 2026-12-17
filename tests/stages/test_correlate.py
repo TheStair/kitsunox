@@ -20,11 +20,11 @@ from kitsunox.core.models import (
     StageDecision,
     VersionSnapshot,
 )
+from kitsunox.core.scoring import GENERIC_LOW, GENERIC_LOW_CAP
 from kitsunox.stages import correlate as correlate_module
 from kitsunox.stages.correlate import (
     BUDGET_UNCOMPARED,
     CORRELATE_INFO,
-    LOW_CAP,
     NETWORK_UNCOMPARED,
     OUTAGE_MIN,
     STAGE_VERSION,
@@ -73,16 +73,21 @@ def test_score_counts_each_rule_once_and_ignores_info() -> None:
     assert score(found) == 3.0
 
 
-def test_low_rules_together_count_at_most_the_cap() -> None:
+def test_generic_low_rules_together_count_at_most_the_cap() -> None:
     """Six routine LOW regexes of a large release no longer reach the report score alone."""
-    lows = [finding(f"static.{i}", Severity.LOW, 1.0) for i in range(6)]
-    assert score(lows) == LOW_CAP
+    lows = [finding(rule, Severity.LOW, 1.0) for rule in sorted(GENERIC_LOW)[:6]]
+    assert score(lows) == GENERIC_LOW_CAP
     assert not decide(lows).forwarded
     # A rule with any finding above LOW is outside the cap, at its largest weight.
     mixed = [*lows, finding("x", Severity.LOW, 1.0), finding("x", Severity.MEDIUM, 3.0)]
-    assert score(mixed) == 3.0 + LOW_CAP
+    assert score(mixed) == 3.0 + GENERIC_LOW_CAP
     weak = finding("npm.publish-method.downgrade", Severity.MEDIUM, 3.0)
     assert decide([weak, *lows]).forwarded  # a weak MEDIUM with three LOWs still reaches 6
+    # Other LOW-only rules are outside the cap (stage version 29, decision 0028).
+    others = [finding(f"npm.r{i}", Severity.LOW, 1.0) for i in range(6)]
+    assert score(others) == 6.0
+    assert decide(others).forwarded
+    assert decide(others).reason == "score 6 >= 6"
 
 
 def test_report_on_severity_or_score() -> None:
@@ -112,13 +117,15 @@ def test_a_watched_downgrade_without_a_cosignal_alone_is_not_reported() -> None:
 
 def test_the_axios_shape_is_still_reported() -> None:
     """`axios@1.14.1` as `vm-day1` scores it (unwatched): the downgrade keeps MEDIUM 3 because
-    a dependency was added, and the LOWs reach the cap: 3 + 3 = 6, exactly the bar."""
+    a dependency was added, and the metadata LOWs add 4 (3 under the old cap on every LOW-only
+    rule, exactly the bar)."""
     findings = [
         finding("npm.publish-method.downgrade", Severity.MEDIUM, 3.0),
         finding("npm.dependency.added", Severity.LOW, 1.0),
         finding("npm.provenance.githead-dropped", Severity.LOW, 2.0),
         finding("npm.dependency.name-embeds-popular", Severity.LOW, 1.0),
     ]
+    assert score(findings) == 7.0
     assert decide(findings).forwarded
 
 

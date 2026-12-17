@@ -15,6 +15,7 @@ Every string from a package is untrusted; `reporting/markdown.py` escapes it for
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
@@ -25,7 +26,8 @@ from pydantic import Field, model_validator
 
 from kitsunox.core.models import Candidate, Finding, Persisted, Record, Severity
 from kitsunox.core.run import RunManifest
-from kitsunox.stages.correlate import CORRELATE_INFO, LOW_CAP, CandidateFile, score
+from kitsunox.core.scoring import GENERIC_LOW, GENERIC_LOW_CAP, combine, score
+from kitsunox.stages.correlate import CORRELATE_INFO, CandidateFile
 from kitsunox.stages.correlate import STAGE_ID as CORRELATE_STAGE
 from kitsunox.stages.repo import ReleaseSource
 from kitsunox.util.files import atomic_write
@@ -197,12 +199,20 @@ def write_report(run_dir: Path, report: Report) -> Path:
 
 
 def score_rule(entry: ReportEntry) -> str:
-    """How `entry.score` adds up, in words: the LOW cap is named when it applied (a report
-    written before the cap has the plain sum)."""
+    """How `entry.score` adds up, in words: the cap on LOW findings is named when it applied.
+    A report written before the cap (Stage 4 version 7) has the plain sum; one written from
+    version 7 to 28 capped every rule with only LOW findings, not just the generic ones."""
     plain = "Each rule counts once, at its largest weight"
-    if sum(t.weight for t in entry.score_terms) > entry.score:
-        return f"{plain}; rules with only LOW findings together count at most {LOW_CAP:g}."
-    return f"{plain}."
+    if sum(t.weight for t in entry.score_terms) <= entry.score:
+        return f"{plain}."
+    terms = ((t.rule_id, t.severity == Severity.LOW, t.weight) for t in entry.score_terms)
+    if math.isclose(combine(terms), entry.score):
+        generic = ", ".join(sorted(GENERIC_LOW))
+        return (
+            f"{plain}; the generic Stage 2 rules ({generic}) with only LOW findings together "
+            f"count at most {GENERIC_LOW_CAP:g}."
+        )
+    return f"{plain}; rules with only LOW findings together count at most {GENERIC_LOW_CAP:g}."
 
 
 def _score(candidate: Candidate) -> float:
@@ -210,8 +220,8 @@ def _score(candidate: Candidate) -> float:
 
 
 def score_terms(findings: Iterable[Finding]) -> tuple[ScoreTerm, ...]:
-    """How the score adds up: each rule once, at its largest weight (as `stages.correlate`,
-    which also caps the LOW rules' total at `LOW_CAP`)."""
+    """How the score adds up: each rule once, at its largest weight (as `core.scoring.score`,
+    which also caps the generic LOW-only rules' total at `GENERIC_LOW_CAP`)."""
     terms: dict[str, ScoreTerm] = {}
     for f in findings:
         if f.severity == Severity.INFO:

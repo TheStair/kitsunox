@@ -123,13 +123,15 @@ class Stage(Protocol):  # proposed: stages/ (Stage 1 is a function, stages/triag
 - **Forward vs. clear** is decided per stage by a documented policy: forward if any rule at or
   above a severity fired, or the cumulative score is past the stage threshold. Thresholds come
   from evaluation, not guesswork.
-- **Scoring** (Stage 4) is the sum of `weight` over the rules that fired, each rule counted
-  once at its largest weight (Stage 2 reports one finding per file), plus named *combination
-  rules*. Every term in the score appears in the report. Stage 4 reports any version with a
-  MEDIUM+ finding, or whose LOW findings add up to the report score, and orders the queue by
-  score. It reads every triaged version, not only those routed to Stages 2-3, so weak Stage 1
-  signals on unrouted versions can still combine. See
-  [decision 0010](decisions/0010-stage4-correlation-and-repo-comparison.md).
+- **Scoring** (`core/scoring.py`, used by Stage 4) is the sum of `weight` over the rules that
+  fired, each rule counted once at its largest weight (Stage 2 reports one finding per file),
+  plus named *combination rules*; Stage 2's seven generic regexes, when only LOW, together add
+  at most 3. Every term in the score appears in the report. Stage 4 reports any version with a
+  MEDIUM+ finding, or whose score reaches the report score, and orders the queue by score. It
+  reads every triaged version, not only those routed to Stages 2-3, so weak Stage 1 signals on
+  unrouted versions can still combine. See
+  [decision 0010](decisions/0010-stage4-correlation-and-repo-comparison.md) and
+  [0028](decisions/0028-generic-low-cap.md).
 - **LLM extension point:** a future stage implementing `Stage` (or rules implementing `Rule`) in
   `modules/`. It must take candidates and evidence as data and emit findings like any other
   rule. No other part of the pipeline changes.

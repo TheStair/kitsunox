@@ -21,7 +21,9 @@
 > A release the package's own OSV record covers is reported since round 12 P (2026-11-15,
 > branch: `npm.known-malware.self`,
 > [The package's own record](#the-packages-own-record-npmknown-malwareself-stage-version-28));
-> `STAGE_VERSION` 28.
+> `STAGE_VERSION` 28. The LOW cap covers only Stage 2's seven generic regexes since step 3
+> (2026-12-17, [decision 0028](../decisions/0028-generic-low-cap.md), [Decision and
+> score](#decision-and-score)); `STAGE_VERSION` 29.
 
 ## Purpose
 
@@ -761,15 +763,21 @@ its truth: never in the OSV matrices, and not in the headline when there is no v
 - **History match** (stage version 10, 2026-11-06): clearing the same findings for a version
   whose code is exactly the repository's at a commit ahead of the previous release's is built
   but off too (`CLEAR_HISTORY`; Repository history, below).
-- **Score:** the sum over the rules that fired, each counted once at its largest weight
-  (Stage 2 reports a finding per matching file), INFO excluded. Rules whose findings are all
-  LOW together add at most `LOW_CAP` (3; stage version 7, 2026-10-30), so LOW findings alone
-  never report a version: a large release matches six generic regexes at once
-  (process-exec, network, dynamic-code, env-harvest, npm-publish, sensitive-path, many in
-  CHANGELOGs and tests). Such LOW-only versions were 165 of the 1,078 unreviewed live-queue
-  versions still reported under the current rules; on `vm-day1` the cap costs no malicious
-  sample and drops 2 of 20 benign. A `WEAK_ALONE` MEDIUM (weight 3) with three LOWs still
-  reaches 6. Reports say when the cap applied. The CLI lists reported versions by score.
+- **Score** (`core/scoring.py`): the sum over the rules that fired, each counted once at its
+  largest weight (Stage 2 reports a finding per matching file), INFO excluded. Stage 2's seven
+  generic regexes (`GENERIC_LOW`: process-exec, network, dynamic-code, env-harvest,
+  npm-publish, sensitive-path, encoded-blob), when all their findings are LOW, together add at
+  most `GENERIC_LOW_CAP` (3), so they alone never report a version: a large release matches
+  most of them at once, many in CHANGELOGs and tests. Such LOW-only versions were 165 of the
+  1,078 unreviewed live-queue versions still reported on 2026-10-30. Every other rule counts
+  in full, LOW or not, so LOW metadata signals together can report: the takeover shape
+  (unfamiliar publisher, added maintainer, revived package, dropped `gitHead` (2), added
+  dependency) scores 6. From stage version 7 to 28 the cap (`LOW_CAP`) covered every LOW-only
+  rule, and LOW findings alone could never report. Lifting it for the non-generic rules added
+  19 reports and removed none on the 13 live runs of 2026-12-17 (389 → 408); removing the cap
+  entirely would add 86 ([decision 0028](../decisions/0028-generic-low-cap.md)). A
+  `WEAK_ALONE` MEDIUM (weight 3) with three generic LOWs still reaches 6. Reports say when the
+  cap applied. The CLI lists reported versions by score.
 
 ## Repository comparison (`stages/repo.py`)
 

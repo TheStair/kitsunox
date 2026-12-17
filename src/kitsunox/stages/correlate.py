@@ -10,12 +10,15 @@ human should review.
   read outside data through the `CorrelationContext` (known-malware records, the comparison
   with the source repository, the registry records of new dependencies, the run's
   watchlist); combination rules read only the findings.
-- **Score:** each rule counts once, at its largest weight (Stage 2 reports one finding per
-  file, and twenty matching files are not twenty signals); INFO counts nothing. Every term is a
-  named rule, so the report can show how the number was reached. Reports are ordered by it.
+- **Score** (`core/scoring.py`, re-exported here): each rule counts once, at its largest
+  weight (Stage 2 reports one finding per file, and twenty matching files are not twenty
+  signals); INFO counts nothing; the seven generic Stage 2 regexes (`GENERIC_LOW`) together
+  add at most 3 when they are only LOW. Every term is a named rule, so the report can show how
+  the number was reached. Reports are ordered by it.
 - **Decision:** report a version when any finding is MEDIUM or above (each stage's own bar, so
-  recall is never lower than Stages 1-3 together), or when LOW findings add up to
-  `REPORT_SCORE`. See `docs/stages/correlate.md` for the numbers.
+  recall is never lower than Stages 1-3 together; `WEAK_ALONE` rules only beside another
+  signal), or when the score reaches `REPORT_SCORE`, whatever the findings' severities. See
+  `docs/stages/correlate.md` for the numbers.
 
 Like the other stages, nothing here reads the clock: "known by" means known by the run's
 `as_of`, so a re-run with a later label set doesn't change an old run's answers.
@@ -50,6 +53,11 @@ from kitsunox.core.models import (
     VersionSnapshot,
 )
 from kitsunox.core.rules import rules_fingerprint
+from kitsunox.core.scoring import REPORT_SCORE as REPORT_SCORE
+from kitsunox.core.scoring import REPORT_SEVERITY as REPORT_SEVERITY
+from kitsunox.core.scoring import WEAK_ALONE as WEAK_ALONE
+from kitsunox.core.scoring import _severe as _severe
+from kitsunox.core.scoring import score as score
 from kitsunox.core.watchlist import Watchlist
 from kitsunox.stages.ingest import dump_jsonl
 from kitsunox.stages.repo import NetworkRequests, RepoComparison
@@ -68,7 +76,7 @@ STAGE_ID: Final = "correlate"
 # the same passes and under the same outage guard as repository lookups. 6: a missing file
 # whose content is elsewhere in the repository is explained, and an install hook a repository
 # file writes is noted (`ManifestDifference.built_by`). 7: LOW findings together add at most
-# `LOW_CAP` to the score. 8: `code.capability-gained` and `static.webhook-placeholder` join
+# `LOW_CAP` (3) to the score. 8: `code.capability-gained` and `static.webhook-placeholder` join
 # `WEAK_ALONE`. 9: clean comparisons can carry the repository's facts (`repo.established-match`);
 # clearing install-code findings with it exists but is off (`CLEAR_ESTABLISHED`). 10: compared
 # updates carry the previous release's commit (`RepoComparison.history`): `repo.history-match`,
@@ -107,20 +115,11 @@ STAGE_ID: Final = "correlate"
 # 28 (round 12 P): `npm.known-malware.self`: the package's own OSV record covers the release
 # (`KnownBad.covering`); live evaluation doesn't count a version it alone reports as flagged
 # where OSV decides the truth (`evaluation/live.py`, `self_known_only`).
+# 29 (step 3 W2, decision 0028): the LOW cap covers only Stage 2's seven generic regexes
+# (`core/scoring.GENERIC_LOW`, at most `GENERIC_LOW_CAP`); other LOW-only rules count in full,
+# so LOW findings alone can report a version (a takeover's metadata signals together).
 # Output without the field is 1.
-STAGE_VERSION: Final = 28
-REPORT_SEVERITY: Final = Severity.MEDIUM
-# Measured on `day1`: LOW findings of Stages 1-3 summing to 3, 4 or 5 added 0.6, 0.2 and 0
-# points of recall on malicious updates for 2.0, 0.8 and 0.4 points of benign updates reported;
-# at 6 they add neither. Below 6, routine LOWs (process-exec + network + npm-publish) add up.
-REPORT_SCORE: Final = 6.0
-# LOW findings together add at most this to the score, so routine LOWs alone never reach
-# REPORT_SCORE. A large release matches six generic regexes at once (process-exec, network,
-# dynamic-code, env-harvest, npm-publish, sensitive-path; many in CHANGELOGs and tests): such
-# LOW-only versions were 165 of the 1,078 unreviewed live-queue versions still reported under
-# the current rules (2026-10-30). On `vm-day1` the cap costs no malicious sample (2,496 kept)
-# and drops 2 of 20 benign; a weak MEDIUM (`WEAK_ALONE`) with three LOWs still reaches 6.
-LOW_CAP: Final = 3.0
+STAGE_VERSION: Final = 29
 CORRELATE_INFO: Final = "correlate.json"
 # Repository (and dependency) lookups that failed on the network are tried again after the
 # first pass, at most this many times, and only while a pass still recovers some (decision 0010
@@ -455,21 +454,6 @@ class CorrelationRule(Protocol):
     ) -> Sequence[Finding]: ...
 
 
-def score(findings: Iterable[Finding]) -> float:
-    """Each rule once, at its largest weight; INFO findings count nothing, and rules whose
-    findings are all LOW together count at most `LOW_CAP`."""
-    weights: dict[str, float] = {}
-    above_low: set[str] = set()
-    for f in findings:
-        if f.severity == Severity.INFO:
-            continue
-        weights[f.rule_id] = max(weights.get(f.rule_id, 0.0), f.weight)
-        if f.severity != Severity.LOW:
-            above_low.add(f.rule_id)
-    low = sum(w for rule, w in weights.items() if rule not in above_low)
-    return sum(w for rule, w in weights.items() if rule in above_low) + min(low, LOW_CAP)
-
-
 # Findings an earlier stage's INFO finding explains: rule -> ((explaining rule, note), ...),
 # the first explaining rule present applying. With an explanation present, the rule's MEDIUM
 # and HIGH findings become LOW, weight at most 1, and say why (like Stage 2's "not new" notes),
@@ -628,19 +612,6 @@ def unevaluated(candidates: Iterable[Candidate]) -> int:
     )
 
 
-# MEDIUM findings that don't report a version on their own, only through the score or beside
-# another MEDIUM:
-# - an unwatched package published by hand after CI releases (242 versions in two live days,
-#   almost all a maintainer's own manual publish; 0 malicious `vm-day1` samples reported by it
-#   alone);
-# - (2026-11-01) code that gains capabilities, and a webhook URL with a placeholder id: 60 and 3
-#   of the 888 live benign verdicts still reported were carried by one of them alone; no
-#   malicious or inconclusive verdict, and no `vm-day1` malicious sample, is.
-WEAK_ALONE: Final = frozenset(
-    {"npm.publish-method.downgrade", "code.capability-gained", "static.webhook-placeholder"}
-)
-
-
 # MEDIUM findings about install code that a release matching an established repository
 # explains (`repo.established-match`): the code `npm install` runs is the repository's own,
 # byte for byte, at a commit on its default branch. Never cleared: anything HIGH (an install
@@ -661,12 +632,6 @@ HISTORY_MATCH: Final = "repo.history-match"
 CLEARED_BY_REPO: Final = frozenset(
     {"npm.install-hook", "npm.install-script-changed", "npm.install-script-code"}
 )
-
-
-def _severe(finding: Finding) -> bool:
-    if not at_least(finding.severity, REPORT_SEVERITY):
-        return False
-    return finding.rule_id not in WEAK_ALONE or at_least(finding.severity, Severity.HIGH)
 
 
 def decide(

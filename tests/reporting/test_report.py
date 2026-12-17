@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import make_report
+from conftest import make_report, report_entry
 from kitsunox.core.models import (
     Candidate,
     Change,
@@ -22,6 +22,7 @@ from kitsunox.core.models import (
     Window,
 )
 from kitsunox.core.run import RunManifest
+from kitsunox.core.scoring import GENERIC_LOW, GENERIC_LOW_CAP
 from kitsunox.reporting.markdown import (
     code,
     link,
@@ -32,8 +33,7 @@ from kitsunox.reporting.markdown import (
     text,
 )
 from kitsunox.reporting.publish import publish_report
-from kitsunox.reporting.report import Report, build_report, stage_of
-from kitsunox.stages.correlate import LOW_CAP
+from kitsunox.reporting.report import Report, ScoreTerm, build_report, score_rule, stage_of
 from kitsunox.stages.ingest import write_jsonl
 
 T0 = datetime(2026, 10, 28, tzinfo=UTC)
@@ -317,12 +317,38 @@ def test_failed_dependency_lookups_are_said_in_the_index(
     assert ("skipped as an outage" in index) == outage
 
 
-def test_the_score_caps_low_rules_and_says_so(tmp_path: Path) -> None:
-    lows = [finding(f"static.r{i}", Severity.LOW, 1.0) for i in range(5)]
-    capped = candidate("capped", True, finding("npm.install-hook", Severity.MEDIUM, 3.0), *lows)
-    plain = candidate("plain", True, finding("npm.install-hook", Severity.MEDIUM, 3.0))
-    report = build_report(run_dir(tmp_path, [capped, plain]))
+def test_the_score_caps_generic_low_rules_and_says_so(tmp_path: Path) -> None:
+    lows = [finding(rule, Severity.LOW, 1.0) for rule in sorted(GENERIC_LOW)[:5]]
+    hook = finding("npm.install-hook", Severity.MEDIUM, 3.0)
+    capped = candidate("capped", True, hook, *lows)
+    plain = candidate("plain", True, hook)
+    other = candidate("other", True, hook, finding("npm.r", Severity.LOW, 1.0))
+    report = build_report(run_dir(tmp_path, [capped, plain, other]))
     by_name = {e.name: e for e in report.entries}
-    assert by_name["capped"].score == 3.0 + LOW_CAP
-    assert "together count at most 3" in render_entry(by_name["capped"])
+    assert by_name["capped"].score == 3.0 + GENERIC_LOW_CAP
+    rendered = render_entry(by_name["capped"])
+    assert "the generic Stage 2 rules (static.dynamic-code, " in rendered
+    assert "together count at most 3" in rendered
+    assert by_name["other"].score == 4.0  # other LOW-only rules count in full
     assert "together count" not in render_entry(by_name["plain"])
+    assert "together count" not in render_entry(by_name["other"])
+
+
+def test_a_report_written_under_the_old_low_cap_still_says_so() -> None:
+    """Stage 4 versions 7 to 28 capped every LOW-only rule: an old `report.json` whose score
+    the generic cap doesn't explain keeps the old wording."""
+    terms = (
+        ScoreTerm(rule_id="npm.install-hook", severity=Severity.MEDIUM, weight=3.0, count=1),
+        *(
+            ScoreTerm(rule_id=f"npm.r{i}", severity=Severity.LOW, weight=1.0, count=1)
+            for i in range(4)
+        ),
+    )
+    entry = report_entry(1, "old", "1.0.1", 6.0, Severity.MEDIUM)
+    old = entry.model_copy(update={"score_terms": terms})
+    assert score_rule(old) == (
+        "Each rule counts once, at its largest weight; rules with only LOW findings together "
+        "count at most 3."
+    )
+    new = old.model_copy(update={"score": 7.0})
+    assert score_rule(new) == "Each rule counts once, at its largest weight."
