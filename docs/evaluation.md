@@ -188,7 +188,7 @@ Then one row per version:
 | `s2`, `s3` | Stages 2 and 3: `unread`, `no-files` (size cap or fetch error), `clear`, `flagged` |
 | `score`, `forwarded`, `rank` | Stage 4's score and decision; the rank in the run's report (empty: not reported) |
 | `rules` | `rule_id@version:severity` of every finding above INFO |
-| `tarball`, `tarball_size`, `base_tarball`, `base_tarball_size` | SHA-256 and size of the tarballs Stage 2 captured; since 2026-12-17 also, for a version Stage 2 didn't read, the tarball captured for a small dropped version (`capture-snapshot.json`, decision 0024) |
+| `tarball`, `tarball_size`, `base_tarball`, `base_tarball_size` | SHA-256 and size of the tarballs Stage 2 captured; since 2026-12-17 also, for a version Stage 2 didn't read, the tarball captured for a small dropped version (`capture-snapshot.json`, decision 0024) and, since W10, its diff base (the 0024 addendum) |
 | `exit`, `exit_code`, `stratum` | Where the funnel stops the version: the first gate that drops it (`g1`, `g2`, `g3`) or `no-files` (gate 2's exit without files), with that gate's code and stratum (`g1`, `no-signal`, `low`). Set even when an audit, a git dependency or the follow-on pass still carries it into Stage 4; empty when it passed every gate |
 | `entered` | How enforce mode would let it into Stage 4: `gates`, `git-dependency`, `follow-on`, `audit`; empty: it would not |
 | `batch_sibling` | Read only as a sibling in a forwarded package's batch (`s1_forwarded` is then false: Stage 1 didn't route it) |
@@ -321,10 +321,34 @@ that had it, capture → npm takedown (n, median, p75, max hours).
 
   | Cause | When |
   |---|---|
-  | `gate-caused` | Full analysis reports it: it was reported, but only via an audit draw, so enforce mode's gates lose it (in shadow mode every drop is carried on, so these are exact; later also an offline replay, W10) |
-  | `rule-caused` | Every stage read its files and no rule reported it (before the funnel: Stage 2 read it with files) |
-  | `operational` | Its files were never read (`no-files`, Stage 2 had no files) |
-  | `unknown` | A stage never read it (gate 1 drops in shadow mode are carried on as before the gates: Stage 2 doesn't read them) and nothing shows what full analysis would say |
+  | `gate-caused` | Full analysis reports it: it was reported, but only via an audit draw, so enforce mode's gates lose it (in shadow mode every drop is carried on, so these are exact), or an offline replay (`kitsunox funnel replay`, below) reports it |
+  | `rule-caused` | Every stage read its files and no rule reported it (before the funnel: Stage 2 read it with files), or a replay read them and reported nothing |
+  | `operational` | Its files were never read (`no-files`, Stage 2 had no files), or a replay found none kept |
+  | `unknown` | A stage never read it (gate 1 drops in shadow mode are carried on as before the gates: Stage 2 doesn't read them), and it has not been replayed |
+
+- **Replaying a miss** (`kitsunox funnel replay RUN NAME@VER --data-dir DIR`, W10,
+  `evaluation/replay.py`). A gate-1 drop that OSV labels later was never read by Stages 2 and 3
+  in shadow mode, so the ledger can't say whether the gates lost it. The replay runs the full
+  analysis on that one version, offline: Stage 1 with its intel at the run's `as_of` (the label
+  set Stage 1 used, the run's watchlist, the dependency records the run recorded), then Stages
+  2 and 3 whatever gate 1 decided (`static_eval.analyse_sample`, the evaluation's one-version
+  batch, with Stage 2's size caps and partial reads) on the tarball and diff base the run kept
+  (Stage 2's snapshot, or the capture of small dropped versions and, since W10, their bases:
+  decision 0024 addendum), then Stage 4 over every stage's findings and over the stages the
+  funnel reaches (`funnel_eval.decide_row`). The network is disabled: a request the run never
+  recorded, or a blob no longer on disk, makes the files unavailable. There is no repository
+  comparison, git dependency or follow-on pass (their inputs are not kept). It writes nothing to
+  the data directory (Stages 2 and 3's caches are temporary); with `--record` (the default) it
+  keeps a `ReplayRecord` in `LIVE/replays.jsonl` (one per run and version, the newest replay
+  wins): the outcome (`reported`, `not-reported`, `no-files`), the cause it settles, the run's
+  own decision, the score and rules, the funnel's path alone, why the files or the base were
+  missing, and the pipeline's fingerprints. `live eval` reads the file: a sample gets the
+  replay's `outcome` (`LiveSample.replay`; a replay of the same release from an overlapping run
+  counts too), and the dataset header its SHA-256 (`replays_sha256`). A replay settles only a
+  miss the ledger leaves `unknown`. Smoke run on 12 versions Stage 1 dropped in
+  `20261217T202225Z-npm` (scratch copy; `/srv/kitsunox/notes/step3/w10-smoke-replay.json`):
+  with the run's own captures 11 of them had no diff base (the deployed capture took none), and
+  with the bases captured in the W10 measurement every one had one; none reports.
 
 - **Reports lost by each gate** (`gate_loss`, for `g1`, `g2`, `g3` and `no-files`): the versions
   the gate stopped, and of them the reports enforce mode would reach only via an audit
@@ -398,7 +422,10 @@ point estimate.
 Labels come a median ~22 h after our capture, but tarballs over 1 MiB are kept only 7 days
 (decision 0023; until 2026-12-17 every blob of a run went after 1-2 days). Before every
 prune, `data/eval/live/hold.json` is updated: every reported version's tarball and diff base,
-and the review sample's tarballs, each held 30 days past its run (until 2026-12-17 also every
+every audited version that was flagged with its diff base (`audit`, since W10: an audit draw
+carried it into Stage 4 in enforce mode, and it was reported, a stage flagged it or a finding
+reached MEDIUM; `live.audit_catch`), and the review sample's tarballs, each held 30 days past
+its run (until 2026-12-17 also every
 captured tarball ≤ 64 KB, 80 of the 86 malicious tarballs captured in window A; retention's
 30-day class for tarballs ≤ 1 MiB covers those now); versions live evaluation has
 labeled malicious are held for good, and (since 2026-11-12, owner's request) so is every version
@@ -407,7 +434,8 @@ verdict by days, and of 60 malicious verdicts only 25 were held for good that da
 for 30 days, 2 not at all; 14 had already lost their tarball, 5 were never captured). Labeled
 blobs are never dropped: they have their own 100 GB budget (`HOLD_LABELED_CAP_BYTES`), past
 which the hold report warns. The other pins are capped at 15 GB of their own bytes (the owner
-approved ~10 GB); until 2026-12-17 labeled pins counted against that cap too, and by 12-02
+approved ~10 GB), dropping `sample` pins first, then `audit`, then `reported`; until
+2026-12-17 labeled pins counted against that cap too, and by 12-02
 they filled it, so every other pin was dropped (devlog 2026-12-07). See
 [0006](decisions/0006-scheduled-collection-and-retention.md#addendum-2026-11-08-a-30-day-label-hold)
 and [0023](decisions/0023-retention-by-data-class.md).

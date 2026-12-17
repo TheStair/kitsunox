@@ -255,6 +255,10 @@ and code before W6 cannot read a ledger W6 wrote (its header's `population`, `ga
 code reads a live report W6 wrote as no report (`hold_requests` then holds no labelled version
 from it until the next `live eval` rewrites it), so run `live eval` before the next prune.
 
+W10 (capture and holds) adds the label hold's `audit` reason, which code before it can't read:
+see the rollback note of [0024's W10 addendum](0024-capture-dropped-tarballs.md) (rewrite
+`hold.json` without its `audit` entries first, or the next prune holds nothing).
+
 ## Consequences
 
 - Every version of a shadow run says how enforce mode would treat it, and `via=audit` lists the

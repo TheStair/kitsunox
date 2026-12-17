@@ -730,6 +730,37 @@ def _enforce(samples: list[E.LiveSample]) -> E.WindowReport:
     return E.evaluate_live(header, samples, dataset_sha256="0", windows=()).windows[E.ALL]
 
 
+def test_a_replay_settles_a_gate1_miss(tmp_path: Path) -> None:
+    """W10: gate 1's drop that no stage read is `unknown` until `kitsunox funnel replay` runs
+    the full analysis on its kept tarball; the recorded replay settles it, and the dataset
+    names the replays file it read."""
+    from kitsunox.evaluation.replay import ReplayRecord, record_replay
+
+    root = tmp_path / "data"
+    write_live_run(root / "runs", SHADOW, shadow_versions(), funnel="shadow")
+    save_labels(root, LABELS_AT, {"dropped": (label("MAL-d", versions=("1.0.1",)),)})
+    live = tmp_path / "live"
+    backfill(root / "runs", live)
+    sources = E.LiveSources(root, live)
+    report, _, _ = E.run_live_eval(sources, built_at=LABELS_AT, windows=())
+    assert {m.name: m.cause for m in report.misses} == {"dropped": "unknown"}
+    replayed = ReplayRecord(
+        run_id="another-run",  # the same release replayed from an overlapping run
+        name="dropped",
+        version="1.0.1",
+        outcome="reported",
+        score=9.0,
+        pipeline={},
+    )
+    record_replay(live, replayed)
+    report, _, _ = E.run_live_eval(sources, built_at=LABELS_AT, windows=())
+    assert {m.name: m.cause for m in report.misses} == {"dropped": "gate-caused"}
+    assert report.windows[E.FUNNEL_WINDOW].miss_causes == {"gate-caused": {"update": 1}}
+    header, samples = E.read_live_dataset(E.build_live_dataset(sources)[1])
+    assert header.inputs.replays_sha256 is not None
+    assert {s.name: s.replay for s in samples if s.replay} == {"dropped": "reported"}
+
+
 def test_enforce_loss_is_a_horvitz_thompson_estimate() -> None:
     """Enforce mode analyses only the audited drops: each reported one stands for 1/pi
     versions (variance y (1 - pi) / pi^2), bounded per stratum by Wilson (or the exact zero

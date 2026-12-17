@@ -19,6 +19,15 @@ decision ledger takes `tarball` / `tarball_size` from it for versions Stage 2 di
 tarball whose digest doesn't match is left out of the snapshot. The declared size and the
 digest are both the publisher's, so a body over `CAPTURE_MAX_BYTES` (4 MiB) is refused unstored.
 
+Since step 3 (W10, decision 0024 addendum) the capture also fetches the **diff base** of each
+captured update: its `change.previous` tarball, when that declares at most `max_unpacked` too.
+With both, a dropped version that is labelled later can be replayed offline through the full
+analysis (`kitsunox funnel replay`, `evaluation/replay.py`), which is how a gate-1 miss is told
+apart as gate-caused or rule-caused. A base is a `CaptureTarget` with `base_of` set; each
+tarball URL is fetched once, so a base that is itself a captured version (or the base of
+another) is not fetched twice. Both go into `capture-snapshot.json`; `capture.json` counts the
+bases apart.
+
 Network failures are retried once, in a second pass after the first, then recorded in
 `capture.json` and left: a tarball not there an hour later is most likely gone. A
 `DiskSpaceError` stops the capture and propagates, like a stage's. See decision 0024.
@@ -68,10 +77,14 @@ NO_DIGEST: Final = "no digest to verify against"
 
 
 class CaptureTarget(Record):
-    """A version whose tarball is to be captured."""
+    """A version whose tarball is to be captured: a dropped version, or the diff base of one
+    (`base_of`)."""
 
     ref: str = Field(description="`name@version` (untrusted package text).")
     artifact: ArtifactRef
+    base_of: str | None = Field(
+        default=None, description="The captured update (`name@version`) this is the base of."
+    )
 
 
 class CaptureFailure(Record):
@@ -92,6 +105,9 @@ class CaptureResult(Persisted):
     captured_bytes: int = Field(description="Their compressed size, as fetched.")
     retried: int = Field(description="Network failures of the first pass, tried again.")
     failed: tuple[CaptureFailure, ...] = ()
+    bases: int = Field(default=0, description="Of `targets`, the diff bases (W10).")
+    bases_captured: int = Field(default=0, description="Of `captured`, the diff bases.")
+    bases_bytes: int = Field(default=0, description="Of `captured_bytes`, the diff bases'.")
 
     @property
     def network_failures(self) -> int:
@@ -100,9 +116,14 @@ class CaptureResult(Persisted):
     def describe(self) -> str:
         """For the tick's log line."""
         text = (
-            f"capture: {self.captured} of {self.targets} tarballs of small versions Stage 1 "
-            f"dropped ({self.captured_bytes / 1e6:.1f} MB)"
+            f"capture: {self.captured} of {self.targets} tarballs of small versions Stage 1 dropped"
         )
+        if self.bases:
+            text += (
+                f" and their diff bases ({self.bases_captured} of {self.bases} bases, "
+                f"{self.bases_bytes / 1e6:.1f} MB)"
+            )
+        text += f" ({self.captured_bytes / 1e6:.1f} MB)"
         if self.failed:
             text += (
                 f", {len(self.failed)} not captured ({self.network_failures} on the network "
@@ -112,31 +133,57 @@ class CaptureResult(Persisted):
 
 
 def capture_targets(
-    candidates: Iterable[Candidate], max_unpacked: int = CAPTURE_MAX_UNPACKED
+    candidates: Iterable[Candidate],
+    max_unpacked: int = CAPTURE_MAX_UNPACKED,
+    *,
+    bases: bool = True,
 ) -> tuple[CaptureTarget, ...]:
     """The versions Stage 2 never reads whose tarball is to be captured, in triage order: every
     version of a package Stage 1 forwarded no version of (`triage.batch_forwarded` holds the
-    others), with a known declared unpacked size of at most `max_unpacked`. Each tarball URL
-    once. `candidates` is read once, one at a time."""
+    others), with a known declared unpacked size of at most `max_unpacked`. Then, with `bases`,
+    the diff base (`change.previous`) of each of those that is an update, when its declared
+    unpacked size is known and at most `max_unpacked` too (`base_of` names the update), in the
+    same order. Each tarball URL once (a version first). `candidates` is read once, one at a
+    time."""
     forwarded: set[tuple[str, str]] = set()
-    small: list[tuple[tuple[str, str], CaptureTarget]] = []
+    small: list[tuple[tuple[str, str], CaptureTarget, CaptureTarget | None]] = []
     for candidate in candidates:
         new = candidate.change.new
         package = (new.ref.ecosystem, new.ref.name)
         if candidate.history and candidate.history[-1].forwarded:
             forwarded.add(package)
             continue
-        size = new.artifact.unpacked_size if new.artifact else None
-        if new.artifact is not None and size is not None and size <= max_unpacked:
-            target = CaptureTarget(ref=f"{new.ref.name}@{new.ref.version}", artifact=new.artifact)
-            small.append((package, target))
+        if new.artifact is not None and _small(new.artifact, max_unpacked):
+            ref = f"{new.ref.name}@{new.ref.version}"
+            target = CaptureTarget(ref=ref, artifact=new.artifact)
+            previous = candidate.change.previous
+            base = None
+            if (
+                bases
+                and previous is not None
+                and previous.artifact is not None
+                and _small(previous.artifact, max_unpacked)
+            ):
+                base = CaptureTarget(
+                    ref=f"{previous.ref.name}@{previous.ref.version}",
+                    artifact=previous.artifact,
+                    base_of=ref,
+                )
+            small.append((package, target, base))
+    kept = [(target, base) for package, target, base in small if package not in forwarded]
     seen: set[str] = set()
     targets = []
-    for package, target in small:
-        if package not in forwarded and target.artifact.url not in seen:
+    for target in [t for t, _ in kept] + [b for _, b in kept if b is not None]:
+        if target.artifact.url not in seen:
             seen.add(target.artifact.url)
             targets.append(target)
     return tuple(targets)
+
+
+def _small(artifact: ArtifactRef, max_unpacked: int) -> bool:
+    """A known declared unpacked size of at most `max_unpacked`."""
+    size = artifact.unpacked_size
+    return size is not None and size <= max_unpacked
 
 
 def read_triage(run_dir: Path) -> Iterator[Candidate]:
@@ -185,12 +232,16 @@ def capture_run(
             # Recorded as fetched, but it is not the tarball the registry advertised.
             snapshot.entries.pop(request_key(target.artifact.url, None), None)
     sizes = [o for o in outcomes.values() if isinstance(o, int)]
+    base_sizes = [o for t, o in outcomes.items() if t.base_of is not None and isinstance(o, int)]
     result = CaptureResult(
         targets=len(targets),
         captured=len(sizes),
         captured_bytes=sum(sizes),
         retried=len(again),
         failed=failed,
+        bases=sum(t.base_of is not None for t in targets),
+        bases_captured=len(base_sizes),
+        bases_bytes=sum(base_sizes),
     )
     atomic_write(run_dir / CAPTURE_INFO, (result.model_dump_json(indent=2) + "\n").encode())
     # Last: `collect` takes a run that has the snapshot as captured.

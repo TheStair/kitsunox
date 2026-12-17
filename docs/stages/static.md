@@ -1270,10 +1270,13 @@ code: every version that no batch holds (its package had no forwarded version) w
 unpacked size of at most 1 MiB (`stages/capture.py`, `CAPTURE_MAX_UNPACKED`). They are fetched
 and integrity-checked like Stage 2's, into the same blob store and immutable index, and
 recorded in the run's `capture-snapshot.json` (`capture.json`: counts and what wasn't
-captured). Nothing is extracted or analysed. Network failures are retried once in the tick,
-then left; a full disk stops the capture like a stage. The live decision ledger takes the
-`tarball` of these versions from the capture. See
-[0024](../decisions/0024-capture-dropped-tarballs.md).
+captured). Since step 3 (W10) the diff base of each captured update (its `change.previous`
+tarball, at most 1 MiB declared too) is captured with it, so a labelled gate-1 miss can be
+replayed offline through the full analysis (`kitsunox funnel replay`). Nothing is extracted or
+analysed. Network failures are retried once in the tick, then left; a full disk stops the
+capture like a stage. The live decision ledger takes the `tarball` and `base_tarball` of these
+versions from the capture. See [0024](../decisions/0024-capture-dropped-tarballs.md) and its
+addendum.
 
 ## Tarball retention
 
@@ -1282,7 +1285,7 @@ Tarballs fetched by the pipeline go into `data/blobs` and follow
 them when the stored blob is at most 1 MiB, 7 days when larger, and indefinitely for packages
 named in OSV records (pruning pins them from the run's `static-snapshot.json` and
 `capture-snapshot.json`); the label hold
-keeps reported, sampled and labeled versions' tarballs longer. A
+keeps reported, audited-and-flagged (W10), sampled and labeled versions' tarballs longer. A
 partial read's re-pack is recorded under the tarball's URL, so it is kept, pinned and held
 the same way (decision 0021). The
 immutable index is a fetch cache only: an entry whose blob no run references is deleted with

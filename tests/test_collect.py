@@ -725,7 +725,8 @@ QUIET_SIZE = 100_000  # declared unpacked: over Stage 1's small-update route, un
 
 def quiet_package(registry: Router) -> tuple[str, bytes]:
     """Feed (0, 150] also lists `kx-quiet`, an unwatched update with no signal that Stage 1
-    drops. Returns its new version's tarball URL and bytes, which the registry serves."""
+    drops. Returns its new version's tarball URL and bytes, which the registry serves (its
+    diff base's, the same bytes, too)."""
     body = make_tar_gz([TarEntry("package/index.js", b"module.exports = 1\n")])
     versions = {}
     for version in ("1.0.0", "1.0.1"):
@@ -757,14 +758,15 @@ def quiet_package(registry: Router) -> tuple[str, bytes]:
     feed_from(registry, 150)
     url = f"{REGISTRY_URL}/kx-quiet/-/kx-quiet-1.0.1.tgz"
     registry.add_bytes(url, body)
+    registry.add_bytes(f"{REGISTRY_URL}/kx-quiet/-/kx-quiet-1.0.0.tgz", body)
     return url, body
 
 
 def test_a_tick_captures_the_tarballs_of_small_versions_stage1_dropped(
     tmp_path: Path, registry: Router
 ) -> None:
-    """Decision 0024: fetched after Stage 2, recorded in `capture-snapshot.json`, logged, and
-    in the version's ledger row."""
+    """Decision 0024: fetched after Stage 2, with its diff base (the W10 addendum), recorded in
+    `capture-snapshot.json`, logged, and in the version's ledger row."""
     from kitsunox.evaluation.ledger import LIVE_DIR, ledgers
 
     data = DataDir(tmp_path)
@@ -778,13 +780,19 @@ def test_a_tick_captures_the_tarballs_of_small_versions_stage1_dropped(
     triaged = {c.change.new.ref.name: c.history[0] for c in read_triage(run_dir) if c.history}
     assert triaged["kx-quiet"].reason == "no signal"  # dropped by Stage 1
     stages = next(line for line in log if line.startswith("stages: "))
-    assert "; capture: 1 of 1 tarballs of small versions Stage 1 dropped (0.0 MB)" in stages
+    assert (
+        "; capture: 2 of 2 tarballs of small versions Stage 1 dropped and their diff bases "
+        "(1 of 1 bases, 0.0 MB) (0.0 MB)"
+    ) in stages
     assert stages.index("read by Stage 2") < stages.index("capture: ") < stages.index("Stage 3")
-    entry = Snapshot.load(run_dir / CAPTURE_SNAPSHOT).entries[request_key(url, None)]
+    captured = Snapshot.load(run_dir / CAPTURE_SNAPSHOT).entries
+    entry = captured[request_key(url, None)]
     assert data.blobs.get(entry.sha256) == body
+    base = captured[request_key(url.replace("1.0.1", "1.0.0"), None)]
     (ledger,) = ledgers(tmp_path / LIVE_DIR)
     quiet = next(row for row in ledger.rows() if row.name == "kx-quiet")
     assert (quiet.s2, quiet.tarball, quiet.tarball_size) == ("unread", entry.sha256, len(body))
+    assert (quiet.base_tarball, quiet.base_tarball_size) == (base.sha256, len(body))
     # The funnel (W6): gate 1 drops it, and the header has the gates and enforce's cost.
     assert (quiet.exit, quiet.exit_code, quiet.stratum, quiet.entered) == (
         "g1",
@@ -819,7 +827,7 @@ def test_a_run_resumed_after_stage2_captures_if_it_has_not(
     log: list[str] = []
     collect(data, now=AS_OF + timedelta(hours=1), log=log.append, clients=registry.client)
     (line,) = [line for line in log if "catch-up" in line]
-    assert "from Stage 3" in line and "capture: 1 of 1" in line, line
+    assert "from Stage 3" in line and "capture: 2 of 2" in line, line
     assert (run_dir / CAPTURE_SNAPSHOT).exists()
     assert url not in registry.requests  # stored already: the immutable index serves it
 

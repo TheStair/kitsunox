@@ -36,6 +36,7 @@ from __future__ import annotations
 import threading
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
@@ -282,41 +283,19 @@ class StaticRules:
         if not self.needs_files(found):
             return found
         new, base = self._files(change, sample)
-        trees = _SampleFiles(change, new, base)
-        ref = change.new.ref
-        stage2 = stage3 = gate2 = None
-        if self.include_stage2:
-            batch = PackageBatch(
-                ecosystem=ref.ecosystem, name=ref.name, base=change.previous, versions=(candidate,)
-            )
-            (read,) = static.analyse_batch(
-                batch, trees, self.cache, artifact_rules=_artifact_rules(new), salt=EVAL_SALT
-            ).versions
-            stage2 = read.findings[len(candidate.findings) :]
-            gate2 = _gate_inputs(read, new, base)
-            candidate = read
-        if self.include_stage3:
-            batch = PackageBatch(
-                ecosystem=ref.ecosystem, name=ref.name, base=change.previous, versions=(candidate,)
-            )
-            (coded,) = ast.analyse_batch(
-                batch,
-                trees,
-                self.capabilities,
-                CODE_RULES,
-                install_entries=install_sources,
-                build_commands=gyp_commands,
-                load_entries=load_sources,
-                salt=EVAL_SALT,
-            ).versions
-            stage3 = coded.findings[len(candidate.findings) :]
-            candidate = coded
+        read = analyse_sample(
+            candidate,
+            new,
+            base,
+            self.cache if self.include_stage2 else None,
+            self.capabilities if self.include_stage3 else None,
+        )
         return found.model_copy(
             update={
-                "stage2": stage2,
-                "stage3": stage3,
-                "history": candidate.history,
-                "gate2": gate2,
+                "stage2": read.stage2,
+                "stage3": read.stage3,
+                "history": read.candidate.history,
+                "gate2": read.gate2,
                 "package": None if isinstance(new, Unavailable) else new,
             }
         )
@@ -328,14 +307,14 @@ class StaticRules:
         `Unavailable` base for a new package or a tarball npm no longer serves)."""
         size = change.new.artifact.unpacked_size if change.new.artifact else None
         if self.capped and read_mode(change.new) is None:
-            return Unavailable(reason=f"declared unpacked size {size} bytes"), _NO_BASE
+            return Unavailable(reason=f"declared unpacked size {size} bytes"), NO_BASE
         new = self._new_tree(change, sample)
         if isinstance(new, Unavailable):
             self._note("new files unavailable (not forwarded)")
-            return new, _NO_BASE
+            return new, NO_BASE
         new = as_read(change.new, new)
         if change.previous is None:
-            return new, _NO_BASE
+            return new, NO_BASE
         base = self._tarball(change.previous.artifact)
         if isinstance(base, Unavailable):
             self._note("base unavailable (all files treated as new)")
@@ -378,7 +357,66 @@ class StaticRules:
 
 
 # The base of a new package (none) and of a version whose own files are missing (not read).
-_NO_BASE: Final = Unavailable(reason="no base")
+NO_BASE: Final = Unavailable(reason="no base")
+
+
+@dataclass(frozen=True, slots=True)
+class FileStages:
+    """A sample after the stages that read its files (`analyse_sample`): the candidate with
+    their findings and decisions (gates 2 and 3 recorded), the findings each added (None: the
+    stage did not run) and gate 2's inputs."""
+
+    candidate: Candidate
+    stage2: tuple[Finding, ...] | None
+    stage3: tuple[Finding, ...] | None
+    gate2: GateInputs | None
+
+
+def analyse_sample(
+    candidate: Candidate,
+    new: Tree | Unavailable,
+    base: Tree | Unavailable,
+    cache: ContentCache | None,
+    capabilities: CapabilityCache | None,
+    *,
+    salt: bytes = EVAL_SALT,
+) -> FileStages:
+    """Stage 2 (with `cache`; `static.analyse_batch`, which records gate 2) and Stage 3 (with
+    `capabilities`; `ast.analyse_batch`, which records gate 3) on one version as a one-version
+    batch, whatever gate 1 decided: `candidate` after Stage 1 and gate 1, its files `new` and
+    its previous release's `base` (`NO_BASE` for a new package). The evaluation's predictors
+    and the offline replay of a live version (`evaluation/replay.py`) both call it."""
+    change = candidate.change
+    trees = _SampleFiles(change, new, base)
+    ref = change.new.ref
+    stage2 = stage3 = gate2 = None
+    if cache is not None:
+        batch = PackageBatch(
+            ecosystem=ref.ecosystem, name=ref.name, base=change.previous, versions=(candidate,)
+        )
+        (read,) = static.analyse_batch(
+            batch, trees, cache, artifact_rules=_artifact_rules(new), salt=salt
+        ).versions
+        stage2 = read.findings[len(candidate.findings) :]
+        gate2 = _gate_inputs(read, new, base)
+        candidate = read
+    if capabilities is not None:
+        batch = PackageBatch(
+            ecosystem=ref.ecosystem, name=ref.name, base=change.previous, versions=(candidate,)
+        )
+        (coded,) = ast.analyse_batch(
+            batch,
+            trees,
+            capabilities,
+            CODE_RULES,
+            install_entries=install_sources,
+            build_commands=gyp_commands,
+            load_entries=load_sources,
+            salt=salt,
+        ).versions
+        stage3 = coded.findings[len(candidate.findings) :]
+        candidate = coded
+    return FileStages(candidate=candidate, stage2=stage2, stage3=stage3, gate2=gate2)
 
 
 def _artifact_rules(new: Tree | Unavailable) -> Sequence[ArtifactRule]:

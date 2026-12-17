@@ -74,6 +74,13 @@ from kitsunox.evaluation.ledger import (
     LedgerRow,
     ledgers,
 )
+from kitsunox.evaluation.replay import (
+    ReplayOutcome,
+    miss_class,
+    read_replays,
+    replay_for,
+    replays_path,
+)
 from kitsunox.evaluation.sample import read_samples, sample_bound
 from kitsunox.reporting.markdown import text
 from kitsunox.reporting.verdicts import (
@@ -173,6 +180,9 @@ class LiveInputs(Record):
     verdict_lines: int = Field(description="Verdict lines recorded by `as_of` (used).")
     verdict_lines_total: int
     ledgers: dict[str, str] = Field(description="Ledger file name -> SHA-256.")
+    replays_sha256: str | None = Field(
+        default=None, description="SHA-256 of `replays.jsonl` (W10), if there was one."
+    )
 
 
 class LiveDatasetHeader(Persisted):
@@ -242,6 +252,10 @@ class LiveSample(Record):
     compare: str | None = None
     would_compare: bool = False
     score_pre: float | None = None
+    replay: ReplayOutcome | None = Field(
+        default=None,
+        description="What full analysis said offline (`kitsunox funnel replay`), if replayed.",
+    )
 
     @property
     def key(self) -> tuple[str, str]:
@@ -397,6 +411,8 @@ def build_live_dataset(
         run_id: {row.key for row in lg.rows() if row.reported and row.via != "audit"}
         for run_id, lg in rescored.items()
     }
+    replays = read_replays(sources.live)
+    replays_file = replays_path(sources.live)
 
     runs = {
         lg.header.run_id: RunInfo(
@@ -426,6 +442,9 @@ def build_live_dataset(
                 continue
             seen.add(row.key)
             sample = _sample(row, lg, labels, first_set, takedowns, verdicts, reported_now)
+            replayed = replay_for(replays, lg.header.run_id, row.name, row.version)
+            if replayed is not None:
+                sample = sample.model_copy(update={"replay": replayed.outcome})
             count += 1
             body += compressor.compress(sample.model_dump_json(exclude_defaults=True).encode())
             body += compressor.compress(b"\n")
@@ -443,6 +462,9 @@ def build_live_dataset(
             verdict_lines=used,
             verdict_lines_total=total,
             ledgers={lg.path.name: lg.sha256 for lg in [*tick, *rescored.values()]},
+            replays_sha256=(
+                sha256_hex(replays_file.read_bytes()) if replays_file.exists() else None
+            ),
         ),
         runs=runs,
         unfinished=unfinished,
@@ -778,10 +800,11 @@ GATE_STEPS: Final = (
     "operated",
 )
 # Why a labelled positive was not reported (by the headline): full analysis reports it, so the
-# gates lost it (it was reported only via an audit draw, or in shadow mode where every drop is
-# analysed; later an offline replay, W10); every stage read it and no rule reported it; its
-# files were never read (an operational loss); or a stage never read it and nothing shows what
-# full analysis would have said.
+# gates lost it (it was reported only via an audit draw, or in shadow mode where every drop
+# Stage 2 read is analysed, or an offline replay says so: `kitsunox funnel replay`, W10);
+# every stage read it, or a replay did, and no rule reported it; its files were never read
+# (an operational loss, also a replay that found no files); or a stage never read it and
+# nothing shows what full analysis would have said.
 MISS_CAUSES: Final = ("gate-caused", "rule-caused", "operational", "unknown")
 EXITS: Final = ("g1", "g2", "g3", "no-files")
 PASSED: Final = "passed"  # `positives_by_exit` of a version no gate stopped
@@ -822,6 +845,8 @@ def miss_cause(sample: LiveSample) -> str:
     legacy = sample.exit is None and sample.entered is None  # Stage 3 read what Stage 2 did
     if sample.s2 in ("clear", "flagged") and (sample.s3 in ("clear", "flagged") or legacy):
         return "rule-caused"
+    if sample.replay is not None:  # a stage never read it live; the replay read what was kept
+        return miss_class(sample.replay)
     return "unknown"
 
 
@@ -1738,12 +1763,26 @@ def run_live_eval(
     return report, line, path
 
 
+def audit_catch(row: LedgerRow) -> bool:
+    """An audited version (enforce mode's audit draw carries it into Stage 4: `entered`
+    `audit`, or every drop drawn) that was flagged: reported, a stage flagged it (Stage 1's
+    rules, Stage 2 or 3), or a finding reached MEDIUM. Its tarball and base are what an
+    audit's measure of a gate's loss rests on, so the hold keeps them (`audit`)."""
+    if not (row.audit_selected or row.entered == "audit"):
+        return False
+    if row.reported or row.forwarded or row.s1 == "rules" or "flagged" in (row.s2, row.s3):
+        return True
+    return any(rule.rpartition(":")[2] in _SEVERE for rule in row.rules)
+
+
 def hold_requests(data_root: Path, live: Path) -> list[tuple[str, HeldBlob]]:
     """What live evaluation asks the label hold (`core.retention`) to keep: the tarballs (and
-    diff bases) of reported versions in runs not pruned yet, of the review samples, and, for
-    good, of every version the newest live report labels malicious and of every version whose
-    current reviewer verdict is malicious (2026-11-12: the report lags the verdict by days, so
-    a malicious version could otherwise leave the 30-day hold before it was labeled)."""
+    diff bases) of reported versions in runs not pruned yet, of audited versions there that
+    were flagged (`audit`, `audit_catch`), of the review samples, and, for good, of every
+    version the newest live report labels malicious and of every version whose current
+    reviewer verdict is malicious (2026-11-12: the report lags the verdict by days, so a
+    malicious version could otherwise leave the 30-day hold before it was labeled). A labelled
+    audited version is held as `labeled`, which outranks `audit`."""
     runs = data_root / "runs"
     labeled: set[str] = set()
     entries = read_log(live / "log.jsonl")
@@ -1789,7 +1828,13 @@ def hold_requests(data_root: Path, live: Path) -> list[tuple[str, HeldBlob]]:
         for row in lg.rows():
             ref = f"{row.name}@{row.version}"
             why: HoldReason | None = (
-                "labeled" if ref in forever else "reported" if recent and row.reported else None
+                "labeled"
+                if ref in forever
+                else "reported"
+                if recent and row.reported
+                else "audit"
+                if recent and audit_catch(row)
+                else None
             )
             if why is None:
                 continue

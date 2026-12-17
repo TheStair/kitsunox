@@ -47,14 +47,15 @@ what a late OSV label most often needs to read: npm deletes malicious tarballs w
 **The label hold** (decision 0019). Pins are decided once, from the label set of prune time, so
 a version labeled after its run was pruned had lost its tarball (51 of 139 in window A). The
 hold, `data/eval/live/hold.json`, keeps blobs `HOLD_DAYS` past their run whatever the class
-lifetime says: what live evaluation asks for (reported versions and their diff bases, the
-review sample). A version that is later labeled, or whose reviewer verdict is malicious
+lifetime says: what live evaluation asks for (reported versions and their diff bases, audited
+versions that were flagged and their bases (`audit`, since step 3), the review sample). A
+version that is later labeled, or whose reviewer verdict is malicious
 (`evaluation.live.hold_requests`), is held for good (`until` None). Labeled pins have their own
 budget, `HOLD_LABELED_CAP_BYTES`: past it the hold report warns, but a labeled pin is never
 dropped. The others are capped at `HOLD_CAP_BYTES`, counting only themselves: past it, the
-lower priority and older go first (`sample`, then `reported`). Until 2026-12-17 labeled pins
-counted against the one cap, so once they filled it every other pin was dropped (devlog
-2026-12-07). Blobs no longer on disk leave the hold. The old `small` reason (tarballs of at
+lower priority and older go first (`sample`, then `audit`, then `reported`). Until 2026-12-17
+labeled pins counted against the one cap, so once they filled it every other pin was dropped
+(devlog 2026-12-07). Blobs no longer on disk leave the hold. The old `small` reason (tarballs of at
 most 64 KB, 30 days) is covered by the `small-tarball` class; such entries are dropped when an
 old hold file is read.
 
@@ -104,8 +105,10 @@ HOLD_LABELED_CAP_BYTES: Final = 100 * 10**9
 # of one file per entry, `cache/<name>/`. Nothing else there is touched.
 CACHES: Final = ("static", "ast")
 CACHE_KEEP_DAYS: Final = 2
-HoldReason = Literal["labeled", "reported", "sample"]
-HOLD_PRIORITY: Final[tuple[HoldReason, ...]] = ("labeled", "reported", "sample")
+# `audit` (step 3, W10): an audited version that was flagged, with its diff base: the funnel's
+# audit draws are what measure each gate's losses (decision 0030), so a catch must stay readable.
+HoldReason = Literal["labeled", "reported", "audit", "sample"]
+HOLD_PRIORITY: Final[tuple[HoldReason, ...]] = ("labeled", "reported", "audit", "sample")
 DataClass = Literal["packument", "small-tarball", "tarball", "archive", "other"]
 DATA_CLASSES: Final[tuple[DataClass, ...]] = (
     "packument",

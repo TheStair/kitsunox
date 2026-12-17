@@ -10,7 +10,8 @@ Each tick, in order:
    what captures tarballs: npm deletes malicious ones, often within hours, so they are fetched
    in the same tick. Right after Stage 2, the tarballs of the small versions Stage 1 dropped
    (declared unpacked size at most 1 MiB) are captured as data, unread, for labels that arrive
-   later (`stages/capture.py`, decision 0024). Runs from the last `STAGES_CATCH_UP` with
+   later, with the diff bases of those that are updates (`stages/capture.py`, decision 0024
+   and its W10 addendum). Runs from the last `STAGES_CATCH_UP` with
    unfinished stages are resumed first, oldest first, from the first stage whose output is
    missing (from Stage 1 if Stage 2 hit network failures; cached tarballs and results make
    this cheap). A catch-up whose stages hit the blob store's floor is given up (`GIVEN_UP` in

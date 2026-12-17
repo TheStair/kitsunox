@@ -84,6 +84,7 @@ from kitsunox.evaluation.live import (
     run_live_eval,
 )
 from kitsunox.evaluation.metrics import render_markdown
+from kitsunox.evaluation.replay import parse_ref, record_replay, replay_version
 from kitsunox.evaluation.sample import find_row, ledger_verdict, read_samples, write_samples
 from kitsunox.githost.github import TOKEN_ENV, is_archive_url
 from kitsunox.notify import (
@@ -154,6 +155,8 @@ live_app = typer.Typer(
 app.add_typer(live_app, name="live")
 data_app = typer.Typer(help="Data directory maintenance.")
 app.add_typer(data_app, name="data")
+funnel_app = typer.Typer(help="The funnel's gates (decision 0030): offline replays of a miss.")
+app.add_typer(funnel_app, name="funnel")
 schedule_app = typer.Typer(
     help="Run `kitsunox collect` on a schedule (macOS launchd or Linux systemd)."
 )
@@ -1355,6 +1358,68 @@ def live_verdict(
         f"{record.name}@{record.version}: {verdict_label(record)}{tags} (by {by}, "
         f"rank {record.rank})"
     )
+
+
+@funnel_app.command("replay")
+def funnel_replay(
+    run_id: str,
+    ref: Annotated[str, typer.Argument(metavar="NAME@VER", help="The version to replay.")],
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    live_dir: LiveDirOption = None,
+    record: Annotated[
+        bool, typer.Option(help="Keep the result in LIVE/replays.jsonl for live evaluation.")
+    ] = True,
+) -> None:
+    """Run the full analysis (Stages 1-4, whatever the gates decided) on a version of a run,
+    offline: its tarball and diff base as the run kept them (Stage 2's snapshot or the
+    capture), no network. Says whether full analysis reports it, which settles a live miss as
+    gate-caused, rule-caused or operational. Reads the data directory only; with --record
+    (default) the result goes to the live directory's replays.jsonl, which `live eval` reads."""
+    try:
+        name, version = parse_ref(ref)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    data = DataDir(data_dir)
+    try:
+        result = replay_version(data, run_id, name, version)
+    except LookupError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    live_state = (
+        "not in the run's Stage 4 output"
+        if result.live_reported is None
+        else "reported"
+        if result.live_reported
+        else f"not reported (stopped at {result.live_exit})"
+        if result.live_exit
+        else "not reported"
+    )
+    typer.echo(f"{run_id} {name!r} {version!r}: in the run {live_state}")
+    typer.echo(
+        f"  full analysis: {result.outcome}, score {result.score:g}"
+        + (
+            f"; alone, the funnel stops it at {result.exit} ({result.exit_code})"
+            if result.exit
+            else ""
+        )
+        + (f"; enforce lets it in: {result.entered}" if result.entered else "")
+    )
+    if result.files:
+        typer.echo(f"  files not read: {result.files}")
+    if result.no_base:
+        typer.echo(f"  no usable diff base: {result.no_base}")
+    for rule in result.rules:
+        typer.echo(f"  {rule}")
+    for note in result.notes:
+        typer.echo(f"  note: {note}")
+    if result.cause is not None:
+        typer.echo(f"  miss cause: {result.cause}")
+    if record:
+        live, inside = _live(data, live_dir)
+        with _maybe_locked(data, inside):
+            path = record_replay(live, result)
+        typer.echo(f"recorded in {path}")
 
 
 @data_app.command("prune")
