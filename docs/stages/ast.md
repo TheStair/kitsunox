@@ -812,8 +812,9 @@ unwanted, whose installers ask something else and write anyway. Measured in
 [precision-round4-A](../proposals/precision-round4-A.md).
 
 **`npm.install-script-obfuscated`** (HIGH, weight 4; 2026-10-31, at the owner's request) flags
-install code nobody can review by reading it: what it does at install is a question only Stage 5
-can answer, and HIGH puts it in front of Stage 5's per-run cap of 30 and of the queue. Five
+install code nobody can review by reading it: what it does at install only a dynamic run could
+show (Stage 5's sandbox, removed by [0022](../decisions/0022-stage5-removed.md)), and HIGH puts
+it in front of the queue (and, while Stage 5 existed, of its per-run cap of 30). Five
 packages reviewed inconclusive for this reason (`sppurt`, `motionchart-cli`, `sino-bc-cli`,
 `whybug`, `calculatorscool346`) scored 3-11 without it. On `vm-day1` it changes no reporting
 decision (every malicious sample it fires on was reported) and fires on no benign sample.

@@ -176,7 +176,7 @@ def test_an_established_match_clears_nothing_else() -> None:
     assert decide_clearing([added_hook, changed, match]).forwarded
     for other in (
         finding("static.hardcoded-ip", Severity.MEDIUM, 2.0),
-        finding("sandbox.process-spawn", Severity.MEDIUM, 2.0),
+        finding("static.obfuscated", Severity.MEDIUM, 2.0),
         finding("static.exfil-endpoint", Severity.HIGH, 5.0),
     ):
         assert decide_clearing([changed, other, match]).forwarded, other.rule_id

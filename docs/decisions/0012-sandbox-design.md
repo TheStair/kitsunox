@@ -1,5 +1,9 @@
 # 0012: Stage 5 sandbox: isolation runtime, host and network
 
+> **Superseded by [0022](0022-stage5-removed.md) (2026-12-17): Stage 5 was removed.**
+> The code is deleted; the `v0.2.0-capstone` tag keeps it. This page stays as the record of
+> what was built and why; it no longer describes the pipeline.
+
 > **Superseded in part by [0014](0014-stage5-uses-ossf-package-analysis.md)** (2026-10-30): Stage 5 uses OpenSSF package-analysis; the threats and VM facts here still apply.
 
 **Date:** 2026-10-29

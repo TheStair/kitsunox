@@ -14,28 +14,23 @@ Each tick, in order:
    stages hit the blob store's floor is given up (`GIVEN_UP` in its run directory): the disk
    can't hold it, and retrying it every tick re-fetched and pruned ~22 GB an hour and kept
    every later run's stages waiting (the last slice of the 4-day catch-up, 2026-11-24).
-5. If a Stage 5 results root is configured (`sandbox_results`, from `SANDBOX_RESULTS_ENV`),
-   Stage 5 on each run whose stages ran this tick: import package-analysis results the owner
-   brought back, refresh the runs they answer, export this run's tarballs for the airgapped
-   analysis VM (`stages/sandbox.py`, decision 0014). Without one, Stage 5 is skipped.
-6. Prune runs older than `keep_days` (repository archives: `keep_repo_days`, default the same),
-   with Stage 5's exports and unused results and the cache entries unused for
-   `CACHE_KEEP_DAYS` (`prune_caches`), if the last prune is older than `PRUNE_EVERY` or free
-   disk space is below `PRUNE_BELOW`.
-6b. Live evaluation (decision 0019), before the prune: each run whose stages ran this tick
+5. Prune runs older than `keep_days` (repository archives: `keep_repo_days`, default the same),
+   with the cache entries unused for `CACHE_KEEP_DAYS` (`prune_caches`), if the last prune is
+   older than `PRUNE_EVERY` or free disk space is below `PRUNE_BELOW`.
+5b. Live evaluation (decision 0019), before the prune: each run whose stages ran this tick
    gets its decision ledger (`evaluation/ledger.py`) with this process's rule versions; once
    every `LIVE_EVAL_EVERY`, missing ledgers are backfilled, the due review samples drawn, and
    the live dataset, confusion matrices and a results-log line written under
    `data/eval/live/` (`evaluation/live.py`). Read-only on run outputs; never feeds a score.
-7. Scan runs not scanned yet for registry takedowns (npm's `0.0.1-security` holder), kept in
+6. Scan runs not scanned yet for registry takedowns (npm's `0.0.1-security` holder), kept in
    `data/takedowns/` (`evaluation/confirmations.py`): the queue flags reviewed and queued
    versions removed after the fact. A flag only, never a score.
-8. Rebuild the review queue (`reporting/queue.py`) over the last `keep_days` of reports.
+7. Rebuild the review queue (`reporting/queue.py`) over the last `keep_days` of reports.
 
 The tick returns a `Tick` (manifest, reports written, failed steps); `kitsunox collect` posts it
 as a brief Discord update when a webhook is configured (`notify.py`, decision 0011).
 
-Steps 1, 2 and 4-8 are best-effort: a failure is logged, and the tick carries on with the
+Steps 1, 2 and 4-7 are best-effort: a failure is logged, and the tick carries on with the
 previous watchlist or label set, because a missed ingest is lost data while a stale list is not.
 If the registry is unreachable, or a run hits an outage (`IngestDegradedError`), the tick logs
 it and stops without writing anything: the checkpoint stays put, so the next tick covers the gap
@@ -44,8 +39,8 @@ it and stops without writing anything: the checkpoint stays put, so the next tic
 **Disk space** (`util/disk.py`; a full disk crashed the VM twice on 2026-11-03). The tick
 measures free space first. Below `PRUNE_BELOW` it prunes before anything else; below
 `STOP_BELOW` it writes nothing (the checkpoint stays put, so the next tick covers the gap). It
-checks again before each stage step and before Stage 5, skipping what is left of the tick
-when space runs low (those runs resume on a later tick), and prunes at the end. Inside a step,
+checks again before each stage step, skipping what is left of the tick when space runs low
+(those runs resume on a later tick), and prunes at the end. Inside a step,
 the blob store refuses writes below `disk.BLOB_FLOOR`, which stops that step the same way
 (a catch-up stopped there is given up: step 4).
 
@@ -114,13 +109,9 @@ from kitsunox.notify import Tick
 from kitsunox.reporting.publish import publish_report
 from kitsunox.reporting.queue import build_queue, write_queue
 from kitsunox.reporting.report import REPORT_DIR, Report
-from kitsunox.sandbox.results import SANDBOX_INFO, prune_sandbox
-from kitsunox.sandbox.select import DEFAULT_CAP
-from kitsunox.sandbox.spool import export_dir, exported_jobs
 from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.correlate import repo_network_failures, repo_over_budget
 from kitsunox.stages.review import run_correlate_stage
-from kitsunox.stages.sandbox import OVERDUE_AFTER, run_sandbox_stage
 from kitsunox.stages.static import WILL_RETRY, needs_retry, record_static
 from kitsunox.stages.triage import triage_run
 from kitsunox.util.disk import GIB, DiskSpaceError, free_bytes, gib
@@ -148,9 +139,6 @@ STAGES_CATCH_UP = timedelta(hours=48)
 GIVEN_UP: Final = "stages-given-up.json"
 DEFAULT_KEEP_DAYS = 7
 REPORT_ONLY = 5  # a `start` for `_stages`: Stages 1-4 are done, only the report is missing
-# Where the owner puts package-analysis's results (each export's `results/` contents). Not a
-# secret; set in the environment or `.env`. Unset: `collect` skips Stage 5.
-SANDBOX_RESULTS_ENV = "KITSUNOX_SANDBOX_RESULTS"
 
 LIVE_STATE: Final = "live-eval.json"  # in data/state/: when live-eval last ran
 PIPELINE: Final = pipeline_fingerprints()  # the rule versions this process's stages run
@@ -166,12 +154,10 @@ def collect(
     keep_repo_days: int | None = None,
     log: Log,
     clients: Callable[[], httpx.Client] | None = None,
-    sandbox_results: pathlib.Path | None = None,
 ) -> Tick:
     """`clients` makes a fresh HTTP client per step (each step closes its own); tests pass a
-    mock. Default: a real client per step. `sandbox_results` is Stage 5's results root (None:
-    no Stage 5). Returns what the tick did: the new run's manifest (None if the registry
-    couldn't be read), the reports written, and the steps that failed."""
+    mock. Default: a real client per step. Returns what the tick did: the new run's manifest
+    (None if the registry couldn't be read), the reports written, and the steps that failed."""
 
     def client() -> httpx.Client | None:
         return clients() if clients else None
@@ -262,9 +248,6 @@ def collect(
 
         return action
 
-    def sandbox(run_id: str, results: pathlib.Path) -> Callable[[], str]:
-        return lambda: run_sandbox(data, run_id, results, client())
-
     def catch_up(run_id: str, start: int) -> Callable[[], str]:
         action = stages(run_id, start)
 
@@ -285,9 +268,6 @@ def collect(
         best_effort(f"stages (catch-up {run_id} from {resume})", catch_up(run_id, start))
     if "disk" not in failed and room(f"stages of {manifest.run_id}"):
         best_effort("stages", stages(manifest.run_id))
-    if sandbox_results is not None and "disk" not in failed and room("Stage 5"):
-        for run_id in staged:
-            best_effort(f"sandbox {run_id}", sandbox(run_id, sandbox_results))
     for run_id in staged:  # what the stages just decided, with this code's rule versions
         best_effort(f"ledger {run_id}", partial(_ledger, data, run_id))
 
@@ -457,51 +437,6 @@ def rescore_run(
     return f"{summary}; was {before.reported} to review"
 
 
-def run_sandbox(
-    data: DataDir,
-    run_id: str,
-    results: pathlib.Path | None,
-    client: httpx.Client | None,
-    *,
-    cap: int = DEFAULT_CAP,
-    replay: bool = False,
-) -> str:
-    """Stage 5 on a run Stage 4 has processed (`run_sandbox_stage`), summarised in one line.
-    A live call then rebuilds the report of the run and of every earlier run it refreshed
-    (results arrived for them), since reports include Stage 5's findings."""
-    outcome = run_sandbox_stage(
-        data, run_id, results=results, cap=cap, replay=replay, client=client
-    )
-    if not replay:
-        for rendered in (run_id, *outcome.refreshed):
-            publish_report(data.run_dir(rendered))
-    counts = json.loads((data.run_dir(run_id) / SANDBOX_INFO).read_bytes())["counts"]
-    parts = [
-        f"{counts['selected'] + counts['deferred']} of {counts['reported']} reported versions "
-        f"have install hooks ({counts['deferred']} over the cap of {cap})",
-        f"{counts['analysed']} analysed ({counts['install_failed']} install failed), "
-        f"{counts['pending']} awaiting analysis, {counts['rejected']} results rejected",
-        f"{counts['bundled']} bundled, {counts['unbundled']} not bundleable",
-    ]
-    if counts["bundle_pending"]:
-        parts[-1] += f", {counts['bundle_pending']} bundles retried later"
-    if not replay and results is not None:
-        jobs = len(exported_jobs(data, run_id))
-        parts.append(f"export: {jobs} jobs in {export_dir(data, run_id)}")
-        accepted = sum(o == "accepted" for o in outcome.imported.values())
-        rejected = sum(o == "rejected" for o in outcome.imported.values())
-        if accepted or rejected:
-            parts.append(f"imported {accepted} results ({rejected} rejected)")
-    if outcome.refreshed:
-        parts.append(f"{len(outcome.refreshed)} earlier runs updated")
-    if outcome.overdue:
-        parts.append(
-            f"{sum(outcome.overdue.values())} jobs from {len(outcome.overdue)} runs still "
-            f"unanalysed after {OVERDUE_AFTER.days} days"
-        )
-    return "; ".join(parts)
-
-
 def _resume_from(run_dir: pathlib.Path) -> int | None:
     """The first stage whose output is missing (or, for Stage 2, hit network failures)."""
     static = run_dir / "static.jsonl"
@@ -608,15 +543,13 @@ def _prune(data: DataDir, now: datetime, keep_days: int, keep_repo_days: int | N
         is_archive=is_archive_url,
         held=held,
     )
-    exports, results = prune_sandbox(data, labels.labels.keys())
     caches = prune_caches(data, now=now)
     path = data.root / "state" / "prune.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"last": now.isoformat()}) + "\n")
-    sandbox = f"; Stage 5: {exports} exports, {results} results" if exports or results else ""
     return (
         f"{len(report.runs_pruned)} runs pruned, {report.blobs_pinned} blobs pinned, "
-        f"{report.blobs_deleted} blobs deleted ({report.bytes_freed / 1e9:.2f} GB){sandbox}; "
+        f"{report.blobs_deleted} blobs deleted ({report.bytes_freed / 1e9:.2f} GB); "
         f"caches: {caches.files_deleted} entries unused for {CACHE_KEEP_DAYS} days deleted "
         f"({caches.bytes_freed / 1e9:.2f} GB); {hold}"
     )

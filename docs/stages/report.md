@@ -2,10 +2,10 @@
 
 > **Status:** implemented 2026-10-28 (`reporting/`). `collect` writes a report for every run
 > after Stage 4; `kitsunox report <run_id>` rewrites one. Since 2026-10-29 it also rebuilds a
-> **review queue** across runs after each tick (`kitsunox queue`). Since 2026-10-30 a run that
-> Stage 5 has rendered is reported from `sandbox.jsonl`: Stage 5's findings (group "Stage 5:
-> sandbox") count in the score, and the index has a Stage 5 line. The report is rebuilt after
-> every live Stage 5 call ([stages/sandbox.md](sandbox.md#usage)).
+> **review queue** across runs after each tick (`kitsunox queue`). From 2026-10-30 to step 2 a
+> run that Stage 5 had rendered was reported from `sandbox.jsonl`; Stage 5 is removed
+> ([0022](../decisions/0022-stage5-removed.md)), so the report reads only Stage 4's output, and
+> a `report.json` written then still loads (its `sandbox` block is dropped).
 
 ## Purpose
 

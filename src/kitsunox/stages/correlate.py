@@ -644,7 +644,7 @@ WEAK_ALONE: Final = frozenset(
 # MEDIUM findings about install code that a release matching an established repository
 # explains (`repo.established-match`): the code `npm install` runs is the repository's own,
 # byte for byte, at a commit on its default branch. Never cleared: anything HIGH (an install
-# hook *added* to an update is HIGH), any other MEDIUM (Stage 2's, Stage 5's), or a score that
+# hook *added* to an update is HIGH), any other MEDIUM (Stage 2's, for one), or a score that
 # reaches `REPORT_SCORE` without them. Measured 2026-11-04 (decision 0017): clears 33 of 1,231
 # live reported versions with a GitHub repository (all 20 reviewed benign), and loses 1 of the
 # 2,507 `vm-day1` malicious samples reported (`gina@0.7.1`, whose code is in its 2013

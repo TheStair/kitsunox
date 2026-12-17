@@ -1041,9 +1041,7 @@ versions were read at all. Comparing them would add about 270 repository archive
   install hooks also run, and the devDependencies npm installs to run `prepare`) are not read,
   nor its git dependencies (listed only). `npm run` is expanded three levels; `yarn <script>`
   without `run`, `npx` of the dependency's own bins and Makefiles are not. The evaluation
-  predictor reads git dependencies as of the evaluation, not as of the sample. Stage 5's
-  offline sandbox can't fetch a git dependency, so a release reported only for its
-  dependency's install code is not run there. Stage 4 plans the dependencies with one more
+  predictor reads git dependencies as of the evaluation, not as of the sample. Stage 4 plans the dependencies with one more
   pass over the run's versions (read from disk, like the other plans).
 - **Follow-ons.** A follow-on more than 7 days after the reported release is judged on its
   changes alone, as before; so is one whose payload moved to another path or changed by a
@@ -1051,15 +1049,13 @@ versions were read at all. Comparing them would add about 270 repository archive
   hook, obfuscation, a non-registry dependency), and (without part C) one in a later run. With
   part C, an earlier run whose Stage 4 hadn't finished when a later run's did (a Stage 2
   retry) is missing from that run's history; the history the run used is recorded, so a
-  re-score agrees with it. A release reported only after the fact (Stage 5's results) isn't
-  in the index. The evaluation predictor (`pipeline+4`) scores samples one at a time and
+  re-score agrees with it. The evaluation predictor (`pipeline+4`) scores samples one at a time and
   doesn't run the pass; the `vm-day1` figure above comes from the round-6 harness.
 - **An established match can't see a compromised repository.** A malicious commit pushed to
   a real repository (a stolen maintainer account, a merged pull request, CI tampering) matches
   cleanly, and its install code would be cleared. That is what watching commits is for
   ([proposal](../proposals/git-path.md), Phase B); until then the clearing rests on the
-  measured numbers alone. Facts are as of the fetch (stars now, not at the release), and a
-  version Stage 4 clears is never exported to Stage 5.
+  measured numbers alone. Facts are as of the fetch (stars now, not at the release).
 - **History can't see a maintainer's own commits.** A history match says the change went
   through git, not who wrote it: `gina@0.7.1` is 44 commits by its maintainer. Commit dates
   are the committer's claim, so a forged early date hides `commit-after-release`. The

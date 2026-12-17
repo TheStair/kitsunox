@@ -1,1 +1,1 @@
-"""Pipeline stages: ingest, triage, static, ast, correlate, sandbox."""
+"""Pipeline stages: ingest, triage, static, ast, correlate."""
