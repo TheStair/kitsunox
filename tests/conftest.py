@@ -28,6 +28,7 @@ from kitsunox.core.models import (
     ArtifactRef,
     Candidate,
     Change,
+    Entered,
     Finding,
     PackageVersionRef,
     Popularity,
@@ -35,6 +36,7 @@ from kitsunox.core.models import (
     Severity,
     StageDecision,
     VersionSnapshot,
+    Via,
     Window,
 )
 from kitsunox.core.run import DataDir, RunManifest
@@ -46,6 +48,7 @@ from kitsunox.ecosystems.npm.registry import (
     REPLICATE_URL,
 )
 from kitsunox.reporting.report import Links, Report, ReportEntry, ScoreTerm
+from kitsunox.stages.funnel import TEST_SALT, GateDecision, audit_rate, gates_fingerprint
 from kitsunox.util import disk
 from kitsunox.util.http import HttpFetcher, Snapshot, SnapshotEntry
 from kitsunox.util.text import safe_url, strip_hidden
@@ -352,6 +355,17 @@ class LiveVersion:
     tarball_size: int | None = None  # captured by Stage 2 with this size
     base_size: int | None = None
     hook: bool = False
+    # The funnel (decision 0030), None before it: each gate's code on Stages 1-3's decisions,
+    # the stages whose drop an audit draw carried on, and Stage 4's funnel fields.
+    g1: str | None = None
+    g2: str | None = None
+    g3: str | None = None
+    audited: tuple[str, ...] = ()
+    entered: Entered | None = None
+    via: Via | None = None
+    compare: str | None = None
+    would_compare: bool = False
+    score_pre: float | None = None
 
     @property
     def tarball_url(self) -> str:
@@ -371,14 +385,48 @@ def live_candidate(v: LiveVersion) -> Candidate:
             artifact=ArtifactRef(url=url, unpacked_size=1000),
         )
 
-    history = [StageDecision(stage="triage", forwarded=v.triage != "no signal", reason=v.triage)]
-    for stage, reason in (("static", v.static), ("ast", v.ast)):
+    def decided(stage: str, reason: str, code: str | None) -> StageDecision:
+        if code is None:
+            return StageDecision(stage=stage, forwarded=reason.startswith("rules:"), reason=reason)
+        gate = GateDecision.parse(code)
+        pi = audit_rate(gate.gate, gate.audit_stratum) if stage in v.audited else None
+        return StageDecision(
+            stage=stage,
+            forwarded=gate.passed,
+            reason=reason,
+            code=code,
+            flagged=reason.startswith("rules:"),
+            score=v.score_pre,
+            audit=pi,
+        )
+
+    if v.g1 is not None:
+        history = [decided("triage", v.triage, v.g1)]
+    else:
+        history = [
+            StageDecision(stage="triage", forwarded=v.triage != "no signal", reason=v.triage)
+        ]
+    for stage, reason, code in (("static", v.static, v.g2), ("ast", v.ast, v.g3)):
         if reason is not None:
-            history.append(
-                StageDecision(stage=stage, forwarded=reason.startswith("rules:"), reason=reason)
-            )
+            history.append(decided(stage, reason, code))
+    stop = next(
+        (c for c in (v.g1, v.g2, v.g3) if c is not None and not GateDecision.parse(c).passed),
+        None,
+    )
+    funnel = v.g1 is not None
     history.append(
-        StageDecision(stage="correlate", forwarded=v.reported, reason=f"score {v.score:g}")
+        StageDecision(
+            stage="correlate",
+            forwarded=v.reported,
+            reason=f"score {v.score:g}",
+            code=(f"g4:pass:{v.entered}" if v.entered else stop) if funnel else None,
+            flagged=v.reported if funnel else None,
+            score=v.score if funnel else None,
+            entered=v.entered,
+            via=v.via,
+            compare=v.compare,
+            would_compare=v.would_compare if funnel else None,
+        )
     )
     findings = tuple(
         Finding(
@@ -404,6 +452,8 @@ def write_live_run(
     rules_hash: str = "r1",
     stage_version: int = 8,
     finished: bool = True,
+    funnel: str | None = None,
+    audit_rates: dict[str, float] | None = None,
 ) -> Path:
     """A run directory with what a finished tick leaves: manifest, `correlate.jsonl`,
     `correlate.json`, the report and Stage 2's snapshot."""
@@ -415,7 +465,16 @@ def write_live_run(
     with (run_dir / "correlate.jsonl").open("w") as handle:
         for v in listed:
             handle.write(live_candidate(v).model_dump_json() + "\n")
-    info = {"stage_version": stage_version, "rules": rules_hash, "report_score": 6.0}
+    info: dict[str, object] = {
+        "stage_version": stage_version,
+        "rules": rules_hash,
+        "report_score": 6.0,
+    }
+    if funnel is not None:  # `funnel`: the mode (decision 0030)
+        gates = gates_fingerprint(TEST_SALT, "enforce" if funnel == "enforce" else "shadow")
+        if audit_rates is not None:
+            gates["audit_rates"] = audit_rates
+        info["funnel"] = {"version": 1, "mode": funnel, "gates": gates}
     (run_dir / "correlate.json").write_text(json.dumps(info))
     reported = sorted((v for v in listed if v.reported), key=lambda v: (-v.score, v.name))
     entries = [

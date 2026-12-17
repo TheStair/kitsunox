@@ -12,6 +12,7 @@ from kitsunox.evaluation.labels import LabelSet
 from kitsunox.evaluation.ledger import LedgerRow, backfill, ledgers
 from kitsunox.evaluation.live import LiveSources, LiveWindow, render_live_markdown, run_live_eval
 from kitsunox.reporting.verdicts import VerdictRecord, current, read_verdicts
+from kitsunox.stages.funnel import AUDIT_RATES
 
 DAY1 = "20261029T210500Z-npm"
 DAY1B = "20261029T220500Z-npm"
@@ -219,3 +220,51 @@ def test_bound_reaches_the_live_report(tmp_path: Path) -> None:
     )
     assert report.sample_bound["A"]["days"] == 1  # type: ignore[index]
     assert "Review sample: flag-worthy versions nobody labeled" in render_live_markdown(report)
+
+
+def test_gate_strata() -> None:
+    """W6: a funnel row's stratum is where the funnel stops it; a row from before the funnel
+    keeps U1-U3."""
+    row = LedgerRow(name="a", version="1", previous="0", entered="gates")
+    assert S.stratum(row) == S.BELOW_BAR
+    drop = row.model_copy(update={"entered": None, "exit": "g1", "exit_code": "no-signal"})
+    assert S.stratum(drop.model_copy(update={"stratum": "low"})) == "g1:low"
+    assert S.stratum(drop.model_copy(update={"stratum": "clean"})) == "g1:clean"
+    g3 = drop.model_copy(update={"exit": "g3", "exit_code": "no-finding"})
+    assert S.stratum(g3) == "g3:no-finding"
+    files = drop.model_copy(update={"exit": "no-files", "exit_code": "no-files"})
+    assert S.stratum(files) == S.NO_FILES
+    assert S.stratum(drop.model_copy(update={"rank": 1})) is None
+    assert set(S.GATE_SAMPLE_SIZES) - {S.BELOW_BAR, S.NO_FILES} == {
+        f"{gate}:{stratum}" for gate, stratum in AUDIT_RATES
+    }
+    assert sum(S.GATE_SAMPLE_SIZES.values()) == sum(S.LEGACY_SAMPLE_SIZES.values())
+    assert set(S.STRATA) == set(S.SAMPLE_SIZES)
+
+
+def test_enforce_draws_drop_strata_from_audit_rows(tmp_path: Path) -> None:
+    """In enforce mode a drop stratum is drawn from its audited versions only (analysed in
+    full), and the sample says how many it was drawn from; the population is every drop."""
+    runs, live = tmp_path / "data" / "runs", tmp_path / "live"
+    audited = {"audited": ("triage",), "entered": "audit", "g2": "g2:pass:code-changed"}
+    write_live_run(
+        runs,
+        DAY1,
+        [
+            *many("drop-", 30, g1="g1:drop:no-signal:low"),
+            *many("aud-", 3, g1="g1:drop:no-signal:low", static="no signal", **audited),
+            *many("pass-", 4, g1="g1:pass:new", entered="gates"),
+        ],
+        funnel="enforce",
+    )
+    write_live_run(runs, DAY2, [LiveVersion("next")], as_of=REPORT_AS_OF + timedelta(hours=4))
+    backfill(runs, live)
+    sample = S.draw(DAY, [lg for lg in ledgers(live) if lg.header.run_id == DAY1])
+    assert sample.population == {"g1:low": 33, S.BELOW_BAR: 4}
+    assert sample.frame == {"g1:low": 3}
+    low = [v for v in sample.versions if v.stratum == "g1:low"]
+    assert sorted(v.name for v in low) == ["aud-0", "aud-1", "aud-2"]
+    assert {v.audit_pi for v in low} == {0.05}
+    assert {v.audit_pi for v in sample.versions if v.stratum == S.BELOW_BAR} == {None}
+    md = S.render_sample(sample)
+    assert "| g1:low: unreported, dropped at gate 1 with a LOW finding | 33 | 3 | 3 |" in md

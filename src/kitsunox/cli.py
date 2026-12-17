@@ -1267,8 +1267,9 @@ def live_misses(
     report = LiveReport.load_json(live_paths(live, entries[-1].dataset)[0].read_bytes())
     for m in report.misses:
         verdict = f" verdict {m.verdict}" if m.verdict else ""
+        cause = f"{m.cause} (exit {m.exit})" if m.exit else m.cause
         typer.echo(
-            f"{m.run_id} {m.name!r} {m.version!r} shape {m.shape}, {m.cause}, score {m.score:g}, "
+            f"{m.run_id} {m.name!r} {m.version!r} shape {m.shape}, {cause}, score {m.score:g}, "
             f"tarball {'captured' if m.tarball else 'not captured'}, {', '.join(m.osv) or '-'}"
             f"{verdict}"
         )

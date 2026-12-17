@@ -15,6 +15,7 @@ from kitsunox.core.models import Severity
 from kitsunox.core.run import DataDir
 from kitsunox.evaluation.intervals import percent
 from kitsunox.evaluation.live import (
+    GATE_STEPS,
     MATRIX_TITLES,
     LiveDatasetHeader,
     LiveInputs,
@@ -30,6 +31,7 @@ from kitsunox.reporting.queue import build_queue, write_queue
 from kitsunox.reporting.report import write_report
 from kitsunox.reporting.verdicts import VerdictRecord, append_verdict
 from kitsunox.util.hashing import sha256_hex
+from kitsunox.web import results
 from kitsunox.web.library import Library
 from kitsunox.web.server import Form, route
 
@@ -264,7 +266,7 @@ def test_misses_are_listed_escaped_and_linked_where_kept(library: Library) -> No
     assert "MAL-&lt;b&gt;2&lt;/b&gt;" in misses
     assert f'<a href="/runs/{RUN}">{RUN}</a>' in misses  # its run is on disk
     assert f'{GONE} <span class="note">(not on disk)</span>' in misses
-    assert "read, findings below the report bar" in misses or "read, no finding" in misses
+    assert "rule-caused" in misses
 
 
 def test_a_specific_dataset_and_the_report_list(library: Library) -> None:
@@ -423,3 +425,15 @@ def test_the_queue_moved_and_verdicts_return_to_it(library: Library) -> None:
 def test_every_page_is_inert(library: Library) -> None:
     for target in ALL_PAGES:
         get(library, target)
+
+
+def test_funnel_table_shows_the_steps_the_report_recorded() -> None:
+    """Gate steps (W6) for a new report; an older report's own steps, not zeros."""
+    window = live_report().windows["all"]
+    table = results._funnel(window)
+    assert all(f'<th scope="col">{step}</th>' in table for step in GATE_STEPS)
+    old = window.model_copy(
+        update={"funnel_malicious": {"all": {"entered": 3, "s1 forwarded": 1}}, "funnel_benign": {}}
+    )
+    table = results._funnel(old)
+    assert '<th scope="col">s1 forwarded</th>' in table and "g1 passed" not in table

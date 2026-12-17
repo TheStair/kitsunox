@@ -782,6 +782,21 @@ def test_a_tick_captures_the_tarballs_of_small_versions_stage1_dropped(
     (ledger,) = ledgers(tmp_path / LIVE_DIR)
     quiet = next(row for row in ledger.rows() if row.name == "kx-quiet")
     assert (quiet.s2, quiet.tarball, quiet.tarball_size) == ("unread", entry.sha256, len(body))
+    # The funnel (W6): gate 1 drops it, and the header has the gates and enforce's cost.
+    assert (quiet.exit, quiet.exit_code, quiet.stratum, quiet.entered) == (
+        "g1",
+        "no-signal",
+        "clean",
+        None,
+    )
+    assert (quiet.audit_pi, quiet.score_pre) == (0.005, 0.0)
+    header = ledger.header
+    assert (header.mode, header.population) == ("shadow", "triaged")
+    cost = header.funnel_cost
+    assert cost is not None and cost.triaged == header.versions
+    rows = list(ledger.rows())
+    assert cost.stage4 == sum(r.entered not in (None, "audit") for r in rows)
+    assert all(r.exit is not None or r.entered == "gates" for r in rows)
 
 
 def test_a_run_resumed_after_stage2_captures_if_it_has_not(

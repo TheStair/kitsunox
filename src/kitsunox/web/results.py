@@ -24,7 +24,6 @@ from kitsunox.evaluation.live import (
     CATCH_UP_SPAN,
     CONSERVATIVE,
     DEFAULT_WINDOWS,
-    FUNNEL,
     HEADLINE,
     LiveReport,
     LogLine,
@@ -474,12 +473,15 @@ def _units(window: WindowReport) -> str:
 
 
 def _funnel(window: WindowReport) -> str:
+    """The gate steps (`live.GATE_STEPS`), or the steps an older report recorded."""
+    groups = (("malicious", window.funnel_malicious), ("benign", window.funnel_benign))
+    columns = list(dict.fromkeys(s for _, f in groups for steps in f.values() for s in steps))
     rows = []
-    for label, funnel in (("malicious", window.funnel_malicious), ("benign", window.funnel_benign)):
+    for label, funnel in groups:
         for shape, steps in funnel.items():
-            cells = "".join(_num(steps.get(s, 0)) for s in FUNNEL)
+            cells = "".join(_num(steps.get(s, 0)) for s in columns)
             rows.append(f"<tr><td>{label} {esc(shape)}</td>{cells}</tr>")
-    return _table("Funnel", ["Versions", *FUNNEL], rows) if rows else ""
+    return _table("Funnel", ["Versions", *map(esc, columns)], rows) if rows else ""
 
 
 def _causes(window: WindowReport) -> str:

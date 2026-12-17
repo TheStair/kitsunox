@@ -169,11 +169,13 @@ when unset, so a decision written before them reads and writes byte for byte as 
 | `would_compare` | Stage 4 only: enforce mode would compare it (entered through the gates with a signal, or one of the run's first `MAX_AUDIT_COMPARISONS` audits) |
 
 Readers that mean "this stage flagged it" (Stage 4's repository choice `wants_repo`, the
-ledger's `s2`/`s3`, the stage counts `collect` and the CLI print) call
+ledger's `s1`/`s2`/`s3`, the stage counts `collect` and the CLI print) call
 `StageDecision.is_flagged()`: `flagged`, or for an older decision what `forwarded` meant then.
 Readers that mean the gate or the report (Stage 1's route, the capture targets, the Stage 1
 predictors, the report's list of reported versions) keep reading `forwarded`. The ledger's
-`s1` route reads gate 1's code first, then the reason.
+`s1` is `rules` when Stage 1 flagged the version, else the route its reason names, else read
+from gate 1's code; the gate's codes themselves go to the ledger's funnel fields (`exit`,
+`entered`, `via`, ...; `docs/evaluation.md`, W6).
 
 The code that runs before this change (`3d9999a` and earlier) cannot read these fields
 (`Record` forbids unknown fields): a rollback past this change must first finish or give up

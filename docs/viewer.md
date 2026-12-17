@@ -204,15 +204,19 @@ against either. Definitions are in [evaluation.md](evaluation.md#live-evaluation
   | OSV only | Verdicts ignored. |
   | + takedowns | npm takedowns without an OSV record count as positives (sensitivity). |
   | Current report after re-scores | Flagged = the report after re-scores (recall only). |
+  | Operated | Behaviour truth, flagged = any report, audit catches included. The headline counts only reports enforce mode reaches by its funnel or the follow-on pass (`via`, step 3 W6). |
   | D = 3, D = 14 | The headline with another benign delay. |
 
   Each with TP, FP (unreviewed), FN, TN, recall, precision and FP rate (each with its Wilson
   interval and k/n) and the excluded versions by reason. Then the headline by shape (A update,
   B new package), recall by version, OSV record and publisher account, late labels, verdicts
-  per category and unverified reasons, the funnel for malicious and benign versions, why the
-  misses were missed, every rule that fired on a reported version with its TP, FP and
+  per category and unverified reasons, the gate steps for malicious and benign versions (an
+  older report: the funnel steps it recorded), why the misses were missed (`gate-caused`,
+  `rule-caused`, `operational`, `unknown`; [evaluation](evaluation.md)), every rule that fired on a reported version with its TP, FP and
   precision (most FP first), and the rule sets.
-- **Label timing** and the **review sample's upper bounds**, as in the Markdown.
+- **Label timing** and the **review sample's upper bounds**, as in the Markdown. The funnel's
+  per-gate loss, labelled positives by exit and enforce cost tables are in the Markdown report
+  only (`data/eval/live/reports/live-<id>.md`).
 - **Misses:** every flag-worthy version that wasn't reported (name, version, run, cause,
   shape, OSV ids, verdict at the labels' time, tarball, score). Package text is escaped like
   every other page. A miss has no entry page of its own (it wasn't reported); it links to the

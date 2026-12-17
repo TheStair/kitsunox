@@ -94,7 +94,13 @@ hourly run of ~2,200 versions). Its first line is a header: the run, `as_of`, St
 `stage_version` and rule fingerprint (`correlate.json`), the report bar, the label set and
 watchlist Stage 4 used, the SHA-256 of every file read, and, when `collect` wrote it in the tick
 that ran the stages, the rule fingerprint of every stage and the tool version (`pipeline`; a
-backfill can't know them, so it is empty). Then one row per version that entered Stage 4:
+backfill can't know them, so it is empty). Since step 3's funnel (W6,
+[0030](decisions/0030-funnel-gates-and-audit-sample.md)) the header also has `population`
+(`triaged`: one row per triaged version; a ledger written before it reads as `stage4`, the
+versions that entered Stage 4, which then were every triaged version), the gates' fingerprint
+from `correlate.json` (`gates`: the bar, the definitions' version, the audit rates, the
+salt's SHA-256 and the mode) and `funnel_cost`, what enforce mode would have cost the run (below).
+Then one row per version:
 
 | Field | Meaning |
 |---|---|
@@ -105,6 +111,26 @@ backfill can't know them, so it is empty). Then one row per version that entered
 | `score`, `forwarded`, `rank` | Stage 4's score and decision; the rank in the run's report (empty: not reported) |
 | `rules` | `rule_id@version:severity` of every finding above INFO |
 | `tarball`, `tarball_size`, `base_tarball`, `base_tarball_size` | SHA-256 and size of the tarballs Stage 2 captured; since 2026-12-17 also, for a version Stage 2 didn't read, the tarball captured for a small dropped version (`capture-snapshot.json`, decision 0024) |
+| `exit`, `exit_code`, `stratum` | Where the funnel stops the version: the first gate that drops it (`g1`, `g2`, `g3`) or `no-files` (gate 2's exit without files), with that gate's code and stratum (`g1`, `no-signal`, `low`). Set even when an audit, a git dependency or the follow-on pass still carries it into Stage 4; empty when it passed every gate |
+| `entered` | How enforce mode would let it into Stage 4: `gates`, `git-dependency`, `follow-on`, `audit`; empty: it would not |
+| `batch_sibling` | Read only as a sibling in a forwarded package's batch (`s1_forwarded` is then false: Stage 1 didn't route it) |
+| `install_unchanged` | Gate 2 passed it on install code equal to the previous release's (`install-code:unchanged`: what owner option A would drop) |
+| `audit_pi`, `audit_selected` | The audit draw: the chance enforce mode's audit carries the version past every gate that drops it (the smallest rate of its drops, at the run's `AUDIT_RATES`: the draw is the same number at every gate), and whether it does (every drop drawn, no exit) |
+| `via` | A report's: how enforce mode would reach it, `funnel`, `follow-on` or `audit` (only through an audit draw) |
+| `compare`, `would_compare` | The repository comparison's outcome (`ok`, `none:<reason>`, `over-budget`, `network`) and whether enforce mode would compare it |
+| `score_pre` | The score the last gate before Stage 4 saw |
+
+`s1`, `s2` and `s3` keep their meaning: what the stage's own rules flagged (`StageDecision.flagged`,
+`is_flagged()`). `s1` is `rules` only when Stage 1's metadata rules flagged the version; one gate 1
+passed on an intel finding or a LOW score and no route is `other`. A ledger from before the funnel
+has none of the funnel fields: every version entered Stage 4, which was true.
+
+**What enforce mode would cost** (`funnel_cost`, per run, counted from the gates' codes): Stage 2's
+reads (gate 1's passes and siblings, plus the gate-1 drops an audit draws), Stage 3's inputs
+(read with files and passed or drawn at gate 2; a drawn gate-1 drop that Stage 2 never read in
+shadow mode is counted, since gate 2 never saw it), Stage 4's work set (an `entered` other than
+`audit`), the audits and `would_compare`; and beside them what the tick did: Stage 2 and 3
+reads and the repository comparisons tried.
 
 A re-scored run (`kitsunox rescore`) is ledgered as the tick scored it (`before-rescore/`); its
 current outputs go to `<run_id>.rescored.jsonl.zst`, used only for a secondary recall figure.
@@ -121,18 +147,23 @@ recorded after it are not used. Rebuilding from the same files gives the same by
 report goes to `data/eval/live/reports/live-<id>.json` and `.md`, and a line to
 `data/eval/live/log.jsonl` (`collect` never edits `docs/`).
 
-**Population.** Each version that entered Stage 4 in a finished run, once, in the first run
-that recorded it. A **window** is the runs whose `as_of` falls in `[start, end)`: A is
+**Population.** Each triaged version of a finished run (the ledger's rows; before the funnel
+each one entered Stage 4), once, in the first run that recorded it. A **window** is the runs whose `as_of` falls in `[start, end)`: A is
 2026-10-29 to 2026-11-04, B (the rule freeze, [0019](decisions/0019-live-evaluation.md)) is
 2026-11-25 to 2026-12-02, a fresh unbroken week after a host outage cut the first freeze week
 (B0, 2026-11-16 to 2026-11-23, 80 runs to 11-19 07:44Z; decision 0019 addenda 2026-11-10 and
 2026-11-23). `all` is every window together. A version captured more than 6 hours
 after its release (the first VM run's 24-hour window, the 4-day catch-up of 11-07) is counted
 in a separate `catch-up` group, not in any window: npm may already have removed the malware, so
-its recall is survivor-biased.
+its recall is survivor-biased. Every evaluation also has a `funnel` window: from the first run
+whose ledger records the gates to the end of the newest run's day (`funnel_window`).
 
-**Flagged** = in the run's report as the tick wrote it (`before-rescore/` for a re-scored run).
-The row "flagged = current report" uses the report after re-scores, for recall.
+**Flagged** = in the run's report as the tick wrote it (`before-rescore/` for a re-scored run),
+reached the way enforce mode would reach it: `via` `funnel` or `follow-on` (W6). A report only an
+audit draw would make (`via` `audit`) is in the queue, tagged, but out of the headline; the
+`operated` matrix (behaviour truth) counts every report, audit catches included. Before the
+funnel every report counts. The row "flagged = current report" uses the report after
+re-scores, for recall.
 
 **Reported only by the package's own OSV record** (`npm.known-malware.self`, round 12 P,
 [proposal](proposals/self-known-malware-round12-P.md)): that rule reads the same OSV labels the
@@ -186,15 +217,49 @@ category, and its unverified ones per reason (`none` for legacy records).
 **Also per window:** the matrix by shape (A = update, B = new package); recall by **OSV record**
 (a record counts as caught if any of its malicious versions was reported) and by **publisher
 account**; the D = 3 and 14 rows and how many OSV labels came more than 3 / 7 / 14 days after
-the release; the **funnel** (entered, Stage 1 rule, Stage 1 forwarded, Stage 2 read, had files,
-flagged, Stage 3 flagged, reported) for malicious and benign versions; **why each miss
-happened** (not read by Stage 2; Stage 2 had no files; read with no finding; findings below the
-report bar), by new package or update; **rule firing** on TP vs FP; how many verdicts were
+the release; the **gate steps** for malicious and benign versions (below); **why each miss
+happened** (below), by new package or update; **rule firing** on TP vs FP (headline reports); how many verdicts were
 recorded after an OSV record or takedown was public; and the **rule sets** that scored it (Stage
 4 fingerprints, full fingerprints where recorded, rules seen with more than one version, and
 whether the window is single-version). **Label timing**, per OSV record from its earliest
 capture: publish → capture, capture → OSV `published`, capture → the first of our label sets
 that had it, capture → npm takedown (n, median, p75, max hours).
+
+**The funnel, per window** (W6, [0030](decisions/0030-funnel-gates-and-audit-sample.md)):
+
+- **Gate steps** (`GATE_STEPS`, they replace the old funnel): triaged; Stage 1's rules flagged
+  it; passed gate 1; Stage 2 had its files; Stage 2 flagged; passed gate 2; Stage 3 flagged;
+  passed gate 3; entered Stage 4 in enforce mode (not by audit); reported (headline); reported
+  at all (`operated`). A gate is passed when the funnel didn't stop the version there (`exit`);
+  before the funnel nothing was stopped.
+- **Why missed** (`MISS_CAUSES`), for a labelled positive the headline didn't report:
+
+  | Cause | When |
+  |---|---|
+  | `gate-caused` | Full analysis reports it: it was reported, but only via an audit draw, so enforce mode's gates lose it (in shadow mode every drop is carried on, so these are exact; later also an offline replay, W10) |
+  | `rule-caused` | Every stage read its files and no rule reported it (before the funnel: Stage 2 read it with files) |
+  | `operational` | Its files were never read (`no-files`, Stage 2 had no files) |
+  | `unknown` | A stage never read it (gate 1 drops in shadow mode are carried on as before the gates: Stage 2 doesn't read them) and nothing shows what full analysis would say |
+
+- **Reports lost by each gate** (`gate_loss`, for `g1`, `g2`, `g3` and `no-files`): the versions
+  the gate stopped, and of them the reports enforce mode would reach only via an audit
+  (`via` `audit`), how many of those its audit draw selects, and the loss as a share of all
+  reports. In shadow mode this is exact. In enforce mode only audited drops are analysed, so
+  the loss is a Horvitz-Thompson estimate, `Σ y/π` over the audited drops (y = reported), with
+  variance `Σ y(1−π)/π²`; per audit stratum (`g1:low` ... `g3:no-finding`, π constant within
+  it) a 95% upper bound, the stratum's drops × the Wilson upper bound of reported among audited
+  (`zero_bound` when none was), summed conservatively as the review sample's bound is. A stratum
+  with drops and no audit leaves the bound open (`n/a`). Versions a git dependency or the
+  follow-on pass let in are not at risk and not counted in a stratum.
+- **Labelled positives by exit** (`positives_by_exit`): the headline's positives by where the
+  funnel stops them (`passed`: nowhere), with how many the headline and `operated` reported.
+- **Reports by `via`**: `funnel`, `follow-on`, `audit` (`legacy` before the funnel).
+
+**What enforce mode would cost**, per funnel run and per feed-hour over them (the ledgers'
+`funnel_cost`): triaged; Stage 2 read and would read; Stage 3 read and would analyse; Stage 4's
+enforce work set; audits; comparisons tried and `would_compare`. Step 3's acceptance numbers
+(Stage 4 work ≤ 2.5% of triaged, audits ≤ 2%, ≤ 130 comparison attempts a feed-hour, Stage 3
+inputs ≤ 60% of Stage 2 reads) are read from this table.
 
 ### The review sample (`evaluation/sample.py`)
 
@@ -205,11 +270,32 @@ are ordered by `sha256("live-sample\n" + day + "\n" + "npm:name@version")` and t
 are kept; nothing about labels, verdicts or the clock is read. A day is sampled once no run of
 it can still finish.
 
+Since the funnel (W6) the strata are where the funnel stops an unreported version, one per audit
+stratum, so the audit rate π is the same within each:
+
+| Stratum | Unreported versions | Per day |
+|---|---|---|
+| `g1:low`, `g1:clean` | dropped at gate 1, with or without a LOW finding | 10 each |
+| `g2:low`, `g2:clean` | dropped at gate 2 (no code change) | 5 each |
+| `g3:low`, `g3:no-finding` | dropped at gate 3, below the bar or with no finding | 5 each |
+| `no-files` | exited at gate 2 without files | 5 |
+| `below-bar` | passed every gate, below the report bar | 10 |
+
+Rows of a ledger from before the funnel keep the score-based strata:
+
 | Stratum | Unreported versions | Per day |
 |---|---|---|
 | U1 | score > 0 | 20 |
 | U2 | score 0, a new package or an install hook, not watched | 20 |
 | U3 | everything else | 15 |
+
+In enforce mode a drop stratum is drawn from its **audit rows** (the drops an audit draw
+carried into Stage 4, analysed in full and, from W10, held). Within a stratum π is the same for
+every version, so the audited ones are a uniform sample of it and the draw a uniform sample of
+those: the weights multiply, each sampled version standing for (1/π) × (audited / sampled)
+versions, about population / sampled. The sample records each stratum's population and, where
+smaller, how many it was drawn from (`frame`); the bound below still weights each stratum by
+its whole population.
 
 A reviewer records verdicts with `kitsunox live verdict RUN_ID NAME VERSION VERDICT`: the same
 `VerdictRecord` as `kitsunox verdict`, built from the ledger row, with **rank 0** (the version is

@@ -140,8 +140,8 @@ output.
   are left out on disk when unset.
 - Stage 1's `forwarded` is gate 1 (siblings and signals included); Stages 2-3's `forwarded` is
   their gate, no longer the same as `flagged`. Readers that mean "flagged" already call
-  `is_flagged()` (W3). The ledger's `s1_forwarded` counts siblings as forwarded until W6
-  rewrites the ledger.
+  `is_flagged()` (W3). The ledger's `s1_forwarded` counted siblings as forwarded until W6
+  rewrote the ledger (W6: Stage 1's route only; siblings are `batch_sibling`).
 - `correlate.json` gains `funnel`, whose `timings` differ between re-runs: `correlate.json` (and
   `report.json`'s `correlation`, which copies it) is no longer byte-identical on a re-run.
   Everything else is.
@@ -159,6 +159,15 @@ pending run this code wrote; reports and follow-on indexes it wrote stay unreada
 code (rebuilds of those reports fail). A rollback to code before W4 must also mind W4's note:
 old code finishing a pending run whose Stage 1 ran the intel duplicates the intel findings
 ([0029](0029-intel-in-stage-1.md#consequences)). The salt file is harmless to old code.
+
+W6 (the ledger and live evaluation) adds its own: a ledger is written once and kept for good,
+and code before W6 cannot read a ledger W6 wrote (its header's `population`, `gates` and
+`funnel_cost`, its rows' funnel fields), nor a daily sample file W6 wrote (it always has
+`frame`). After a rollback past W6, `live eval`, `live sample` and the label hold
+(`hold_requests`) fail on every such file until it is moved aside and rewritten by the old code
+(`kitsunox live ledger` drops the funnel fields; a moved sample day is drawn again). The old
+code reads a live report W6 wrote as no report (`hold_requests` then holds no labelled version
+from it until the next `live eval` rewrites it), so run `live eval` before the next prune.
 
 ## Consequences
 
