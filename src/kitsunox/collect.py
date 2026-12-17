@@ -352,7 +352,7 @@ def run_stages(
         manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
         candidates, forwarded = triage_run(run_dir, RuleContext(as_of=manifest.as_of))
         triaged = len(candidates)
-        stage1 = sum(c.history[-1].reason.startswith("rules:") for c in candidates)
+        stage1 = sum(c.history[-1].is_flagged() for c in candidates)
         targets = capture_targets(candidates)
         del candidates, forwarded
         batches = record_static(
@@ -361,7 +361,7 @@ def run_stages(
         read = stage2 = missing = 0
         for decision in (c.history[-1] for b in batches for c in b.versions):
             read += 1
-            stage2 += decision.forwarded
+            stage2 += decision.is_flagged()
             missing += decision.reason.startswith("files unavailable")
         retry = " (network failures: retried next tick)" if needs_retry(batches) else ""
         del batches
@@ -375,7 +375,7 @@ def run_stages(
         parts.append(_capture(data, run_id, targets, client, seed(CAPTURE_SNAPSHOT)))
     if start <= 3:
         coded = run_code_stage(data, run_id, client=client())
-        stage3 = sum(c.history[-1].forwarded for b in coded for c in b.versions)
+        stage3 = sum(c.history[-1].is_flagged() for b in coded for c in b.versions)
         del coded
         parts.append(f"{stage3} flagged by Stage 3")
     if start <= 4:

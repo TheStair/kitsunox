@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -179,12 +179,60 @@ class Finding(Record):
     evidence: tuple[Evidence, ...] = ()
 
 
+# How a version entered Stage 4 (`StageDecision.entered`, `stages/funnel.stage4_entry`).
+Entered = Literal["gates", "git-dependency", "follow-on", "audit"]
+
+
+def _unset(value: object) -> bool:
+    return value is None
+
+
 class StageDecision(Record):
-    """What one stage decided about a candidate, kept so per-stage metrics can be computed."""
+    """What one stage decided about a candidate, kept so per-stage metrics can be computed.
+
+    `forwarded` means "passed this stage's gate": Stage 1 routed the version on, Stages 2 and 3
+    pass their funnel gates (from step 3's shadow funnel on; until then it is the same as
+    `flagged`), and Stage 4 reported it. `flagged` says whether the stage's own findings
+    reached MEDIUM (Stage 4: whether it reported the version). The funnel fields are None on
+    decisions written before them and are then left out on disk, so old files read the same
+    and new ones stay compact; read `is_flagged()`, which falls back to the old meaning."""
 
     stage: str
     forwarded: bool
     reason: str
+    code: str | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="The funnel's code, `<gate>:<pass|drop|exit>:<code>[:<stratum>]` "
+        "(`stages/funnel.py` writes and parses it).",
+    )
+    flagged: bool | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="This stage's findings reach MEDIUM (Stage 4: reported). None: written "
+        "before the field.",
+    )
+    score: float | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="Stage 4's score, and the pre-Stage-4 score on lines a gate dropped.",
+    )
+    audit: float | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="The audit rate (pi) when an audit draw carried this dropped version on.",
+    )
+    entered: Entered | None = Field(
+        default=None, exclude_if=_unset, description="Stage 4 only: how the version entered it."
+    )
+
+    def is_flagged(self) -> bool:
+        """`flagged`, or for a decision written before the field, what `forwarded` meant
+        then: Stage 1 forwarded on a MEDIUM rule finding (a `rules:` reason; its other routes
+        are not flags), any other stage forwarded."""
+        if self.flagged is not None:
+            return self.flagged
+        return self.forwarded and (self.stage != "triage" or self.reason.startswith("rules:"))
 
 
 class Candidate(Record):

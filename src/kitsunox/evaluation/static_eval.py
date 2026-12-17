@@ -422,9 +422,20 @@ class Correlated(PipelineWithCode):
                     stage="triage",
                     forwarded=found.routed,
                     reason="rules: stage 1" if found.stage1_flagged else "routed",
+                    flagged=found.stage1_flagged,
                 ),
-                StageDecision(stage="static", forwarded=found.stage2_flagged, reason="eval"),
-                StageDecision(stage="ast", forwarded=found.stage3_flagged, reason="eval"),
+                StageDecision(
+                    stage="static",
+                    forwarded=found.stage2_flagged,
+                    reason="eval",
+                    flagged=found.stage2_flagged,
+                ),
+                StageDecision(
+                    stage="ast",
+                    forwarded=found.stage3_flagged,
+                    reason="eval",
+                    flagged=found.stage3_flagged,
+                ),
             ),
         )
         repo = None

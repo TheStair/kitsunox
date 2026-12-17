@@ -120,6 +120,7 @@ def test_batch_attributes_gains_to_the_version_that_made_them(tmp_path: Path) ->
     )
     assert not reverted.history[-1].forwarded
     assert gone.history[-1].reason == "files unavailable: gone"
+    assert [c.history[-1].flagged for c in (gained, reverted, gone)] == [True, False, False]
     assert (tmp_path / "ast.jsonl").exists()
 
 

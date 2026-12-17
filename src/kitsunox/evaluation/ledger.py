@@ -29,7 +29,7 @@ from compression import zstd
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, cast, get_args
 
 from pydantic import Field
 
@@ -48,6 +48,7 @@ from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.rules.static import RULES as STATIC_RULES
 from kitsunox.stages.code import CODE_RULES
 from kitsunox.stages.correlate import STAGE_VERSION
+from kitsunox.stages.funnel import GateDecision, route_code
 from kitsunox.stages.review import CORRELATION_RULES
 from kitsunox.stages.static import ARTIFACT_RULES_BY_ECOSYSTEM
 from kitsunox.stages.triage import RULES_BY_ECOSYSTEM
@@ -66,7 +67,8 @@ UNFINISHED_AFTER: Final = timedelta(hours=48)
 SCORE: Final = re.compile(r"score (-?\d+(?:\.\d+)?)")
 
 Variant = Literal["tick", "rescored"]
-# Stage 1's forward route, from its decision reason (`stages/triage.py`).
+# Stage 1's forward route, from gate 1's code (`stages/funnel.py`) or the decision reason
+# (`stages/triage.py`).
 Route = Literal[
     "rules", "watched", "new", "hook", "grown", "size-unknown", "small", "none", "other"
 ]
@@ -212,21 +214,26 @@ def finished(run_dir: Path, variant: Variant = "tick") -> bool:
     )
 
 
-def stage1_route(reason: str) -> Route:
+def stage1_route(reason: str, code: str | None = None) -> Route:
+    """Stage 1's route: from its funnel code when it has one (gate 1), else from its reason.
+    A batch sibling routed nothing itself (`none`, as before the funnel), and a version passed
+    only because a lookup failed is `other`."""
+    if code is not None:
+        gate = GateDecision.parse(code)
+        if gate.gate == "g1":
+            if not gate.passed or gate.code == "batch-sibling":
+                return "none"
+            if gate.code == "signal":
+                return "rules"
+            if gate.code in get_args(Route):
+                return cast(Route, gate.code)
+            return "other"
     if reason.startswith("rules: "):
         return "rules"
     if reason == "no signal":
         return "none"
-    routes: dict[str, Route] = {
-        "watched package": "watched",
-        "new package": "new",
-        "install hook": "hook",
-        "unpacked size unknown": "size-unknown",
-        "small update": "small",
-    }
-    if reason in routes:
-        return routes[reason]
-    return "grown" if reason.startswith("unpacked size grew") else "other"
+    route = route_code(reason)
+    return cast(Route, route) if route is not None else "other"
 
 
 def _read(candidate: Candidate, stage: str) -> Read:
@@ -236,7 +243,7 @@ def _read(candidate: Candidate, stage: str) -> Read:
     last = decisions[-1]
     if last.reason.startswith("files unavailable"):
         return "no-files"
-    return "flagged" if last.forwarded else "clear"
+    return "flagged" if last.is_flagged() else "clear"
 
 
 def ledger_row(
@@ -272,7 +279,7 @@ def ledger_row(
         placeholder=bool(is_placeholder and is_placeholder(new)),
         hook=bool(has_hook and has_hook(new)),
         declared_size=new.artifact.unpacked_size if new.artifact else None,
-        s1=stage1_route(triage.reason) if triage else "other",
+        s1=stage1_route(triage.reason, triage.code) if triage else "other",
         s1_forwarded=bool(triage and triage.forwarded),
         s2=_read(candidate, "static"),
         s3=_read(candidate, "ast"),

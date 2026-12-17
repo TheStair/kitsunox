@@ -52,6 +52,7 @@ from kitsunox.core.models import (
     StageDecision,
     VersionSnapshot,
 )
+from kitsunox.core.rules import NOT_EVALUATED as NOT_EVALUATED
 from kitsunox.core.rules import rules_fingerprint
 from kitsunox.core.scoring import REPORT_SCORE as REPORT_SCORE
 from kitsunox.core.scoring import REPORT_SEVERITY as REPORT_SEVERITY
@@ -150,10 +151,6 @@ NETWORK_UNCOMPARED: Final = "; not compared with its repository: network failure
 # share a commit share one). Flagged versions come first (`plan_comparisons`).
 MAX_REPO_COMPARISONS: Final = 2_000
 BUDGET_UNCOMPARED: Final = "; not compared with its repository: over the run's comparison budget"
-# Explanation prefix of an INFO finding saying a rule could not be evaluated for part of a
-# version (e.g. a dependency whose registry record failed to load), so that "not checked" is
-# never mistaken for "checked and clean". `correlate.json` counts the versions that have one.
-NOT_EVALUATED: Final = "Not evaluated: "
 
 
 class KnownRecord(Protocol):
@@ -391,10 +388,9 @@ class RepoLookup(Protocol):
 
 
 def _flagged(candidate: Candidate) -> bool:
-    return any(
-        d.forwarded and (d.stage != "triage" or d.reason.startswith("rules:"))
-        for d in candidate.history
-    )
+    """Whether any stage's own findings reached MEDIUM (`StageDecision.is_flagged`: Stage 1's
+    other routes are not flags)."""
+    return any(d.is_flagged() for d in candidate.history)
 
 
 def wants_repo(candidate: Candidate) -> bool:
@@ -653,14 +649,15 @@ def decide(
             stage=STAGE_ID,
             forwarded=False,
             reason=f"score {total:g}; {', '.join(severe)} cleared by {', '.join(clearing)}",
+            flagged=False,
         )
     if severe:
         reason = f"score {total:g}; {REPORT_SEVERITY.value}: {', '.join(severe)}"
     else:
         reason = f"score {total:g}" + (f" >= {report_score:g}" if total >= report_score else "")
-    return StageDecision(
-        stage=STAGE_ID, forwarded=bool(severe) or total >= report_score, reason=reason
-    )
+    reported = bool(severe) or total >= report_score
+    # Stage 4's `flagged` is its report decision, as `forwarded` is (step 3, W3).
+    return StageDecision(stage=STAGE_ID, forwarded=reported, reason=reason, flagged=reported)
 
 
 def _cleared_by_repo(

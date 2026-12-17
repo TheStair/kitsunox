@@ -6,9 +6,9 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from conftest import REPORT_AS_OF, LiveVersion, write_live_run
+from conftest import REPORT_AS_OF, LiveVersion, live_candidate, write_live_run
 from kitsunox.cli import app
-from kitsunox.core.models import Severity
+from kitsunox.core.models import Severity, StageDecision
 from kitsunox.core.run import CAPTURE_SNAPSHOT, RESCORE_INFO, RESCORE_ORIGINALS
 from kitsunox.evaluation import ledger as L
 from kitsunox.util.http import Snapshot, SnapshotEntry
@@ -168,6 +168,28 @@ def test_stage1_routes() -> None:
     assert L.stage1_route("small update") == "small"
     assert L.stage1_route("something new") == "other"
     assert L.stage1_route("rules: npm.install-hook") == "rules"
+    assert L.stage1_route("unpacked size grew by 70000 bytes") == "grown"
+    assert L.stage1_route("no signal") == "none"
+
+
+def test_stage1_route_reads_the_funnel_code_first() -> None:
+    assert L.stage1_route("watched package", "g1:pass:watched") == "watched"
+    assert L.stage1_route("rules: npm.x", "g1:pass:signal") == "rules"
+    assert L.stage1_route("no signal", "g1:pass:signal") == "rules"  # a score of 4 from LOWs
+    assert L.stage1_route("no signal", "g1:drop:no-signal:low") == "none"
+    assert L.stage1_route("no signal", "g1:pass:batch-sibling") == "none"  # read for another
+    assert L.stage1_route("no signal", "g1:pass:intel-incomplete") == "other"
+    assert L.stage1_route("small update", "g4:pass:gates") == "small"  # not gate 1's code
+
+
+def test_stage_reads_come_from_flagged() -> None:
+    """From the funnel on, Stages 2 and 3 forward what passed their gate; s2 and s3 stay
+    "the stage's own findings flagged it"."""
+    candidate = live_candidate(LiveVersion("kx"))
+    passed = StageDecision(stage="static", forwarded=True, reason="no signal", flagged=False)
+    assert L._read(candidate.model_copy(update={"history": (passed,)}), "static") == "clear"
+    legacy = StageDecision(stage="static", forwarded=True, reason="rules: s")
+    assert L._read(candidate.model_copy(update={"history": (legacy,)}), "static") == "flagged"
 
 
 def test_pipeline_fingerprints_cover_every_stage() -> None:

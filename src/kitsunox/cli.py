@@ -468,7 +468,7 @@ def static_cmd(
     with data.lock():
         batches = record_static(data, run_id, NpmEcosystem, workers=workers)
     decisions = [c.history[-1] for b in batches for c in b.versions]
-    flagged = sum(d.forwarded for d in decisions)
+    flagged = sum(d.is_flagged() for d in decisions)
     unavailable = sum(d.reason.startswith("files unavailable") for d in decisions)
     typer.echo(
         f"{len(batches)} batches, {len(decisions)} versions: {flagged} flagged, "
@@ -493,7 +493,7 @@ def ast_cmd(
     with data.lock():
         batches = run_code_stage(data, run_id, workers=workers)
     decisions = [c.history[-1] for b in batches for c in b.versions]
-    flagged = sum(d.forwarded for d in decisions)
+    flagged = sum(d.is_flagged() for d in decisions)
     typer.echo(f"{len(batches)} batches, {len(decisions)} versions: {flagged} flagged")
     typer.echo(f"saved to {run_dir}/ast.jsonl")
 

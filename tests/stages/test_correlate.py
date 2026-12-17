@@ -36,6 +36,7 @@ from kitsunox.stages.correlate import (
     repo_network_failures,
     repo_over_budget,
     score,
+    wants_repo,
 )
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.repo import NetworkRequests, RepoComparison
@@ -97,6 +98,8 @@ def test_report_on_severity_or_score() -> None:
     assert decision.forwarded and decision.reason == "score 3 >= 3"
     medium = decide([finding("m", Severity.MEDIUM, 0.5)], report_score=3)
     assert medium.forwarded and medium.reason == "score 0.5; medium: m"
+    # Stage 4's `flagged` is its report decision, like `forwarded`.
+    assert (medium.flagged, decide([finding("a", Severity.LOW, 1.0)]).flagged) == (True, False)
 
 
 def test_an_unwatched_downgrade_alone_is_not_reported() -> None:
@@ -403,6 +406,31 @@ def flagged(name: str) -> Candidate:
     """A version Stage 2 flagged, so Stage 4 compares it with its repository."""
     decision = StageDecision(stage="static", forwarded=True, reason="rules: s2")
     return candidate("1.0.1", name=name).model_copy(update={"history": (decision,)})
+
+
+def test_wants_repo_reads_each_stage_s_own_flag() -> None:
+    """A stage's `flagged`, not `forwarded` (from the funnel on, "passed this stage's
+    gate"); decisions written before `flagged` read as before: Stage 1's routes are no flag."""
+
+    def with_history(*history: StageDecision) -> Candidate:
+        return candidate("1.0.1", name="kx").model_copy(update={"history": history})
+
+    assert wants_repo(flagged("x"))  # legacy: Stage 2 forwarded on its rules
+    assert not wants_repo(
+        with_history(StageDecision(stage="triage", forwarded=True, reason="new package"))
+    )
+    assert wants_repo(
+        with_history(StageDecision(stage="triage", forwarded=True, reason="rules: npm.x"))
+    )
+    gate_passed = StageDecision(
+        stage="static", forwarded=True, reason="no signal", flagged=False, code="g2:pass:no-base"
+    )
+    assert not wants_repo(with_history(gate_passed))
+    assert wants_repo(
+        with_history(
+            gate_passed, StageDecision(stage="ast", forwarded=True, reason="r", flagged=True)
+        )
+    )
 
 
 class FlakyRepo:

@@ -80,7 +80,10 @@ def triage(
     else:
         reason = code_route(change) if route_code else None
     decision = StageDecision(
-        stage=STAGE_ID, forwarded=reason is not None, reason=reason or "no signal"
+        stage=STAGE_ID,
+        forwarded=reason is not None,
+        reason=reason or "no signal",
+        flagged=bool(flagged),
     )
     return Candidate(change=change, findings=findings, history=(decision,))
 

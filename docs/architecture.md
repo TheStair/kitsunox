@@ -147,6 +147,46 @@ class Stage(Protocol):  # proposed: stages/ (Stage 1 is a function, stages/triag
 | 4 Correlate | every triaged `Candidate` (Stages 2-3's version where they ran) | repo refs + archive at `gitHead`/tag; with `GITHUB_TOKEN`, repository facts for clean comparisons and the previous release's commit against the release's (REST API); OSV labels | Tarball-vs-repo diff, known-malware dependencies, combination rules, score; report on MEDIUM+ or score ≥ `REPORT_SCORE` ([stages/correlate.md](stages/correlate.md)) |
 | Report | final candidates + ledger | n/a | `report.json` (canonical) → per-candidate Markdown + `index.md`; a daily summary per UTC day, pushed to a private reports repository ([0026](decisions/0026-daily-summaries-in-a-private-reports-repository.md)) |
 
+### Decision records
+
+Every stage appends one `StageDecision` to each version's `history`, so per-stage metrics
+(the ledger, `docs/evaluation.md`) can be computed from the outputs. Step 3 gives it the
+fields the funnel needs (`stages/funnel.py`, below). They are optional and left out on disk
+when unset, so a decision written before them reads and writes byte for byte as before.
+
+| Field | Meaning |
+|---|---|
+| `stage` | `triage`, `static`, `ast` or `correlate` |
+| `forwarded` | Passed this stage's gate. Stage 1: routed on (decision 0008). Stages 2 and 3: the same as `flagged` until the shadow funnel records their gates (step 3, W5). Stage 4: reported. |
+| `reason` | Why, for people (`rules: ...`, the route, `score X; ...`) |
+| `flagged` | The stage's own findings reached MEDIUM (Stage 1's routes are not flags). Stage 4: reported, like `forwarded`. None on decisions written before the field. |
+| `code` | The funnel's code, `<gate>:<pass\|drop\|exit>:<code>[:<stratum>]`, e.g. `g1:pass:watched`, `g2:drop:no-code-change:low`, `g2:exit:no-files:size-cap`. Only `stages/funnel.py` writes and parses it. |
+| `score` | Stage 4's score, and the pre-Stage-4 score of a line a gate dropped |
+| `audit` | The audit rate (π) when an audit draw carried a dropped version on |
+| `entered` | Stage 4 only: how the version entered it (`gates`, `git-dependency`, `follow-on`, `audit`) |
+
+Readers that mean "this stage flagged it" (Stage 4's repository choice `wants_repo`, the
+ledger's `s2`/`s3`, the stage counts `collect` and the CLI print) call
+`StageDecision.is_flagged()`: `flagged`, or for an older decision what `forwarded` meant then.
+Readers that mean the gate or the report (Stage 1's route, the capture targets, the Stage 1
+predictors, the report's list of reported versions) keep reading `forwarded`. The ledger's
+`s1` route reads gate 1's code first, then the reason.
+
+The code that runs before this change (`3d9999a` and earlier) cannot read these fields
+(`Record` forbids unknown fields): a rollback past this change must first finish or give up
+the pending runs the new code wrote, and rebuilds of their reports fail on the old code.
+
+**The funnel** (`stages/funnel.py`) holds the gates as pure functions, with no I/O, so the
+live stages and the evaluation's predictors make the same decision: `signal(findings)` (any
+MEDIUM+ finding, `WEAK_ALONE` included, or a score of at least `GATE_SCORE` = 4), `gate1`
+(the bar, Stage 1's routes, an incomplete intel lookup, a batch sibling), `gate2` (the bar,
+install code, no usable base, a changed manifest entry point (`entry_manifest`), a changed
+runnable file (`runnable_index`: JS/TS sources, gyp files and what installing runs); a version
+without files exits), `gate3` (the bar over Stages 1-3's raw findings, or a name Stage 4 must
+look up), `stage4_entry`, the keyed audit draw `audit_draw(salt, ref)` and the enforce-mode
+rates `AUDIT_RATES`. In this change nothing calls the gates yet: the stages fill `flagged`
+and behave as before.
+
 ### Stage outputs are atomic
 
 A run's stage outputs are whole or absent, never torn. `collect` resumes a pending run from the

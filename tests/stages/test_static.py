@@ -111,6 +111,8 @@ def test_reverted_payload_is_attributed_to_the_version_that_had_it(tmp_path: Pat
     bad, clean = result.versions
     assert bad.history[-1].forwarded and bad.findings[0].evidence[0].path == "lib/x.js"
     assert not clean.history[-1].forwarded and clean.findings == ()
+    # `flagged` is the stage's own MEDIUM, the same as `forwarded` until the funnel gates.
+    assert [c.history[-1].flagged for c in (bad, clean)] == [True, False]
     assert clean.history[-1].reason == "no signal"
 
 
@@ -121,7 +123,7 @@ def test_unavailable_versions_and_base_are_explained(tmp_path: Path) -> None:
     result = analyse_batch(batch(snapshot("1.0.0")), files, ContentCache(None, RULES))
     bad, clean = result.versions
     assert bad.history[-1].reason == "files unavailable: gone; base unavailable: gone"
-    assert not bad.history[-1].forwarded
+    assert not bad.history[-1].forwarded and bad.history[-1].flagged is False
     assert clean.history[-1].reason == "no signal; base unavailable: gone"
 
 

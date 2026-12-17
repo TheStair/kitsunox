@@ -282,7 +282,10 @@ def analyse_batch(
         tree = trees(snapshot)
         if isinstance(tree, Unavailable):
             decision = StageDecision(
-                stage=STAGE_ID, forwarded=False, reason=f"files unavailable: {tree.reason}"
+                stage=STAGE_ID,
+                forwarded=False,
+                reason=f"files unavailable: {tree.reason}",
+                flagged=False,
             )
             updated.append(_with(candidate, (), decision))
             continue
@@ -308,6 +311,7 @@ def analyse_batch(
             stage=STAGE_ID,
             forwarded=bool(flagged),
             reason=f"rules: {', '.join(flagged)}" if flagged else "no signal",
+            flagged=bool(flagged),
         )
         updated.append(_with(candidate, findings, decision))
         profiles[snapshot.ref.version] = (after, install, files)

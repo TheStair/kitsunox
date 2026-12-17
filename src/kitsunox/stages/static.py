@@ -564,7 +564,9 @@ def analyse_batch(
         else:
             reason = f"rules: {', '.join(flagged)}" if flagged else "no signal"
         note = partial_notes.get(version, "") + base_note + previous_notes.get(version, "")
-        decision = StageDecision(stage=STAGE_ID, forwarded=bool(flagged), reason=reason + note)
+        decision = StageDecision(
+            stage=STAGE_ID, forwarded=bool(flagged), reason=reason + note, flagged=bool(flagged)
+        )
         updated.append(
             candidate.model_copy(
                 update={
