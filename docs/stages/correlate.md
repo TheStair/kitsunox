@@ -52,6 +52,8 @@ decides what a person should review:
 ```sh
 uv run kitsunox correlate <run_id>                          # after `ast`; writes correlate.jsonl
 uv run kitsunox eval run <dataset> --predictor pipeline+4   # end to end: what would be reported
+uv run kitsunox eval run <dataset> --predictor full         # the same, pinned; writes the dump
+uv run kitsunox eval run <dataset> --predictor funnel       # enforce mode, from the dump (evaluation.md)
 ```
 
 ## Input and output

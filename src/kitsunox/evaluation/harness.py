@@ -6,6 +6,8 @@ eval/external/<ecosystem>/<id>.json ExternalSampleSet (e.g. datadog-<commit>); i
 eval/malware/                       encrypted sample zips as distributed (own blob store)
 eval/datasets/<ecosystem>/<name>.json
 eval/reports/<ecosystem>/<dataset>--<predictor>.json
+eval/reports/<ecosystem>/<dataset>--full.samples.jsonl.zst   the `full` collector's dump, from
+                                    which the `funnel*` predictors re-decide (`funnel_eval`)
 """
 
 from __future__ import annotations
@@ -28,15 +30,20 @@ from kitsunox.evaluation.dataset import (
     iter_run_changes,
     load_sample_changes,
 )
+from kitsunox.evaluation.funnel_eval import dump_path
 from kitsunox.evaluation.labels import OSV_MAX_DOWNLOAD, LabelSet, fetch_label_set, label_store
 from kitsunox.evaluation.metrics import PREDICTORS, EvalReport, Predictor, evaluate
 from kitsunox.evaluation.static_eval import (
+    FUNNEL_VARIANTS,
     CodeRules,
     Correlated,
+    FullCollector,
+    FunnelPredictor,
     Pipeline,
     PipelineWithCode,
     StaticAndMetadataRules,
     StaticRules,
+    funnel_variant,
 )
 from kitsunox.stages.ingest import changes_file
 from kitsunox.util.http import BlobStore, FetchMode, HttpFetcher, Snapshot
@@ -164,28 +171,59 @@ FILE_PREDICTORS = (
     PipelineWithCode,
     Correlated,
 )
-PREDICTOR_NAMES = (*PREDICTORS, *(p.name for p in FILE_PREDICTORS))
+# Predictors that need the dataset: `full` collects its dump, the `funnel*` ones read it.
+DATASET_PREDICTORS = (FullCollector.name, *FUNNEL_VARIANTS)
+PREDICTOR_NAMES = (*PREDICTORS, *(p.name for p in FILE_PREDICTORS), *DATASET_PREDICTORS)
 
 
-def make_predictor(data: DataDir, ecosystem: str, name: str) -> Predictor:
-    """Predictors by name. Stage 2 ones need the data directory to find package files."""
+def full_dump(data: DataDir, ecosystem: str, dataset: str) -> Path:
+    """Where dataset `dataset`'s `full` dump is written (`funnel_eval.dump_path`)."""
+    return dump_path(report_store(data).root, ecosystem, dataset)
+
+
+def make_predictor(
+    data: DataDir, ecosystem: str, name: str, *, dataset: str | None = None
+) -> Predictor:
+    """Predictors by name. Stage 2 ones need the data directory to find package files; `full`
+    and the `funnel*` ones also the dataset (`full` pins its label set and its samples'
+    watchlists; the others read its dump: LookupError when there is none for this dataset)."""
     if name in PREDICTORS:
         return PREDICTORS[name]()
     for cls in FILE_PREDICTORS:
         if cls.name == name:
             return cls(data, _external_sets(data, ecosystem))
-    raise KeyError(name)
+    if name not in DATASET_PREDICTORS:
+        raise KeyError(name)
+    if dataset is None:
+        raise LookupError(f"predictor {name} needs the dataset")
+    store = dataset_store(data)
+    sha = store.sha256(ecosystem, dataset)
+    if name == FullCollector.name:
+        loaded = store.load(ecosystem, dataset, sha256=sha)
+        return FullCollector(
+            data,
+            _external_sets(data, ecosystem),
+            labels_id=loaded.label_set_id,
+            runs=loaded.runs,
+        )
+    return FunnelPredictor(
+        data, full_dump(data, ecosystem, dataset), funnel_variant(name), sha256=sha
+    )
 
 
 def run_eval(
     data: DataDir, *, ecosystem: str, dataset_name: str, predictor: Predictor
 ) -> EvalReport:
+    """Score `predictor` on the dataset and save the report; the `full` collector also writes
+    its dump (`full_dump`)."""
     store = dataset_store(data)
     sha = store.sha256(ecosystem, dataset_name)
     dataset = store.load(ecosystem, dataset_name, sha256=sha)
     changes = load_sample_changes(data.root / "runs", dataset, _external_sets(data, ecosystem))
     report = evaluate(dataset, sha, changes, predictor)
     report_store(data).save(ecosystem, f"{dataset_name}--{predictor.name}", report)
+    if isinstance(predictor, FullCollector):
+        predictor.write(full_dump(data, ecosystem, dataset_name), dataset_name, sha)
     return report
 
 

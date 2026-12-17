@@ -11,6 +11,8 @@ uv run kitsunox labels sync                  # OSV MAL- records for npm (~220 MB
 uv run kitsunox eval build <name>            # join all recorded runs with the newest labels
 uv run kitsunox samples datadog --intent 2000   # DataDog npm samples (~5 GB, kept encrypted)
 uv run kitsunox eval run <name> --predictor stage1-rules   # or stage1, popularity-only, forward-all
+uv run kitsunox eval run <name> --predictor full       # every stage, live code; writes the dump
+uv run kitsunox eval run <name> --predictor funnel     # re-decided from the dump (also funnel@1..3)
 ```
 
 - **Labels** (`evaluation/labels.py`): every OSV `MAL-` record for npm, reduced to
@@ -44,6 +46,82 @@ uv run kitsunox eval run <name> --predictor stage1-rules   # or stage1, populari
     run the raw popularity-only rate was 50.0% and the weighted one 13.5%.
   - **Baselines:** `forward-all` (upper bound on recall) and `popularity-only` (the watchlist
     half of the forward policy, with no detection). Stage 1 will plug in as another predictor.
+
+### File predictors and the funnel (`evaluation/static_eval.py`, `funnel_eval.py`)
+
+Since step 3 W7 every predictor that reads package files runs the live stages' own code on one
+sample at a time, as a one-version batch: Stage 1 (`triage`, and for the predictors with intel
+`intel.with_intel`, decision 0029), gate 1 (`triage.gated`), Stage 2 (`static.analyse_batch`,
+which records gate 2) and Stage 3 (`ast.analyse_batch`, which records gate 3). Gate 1 decides
+what Stage 2 reads, and Stage 2's own size cap (`read_mode`) makes a version too large to read
+exit without files (`g2:exit:no-files:size-cap`). The evaluation's copy of the routing and the
+synthetic Stage 1-3 history `pipeline+4` built for Stage 4 are gone. A sample's base is its
+previous release's npm tarball; a version read whole keeps its base whole (decision 0021,
+option B), as before.
+
+| Predictor | What it decides | Stage 1 intel | Notes |
+|---|---|---|---|
+| `stage2-rules`, `stage1+2-rules`, `stage3-rules` | a stage's rules on every sample | no | upper bounds: no routing, no size cap |
+| `pipeline` | **Stages 1-2**: Stage 1 flags it, or Stage 2 does on what gate 1 passes | no | step 1's column; the step-1 results table called it end to end, but it never ran Stage 3 |
+| `pipeline+3` | Stages 1-3, no gate after gate 1 | no | step 1's column |
+| `pipeline+4` | Stage 4's report, Stages 2-3 on what gate 1 passes | yes, newest label set and watchlist | step 1's column, now with the LOW fix (decision 0028) |
+| `full` | as `pipeline+4` (the live shadow mode) | yes, the **dataset's** label set and the watchlist each sample was **imported** with | writes the dump |
+| `funnel` | enforce mode: gates 1-3 in order, then Stage 4 on the stages reached | from the dump | the headline: entries through the gates or a git dependency |
+| `funnel@1`, `funnel@2`, `funnel@3` | the funnel stopped after Stage N: a stage it reads, up to N, flags the sample (Stage 1 with its intel); no Stage 4 | from the dump | `funnel@3` is the honest "Stages 1-3" column |
+
+`pipeline+4` and `full` differ only in the pins: `full` reads the label set the dataset was
+built with (`EvalDataset.label_set_id`) and each sample's import watchlist (a DataDog set's
+`watchlist_id`, a run's manifest), not the newest ones, so its numbers don't move when new
+labels or watchlists are synced. Neither applies the live lookup caps: a sample whose added
+dependencies exceed what one package may look up in a run (`MAX_LOOKUPS_PER_RELEASE`, 40)
+counts as `would_cap` (in the dump and the notes); the run-wide cap (1,000 a day) has no
+per-sample meaning. Stage 4 runs the live rule set (`review.CORRELATION_RULES`) with no label
+set, as live since decision 0029.
+
+**The dump.** `full` writes `eval/reports/<ecosystem>/<dataset>--full.samples.jsonl.zst`: a
+`SampleDumpHeader` line (dataset and its SHA-256, the label set, the watchlists, every stage's
+rule fingerprint, the gates' fingerprint, the notes), then one `SampleRow` per sample. A row
+is a ledger row (`LedgerRow`: `s1`-`s3`, `exit`, `entered`, `score_pre`, `via`, `compare`,
+`would_compare`, ... from the full analysis) plus what re-deciding needs: Stage 1's own
+decision before gate 1, the findings by stage, Stages 2-3's decisions, gate 2's inputs
+(`GateInputs`: the install sources and whether they are unchanged, why there is no base, a
+changed manifest entry point, how many runnable files changed, and the sizes of both
+runnable-file indexes), the repository comparison (made when today's `wants_repo` or
+enforce's `would_compare` asks), the git dependencies and `would_cap`. The `funnel*`
+predictors read it and refuse a dump written for another version of the dataset; they run
+no Stage 1-3 analysis, so a re-decision takes minutes, and a change to the gates (for
+example `GATE_SCORE`) can be measured without reading a file. A gate that passes more than
+the collector's did (Stage 2 not collected for a version gate 1 dropped then) leaves that
+version where its data ends.
+
+**Audits.** The evaluation's audit draws use the fixed test salt (`funnel.TEST_SALT`), not a
+deployment's secret, so `entered=audit` only illustrates what enforce would draw; `funnel`
+counts only entries through the gates or a git dependency, as the live headline does.
+
+**`Outcome`** (`metrics.Outcome`). A predictor may answer with an `outcome()` instead of
+`forward()`: its decision (`forwarded`), the first gate that does not pass the sample (`exit`,
+`exit_code`, as the ledger's), how enforce lets it into Stage 4 (`entered`), whether the
+funnel and full analysis report it (`funnel_reported`, `full_reported`), whether gate 2 had a
+base (`base_available`), whether the report rests on `npm.known-malware.self` alone
+(`self_known_only`) and the stages with a finding above INFO in that report
+(`deciding_stages`).
+
+**The report's funnel tables** (`EvalReport.funnel`, per cell, for `full` and the `funnel*`
+predictors):
+
+- `full` and `funnel` reports side by side, each with a **follow-on pair**: the evaluation
+  has no follow-on pass, so the lower value is what the predictor reports, and the upper one
+  also counts a follow-on sample (`ExternalSample.previous_malicious`) whose previous
+  release is a sample of the dataset that was reported. A previous release that is not a
+  sample can't rescue anything;
+- `funnel, not full`: reports only the funnel makes (must be 0; `EvalReport.funnel_not_full`
+  lists them), and `self-known only`;
+- **the gates table:** per gate (`g1`, `g2`, its exit `no-files`, `g3`), the samples it
+  decided (the funnel reached it), dropped, dropped while full analysis reports them (**gate
+  loss**) and dropped while full analysis misses them too (**rule loss**). Gate 2 is also
+  split by `base_available`. Every malicious gate loss is listed by sample
+  (`EvalReport.gate_losses`);
+- how the samples entered Stage 4 (`gates`, `git-dependency`, `audit`, `none`).
 
 ### Why malicious samples will be scarce at first
 

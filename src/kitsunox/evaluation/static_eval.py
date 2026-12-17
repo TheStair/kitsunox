@@ -1,21 +1,44 @@
-"""Stage 2 predictors for evaluation: where each sample's files come from.
+"""File-stage predictors for evaluation: what the stages that read package files decide.
+
+Every predictor here runs the live stages' own code on one sample at a time: Stage 1
+(`triage.triage`, then for the predictors with intel `intel.with_intel`) and gate 1
+(`triage.gated`), Stage 2 (`static.analyse_batch`, which records gate 2) and Stage 3
+(`ast.analyse_batch`, which records gate 3), each on a one-version batch. A version is read
+when gate 1 passes it (`SampleFindings.routed`), and Stage 2 refuses a version over its size
+cap (`static.read_mode`) as live, so it exits without files (`g2:exit:no-files:size-cap`).
+
+Where each sample's files come from:
 
 - DataDog samples: the package files inside the sample's encrypted zip (decrypted in memory,
   never written out). The base is the previous version's tarball from npm.
 - Everything else (benign samples from our runs): new and base tarballs from npm.
 
 npm tarballs are integrity-checked and cached immutably under `data/eval/tarballs/`, so a
-re-run is offline. A base that npm no longer serves is treated as empty (every file is new),
-and such samples are counted in `notes`, as are samples whose own files are unavailable.
+re-run is offline. A base that npm no longer serves is treated as unavailable (every file is
+new, and gate 2 has no base), and such samples are counted in `notes`, as are samples whose
+own files are unavailable.
+
+The predictors:
+
+- `stage2-rules`, `stage1+2-rules`, `stage3-rules`: a stage's rules on every sample, as if it
+  read every release (upper bounds; no routing, no size cap).
+- `pipeline` (Stages 1-2: Stage 1 flags it, or Stage 2 does on what gate 1 passes) and
+  `pipeline+3` (Stages 1-3): step 1's end-to-end columns, kept for comparison.
+- `pipeline+4`: Stage 4 too (`Correlated`), with the newest label set and watchlist.
+- `full` (`FullCollector`): `pipeline+4` with the dataset's label set and the watchlists its
+  samples were imported with; it writes each sample's analysis to a dump
+  (`evaluation/funnel_eval`), from which `funnel`, `funnel@1`, `funnel@2` and `funnel@3`
+  (`FunnelPredictor`) re-decide the gates without reading any file again.
 """
 
 from __future__ import annotations
 
 import threading
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from http import HTTPStatus
+from pathlib import Path
 from typing import Final, override
 
 from pydantic import Field
@@ -25,43 +48,71 @@ from kitsunox.core.models import (
     Candidate,
     Change,
     Finding,
+    PackageBatch,
     Record,
     Severity,
     StageDecision,
     VersionSnapshot,
 )
-from kitsunox.core.rules import RuleContext, rules_fingerprint
-from kitsunox.core.run import DataDir
+from kitsunox.core.rules import ArtifactRule, RuleContext, rules_fingerprint
+from kitsunox.core.run import DataDir, RunManifest
+from kitsunox.core.watchlist import Watchlist
 from kitsunox.ecosystems.npm.entry import load_sources
 from kitsunox.ecosystems.npm.install import gyp_commands, install_sources
 from kitsunox.ecosystems.npm.registry import NpmEcosystem
 from kitsunox.ecosystems.npm.repo import NpmLocator
 from kitsunox.ecosystems.npm.rules.artifact import RULES as NPM_ARTIFACT_RULES
 from kitsunox.ecosystems.npm.rules.artifact import HiddenInstallScript
-from kitsunox.ecosystems.npm.rules.correlate import INTEL_RULES
+from kitsunox.ecosystems.npm.rules.correlate import INTEL_RULES, foreign_added_dependencies
 from kitsunox.evaluation.datadog import RAW_URL, SAMPLE_LIMITS, ZIP_PASSWORD
 from kitsunox.evaluation.dataset import EvalSample, ExternalSampleSet
-from kitsunox.evaluation.labels import label_store
+from kitsunox.evaluation.funnel_eval import (
+    GateInputs,
+    SampleDumpHeader,
+    SampleRow,
+    Stage4,
+    Variant,
+    decide_full,
+    decide_row,
+    funnel_path,
+    outcome,
+    read_dump,
+    with_ledger,
+    write_dump,
+)
+from kitsunox.evaluation.labels import LabelSet, label_store
+from kitsunox.evaluation.ledger import pipeline_fingerprints
+from kitsunox.evaluation.metrics import Outcome
 from kitsunox.githost.github import TOKEN_ENV, GitHub, GitHubRepo
 from kitsunox.rules.partial import omitted_files
 from kitsunox.rules.static import RULES as STATIC_RULES
-from kitsunox.stages.ast import CapabilityCache, code_change
+from kitsunox.stages import ast, static
+from kitsunox.stages.ast import CapabilityCache
 from kitsunox.stages.code import CODE_RULES
-from kitsunox.stages.correlate import CorrelationContext, CorrelationRule, correlate, wants_repo
-from kitsunox.stages.gitdeps import NpmGitDependencyLookup
-from kitsunox.stages.intel import NPM, NpmDependencyLookup
-from kitsunox.stages.repo import RepoMemory, compare, with_history, with_trust
-from kitsunox.stages.review import CORRELATION_RULES
-from kitsunox.stages.static import (
-    BaseFiles,
-    ContentCache,
-    LoadedFiles,
-    content_matches,
-    new_contents,
-    partial_policy,
-    read_mode,
+from kitsunox.stages.correlate import (
+    CorrelationContext,
+    SourceDependency,
+    correlate,
+    wants_repo,
 )
-from kitsunox.stages.triage import at_least, triage
+from kitsunox.stages.funnel import (
+    TEST_SALT,
+    CodeFacts,
+    code_diff,
+    code_facts,
+    gates_fingerprint,
+)
+from kitsunox.stages.gitdeps import NpmGitDependencyLookup
+from kitsunox.stages.intel import (
+    MAX_LOOKUPS_PER_RELEASE,
+    NPM,
+    NpmDependencyLookup,
+    with_intel,
+)
+from kitsunox.stages.repo import RepoComparison, RepoMemory, compare, with_history, with_trust
+from kitsunox.stages.review import CORRELATION_RULES
+from kitsunox.stages.static import ContentCache, Unavailable, partial_policy, read_mode
+from kitsunox.stages.triage import at_least, gated, triage
 from kitsunox.util.archive import ArtifactTree, extract_zip, partial_view
 from kitsunox.util.disk import DiskSpaceError
 from kitsunox.util.env import env_value
@@ -72,16 +123,16 @@ from kitsunox.util.http import (
     FetchMode,
     HttpFetcher,
     Snapshot,
+    TransientFetchError,
 )
 
 Tree = Mapping[str, bytes]
 # Prefix of the `notes` that say what a result was computed with (rule fingerprint, watchlist,
 # lookup counts), as opposed to the ones that count samples something went wrong for.
 ABOUT: Final = "about: "
-# What `pipeline+4` correlates with: Stage 1's intel rules (live they run in Stage 1 since
-# decision 0029), then Stage 4's, as one rule list, so the predictor's answers don't change
-# with the move. W7's `full` collector replaces this with the live stages.
-PREDICTOR_RULES: Final[tuple[CorrelationRule, ...]] = (*INTEL_RULES, *CORRELATION_RULES)
+# The audit draws' salt in the evaluation: a fixed one (`funnel.TEST_SALT`), not a
+# deployment's secret, so its draws only illustrate what enforce mode would audit.
+EVAL_SALT: Final = TEST_SALT
 
 
 def strip_to_package(tree: Tree) -> dict[str, bytes]:
@@ -96,17 +147,21 @@ def strip_to_package(tree: Tree) -> dict[str, bytes]:
 
 
 class SampleFindings(Record):
-    """Every stage's findings for one sample, as the live pipeline would produce them.
+    """Every stage's findings for one sample, from the live stages' code.
 
-    `routed` is whether Stage 1 forwards the change to the file stages (any reason, decision
-    0008) and Stage 2 agrees to fetch it (declared size cap). `stage2`/`stage3` are None when
-    the file stages were not run for this predictor, or the sample's files are unavailable.
-    """
+    `routed` is gate 1's decision (Stage 2 reads the version). `stage1` holds Stage 1's
+    metadata findings and, for a predictor with intel, its intel's. `stage2`/`stage3` are None
+    when the stage did not run (not routed, or not part of the predictor). `history` holds the
+    stages' decisions with their gates' codes; `stage1_decision` is Stage 1's own, before gate
+    1; `gate2` what gate 2 decided on."""
 
     stage1: tuple[Finding, ...]
     routed: bool
     stage2: tuple[Finding, ...] | None = None
     stage3: tuple[Finding, ...] | None = None
+    history: tuple[StageDecision, ...] = ()
+    stage1_decision: StageDecision | None = None
+    gate2: GateInputs | None = None
     package: Mapping[str, bytes] | None = Field(default=None, exclude=True)
 
     @property
@@ -125,23 +180,43 @@ class SampleFindings(Record):
     def findings(self) -> tuple[Finding, ...]:
         return self.stage1 + (self.stage2 or ()) + (self.stage3 or ())
 
+    def decision(self, stage: str) -> StageDecision | None:
+        return next((d for d in self.history if d.stage == stage), None)
+
 
 def _flags(findings: Sequence[Finding]) -> bool:
     return any(at_least(f.severity, Severity.MEDIUM) for f in findings)
+
+
+class _SampleFiles:
+    """The files `static.analyse_batch` and `ast.analyse_batch` read for one sample: its own
+    (`new`) and its previous release's (`base`). No `read_mode` attribute: a version read whole
+    keeps the base the evaluation always gave it (decision 0021, option B; `as_read`)."""
+
+    def __init__(self, change: Change, new: Tree | Unavailable, base: Tree | Unavailable) -> None:
+        self.new_ref = change.new.ref
+        self.new = new
+        self.base = base
+
+    def __call__(self, snapshot: VersionSnapshot) -> Tree | Unavailable:
+        return self.new if snapshot.ref == self.new_ref else self.base
 
 
 class StaticRules:
     """Stage 2 alone: forward if any new file content has a finding at MEDIUM or above.
 
     Subclasses choose which stages run (`include_stage2/3`), when the file stages are needed
-    (`needs_files`), and what is forwarded (`decide`)."""
+    (`needs_files`), whether Stage 2's size cap applies (`capped`), whether Stage 1 runs its
+    intel (`intel_context`) and what is forwarded (`decide`)."""
 
     name = "stage2-rules"
     include_stage2 = True
     include_stage3 = False
+    capped = False
 
     def __init__(self, data: DataDir, external: list[ExternalSampleSet]) -> None:
         root = data.root / "eval" / "tarballs"
+        self.data = data
         self.npm = NpmEcosystem(
             HttpFetcher(
                 store=BlobStore(root / "blobs"),
@@ -180,60 +255,98 @@ class StaticRules:
     def decide(self, change: Change, found: SampleFindings) -> bool:
         return found.stage2_flagged
 
-    def collect(self, change: Change, sample: EvalSample) -> SampleFindings:
+    def intel_context(self, change: Change, sample: EvalSample) -> CorrelationContext | None:
+        """Stage 1's intel context for this sample; None: Stage 1 runs its metadata rules only
+        (the predictors measured before decision 0029)."""
+        return None
+
+    def stage1(self, change: Change, sample: EvalSample) -> tuple[StageDecision, Candidate]:
+        """Stage 1 as live (`triage`, the intel when the predictor has it, gate 1), with the
+        release's own publish time as `as_of`: its own decision and the gated candidate."""
         candidate = triage(change, RuleContext(as_of=_as_of(change)))
+        own = candidate.history[-1]
+        ctx = self.intel_context(change, sample)
+        if ctx is not None:
+            candidate = with_intel(candidate, ctx, INTEL_RULES)
+        (candidate,) = gated((candidate,), EVAL_SALT)
+        return own, candidate
+
+    def collect(self, change: Change, sample: EvalSample) -> SampleFindings:
+        own, candidate = self.stage1(change, sample)
         found = SampleFindings(
             stage1=candidate.findings,
-            routed=candidate.history[-1].forwarded and read_mode(change.new) is not None,
+            routed=candidate.history[-1].forwarded,
+            history=candidate.history,
+            stage1_decision=own,
         )
         if not self.needs_files(found):
             return found
+        new, base = self._files(change, sample)
+        trees = _SampleFiles(change, new, base)
+        ref = change.new.ref
+        stage2 = stage3 = gate2 = None
+        if self.include_stage2:
+            batch = PackageBatch(
+                ecosystem=ref.ecosystem, name=ref.name, base=change.previous, versions=(candidate,)
+            )
+            (read,) = static.analyse_batch(
+                batch, trees, self.cache, artifact_rules=_artifact_rules(new), salt=EVAL_SALT
+            ).versions
+            stage2 = read.findings[len(candidate.findings) :]
+            gate2 = _gate_inputs(read, new, base)
+            candidate = read
+        if self.include_stage3:
+            batch = PackageBatch(
+                ecosystem=ref.ecosystem, name=ref.name, base=change.previous, versions=(candidate,)
+            )
+            (coded,) = ast.analyse_batch(
+                batch,
+                trees,
+                self.capabilities,
+                CODE_RULES,
+                install_entries=install_sources,
+                build_commands=gyp_commands,
+                load_entries=load_sources,
+                salt=EVAL_SALT,
+            ).versions
+            stage3 = coded.findings[len(candidate.findings) :]
+            candidate = coded
+        return found.model_copy(
+            update={
+                "stage2": stage2,
+                "stage3": stage3,
+                "history": candidate.history,
+                "gate2": gate2,
+                "package": None if isinstance(new, Unavailable) else new,
+            }
+        )
+
+    def _files(
+        self, change: Change, sample: EvalSample
+    ) -> tuple[Tree | Unavailable, Tree | Unavailable]:
+        """The sample's files as Stage 2 reads them, and its previous release's (an
+        `Unavailable` base for a new package or a tarball npm no longer serves)."""
+        size = change.new.artifact.unpacked_size if change.new.artifact else None
+        if self.capped and read_mode(change.new) is None:
+            return Unavailable(reason=f"declared unpacked size {size} bytes"), _NO_BASE
         new = self._new_tree(change, sample)
-        if new is None:
+        if isinstance(new, Unavailable):
             self._note("new files unavailable (not forwarded)")
-            return found
+            return new, _NO_BASE
         new = as_read(change.new, new)
-        base: Tree | None = self._tarball(change.previous.artifact) if change.previous else {}
-        if base is None:
+        if change.previous is None:
+            return new, _NO_BASE
+        base = self._tarball(change.previous.artifact)
+        if isinstance(base, Unavailable):
             self._note("base unavailable (all files treated as new)")
-        elif (
-            change.previous is not None
-            and isinstance(base, ArtifactTree)
-            and read_mode(change.new) == "partial"
-        ):
+            return new, base
+        if read_mode(change.new) == "partial":
             # A version read whole keeps the base the evaluation always gave it (decision
             # 0021, option B: partial reads change nothing for a version read whole).
             base = as_read(change.previous, base)
-        stage2 = self._stage2(change, new, base) if self.include_stage2 else None
-        stage3 = None
-        if self.include_stage3:
-            code = code_change(
-                change.new,
-                new,
-                base if change.previous else None,
-                self.capabilities,
-                install_sources,
-                change.previous.ref.version if change.previous else None,
-                build_commands=gyp_commands,
-                load_entries=load_sources,
-            )
-            stage3 = tuple(f for rule in CODE_RULES for f in rule.evaluate_code(code))
-        return found.model_copy(update={"stage2": stage2, "stage3": stage3, "package": new})
+        return new, base
 
-    def _stage2(self, change: Change, new: ArtifactTree, base: Tree | None) -> tuple[Finding, ...]:
-        # A zip member skipped as oversize would make the size check fire on our own gap.
-        complete = not any(s.reason == "over per-file limit" for s in new.skipped)
-        rules = NPM_ARTIFACT_RULES if complete else (HiddenInstallScript(),)
-        version = change.new.ref.version
-        base_files = BaseFiles(base)
-        loaded = LoadedFiles(change.new.ref.ecosystem, new)
-        return tuple(f for rule in rules for f in rule.evaluate_artifact(change.new, new)) + tuple(
-            m.finding(item.path)
-            for item, content in new_contents(base or {}, [(version, new)])
-            for m in content_matches(item, content, base_files, self.cache, loaded)
-        )
-
-    def _new_tree(self, change: Change, sample: EvalSample) -> ArtifactTree | None:
+    def _new_tree(self, change: Change, sample: EvalSample) -> ArtifactTree | Unavailable:
         label = next((i for i in sample.label_ids if i in self.zip_blobs), None)
         if label is None:
             return self._tarball(change.new.artifact)
@@ -246,17 +359,49 @@ class StaticRules:
         )
         return ArtifactTree(files=strip_to_package(tree), skipped=tree.skipped)
 
-    def _tarball(self, artifact: ArtifactRef | None) -> ArtifactTree | None:
+    def _tarball(self, artifact: ArtifactRef | None) -> ArtifactTree | Unavailable:
+        """An npm tarball, or why it is unavailable (Stage 2's reasons: `no artifact`, or the
+        fetch error, `transient` for a network failure)."""
         if artifact is None:
-            return None
+            return Unavailable(reason="no artifact")
         try:
             return self.npm.fetch_artifact(artifact)
-        except FetchError, ValueError:
-            return None
+        except (FetchError, ValueError) as exc:  # ValueError: integrity or archive errors
+            return Unavailable(
+                reason=f"{type(exc).__name__}: {exc}"[:300],
+                transient=isinstance(exc, TransientFetchError),
+            )
 
     def _note(self, key: str) -> None:
         with self._lock:
             self.notes[key] += 1
+
+
+# The base of a new package (none) and of a version whose own files are missing (not read).
+_NO_BASE: Final = Unavailable(reason="no base")
+
+
+def _artifact_rules(new: Tree | Unavailable) -> Sequence[ArtifactRule]:
+    """Stage 2's artifact rules, except over a zip with a member skipped as oversize: the size
+    check would fire on our own gap, so only the hidden install script rule runs."""
+    skipped = new.skipped if isinstance(new, ArtifactTree) else ()
+    if any(s.reason == "over per-file limit" for s in skipped):
+        return (HiddenInstallScript(),)
+    return NPM_ARTIFACT_RULES
+
+
+def _gate_inputs(read: Candidate, new: Tree | Unavailable, base: Tree | Unavailable) -> GateInputs:
+    """Gate 2's inputs as `static.analyse_batch` works them out: the version's code facts
+    against its previous release's (`funnel.code_diff`), or why its files are missing."""
+    if isinstance(new, Unavailable):
+        return GateInputs.of(new, None, None)
+    facts = code_facts(new)
+    base_facts: CodeFacts | None = None
+    side: CodeFacts | Unavailable | None = None
+    if read.change.previous is not None:
+        side = base if isinstance(base, Unavailable) else (base_facts := code_facts(base))
+    diff = code_diff(read, facts, side)
+    return GateInputs.of(diff, facts, base_facts if diff.no_base is None else None)
 
 
 class StaticAndMetadataRules(StaticRules):
@@ -272,10 +417,12 @@ class StaticAndMetadataRules(StaticRules):
 
 
 class Pipeline(StaticRules):
-    """What the pipeline flags: Stage 1 rules, or Stage 2 rules on what Stage 1 routes to it
-    (watched, new package, grown size) and Stage 2 agrees to fetch (declared size cap)."""
+    """Stages 1-2 (step 1's `pipeline` column): Stage 1's rules flag it, or Stage 2's do on
+    what gate 1 passes (its rules, watched, new package, grown size: decision 0008), within
+    Stage 2's size cap. Stage 1 runs no intel here, as in step 1."""
 
     name = "pipeline"
+    capped = True
 
     def needs_files(self, found: SampleFindings) -> bool:
         return found.routed and not found.stage1_flagged
@@ -334,41 +481,60 @@ class CodeRules(StaticRules):
 
 
 class PipelineWithCode(Pipeline):
-    """`pipeline` plus Stage 3 on the same routed versions."""
+    """`pipeline` plus Stage 3 on the same routed versions (Stages 1-3, with no gate after
+    gate 1)."""
 
     name = "pipeline+3"
     include_stage3 = True
 
 
+def _pinned(root: Path) -> PinnedFetcher:
+    return PinnedFetcher(
+        store=BlobStore(root / "blobs"),
+        snapshot=Snapshot(),
+        mode=FetchMode.RECORD,
+        immutable_index=root / "http-immutable",
+    )
+
+
 class Correlated(PipelineWithCode):
-    """End to end with Stage 4: what the pipeline would report. Stages 1-3 run on the routed
-    versions as in `pipeline+3`; Stage 4 runs on every version, as live. Known-malware records
-    count only if published by the release's publish time (later labels don't leak in), and
-    the repository comparison runs for the versions `wants_repo` picks, with repository data
-    cached under `data/eval/repos/`. Dependency records come from the registry with the request
-    a live run sends, one per name and no limits, pinned under `data/eval/dependencies/`
-    (`PinnedFetcher`): the first evaluation to fetch a packument fixes it for every later one,
-    so a re-run is offline and doesn't drift as packages are taken down. Only versions
-    published by the sample's publish time count. Watched means on the newest watchlist, the
-    one DataDog samples were imported with. With a GitHub token (`GITHUB_TOKEN`), clean
-    comparisons get the repository's facts as live (`with_trust`), pinned under
-    `data/eval/github-api/` like the dependency records: as of the first evaluation that asked,
-    not as of the release (a repository deleted since reads as not shown, so the release
-    stays reported). Compared updates get their history (`with_history`) the same way; two
-    commits relate the same way whenever they are asked about. Git dependencies a sample adds
-    are read as live (decision 0020), through the repository store, uncapped: as of the
-    evaluation, so a repository deleted since is not read (noted under `notes`).
+    """End to end with Stage 4: what the pipeline would report. Stage 1 runs with its intel
+    (decision 0029) and gate 1, Stages 2-3 on what gate 1 passes, as in `pipeline+3`; Stage 4
+    runs on every version, as live. Known-malware records count only if published by the
+    release's publish time (later labels don't leak in), and the repository comparison runs
+    for the versions `wants_repo` picks, with repository data cached under `data/eval/repos/`.
+    Dependency records come from the registry with the request a live run sends, one per name
+    and no limits, pinned under `data/eval/dependencies/` (`PinnedFetcher`): the first
+    evaluation to fetch a packument fixes it for every later one, so a re-run is offline and
+    doesn't drift as packages are taken down. Only versions published by the sample's publish
+    time count. Here the label set and the watchlist are the newest ones (DataDog samples were
+    imported with the newest watchlist; `FullCollector` pins both). With a GitHub token
+    (`GITHUB_TOKEN`), clean comparisons get the repository's facts as live (`with_trust`),
+    pinned under `data/eval/github-api/` like the dependency records: as of the first
+    evaluation that asked, not as of the release (a repository deleted since reads as not
+    shown, so the release stays reported). Compared updates get their history
+    (`with_history`) the same way; two commits relate the same way whenever they are asked
+    about. Git dependencies a sample adds are read as live (decision 0020), through the
+    repository store, uncapped: as of the evaluation, so a repository deleted since is not
+    read (noted under `notes`).
 
     `notes` also records (under `ABOUT`) what a result depends on besides the dataset: the
-    correlation rules' fingerprint, the watchlist and label set ids, and the dependency lookup
-    counts (looked up, found, missing, failed)."""
+    intel and correlation rules' fingerprints, the watchlist and label set ids, and the
+    dependency lookup counts (looked up, found, missing, failed)."""
 
     name = "pipeline+4"
 
-    def __init__(self, data: DataDir, external: list[ExternalSampleSet]) -> None:
+    def __init__(
+        self,
+        data: DataDir,
+        external: list[ExternalSampleSet],
+        *,
+        labels_id: str | None = None,
+    ) -> None:
         super().__init__(data, external)
-        labels_id = label_store(data).latest_id(NPM)
-        self.labels = label_store(data).load(NPM, labels_id) if labels_id else None
+        labels_id = labels_id or label_store(data).latest_id(NPM)
+        self.labels: LabelSet | None = label_store(data).load(NPM, labels_id) if labels_id else None
+        self.labels_id = labels_id
         root = data.root / "eval" / "repos"
         self.github = GitHub(
             HttpFetcher(
@@ -385,96 +551,129 @@ class Correlated(PipelineWithCode):
             self.github.fetcher, cap=None, per_package=None
         )
         self.refs: dict[GitHubRepo, Mapping[str, str] | None] = {}
-        root = data.root / "eval" / "github-api"
-        self.api = GitHub(
-            PinnedFetcher(
-                store=BlobStore(root / "blobs"),
-                snapshot=Snapshot(),
-                mode=FetchMode.RECORD,
-                immutable_index=root / "http-immutable",
-            ),
-            token=env_value(TOKEN_ENV),
-        )
+        self.api = GitHub(_pinned(data.root / "eval" / "github-api"), token=env_value(TOKEN_ENV))
         self.trust_memory = RepoMemory(self.refs)
         watchlist_id = data.watchlists.latest_id(NPM)
         self.watchlist = data.watchlists.load(NPM, watchlist_id) if watchlist_id else None
-        root = data.root / "eval" / "dependencies"
         self.dependencies = NpmDependencyLookup(
-            PinnedFetcher(
-                store=BlobStore(root / "blobs"),
-                snapshot=Snapshot(),
-                mode=FetchMode.RECORD,
-                immutable_index=root / "http-immutable",
-            ),
-            cap=None,
-            per_release=None,
+            _pinned(data.root / "eval" / "dependencies"), cap=None, per_release=None
         )
-        self.notes[f"{ABOUT}correlation rules {rules_fingerprint(PREDICTOR_RULES)}"] = 1
-        self.notes[f"{ABOUT}watchlist {watchlist_id}"] = 1
+        self.notes[f"{ABOUT}intel rules {rules_fingerprint(INTEL_RULES)}"] = 1
+        self.notes[f"{ABOUT}correlation rules {rules_fingerprint(CORRELATION_RULES)}"] = 1
         self.notes[f"{ABOUT}labels {labels_id}"] = 1
+        self._about_watchlists()
+
+    def _about_watchlists(self) -> None:
+        self.notes[f"{ABOUT}watchlist {self.watchlist.id if self.watchlist else None}"] = 1
+
+    def watchlist_for(self, sample: EvalSample) -> Watchlist | None:
+        return self.watchlist
 
     def needs_files(self, found: SampleFindings) -> bool:
         return found.routed
 
-    def decide(self, change: Change, found: SampleFindings) -> bool:
-        return self.correlated(change, found).history[-1].forwarded
-
-    def correlated(self, change: Change, found: SampleFindings) -> Candidate:
-        candidate = Candidate(
-            change=change,
-            findings=found.findings,
-            history=(
-                StageDecision(
-                    stage="triage",
-                    forwarded=found.routed,
-                    reason="rules: stage 1" if found.stage1_flagged else "routed",
-                    flagged=found.stage1_flagged,
-                ),
-                StageDecision(
-                    stage="static",
-                    forwarded=found.stage2_flagged,
-                    reason="eval",
-                    flagged=found.stage2_flagged,
-                ),
-                StageDecision(
-                    stage="ast",
-                    forwarded=found.stage3_flagged,
-                    reason="eval",
-                    flagged=found.stage3_flagged,
-                ),
-            ),
+    @override
+    def intel_context(self, change: Change, sample: EvalSample) -> CorrelationContext:
+        return CorrelationContext(
+            as_of=_as_of(change),
+            known_bad=self.labels,
+            watchlist=self.watchlist_for(sample),
+            dependencies=self.dependencies,
         )
-        repo = None
-        # A partial read is not compared, as live (`review.PARTIAL_NOT_COMPARED`).
-        if wants_repo(candidate) and found.package is not None and not omitted_files(found.package):
-            try:
-                repo = compare(
-                    change, found.package, self.locator, self.github, refs_cache=self.refs
-                )
-            except FetchError as exc:
-                self._note(f"repo: {type(exc).__name__} (no comparison)")
-            flagged = any(at_least(f.severity, Severity.MEDIUM) for f in found.findings)
-            if repo is not None and flagged:
-                repo = with_trust(repo, self.api, self.trust_memory)
-            if repo is not None:
-                repo = with_history(
-                    repo, change, self.locator, self.api, self.trust_memory, ask_range=flagged
-                )
-        sources = self.git_dependencies(candidate)
+
+    @override
+    def forward(self, change: Change, sample: EvalSample) -> bool:
+        try:
+            row = self.row(change, sample)
+        except DiskSpaceError:
+            raise
+        except Exception as exc:  # hostile archives: count, never abort the evaluation
+            self._note(f"error: {type(exc).__name__} (not forwarded)")
+            return False
+        _, full = decide_full(row, Candidate(change=change), self.stage4(sample), EVAL_SALT)
+        return full.history[-1].forwarded
+
+    def stage4(self, sample: EvalSample) -> Stage4:
+        """Stage 4 for this sample: the live rules (`review.CORRELATION_RULES`) in its context
+        (no label set: Stage 4's rules use none since decision 0029)."""
+        watchlist = self.watchlist_for(sample)
+
+        def run(
+            candidate: Candidate,
+            repo: RepoComparison | None,
+            sources: tuple[SourceDependency, ...],
+        ) -> Candidate:
+            ctx = CorrelationContext(
+                as_of=_as_of(candidate.change),
+                repo=repo,
+                watchlist=watchlist,
+                dependencies=self.dependencies,
+                source_dependencies=sources,
+            )
+            result = correlate(candidate, ctx, CORRELATION_RULES)
+            self._dependency_notes()
+            return result
+
+        return run
+
+    def row(self, change: Change, sample: EvalSample) -> SampleRow:
+        """The sample analysed by Stages 1-3 (`collect`), with what Stage 4 reads: its git
+        dependencies, and its repository comparison when today's `wants_repo` or enforce's
+        `would_compare` asks for one (a partial read is not compared, as live:
+        `review.PARTIAL_NOT_COMPARED`)."""
+        found = self.collect(change, sample)
+        if found.stage1_decision is None:
+            raise ValueError("no Stage 1 decision")
+        names = {d.target for d in foreign_added_dependencies(change, self.watchlist_for(sample))}
+        row = SampleRow(
+            name=change.new.ref.name,
+            version=change.new.ref.version,
+            sample=sample.key,
+            stage1_decision=found.stage1_decision,
+            stage1=found.stage1,
+            stage2=found.stage2,
+            static=found.decision("static"),
+            gate2=found.gate2,
+            stage3=found.stage3,
+            ast=found.decision("ast"),
+            would_cap=max(0, len(names) - MAX_LOOKUPS_PER_RELEASE),
+        )
+        candidate = Candidate(change=change)
+        path = funnel_path(row, candidate, EVAL_SALT)
+        sources = self.git_dependencies(path.last)
         for source in sources:
             if source.unavailable is not None:
                 self._note(f"git dependency not read: {source.unavailable.split(':')[0]}")
-        ctx = CorrelationContext(
-            as_of=_as_of(change),
-            known_bad=self.labels,
-            repo=repo,
-            watchlist=self.watchlist,
-            dependencies=self.dependencies,
-            source_dependencies=sources,
+        row = row.model_copy(
+            update={
+                "sources": sources,
+                "git_dependency": self.git_dependencies.planned(path.last),
+            }
         )
-        result = correlate(candidate, ctx, PREDICTOR_RULES)
-        self._dependency_notes()
-        return result
+        path = funnel_path(row, candidate, EVAL_SALT)
+        package = found.package
+        if (
+            (wants_repo(path.last) or path.would_compare)
+            and package is not None
+            and not omitted_files(package)
+        ):
+            row = row.model_copy(update={"repo": self._compare(change, package, found)})
+        return row
+
+    def _compare(
+        self, change: Change, package: Mapping[str, bytes], found: SampleFindings
+    ) -> RepoComparison | None:
+        try:
+            repo = compare(change, package, self.locator, self.github, refs_cache=self.refs)
+        except FetchError as exc:
+            self._note(f"repo: {type(exc).__name__} (no comparison)")
+            return None
+        flagged = any(at_least(f.severity, Severity.MEDIUM) for f in found.findings)
+        if flagged:
+            repo = with_trust(repo, self.api, self.trust_memory)
+        return with_history(
+            repo, change, self.locator, self.api, self.trust_memory, ask_range=flagged
+        )
 
     def _dependency_notes(self) -> None:
         """The lookup counts so far, under the notes lock: the last sample to finish writes the
@@ -485,3 +684,173 @@ class Correlated(PipelineWithCode):
                 count = stats[key]
                 if isinstance(count, int):
                     self.notes[f"{ABOUT}dependency lookups {key}"] = count
+
+
+class FullCollector(Correlated):
+    """`full`: the live stages on every sample, as `pipeline+4` (no gate after gate 1: the
+    live shadow mode, with the LOW fix), but with the dataset's own label set and the watchlist
+    each sample was imported with (a DataDog set's `watchlist_id`, a run's manifest), not the
+    newest ones. Live caps are not applied: a sample with more dependency names than a package
+    may look up live (`intel.MAX_LOOKUPS_PER_RELEASE`) counts them as `would_cap`. Each
+    sample's analysis is kept as a `SampleRow` and written by `write` to the dataset's dump
+    (`funnel_eval.dump_path`), from which `FunnelPredictor` re-decides the gates. Its
+    `outcome` gives full and funnel side by side."""
+
+    name = "full"
+
+    def __init__(
+        self,
+        data: DataDir,
+        external: list[ExternalSampleSet],
+        *,
+        labels_id: str,
+        runs: Iterable[str] = (),
+    ) -> None:
+        self.watchlists = _import_watchlists(data, external, runs)
+        self.loaded = _load_watchlists(data, self.watchlists)
+        super().__init__(data, external, labels_id=labels_id)
+        self.rows: dict[str, SampleRow] = {}
+
+    @override
+    def _about_watchlists(self) -> None:
+        for run_id, watchlist_id in sorted(self.watchlists.items()):
+            self.notes[f"{ABOUT}watchlist {run_id} {watchlist_id}"] = 1
+            if watchlist_id is not None and watchlist_id not in self.loaded:
+                self.notes[f"watchlist {watchlist_id} unavailable (none used)"] = 1
+
+    @override
+    def watchlist_for(self, sample: EvalSample) -> Watchlist | None:
+        return self.loaded.get(self.watchlists.get(sample.run_id) or "")
+
+    @override
+    def forward(self, change: Change, sample: EvalSample) -> bool:
+        return self.outcome(change, sample).forwarded
+
+    def outcome(self, change: Change, sample: EvalSample) -> Outcome:
+        try:
+            row = self.row(change, sample)
+        except DiskSpaceError:
+            raise
+        except Exception as exc:  # hostile archives: count, never abort the evaluation
+            self._note(f"error: {type(exc).__name__} (not forwarded)")
+            return Outcome(forwarded=False)
+        if row.would_cap:
+            self._note("would_cap: samples over the per-package lookup cap")
+        decided = decide_row(row, Candidate(change=change), self.stage4(sample), EVAL_SALT)
+        row = with_ledger(row, decided.full)
+        with self._lock:
+            self.rows[sample.key] = row
+        return outcome(row, decided, "full")
+
+    def header(self, dataset: str, sha256: str) -> SampleDumpHeader:
+        return SampleDumpHeader(
+            dataset=dataset,
+            dataset_sha256=sha256,
+            labels=self.labels_id,
+            watchlists=dict(sorted(self.watchlists.items())),
+            pipeline=pipeline_fingerprints(),
+            gates=gates_fingerprint(EVAL_SALT, "shadow"),
+            samples=len(self.rows),
+            notes=dict(sorted(self.notes.items())),
+        )
+
+    def write(self, path: Path, dataset: str, sha256: str) -> None:
+        write_dump(path, self.header(dataset, sha256), self.rows.values())
+
+
+def _import_watchlists(
+    data: DataDir, external: Iterable[ExternalSampleSet], runs: Iterable[str]
+) -> dict[str, str | None]:
+    """Run or sample set id -> the watchlist its samples were imported with: a DataDog set's
+    `watchlist_id`, a run's (its manifest's; None when the run's manifest is gone)."""
+    out: dict[str, str | None] = {s.id: s.watchlist_id for s in external}
+    for run_id in runs:
+        if run_id in out:
+            continue
+        path = data.run_dir(run_id) / "manifest.json"
+        try:
+            out[run_id] = RunManifest.load_json(path.read_bytes()).watchlist_id
+        except FileNotFoundError:
+            out[run_id] = None
+    return out
+
+
+def _load_watchlists(data: DataDir, ids: Mapping[str, str | None]) -> dict[str, Watchlist]:
+    """The watchlists by id; one that is gone is left out (the caller notes it)."""
+    out: dict[str, Watchlist] = {}
+    for watchlist_id in {i for i in ids.values() if i is not None}:
+        try:
+            out[watchlist_id] = data.watchlists.load(NPM, watchlist_id)
+        except FileNotFoundError:
+            continue
+    return out
+
+
+class FunnelPredictor:
+    """`funnel`, `funnel@1`, `funnel@2`, `funnel@3`: re-decided from the dataset's `full` dump
+    (`funnel_eval.decide_row`) with no Stage 1-3 analysis. `funnel` is enforce mode: the gates
+    in order, then Stage 4 only for a version that enters it through the gates or a git
+    dependency, on the findings of the stages it reached, comparing it with its repository only
+    when enforce would. `funnel@N` stops after Stage N: a stage the funnel reads, up to N,
+    flagged the sample (Stage 1 with its intel), with no Stage 4. `funnel@3` is the honest
+    "Stages 1-3" column. Stage 4 reads the dump's repository comparisons and git dependencies
+    and the pinned dependency records (`data/eval/dependencies/`)."""
+
+    def __init__(self, data: DataDir, dump: Path, variant: Variant, *, sha256: str) -> None:
+        if not dump.exists():
+            raise LookupError(f"no full dump at {dump}; run the `full` predictor first")
+        header, rows = read_dump(dump)
+        if header.dataset_sha256 != sha256:
+            raise LookupError(
+                f"{dump.name} was written for another version of dataset {header.dataset}; "
+                "run the `full` predictor again"
+            )
+        self.name: str = variant
+        self.variant = variant
+        self.rows = {row.sample: row for row in rows}
+        self.watchlists = header.watchlists
+        self.loaded = _load_watchlists(data, header.watchlists)
+        self.dependencies = NpmDependencyLookup(
+            _pinned(data.root / "eval" / "dependencies"), cap=None, per_release=None
+        )
+        self.notes: Counter[str] = Counter({f"{ABOUT}dump {dump.name}": 1})
+        self.notes[f"{ABOUT}labels {header.labels}"] = 1
+        self._lock = threading.Lock()
+
+    def forward(self, change: Change, sample: EvalSample) -> bool:
+        return self.outcome(change, sample).forwarded
+
+    def outcome(self, change: Change, sample: EvalSample) -> Outcome:
+        row = self.rows.get(sample.key)
+        if row is None:
+            with self._lock:
+                self.notes["not in the dump (not forwarded)"] += 1
+            return Outcome(forwarded=False)
+        watchlist = self.loaded.get(self.watchlists.get(sample.run_id) or "")
+
+        def stage4(
+            candidate: Candidate,
+            repo: RepoComparison | None,
+            sources: tuple[SourceDependency, ...],
+        ) -> Candidate:
+            ctx = CorrelationContext(
+                as_of=_as_of(candidate.change),
+                repo=repo,
+                watchlist=watchlist,
+                dependencies=self.dependencies,
+                source_dependencies=sources,
+            )
+            return correlate(candidate, ctx, CORRELATION_RULES)
+
+        decided = decide_row(row, Candidate(change=change), stage4, EVAL_SALT)
+        return outcome(row, decided, self.variant)
+
+
+FUNNEL_VARIANTS: Final[tuple[Variant, ...]] = ("funnel", "funnel@1", "funnel@2", "funnel@3")
+
+
+def funnel_variant(name: str) -> Variant:
+    for variant in FUNNEL_VARIANTS:
+        if variant == name:
+            return variant
+    raise KeyError(name)

@@ -174,6 +174,8 @@ or `None` (not read).
   omitted binaries for an executable or an archive under another format's name.
 - **Evaluation**: `static_eval.as_read` applies the same policy to a sample's files in memory
   (`partial_view`), so `pipeline` and `pipeline+4` read a large hooked sample as live does.
+  Since step 3 W7 the predictors run `analyse_batch` itself on a one-version batch, so they
+  record gate 2 as live ([evaluation.md](../evaluation.md)).
 
 Measured in [partial-reads-round11-O](../proposals/partial-reads-round11-O.md).
 

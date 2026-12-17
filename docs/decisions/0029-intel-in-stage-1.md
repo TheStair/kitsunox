@@ -91,9 +91,10 @@ These are the contract changes this note covers (the plan lists them):
 - **The repository lookup's "flagged" test** (`NpmRepoLookup`: whether a clean comparison asks
   the GitHub API for trust and a commit range) leaves the intel findings out, as before, when
   Stage 4 ran those rules after the lookup. With no token on the VM it asks nothing either way.
-- **The evaluation predictor** `pipeline+4` correlates with the intel rules and Stage 4's as one
-  list (`static_eval.PREDICTOR_RULES`), so its answers don't move. W7's `full` collector runs
-  the live stages instead.
+- **The evaluation predictor** `pipeline+4` correlated with the intel rules and Stage 4's as one
+  list (`static_eval.PREDICTOR_RULES`), so its answers didn't move. Since W7 it runs the live
+  stages instead (the intel in Stage 1, gate 1 routing Stage 2), as the `full` collector does
+  ([evaluation.md](../evaluation.md#file-predictors-and-the-funnel-evaluationstatic_evalpy-funnel_evalpy)).
 - **Reports.** The findings are the same, so the reports are the same (finding order inside a
   version differs: the intel findings now come right after Stage 1's).
 

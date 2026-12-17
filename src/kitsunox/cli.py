@@ -920,7 +920,11 @@ def eval_run(
         )
         raise typer.Exit(code=2)
     data = DataDir(data_dir)
-    chosen = make_predictor(data, NPM, predictor)
+    try:
+        chosen = make_predictor(data, NPM, predictor, dataset=name)
+    except (LookupError, FileNotFoundError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
     report = run_eval(data, ecosystem=NPM, dataset_name=name, predictor=chosen)
     typer.echo(render_markdown(report))
     notes = getattr(chosen, "notes", None)
