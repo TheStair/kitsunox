@@ -118,8 +118,14 @@ correlates every version as before: no finding, no decision and no report change
   `audit` for any other: enforce mode reports it only if an audit draw carries it on, so in
   shadow mode `via=audit` lists the reports the gates would lose. A report that rests on the
   follow-on of a release reported only `via` audit is `audit` too (its chain is the audit's):
-  `ReportedRelease.via` in `follow-on.jsonl` and `FollowOn.previous_via` carry it. The report's
-  entries copy it (`ReportEntry.via`).
+  `ReportedRelease.via` in `follow-on.jsonl` and `FollowOn.previous_via` carry it. Two
+  corrections (step 3 review) keep `via=audit` exact: an audited version whose report rests on
+  the follow-on (no report without its `correlate.follow-on` finding) is `follow-on`, since
+  enforce's follow-on pass reads every line and reports it without the audit; and in shadow
+  mode a report that rests on a repository comparison enforce wouldn't make (the version is
+  not `would_compare`; the rules are run again without the comparison, and report nothing) is
+  `audit`, since enforce would not report it at all (live evaluation counts it in the loss
+  table's `compare` row). The report's entries copy it (`ReportEntry.via`).
 - **`compare`** (`compare_outcome`), for each version `wants_repo` picked: `ok`,
   `none:<reason>` (`no-github-repository`, `repository-not-found`, `no-commit`, `archive`,
   `no-manifest`, `empty-directory`, `partial-read`, `package-files`, `other`), `over-budget` or

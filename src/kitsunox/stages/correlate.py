@@ -1232,8 +1232,12 @@ def correlate_run(
     `follow-on` for one only the follow-on pass re-correlates), else the code of the gate
     that stops it (`code`: `g4:pass:<entered>` or that gate's), Stage 4's `score`, for a
     report `via` (`funnel.report_via`), the repository comparison's outcome (`compare`,
-    `compare_outcome`) and `would_compare`. In shadow `mode` nothing is dropped: every version
-    is correlated as before. In enforce `mode` one pass over the run (`_enforce_plan`) finds
+    `compare_outcome`) and `would_compare`. `via` is what enforce would give, so `audit` marks
+    exactly the reports enforce would lose: an audited version whose report rests on the
+    follow-on is `follow-on` (enforce's follow-on pass reports it anyway), and in shadow mode a
+    report that rests on a repository comparison enforce wouldn't make (not `would_compare`;
+    the rules are run again without it) is `audit`. In shadow `mode` nothing is dropped: every
+    version is correlated as before. In enforce `mode` one pass over the run (`_enforce_plan`) finds
     the versions that enter Stage 4 (the work set); the plans, lookups, repository
     comparisons (the versions that entered through the gates with a signal, then up to
     `MAX_AUDIT_COMPARISONS` audits) and the rules run on those only, and every other line is
@@ -1298,9 +1302,8 @@ def correlate_run(
     def source_lookup(i: int) -> tuple[SourceDependency, ...]:
         return sources(versions[i]) if sources is not None else ()
 
-    def correlated(i: int, follow: FollowOn | None = None) -> Candidate:
-        comparison = at(comparisons, i)
-        candidate = correlate(
+    def run_rules(i: int, comparison: RepoComparison | None, follow: FollowOn | None) -> Candidate:
+        return correlate(
             versions[i],
             replace(
                 ctx,
@@ -1311,6 +1314,10 @@ def correlate_run(
             rules,
             report_score=report_score,
         )
+
+    def correlated(i: int, follow: FollowOn | None = None) -> Candidate:
+        comparison = at(comparisons, i)
+        candidate = run_rules(i, comparison, follow)
         *earlier, decision = candidate.history
         if i in plan.over_budget:
             decision = decision.model_copy(update={"reason": decision.reason + BUDGET_UNCOMPARED})
@@ -1319,17 +1326,32 @@ def correlate_run(
             entered = "follow-on"
         via: Via | None = None
         if decision.forwarded:
-            # A report that rests on a follow-on of a release enforce reaches only by an audit
-            # is that audit's too (its chain carries `via` audit).
-            chained = (
+            # Whether the report rests on the follow-on: without its finding, none.
+            rests_on_follow = (
                 follow is not None
-                and follow.previous_via == "audit"
                 and not decide(
                     [f for f in candidate.findings if f.rule_id != FOLLOW_ON],
                     report_score=report_score,
                 ).forwarded
             )
+            # A report that rests on a follow-on of a release enforce reaches only by an audit
+            # is that audit's too (its chain carries `via` audit).
+            chained = rests_on_follow and follow is not None and follow.previous_via == "audit"
             via = report_via(entered, follow_on_audit=chained)
+            if via == "audit" and rests_on_follow and not chained:
+                # Enforce's follow-on pass reads every line and would report it without the
+                # audit draw (a `correlate.follow-on` finding reports on its own).
+                via = "follow-on"
+            if (
+                enforced is None
+                and via != "audit"
+                and comparison is not None
+                and i not in funnel.would_compare
+                and not run_rules(i, None, follow).history[-1].forwarded
+            ):
+                # Shadow mode compared a version enforce wouldn't (`would_compare`), and the
+                # report rests on that comparison: enforce would not make it, so it is a loss.
+                via = "audit"
         decision = decision.model_copy(
             update={
                 "code": (

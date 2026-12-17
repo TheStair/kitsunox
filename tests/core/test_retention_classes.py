@@ -310,6 +310,29 @@ def test_pruning_deletes_the_intermediates_a_rescore_kept(tmp_path: Path) -> Non
     assert not (run_dir / "triage.jsonl").exists()
 
 
+def test_pruning_deletes_the_temp_files_a_killed_write_left(tmp_path: Path) -> None:
+    """A tick killed while streaming an output (`atomic_output`'s `<name>.tmp`) or during the
+    follow-on rewrite (`.<name>.<pid>.<thread>.tmp`), in a run never resumed: nothing else
+    would ever delete them. Only a pruned run's are taken."""
+    data = DataDir(tmp_path)
+    run_dir = make_run(data, "r1", AS_OF, {})
+    left = ["correlate.jsonl.tmp", ".correlate.jsonl.tmp.123.456.tmp", "static.jsonl.tmp"]
+    for name in left:
+        (run_dir / name).write_text("{}\n")
+    (run_dir / RESCORE_ORIGINALS).mkdir()
+    (run_dir / RESCORE_ORIGINALS / "ast.jsonl.tmp").write_text("{}\n")
+    (run_dir / "kept.tmp.d").mkdir()  # a directory, and not a temp file's name
+    young = make_run(data, "r2", AS_OF + timedelta(days=2), {})
+    (young / "correlate.jsonl.tmp").write_text("{}\n")  # a live run may still be writing it
+
+    report = prune_at(data, AS_OF + timedelta(days=4))
+    assert report.runs_pruned == ("r1",)
+    assert (report.intermediates_deleted, report.intermediate_bytes) == (4, 12)
+    assert not any((run_dir / name).exists() for name in left)
+    assert not (run_dir / RESCORE_ORIGINALS / "ast.jsonl.tmp").exists()
+    assert (run_dir / "kept.tmp.d").is_dir() and (young / "correlate.jsonl.tmp").exists()
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root may delete anything")
 def test_an_intermediate_that_cant_be_deleted_never_stops_the_prune(tmp_path: Path) -> None:
     # A `before-rescore/` the reviewer's re-score made without group write (umask 0022, before

@@ -13,7 +13,8 @@ gates are defined first and wired into the stages afterwards (shadow mode, then 
   0008, unchanged), then an incomplete intel lookup, then a batch sibling (set when the
   batches are formed). Anything else drops: `no-signal`, stratum `low` (a LOW finding) or
   `clean`.
-- **Gate 2** (Stage 2): the bar, then install code (any, changed or not: owner option B),
+- **Gate 2** (Stage 2): the bar, then install code (any, changed or not: owner option B; a
+  hook that is only a shell command counts, `install_code`),
   no usable base, a changed entry point in the manifest, or a changed runnable file. A release
   whose runnable files, manifest entry points and install code all equal its previous
   release's cannot get a Stage 3 finding that release didn't also get, so it drops
@@ -333,8 +334,9 @@ def code_facts(tree: Tree, install: Mapping[str, bytes] | None = None) -> CodeFa
 @dataclass(frozen=True, slots=True)
 class CodeDiff:
     """Gate 2's view of a release's files against its previous release's (`code_diff`), small
-    enough to keep for every version of a batch until its findings are known: the install
-    sources, whether they (and the hook and gyp commands) equal the previous release's, why
+    enough to keep for every version of a batch until its findings are known: its install
+    code (`install_code`), whether it (sources, hook and gyp commands) equals the previous
+    release's, why
     there is no usable base (None: there is one), whether a manifest entry point changed and
     how many runnable files did."""
 
@@ -343,6 +345,32 @@ class CodeDiff:
     no_base: str | None
     manifest_entry: bool
     changed: int
+
+
+def _registry_hooks(manifest: Mapping[str, Any]) -> dict[str, str]:
+    hooks = scripts(manifest)
+    return {hook: hooks[hook] for hook in INSTALL_HOOKS if hooks.get(hook, "").strip()}
+
+
+def install_code(facts: CodeFacts, manifest: Mapping[str, Any]) -> tuple[str, ...]:
+    """Everything installing the release runs, by name: the files its install runs
+    (`install_sources`), its hook commands in the tarball's `package.json`
+    (`package.json:scripts.<hook>`) and in the registry's metadata
+    (`registry:scripts.<hook>`), and `binding.gyp` when it makes the install run commands.
+    Empty: installing it runs nothing. A hook that is only a shell command (`curl ... | sh`,
+    `npx ...`, `echo ... >> ~/.bashrc`) names no file, yet Stage 3's install rules read its
+    command line every time (`npm.install-download`, the `ALWAYS_FORMS` of
+    `npm.install-persistence`, `npm.install-script-loader`), changed or not."""
+    names = dict.fromkeys(facts.install)
+    names.update(
+        (f"package.json:scripts.{hook}", None)
+        for hook, command in sorted(facts.commands.items())
+        if command.strip()
+    )
+    names.update((f"registry:scripts.{hook}", None) for hook in _registry_hooks(manifest))
+    if facts.gyp:
+        names["binding.gyp"] = None
+    return tuple(names)
 
 
 def code_diff(candidate: Candidate, facts: CodeFacts, base: CodeFacts | Missing | None) -> CodeDiff:
@@ -362,12 +390,14 @@ def code_diff(candidate: Candidate, facts: CodeFacts, base: CodeFacts | Missing 
         no_base = f"previous release unavailable: {cast(Missing, base).reason}"
     elif usable.partial:
         no_base = "previous release read partially"
+    install = install_code(facts, change.new.manifest)
     if no_base is not None or usable is None or previous is None:
-        return CodeDiff(tuple(facts.install), False, no_base or "no base", False, 0)
+        return CodeDiff(install, False, no_base or "no base", False, 0)
     unchanged = (
         facts.install == usable.install
         and facts.commands == usable.commands
         and facts.gyp == usable.gyp
+        and _registry_hooks(change.new.manifest) == _registry_hooks(previous.manifest)
     )
     entry = (
         entry_manifest(change.new.manifest) != entry_manifest(previous.manifest)
@@ -375,7 +405,7 @@ def code_diff(candidate: Candidate, facts: CodeFacts, base: CodeFacts | Missing 
     )
     new, old = facts.runnable, usable.runnable
     changed = sum(new.get(p) != old.get(p) for p in new.keys() | old.keys())
-    return CodeDiff(tuple(facts.install), unchanged, None, entry, changed)
+    return CodeDiff(install, unchanged, None, entry, changed)
 
 
 def gate2(

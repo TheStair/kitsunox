@@ -94,6 +94,9 @@ MIB: Final = 1 << 20
 # them from the changes); its `correlate.jsonl`, report, stage snapshots and follow-on index
 # stay, since the ledger, the queue, the viewer and later runs' follow-on pass read those.
 INTERMEDIATE_OUTPUTS: Final = ("triage.jsonl", "batches.jsonl", "static.jsonl", "ast.jsonl")
+# What the atomic writers (`util/files`) name their temp files with; a pruned run loses any a
+# killed write left behind.
+TEMP_SUFFIX: Final = ".tmp"
 HOLD_FILE: Final = Path("eval") / "live" / "hold.json"  # under the data directory
 HOLD_DAYS: Final = 30
 # Reported and sampled pins. The owner approved ~10 GB for the hold (decision 0019).
@@ -608,18 +611,34 @@ def _prune_run(
     return len(retained)
 
 
+def _temp_files(directory: Path) -> list[Path]:
+    """The temp files a killed write left in `directory` (`TEMP_SUFFIX`): `atomic_output`'s
+    `<name>.tmp` and `atomic_write`'s `.<name>.<pid>.<thread>.tmp`. Only a pruned run's are
+    taken, so nothing is still writing them (and writers hold `DataDir.lock()`, as the prune
+    does)."""
+    try:
+        return sorted(
+            p for p in directory.iterdir() if p.name.endswith(TEMP_SUFFIX) and p.is_file()
+        )
+    except FileNotFoundError:
+        return []
+
+
 def _drop_intermediates(run_dir: Path, failed: Callable[[Path, OSError], None]) -> tuple[int, int]:
     """Delete a pruned run's `INTERMEDIATE_OUTPUTS`, and the copies a re-score kept of them
     under `RESCORE_ORIGINALS` (nothing reads those either; the ledger reads only that
-    directory's `correlate.jsonl`, report and snapshots): files deleted, bytes freed. A file
+    directory's `correlate.jsonl`, report and snapshots), and any temp file a killed write left
+    behind in either (`_temp_files`: a tick OOM-killed while streaming `correlate.jsonl.tmp`
+    leaves gigabytes, and a run never resumed never overwrites it): files deleted, bytes
+    freed. A file
     that can't be deleted (a directory the reviewer's `kitsunox rescore` made without group
     write access, before it set the mode itself) is passed to `failed` and skipped: garbage
     collection, which frees far more, must still run."""
     files = size = 0
+    directories = (run_dir, run_dir / RESCORE_ORIGINALS)
     for path in (
-        directory / name
-        for directory in (run_dir, run_dir / RESCORE_ORIGINALS)
-        for name in INTERMEDIATE_OUTPUTS
+        *(directory / name for directory in directories for name in INTERMEDIATE_OUTPUTS),
+        *(left for directory in directories for left in _temp_files(directory)),
     ):
         try:
             found = path.stat().st_size

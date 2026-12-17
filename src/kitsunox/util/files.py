@@ -49,7 +49,9 @@ def atomic_output(path: Path) -> Iterator[Path]:
     it was, missing or the previous output. The temp file is removed on an error; one left by
     a kill is overwritten by the next attempt. Unlike `atomic_write`'s, its name is fixed: one
     writer at a time writes a run's outputs (under `DataDir.lock()`), and the retry's file
-    then replaces the killed one's instead of leaving it behind. The file is not read back."""
+    then replaces the killed one's instead of leaving it behind. One left in a run that is
+    never resumed is deleted when the run is pruned (`core.retention`, `TEMP_SUFFIX`). The
+    file is not read back."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp")
     try:

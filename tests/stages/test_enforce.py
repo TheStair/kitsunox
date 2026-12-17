@@ -416,3 +416,38 @@ def test_enforce_parses_each_line_once_and_holds_no_run_sized_list(
     assert peak < size / 4, (peak, size)
     assert len(out) == count
     out.close()
+
+
+class RepoHit:
+    """A Stage 4 rule that reports any version compared with its repository."""
+
+    id = "repo.hit"
+    version = 1
+
+    def evaluate_candidate(self, c: Candidate, ctx: CorrelationContext) -> Sequence[Finding]:
+        return [finding(self.id, Severity.HIGH, 5.0)] if ctx.repo is not None else []
+
+
+def test_shadow_marks_a_report_resting_on_a_comparison_enforce_skips_as_a_loss(
+    tmp_path: Path,
+) -> None:
+    """Shadow mode compares every watched update (today's `wants_repo`); enforce compares only
+    what entered through the gates with a signal (`would_compare`). A report that rests on a
+    comparison enforce wouldn't make is one enforce loses: `via` audit, out of the headline."""
+    versions = [
+        version("hit", gates(*PASSED, flagged="static"), MEDIUM, watched=True),
+        version(
+            "watched-lookup",
+            gates("g1:pass:watched", "g2:pass:code-changed", "g3:pass:lookup"),
+            finding("npm.undeclared-package", Severity.INFO, 0.0),
+            watched=True,
+        ),
+    ]
+    vias = {}
+    for mode in ("shadow", "enforce"):
+        write_run(tmp_path / mode, versions)
+        out = correlate_run(tmp_path / mode, CTX, (RepoHit(),), mode=mode, repo=Repo())
+        vias[mode] = {c.change.new.ref.name: c.history[-1].via for c in out}
+        out.close()
+    assert vias["shadow"] == {"hit": "funnel", "watched-lookup": "audit"}
+    assert vias["enforce"] == {"hit": "funnel", "watched-lookup": None}

@@ -756,6 +756,28 @@ def test_the_follow_on_pass_enters_dropped_followers_and_chains_via(
     out.close()
 
 
+def test_an_audited_follower_reported_by_the_follow_on_is_not_a_gate_loss(
+    tmp_path: Path,
+) -> None:
+    """An audit draw carried the dropped follower into Stage 4, but its report rests on the
+    follow-on, which enforce's follow-on pass gives it with or without the audit: `via` is
+    `follow-on`, not `audit` (a report the gates would lose)."""
+    by_version = stealer_run(tmp_path, "2.0.1", "2.0.2")
+    drawn = StageDecision(
+        stage="triage", forwarded=False, reason="r", code="g1:drop:no-signal:clean", audit=0.005
+    )
+    lines = [
+        coded(by_version["2.0.1"], "g1:pass:watched", "g2:pass:signal", "g3:pass:signal"),
+        by_version["2.0.2"].model_copy(update={"history": (drawn,)}),
+    ]
+    write_jsonl(tmp_path / "triage.jsonl", lines)
+    out = correlate_run(tmp_path, CTX, RULES, follow_on=lookup(TREES))
+    first, second = (c.history[-1] for c in out)
+    assert second.forwarded and second.entered == "audit"
+    assert [first.via, second.via] == ["funnel", "follow-on"]
+    out.close()
+
+
 def test_a_follow_on_knows_how_its_earlier_release_was_reported() -> None:
     entry = reported_stealer().model_copy(update={"via": "audit"})
     later = release("2.0.2", 15, previous=entry.release)

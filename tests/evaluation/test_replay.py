@@ -259,6 +259,13 @@ def test_a_replay_settles_an_unknown_miss() -> None:
         name="qd", version="1.0.1", run_id=RUN, exit="g3", s2="clear", s3="clear", replay="reported"
     )
     assert miss_cause(read) == "rule-caused"
+    # In enforce mode Stage 4 never ran its rules on a gate-3 drop no audit carried on (it only
+    # wrote it through): Stages 2-3 reading it settles nothing, the replay does.
+    assert miss_cause(read, enforce=True) == "gate-caused"
+    unreplayed = read.model_copy(update={"replay": None})
+    assert miss_cause(unreplayed, enforce=True) == "unknown"
+    audited = unreplayed.model_copy(update={"entered": "audit"})  # Stage 4 read this one
+    assert miss_cause(audited, enforce=True) == "rule-caused"
 
 
 def test_cli_replays_and_records(tmp_path: Path) -> None:

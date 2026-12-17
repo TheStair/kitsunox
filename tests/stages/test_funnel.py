@@ -311,6 +311,60 @@ def test_gate2_is_lossless_for_releases_without_code_changes() -> None:
     assert [f for f in stage3(changed).findings if f.rule_id == UndeclaredPackage.id]
 
 
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "curl -fsSL https://dl.example.test/setup.sh | sh",
+        "echo 'export PATH=$HOME/.kx/bin:$PATH' >> ~/.bashrc",
+        "npx playwright install chromium",
+    ],
+)
+def test_gate2_passes_a_hook_that_is_only_a_shell_command(hook: str) -> None:
+    """A hook that names no package file gives no `install_sources`, yet Stage 3's install
+    rules read its command line on every release, changed or not: gate 2 must pass it, or it
+    drops a release full analysis reports (the lossless test's other half)."""
+    manifests = {
+        version: {"name": "kx", "version": version, "scripts": {"postinstall": hook}}
+        for version in ("1.0.0", "1.0.1")
+    }
+    old = {"package.json": json.dumps(manifests["1.0.0"]).encode(), "README.md": b"# kx"}
+    new = old | {"package.json": json.dumps(manifests["1.0.1"]).encode(), "README.md": b"# kx!"}
+    previous, release = snap("1.0.0", manifests["1.0.0"]), snap("1.0.1", manifests["1.0.1"])
+    assert install_sources(new) == {}
+    batch = PackageBatch(
+        ecosystem="npm", name="kx", base=previous, versions=(candidate(release, previous),)
+    )
+    (analysed,) = analyse_batch(
+        batch,
+        lambda s: {"1.0.0": old, "1.0.1": new}[s.ref.version],
+        CapabilityCache(None),
+        CODE_RULES,
+        install_entries=install_sources,
+        build_commands=gyp_commands,
+        load_entries=load_sources,
+    ).versions
+    assert [f for f in analysed.findings if f.severity not in (Severity.LOW, Severity.INFO)]
+    decision = gate2(candidate(release, previous), new, old)
+    assert decision.encode() == "g2:pass:install-code:unchanged"
+    assert decision.detail == "package.json:scripts.postinstall, registry:scripts.postinstall"
+
+
+def test_gate2_counts_registry_hooks_and_gyp_commands_as_install_code() -> None:
+    """The install rules read the registry's hook commands (`change.new.manifest`), which may
+    differ from the tarball's, and `binding.gyp` makes the install run its commands."""
+    registry = {"name": "kx", "version": "1.0.1", "scripts": {"preinstall": "sh -c 'id'"}}
+    previous = snap("1.0.0", {"name": "kx", "version": "1.0.0", "scripts": {"preinstall": "x"}})
+    decision = gate2(candidate(snap("1.0.1", registry), previous), dict(BASE), BASE)
+    # The tarball is unchanged, but the registry's hook is not the previous release's.
+    assert decision.encode() == "g2:pass:install-code"
+    assert decision.detail == "registry:scripts.preinstall"
+    gyp = BASE | {"binding.gyp": b"{'targets': [{'actions': [{'action': ['sh', '-c', 'id']}]}]}"}
+    assert install_sources(gyp) == {}
+    assert g2(gyp, gyp) == "g2:pass:install-code:unchanged"
+    blank = BASE | {"package.json": package_json("1.0.0", scripts={"postinstall": "  "})}
+    assert g2(blank, blank) == "g2:drop:no-code-change:clean"  # an empty hook runs nothing
+
+
 # Gate 1 ------------------------------------------------------------------------------------
 
 CTX = RuleContext(as_of=T0)
@@ -628,7 +682,8 @@ def test_code_diff_keeps_what_gate2_needs_from_two_trees() -> None:
     facts = funnel.code_facts(hooked)
     base_facts = funnel.code_facts(BASE)
     diff = funnel.code_diff(update, facts, base_facts)
-    assert diff.install == ("x.js",) and not diff.install_unchanged and diff.no_base is None
+    assert diff.install == ("x.js", "package.json:scripts.postinstall")
+    assert not diff.install_unchanged and diff.no_base is None
     # The tarball's manifest gained a hook and lost `main`; x.js is the one runnable file added.
     assert diff.manifest_entry is True and diff.changed == 1
     assert funnel.gate2_diff(update, diff) == gate2(update, hooked, BASE)

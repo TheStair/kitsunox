@@ -2,6 +2,49 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-17: step 3 review fixes: gate 2 counts shell-only hooks, `via` and miss causes made exact
+
+**Stage(s):** the funnel (gate 2, Stage 4's `via`), `collect`'s resume, retention, live
+evaluation. No rule, weight or score changes.
+**Context:** A review of the step 3 branch (W1-W10) confirmed eight defects. Each is fixed with
+a regression test that fails without the fix.
+
+### Decisions
+- **Gate 2's install code includes hook commands and gyp commands**
+  (`funnel.install_code`). It was only `install_sources`, which is empty for a hook that is
+  only a shell command (`curl ... | sh`, `npx playwright install`, `echo ... >> ~/.bashrc`).
+  `npm.install-download`, the always-on forms of `npm.install-persistence` and
+  `npm.install-script-loader` read those command lines on every release, so gate 2 dropped
+  releases full analysis reports (the class behind 226 of the 389 measured reports). The
+  registry's hook commands count too, since the rules read `change.new.manifest`. Test:
+  `test_gate2_passes_a_hook_that_is_only_a_shell_command` runs `CODE_RULES` on the three shapes
+  and gets a MEDIUM each time, and the gate now passes them.
+- **`via` says what enforce would do in two more cases.** An audited version whose report
+  rests on the follow-on is `follow-on`, because enforce's follow-on pass reports it without
+  the audit. In shadow mode, a report that rests on a repository comparison enforce wouldn't
+  make (`would_compare` false) is `audit`. Stage 4 runs the rules again without the
+  comparison for those few reports. Live evaluation counts them in a new `compare` row of the
+  loss table, so no loss falls outside the table.
+- **In enforce mode, `rule-caused` needs Stage 4 to have read the version** (`entered` set).
+  A gate-3 drop that Stage 4 only wrote through is `unknown` until a replay settles it. Before
+  this fix it was `rule-caused`, and the replay was never consulted.
+- **Redoing Stage 1 deletes the stale downstream outputs** (`DOWNSTREAM_OF_STAGE1`). A legacy
+  run redone from Stage 1 and killed after Stage 1 could resume at Stage 3 or 4 on the old
+  `static.jsonl`/`ast.jsonl`, with no intel findings and no gate codes. A re-score keeps
+  `correlate.jsonl` until its own replaces it, because `rescore_run` needs one to retry.
+- **The prune deletes a pruned run's leftover `*.tmp`**. A run killed mid-stream and never
+  resumed kept them forever (gigabytes for a catch-up run).
+- **CLAUDE.md caught up with W4 and W8-W10**: verdict choices, `--funnel enforce`, the strict
+  headline, intel in Stage 1, and `kitsunox funnel replay`.
+
+### Open questions / next steps
+- The reverse of the comparison case is not checked: whether a shadow comparison can *clear*
+  a report enforce would make (repository-based clearing is off, `CLEAR_ESTABLISHED`). If it
+  can, shadow under-reports there and the loss table doesn't see it.
+- An interrupted redo of a run that then ages past `STAGES_CATCH_UP` is left without a
+  `correlate.jsonl`. Before this fix it kept a stale one, and its report index was already
+  gone.
+
 ## 2026-12-17: ultrareview follow-up: a missing SSD really reaches `collect`
 
 **Stage(s):** deployment, retention, the daily summaries. No rule or score changes.

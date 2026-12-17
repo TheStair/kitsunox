@@ -697,14 +697,18 @@ def _dropped(n: int, stratum: str, **kw: object) -> list[E.LiveSample]:
     ]
 
 
-def _enforce(samples: list[E.LiveSample]) -> E.WindowReport:
+def _enforce(samples: list[E.LiveSample], funnel: str = "enforce") -> E.WindowReport:
+    return _evaluate(samples, funnel).windows[E.ALL]
+
+
+def _evaluate(samples: list[E.LiveSample], funnel: str = "enforce") -> E.LiveReport:
     run = E.RunInfo(
         as_of=REPORT_AS_OF,
         window_hours=1,
         stage4_version=31,
         stage4_rules="r",
         pipeline=None,
-        funnel="enforce",
+        funnel=funnel,
     )
     inputs = E.LiveInputs(
         label_set="x",
@@ -727,7 +731,52 @@ def _enforce(samples: list[E.LiveSample]) -> E.WindowReport:
         pending={},
         samples=len(samples),
     )
-    return E.evaluate_live(header, samples, dataset_sha256="0", windows=()).windows[E.ALL]
+    return E.evaluate_live(header, samples, dataset_sha256="0", windows=())
+
+
+def test_a_report_resting_on_a_shadow_only_comparison_is_a_loss_in_its_own_row() -> None:
+    """Shadow mode compares versions enforce mode would not (`would_compare` False); a report
+    that rests on such a comparison is `via` audit with no gate exit. The loss table counts
+    it under `compare`, so no loss falls outside the table."""
+    base = {"version": "1", "run_id": R1, "entered": "gates"}
+    rows: list[dict[str, object]] = [
+        {"name": "lost", "compare": "ok", "rank": 1, "via": "audit"},
+        {"name": "quiet", "compare": "ok"},
+        {"name": "kept", "compare": "ok", "would_compare": True, "rank": 2, "via": "funnel"},
+        {"name": "plain"},
+    ]
+    samples = [E.LiveSample.model_validate(base | row) for row in rows]
+    window = _enforce(samples, "shadow")
+    row = window.gate_loss[E.COMPARE_LOSS]
+    assert (row.dropped, row.reports, row.exact, row.estimate) == (2, 1, 1, 1.0)
+    assert list(window.gate_loss) == [E.COMPARE_LOSS]
+
+
+def test_an_enforce_gate3_drop_stage4_never_read_is_not_rule_caused() -> None:
+    """In enforce mode Stage 4 only writes a gate-3 drop through: the ledger shows Stages 2-3
+    read it, but Stage 4's rules never ran, so its miss is `unknown` until a replay settles
+    it. In shadow mode Stage 4 read it, so it is rule-caused."""
+    labelled = {"osv": ("MAL-x",), "published_at": PUBLISHED, "osv_published": PUBLISHED}
+    sample = E.LiveSample.model_validate(
+        {
+            "name": "g3drop",
+            "version": "1",
+            "run_id": R1,
+            "exit": "g3",
+            "exit_code": "below-gate",
+            "stratum": "low",
+            "s2": "clear",
+            "s3": "clear",
+            **labelled,
+        }
+    )
+    causes = {
+        mode: {m.name: m.cause for m in _evaluate([sample], mode).misses}
+        for mode in ("enforce", "shadow")
+    }
+    assert causes == {"enforce": {"g3drop": "unknown"}, "shadow": {"g3drop": "rule-caused"}}
+    replayed = sample.model_copy(update={"replay": "reported"})
+    assert {m.cause for m in _evaluate([replayed]).misses} == {"gate-caused"}
 
 
 def test_a_replay_settles_a_gate1_miss(tmp_path: Path) -> None:

@@ -23,6 +23,7 @@ from kitsunox.cli import app
 from kitsunox.collect import (
     GIVEN_UP,
     REPORT_ONLY,
+    _before_funnel,
     _resume_from,
     collect,
     rescore_run,
@@ -304,9 +305,11 @@ def test_an_interrupted_rerun_leaves_no_stale_report(
     monkeypatch.setattr(kitsunox.collect, "run_correlate_stage", killed)
     with pytest.raises(KeyboardInterrupt):
         run_stages(data, first.run_id, registry.client, start=1)
-    # The old report would otherwise count as complete for the rewritten Stage 1-3 outputs.
+    # The old report would otherwise count as complete for the rewritten Stage 1-3 outputs,
+    # and the old Stage 4 output too: it is gone, so Stage 4 is redone.
     assert not (run_dir / "report" / "index.md").exists()
-    assert _resume_from(run_dir) == REPORT_ONLY
+    assert not (run_dir / "correlate.jsonl").exists()
+    assert _resume_from(run_dir) == 4
 
 
 def test_a_stage_with_only_a_temp_output_is_redone(tmp_path: Path, registry: Router) -> None:
@@ -1060,3 +1063,68 @@ def test_a_pending_run_from_before_the_funnel_resumes_from_stage1(
     assert _resume_from(run_dir) == 4
     (run_dir / "triage.jsonl").write_bytes(b"")  # no versions: nothing to mix
     assert _resume_from(run_dir) == 4
+
+
+@pytest.mark.parametrize("killed_in", ["run_code_stage", "run_correlate_stage"])
+def test_an_interrupted_redo_of_a_legacy_run_never_resumes_on_its_old_outputs(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch, killed_in: str
+) -> None:
+    """A pending run from before the funnel is redone from Stage 1. Once Stage 1 has rewritten
+    `triage.jsonl` with gate codes, nothing tells the old `static.jsonl` and `ast.jsonl` from
+    new ones, so a tick killed later in the redo would resume at Stage 3 or 4 on them (no
+    Stage 1 intel findings, no gate codes). Redoing Stage 1 deletes them first."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    (run_dir / "correlate.jsonl").unlink()
+    stale = b"stale\n"
+    for name in ("batches.jsonl", "static.jsonl", "ast.jsonl"):
+        (run_dir / name).write_bytes(stale)
+    (run_dir / TRIAGE_INFO).unlink()  # from before Stage 1's intel and the funnel
+    assert _resume_from(run_dir) == 1
+
+    def killed(*_: object, **__: object) -> NoReturn:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(kitsunox.collect, killed_in, killed)
+    with pytest.raises(KeyboardInterrupt):
+        run_stages(data, first.run_id, registry.client, start=1)
+    assert (run_dir / TRIAGE_INFO).exists() and not _before_funnel(run_dir)
+    assert (run_dir / "static.jsonl").read_bytes() != stale  # Stage 2's own, from the redo
+    if killed_in == "run_code_stage":
+        assert not (run_dir / "ast.jsonl").exists()
+        assert _resume_from(run_dir) == 3
+    else:
+        assert (run_dir / "ast.jsonl").read_bytes() != stale
+        assert _resume_from(run_dir) == 4
+    monkeypatch.undo()
+    resume = _resume_from(run_dir)
+    assert resume is not None
+    run_stages(data, first.run_id, registry.client, start=resume)
+    assert _resume_from(run_dir) is None
+
+
+def test_an_interrupted_rescore_keeps_the_runs_stage4_output(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A re-score redoes Stage 1 too, so it deletes the stale Stage 2-3 outputs, but it keeps
+    `correlate.jsonl` until its own replaces it: `rescore_run` refuses a run without one."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+
+    def killed(*_: object, **__: object) -> NoReturn:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(kitsunox.collect, "run_code_stage", killed)
+    with pytest.raises(KeyboardInterrupt):
+        run_stages(data, first.run_id, registry.client, start=1, seeded=True)
+    assert (run_dir / "correlate.jsonl").exists() and not (run_dir / "ast.jsonl").exists()

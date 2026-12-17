@@ -203,7 +203,10 @@ what gate 2 or an audit let through, and Stage 4 works only on the versions that
 writing every other line through with one decision that names the gate that stopped it, so
 `correlate.jsonl` still has one line per triaged version
 ([correlate.md](stages/correlate.md#the-funnel-in-enforce-mode-w9)). A pending run whose Stage 1
-has no gate codes is redone from Stage 1.
+has no gate codes is redone from Stage 1. Redoing Stage 1 (`run_stages` from Stage 1 or 2)
+first deletes the outputs it makes stale, `batches`, `static`, `ast` and `correlate` `.jsonl`
+(a re-score keeps `correlate.jsonl` until its own replaces it), so a tick killed during the
+redo resumes on the redo's own outputs, never on a mix of old and new ones.
 
 ### Stage outputs are atomic
 
@@ -216,7 +219,9 @@ stays pending (`STAGES_CATCH_UP`).
   go through `write_jsonl`: streamed to `<name>.tmp` next to the target, synced to disk, then
   renamed into place (`util/files.atomic_output`). An error removes the temp file and leaves
   the target as it was; a temp file left by a killed tick is not an output (the resume ignores
-  it) and the next attempt overwrites it.
+  it) and the next attempt overwrites it. One left in a run that is never resumed (and
+  `atomic_write`'s `.<name>.<pid>.<thread>.tmp`, such as the follow-on rewrite's) is deleted
+  when the run is pruned, with its intermediate outputs (`core/retention.py`, `TEMP_SUFFIX`).
 - **`correlate.jsonl`** stays streamed (never held in memory): it is written to
   `correlate.jsonl.tmp`, the follow-on pass rewrites lines there, and it is renamed last, after
   `correlate.json`, the follow-on index and `correlate-snapshot.json`. A run that has it has

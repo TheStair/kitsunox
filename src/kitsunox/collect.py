@@ -324,6 +324,12 @@ def _watchlist(data: DataDir, now: datetime, client: httpx.Client | None) -> str
     return f"built {watchlist.id} ({len(watchlist.entries)} packages)"
 
 
+# The outputs a redone Stage 1 makes stale, deleted before it runs (`run_stages`; a re-score
+# keeps the last, `correlate.jsonl`). The stage snapshots stay: a re-score seeds from them,
+# and they are rewritten as the stages run.
+DOWNSTREAM_OF_STAGE1: Final = ("batches.jsonl", "static.jsonl", "ast.jsonl", "correlate.jsonl")
+
+
 def run_stages(
     data: DataDir,
     run_id: str,
@@ -336,9 +342,11 @@ def run_stages(
     """Stages 1-4 and the report on one run, from Stage `start` (a catch-up resumes where
     outputs are missing; `REPORT_ONLY` redoes just the report), with the capture of dropped
     versions' tarballs after Stage 2 (also on a run resumed at Stage 3 or 4 that has no
-    `capture-snapshot.json` yet). Each fetching stage gets its own
-    client (fetchers close theirs). `seeded` (a re-score) starts Stages 1, 2 and 4 and the
-    capture from the run's own snapshots, so what they recorded is served as it was then. A run
+    `capture-snapshot.json` yet). Redoing Stage 1 first deletes the outputs it makes stale
+    (`DOWNSTREAM_OF_STAGE1`), so an interrupted redo resumes on its own outputs only. Each
+    fetching stage gets its own client (fetchers close theirs). `seeded` (a re-score) starts
+    Stages 1, 2 and 4 and the capture from the run's own snapshots, so what they recorded is
+    served as it was then. A run
     from before Stage 1 had its intel (decision 0029) has no `triage-snapshot.json`: its Stage 1
     is seeded with the registry records of its `correlate-snapshot.json`, which holds the same
     dependency requests (Stage 4 made them then). `funnel`: the funnel's mode (decision
@@ -364,6 +372,13 @@ def run_stages(
     # (docs/proposals/streaming-stages.md).
     targets: tuple[CaptureTarget, ...] | None = None
     if start <= 2:
+        # Stage 1 is redone, so every later output is stale: without them a tick killed
+        # before Stage 4 finishes resumes from the first one missing (`_resume_from`), never
+        # on a mix of new and old outputs (a run written before the funnel or the intel
+        # rules, whose old `ast.jsonl` has neither). A re-score keeps `correlate.jsonl`
+        # until its own replaces it: `rescore_run` needs one to be tried again.
+        for name in DOWNSTREAM_OF_STAGE1[: -1 if seeded else None]:
+            (run_dir / name).unlink(missing_ok=True)
         stage1_seed = seed(TRIAGE_SNAPSHOT)
         if seeded and stage1_seed is None and (legacy := seed(CORRELATE_SNAPSHOT)) is not None:
             stage1_seed = registry_records(legacy)

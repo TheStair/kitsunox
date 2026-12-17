@@ -112,9 +112,16 @@ unavailable: ...` with its notes). In order:
 1. `g2:pass:signal`: the bar over Stages 1-2's findings.
 2. A version without files exits: `g2:exit:no-files:{size-cap,fetch-failed,transient,no-artifact}`
    (an operational loss, not a gate; only `transient` is retried next tick, as before).
-3. `g2:pass:install-code`: the version has install code (`install_sources`), changed or not
-   (owner option B); stratum `unchanged` when it, the hook commands and the gyp commands equal
-   the previous release's (option A, measured only).
+3. `g2:pass:install-code`: the version has install code (`funnel.install_code`: the files its
+   install runs, `install_sources`; a hook command in the tarball's `package.json` or in the
+   registry's metadata; `binding.gyp` commands), changed or not (owner option B); stratum
+   `unchanged` when the sources, the hook commands (both) and the gyp commands equal the
+   previous release's (option A, measured only). A hook that is only a shell command
+   (`curl ... | sh`, `npx ...`, `echo ... >> ~/.bashrc`) names no file, yet
+   `npm.install-download`, the always-on forms of `npm.install-persistence` and
+   `npm.install-script-loader` read its command line on every release; until the step-3
+   review it was not counted, and gate 2 dropped such releases although full analysis
+   reported them.
 4. `g2:pass:no-base`: a new package, a previous release unavailable or read partially, or the
    version read partially.
 5. `g2:pass:manifest-entry`: a manifest entry point (`main`, `module`, `exports`, `imports`,

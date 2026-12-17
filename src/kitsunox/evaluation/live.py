@@ -807,6 +807,11 @@ GATE_STEPS: Final = (
 # nothing shows what full analysis would have said.
 MISS_CAUSES: Final = ("gate-caused", "rule-caused", "operational", "unknown")
 EXITS: Final = ("g1", "g2", "g3", "no-files")
+# The loss table's row for versions no gate stopped that shadow mode compared with their
+# repository and enforce mode would not (`would_compare` False): a report resting on that
+# comparison is one enforce loses (`via` audit) without any gate dropping the version.
+COMPARE_LOSS: Final = "compare"
+LOSS_ROWS: Final = (*EXITS, COMPARE_LOSS)
 PASSED: Final = "passed"  # `positives_by_exit` of a version no gate stopped
 
 
@@ -836,14 +841,21 @@ def funnel_steps(sample: LiveSample) -> tuple[str, ...]:
     return tuple(steps)
 
 
-def miss_cause(sample: LiveSample) -> str:
-    """Why the headline missed a version (`MISS_CAUSES`)."""
+def miss_cause(sample: LiveSample, *, enforce: bool = False) -> str:
+    """Why the headline missed a version (`MISS_CAUSES`). `enforce`: its run was in enforce
+    mode, where Stage 4 ran its rules (the repository comparison, the follow-on, the
+    undeclared lookups) only on the versions that entered it (`entered`); a drop it only
+    wrote through was not read by every stage, so the ledger can't call it rule-caused, and
+    only a replay settles it. Before the funnel and in shadow mode Stage 4 read every
+    version."""
     if sample.reported:
         return "gate-caused"
     if sample.exit == "no-files" or sample.s2 == "no-files":
         return "operational"
     legacy = sample.exit is None and sample.entered is None  # Stage 3 read what Stage 2 did
-    if sample.s2 in ("clear", "flagged") and (sample.s3 in ("clear", "flagged") or legacy):
+    stage4 = not enforce or sample.entered is not None
+    read = sample.s2 in ("clear", "flagged") and (sample.s3 in ("clear", "flagged") or legacy)
+    if stage4 and read:
         return "rule-caused"
     if sample.replay is not None:  # a stage never read it live; the replay read what was kept
         return miss_class(sample.replay)
@@ -896,12 +908,16 @@ class StratumLoss(Record):
 
 
 class GateLoss(Record):
-    """The reports one gate (or `no-files`) loses. Shadow mode analyses every drop, so its
+    """The reports one gate (or `no-files`, or `compare`: a repository comparison only shadow
+    mode makes, `COMPARE_LOSS`) loses. Shadow mode analyses every drop, so its
     loss is exact (`reports` of shadow runs); enforce mode analyses only the audited drops, so
     the loss is a Horvitz-Thompson estimate over them (`sum(y / pi)`, variance
     `sum(y (1 - pi) / pi^2)`), bounded per stratum and summed (`strata`, as `sample_bound`)."""
 
-    dropped: int = Field(description="Versions the gate stopped (`exit`).")
+    dropped: int = Field(
+        description="Versions the gate stopped (`exit`); for `compare`, the versions no gate "
+        "stopped that shadow mode compared and enforce mode would not."
+    )
     reports: int = Field(description="Of those, reported only via an audit draw (`via` audit).")
     drawn: int = Field(description="Of those, how many enforce mode's audit draw selects.")
     exact: int = Field(description="Losses counted exactly (shadow runs).")
@@ -956,7 +972,8 @@ class WindowReport(Record):
     )
     rule_sets: RuleSets
     gate_loss: dict[str, GateLoss] = Field(
-        default_factory=dict, description="Per gate (and `no-files`): the reports it loses."
+        default_factory=dict,
+        description="Per gate (and `no-files`, `compare`): the reports it loses.",
     )
     positives_by_exit: dict[str, Census] = Field(
         default_factory=dict,
@@ -1128,7 +1145,7 @@ def evaluate_live(
                     version=sample.version,
                     run_id=sample.run_id,
                     shape=sample.shape,
-                    cause=miss_cause(sample),
+                    cause=miss_cause(sample, enforce=run.funnel == "enforce"),
                     osv=sample.osv,
                     verdict=sample.kind,
                     tarball=sample.tarball,
@@ -1186,6 +1203,9 @@ def _add(
         acc.via[sample.via or "legacy"] += 1
     if sample.exit is not None:
         acc.loss.setdefault(sample.exit, _Loss()).add(sample, run.funnel == "enforce")
+    elif sample.compare is not None and not sample.would_compare:
+        # Only shadow mode compares beyond `would_compare`: exact, never drawn.
+        acc.loss.setdefault(COMPARE_LOSS, _Loss()).add(sample, enforce=False)
     for rule in sample.rules:
         rule_id, _, rest = rule.partition("@")
         version = rest.split(":", 1)[0]
@@ -1222,7 +1242,8 @@ def _add(
                 acc.late[f"D{days}"] += 1
     if not flagged:
         kind = "new" if sample.new else "update"
-        acc.causes.setdefault(miss_cause(sample), Counter())[kind] += 1
+        cause = miss_cause(sample, enforce=run.funnel == "enforce")
+        acc.causes.setdefault(cause, Counter())[kind] += 1
         acc.misses_watched += sample.watched
 
 
@@ -1262,7 +1283,7 @@ def _freeze(acc: _Window, header: LiveDatasetHeader) -> WindowReport:
             conflicting_rules=conflicts,
             single_version=len(stage4) <= 1 and len(pipeline) <= 1 and not conflicts,
         ),
-        gate_loss={g: acc.loss[g].freeze() for g in EXITS if g in acc.loss},
+        gate_loss={g: acc.loss[g].freeze() for g in LOSS_ROWS if g in acc.loss},
         positives_by_exit={g: acc.census[g] for g in (*EXITS, PASSED) if g in acc.census},
         reports_via=dict(sorted(acc.via.items())),
     )

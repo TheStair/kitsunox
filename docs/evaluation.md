@@ -194,7 +194,7 @@ Then one row per version:
 | `batch_sibling` | Read only as a sibling in a forwarded package's batch (`s1_forwarded` is then false: Stage 1 didn't route it) |
 | `install_unchanged` | Gate 2 passed it on install code equal to the previous release's (`install-code:unchanged`: what owner option A would drop) |
 | `audit_pi`, `audit_selected` | The audit draw: the chance enforce mode's audit carries the version past every gate that drops it (the smallest rate of its drops, at the run's `AUDIT_RATES`: the draw is the same number at every gate), and whether it does (every drop drawn, no exit) |
-| `via` | A report's: how enforce mode would reach it, `funnel`, `follow-on` or `audit` (only through an audit draw) |
+| `via` | A report's: how enforce mode would reach it, `funnel`, `follow-on` or `audit` (only through an audit draw, or, in shadow mode, not at all: the report rests on a repository comparison enforce wouldn't make). An audited version whose report rests on the follow-on is `follow-on`: enforce's follow-on pass reports it without the audit |
 | `compare`, `would_compare` | The repository comparison's outcome (`ok`, `none:<reason>`, `over-budget`, `network`) and whether enforce mode would compare it |
 | `score_pre` | The score the last gate before Stage 4 saw |
 
@@ -322,9 +322,9 @@ that had it, capture → npm takedown (n, median, p75, max hours).
   | Cause | When |
   |---|---|
   | `gate-caused` | Full analysis reports it: it was reported, but only via an audit draw, so enforce mode's gates lose it (in shadow mode every drop is carried on, so these are exact), or an offline replay (`kitsunox funnel replay`, below) reports it |
-  | `rule-caused` | Every stage read its files and no rule reported it (before the funnel: Stage 2 read it with files), or a replay read them and reported nothing |
+  | `rule-caused` | Every stage read its files and no rule reported it (before the funnel: Stage 2 read it with files; in an enforce run, Stage 4 too: a drop it only wrote through, such as a gate-3 drop no audit carried on, never had Stage 4's rules run on it, so the ledger can't settle it), or a replay read them and reported nothing |
   | `operational` | Its files were never read (`no-files`, Stage 2 had no files), or a replay found none kept |
-  | `unknown` | A stage never read it (gate 1 drops in shadow mode are carried on as before the gates: Stage 2 doesn't read them), and it has not been replayed |
+  | `unknown` | A stage never read it (gate 1 drops in shadow mode are carried on as before the gates: Stage 2 doesn't read them; in enforce mode, any drop no audit carried into Stage 4), and it has not been replayed |
 
 - **Replaying a miss** (`kitsunox funnel replay RUN NAME@VER --data-dir DIR`, W10,
   `evaluation/replay.py`). A gate-1 drop that OSV labels later was never read by Stages 2 and 3
@@ -350,8 +350,10 @@ that had it, capture → npm takedown (n, median, p75, max hours).
   with the run's own captures 11 of them had no diff base (the deployed capture took none), and
   with the bases captured in the W10 measurement every one had one; none reports.
 
-- **Reports lost by each gate** (`gate_loss`, for `g1`, `g2`, `g3` and `no-files`): the versions
-  the gate stopped, and of them the reports enforce mode would reach only via an audit
+- **Reports lost by each gate** (`gate_loss`, for `g1`, `g2`, `g3`, `no-files` and `compare`):
+  the versions the gate stopped (`compare`: versions no gate stopped that shadow mode compared
+  with their repository and enforce mode would not, `would_compare` false; a report resting on
+  that comparison is one enforce loses), and of them the reports enforce mode would reach only via an audit
   (`via` `audit`), how many of those its audit draw selects, and the loss as a share of all
   reports. In shadow mode this is exact. In enforce mode only audited drops are analysed, so
   the loss is a Horvitz-Thompson estimate, `Σ y/π` over the audited drops (y = reported), with
