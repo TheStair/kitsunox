@@ -26,21 +26,30 @@ from kitsunox.core.models import Candidate, Finding, PackageBatch, Severity, Sta
 from kitsunox.core.retention import INTERMEDIATE_OUTPUTS, RetentionPolicy
 from kitsunox.core.run import (
     CAPTURE_SNAPSHOT,
+    CORRELATE_SNAPSHOT,
     MAX_RUN_FEED_SPAN,
     RESCORE_INFO,
     RESCORE_ORIGINALS,
+    TRIAGE_SNAPSHOT,
     Checkpoint,
     DataDir,
 )
-from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REGISTRY_URL, REPLICATE_URL
+from kitsunox.ecosystems.npm.registry import (
+    FEED_PAGE_LIMIT,
+    REGISTRY_URL,
+    REPLICATE_URL,
+    packument_key,
+    packument_url,
+)
 from kitsunox.evaluation.labels import LabelSet, label_store
 from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.stages.capture import read_triage
+from kitsunox.stages.intel import TRIAGE_INFO
 from kitsunox.stages.static import STAGE_ID as STATIC_STAGE
 from kitsunox.stages.static import WILL_RETRY
 from kitsunox.util import disk
 from kitsunox.util.disk import GIB, DiskSpaceError
-from kitsunox.util.http import Snapshot, request_key
+from kitsunox.util.http import Snapshot, SnapshotEntry, request_key
 
 
 def save_labels(data: DataDir) -> None:
@@ -419,6 +428,92 @@ def test_a_rescore_redoes_the_stages_and_keeps_the_ticks_outputs(
     rescore_run(data, first.run_id, registry.client, AS_OF + timedelta(days=2))
     assert (originals / "correlate.jsonl").read_bytes() == tick_output
     assert not (run_dir / f"{RESCORE_ORIGINALS}.partial").exists()
+
+
+def test_stage1_records_its_intel_and_stage4_copies_it(tmp_path: Path, registry: Router) -> None:
+    """Decision 0029: Stage 1 writes `triage.json` and `triage-snapshot.json` with
+    `triage.jsonl`, and Stage 4 copies `triage.json` into `correlate.json` (`intel`), with its
+    label set as `known_bad`."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    intel = json.loads((run_dir / TRIAGE_INFO).read_bytes())
+    assert intel["known_bad"] == label_store(data).latest_id("npm")
+    assert intel["watchlist"] == first.watchlist_id
+    assert intel["dependency_lookups"]["still_failing"] == 0
+    assert Snapshot.load(run_dir / TRIAGE_SNAPSHOT).entries == {}  # nothing to look up
+    correlation = json.loads((run_dir / "correlate.json").read_bytes())
+    assert correlation["intel"] == intel and correlation["known_bad"] == intel["known_bad"]
+
+
+def test_a_run_from_before_stage1_intel_resumes_from_stage1(
+    tmp_path: Path, registry: Router
+) -> None:
+    """A pending run whose Stage 1 had no intel (no `triage.json`) restarts from Stage 1
+    rather than at Stage 3 or 4: Stage 4 no longer runs the intel rules. A run whose Stage 4
+    already ran is left as it is."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    info = (run_dir / TRIAGE_INFO).read_bytes()
+    (run_dir / TRIAGE_INFO).unlink()
+    assert _resume_from(run_dir) is None  # finished: its Stage 4 ran the intel rules
+    correlated = (run_dir / "correlate.jsonl").read_bytes()
+    (run_dir / "correlate.jsonl").unlink()
+    assert _resume_from(run_dir) == 1
+    (run_dir / "ast.jsonl").unlink()
+    assert _resume_from(run_dir) == 1
+    (run_dir / TRIAGE_INFO).write_bytes(info)
+    assert _resume_from(run_dir) == 3
+    (run_dir / "correlate.jsonl").write_bytes(correlated)
+    run_stages(data, first.run_id, registry.client, start=3)
+    assert _resume_from(run_dir) is None
+
+
+def test_a_rescore_seeds_stage1_from_a_legacy_runs_stage4_snapshot(
+    tmp_path: Path, registry: Router
+) -> None:
+    """A run from before decision 0029 recorded its dependency lookups in
+    `correlate-snapshot.json`: a re-score's Stage 1 is seeded with those registry records
+    (not the repository archives), so they are served as recorded, not asked again."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    (run_dir / TRIAGE_INFO).unlink()
+    (run_dir / TRIAGE_SNAPSHOT).unlink()
+    legacy = Snapshot.load(run_dir / CORRELATE_SNAPSHOT)
+    body = b'{"name": "dep"}'
+    packument = SnapshotEntry(
+        url=packument_url("dep"),
+        status=200,
+        content_type="application/json",
+        sha256=data.blobs.put(body),
+        size=len(body),
+        fetched_at=AS_OF,
+    )
+    archive = packument.model_copy(update={"url": "https://codeload.github.com/o/r/tar.gz/a"})
+    legacy.entries[packument_key("dep")] = packument
+    legacy.entries[f"GET {archive.url}"] = archive
+    legacy.save(run_dir / CORRELATE_SNAPSHOT)
+    rescore_run(data, first.run_id, registry.client, AS_OF + timedelta(days=1))
+    seeded = Snapshot.load(run_dir / TRIAGE_SNAPSHOT).entries
+    assert seeded == {packument_key("dep"): packument}
+    assert (run_dir / TRIAGE_INFO).exists()
+    # The second re-score seeds Stage 1 with its own snapshot.
+    rescore_run(data, first.run_id, registry.client, AS_OF + timedelta(days=2))
+    assert Snapshot.load(run_dir / TRIAGE_SNAPSHOT).entries == seeded
 
 
 def test_the_rescore_command_writes_group_writable_files_under_any_umask(

@@ -95,13 +95,16 @@ class IngestDegradedError(RuntimeError):
     """Too many packages failed on the network; nothing was written."""
 
 
-# Later stages' fetch records for a run (Stage 2: tarballs; the capture after it: tarballs of
-# small versions Stage 1 dropped, `stages/capture.py`; Stage 4: repository refs and archives).
-# Retention keeps their blobs by data class (decision 0023).
+# Later stages' fetch records for a run (Stage 1: dependencies' registry records, since step 3
+# W4, decision 0029; Stage 2: tarballs; the capture after it: tarballs of small versions Stage 1
+# dropped, `stages/capture.py`; Stage 4: repository refs and archives, and the registry records
+# of packages Stage 3 found loaded without being declared). Retention keeps their blobs by data
+# class (decision 0023).
+TRIAGE_SNAPSHOT = "triage-snapshot.json"
 STATIC_SNAPSHOT = "static-snapshot.json"
 CAPTURE_SNAPSHOT = "capture-snapshot.json"
 CORRELATE_SNAPSHOT = "correlate-snapshot.json"
-STAGE_SNAPSHOTS = (STATIC_SNAPSHOT, CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT)
+STAGE_SNAPSHOTS = (TRIAGE_SNAPSHOT, STATIC_SNAPSHOT, CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT)
 # A re-score (`collect.rescore_run`) keeps the tick's outputs once in this subdirectory of the
 # run, and records when it re-scored in `RESCORE_INFO`. Defined here, the lowest module the
 # re-score, the ledger and retention all import.

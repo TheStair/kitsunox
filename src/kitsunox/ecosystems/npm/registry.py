@@ -23,7 +23,7 @@ from kitsunox.util.archive import (
     stream_tar_gz,
 )
 from kitsunox.util.hashing import IntegrityCheck, verify_integrity
-from kitsunox.util.http import FetchError, HttpFetcher
+from kitsunox.util.http import FetchError, HttpFetcher, request_key
 from kitsunox.util.partial import (
     PARTIAL_CONTENT_TYPE,
     pack_partial,
@@ -223,3 +223,8 @@ def parse_downloads(doc: object, batch: Sequence[str]) -> dict[str, int | None]:
 
 def packument_url(name: str) -> str:
     return f"{REGISTRY_URL}/{quote(name, safe='@')}"
+
+
+def packument_key(name: str) -> str:
+    """The snapshot key of `packument(name)`'s request (`util.http.request_key`)."""
+    return request_key(packument_url(name), _JSON)

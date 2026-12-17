@@ -29,6 +29,7 @@ from kitsunox.core.run import (
     CORRELATE_SNAPSHOT,
     RESCORE_ORIGINALS,
     STATIC_SNAPSHOT,
+    TRIAGE_SNAPSHOT,
     DataDir,
 )
 from kitsunox.ecosystems.npm.registry import REGISTRY_URL, packument_url
@@ -110,6 +111,7 @@ CLASSES = [
     ("archive", CORRELATE_SNAPSHOT, ARCHIVE, 10, 1),
     ("other", CORRELATE_SNAPSHOT, API, 10, 7),
     ("other", CORRELATE_SNAPSHOT, PACKUMENT, 10, 7),  # Stage 4's metadata lookups
+    ("other", TRIAGE_SNAPSHOT, PACKUMENT, 10, 7),  # Stage 1's dependency lookups (0029)
 ]
 
 

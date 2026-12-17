@@ -154,9 +154,18 @@ def test_stage_of_rules() -> None:
     assert stage_of("npm.install-explained") == "Stage 3: capabilities"
     assert stage_of("npm.install-build-tool") == "Stage 3: capabilities"
     assert stage_of("agent.hostile-instructions") == "Stage 3: capabilities"
-    assert stage_of("npm.dependency.known-malware") == "Stage 4: correlation"
-    assert stage_of("npm.dependency.fresh-foreign") == "Stage 4: correlation"
-    assert stage_of("npm.dependency.name-embeds-popular") == "Stage 4: correlation"
+    # Stage 1's intel since decision 0029.
+    for rule in (
+        "npm.provenance.githead-dropped",
+        "npm.dependency.known-malware",
+        "npm.known-malware.self",
+        "npm.combination.revived-with-new-dependency",
+        "npm.dependency.fresh-foreign",
+        "npm.dependency.missing",
+        "npm.dependency.name-embeds-popular",
+    ):
+        assert stage_of(rule) == "Stage 1: intel", rule
+    assert stage_of("npm.undeclared.missing") == "Stage 4: correlation"
     assert stage_of("npm.dependency.added") == "Stage 1: metadata"
     assert stage_of("repo.code-differs") == "Stage 4: repository"
     assert stage_of("correlate.follow-on") == "Stage 4: correlation"
@@ -315,6 +324,28 @@ def test_failed_dependency_lookups_are_said_in_the_index(
     count, outage = expected
     assert (f"**{count:,} dependency lookups failed**" in index) == bool(count)
     assert ("skipped as an outage" in index) == outage
+
+
+@pytest.mark.parametrize(
+    ("stage4", "stage1", "expected"),
+    [
+        (None, {"still_failing": 3, "retry_skipped": None}, (3, False)),
+        ({"still_failing": 1, "retry_skipped": None}, {"still_failing": 2}, (3, False)),
+        ({"still_failing": 0}, {"still_failing": 25, "retry_skipped": "outage"}, (25, True)),
+        ({"still_failing": 4, "retry_skipped": "outage"}, None, (4, True)),
+    ],
+)
+def test_stage1_dependency_lookup_failures_count_too(
+    stage4: object, stage1: object, expected: tuple[int, bool]
+) -> None:
+    """Since decision 0029 most dependency lookups are Stage 1's (`intel`, copied from
+    `triage.json` into `correlate.json`): their failures are said with Stage 4's."""
+    correlation: dict[str, object] = {}
+    if stage4 is not None:
+        correlation["dependency_lookups"] = stage4
+    if stage1 is not None:
+        correlation["intel"] = {"known_bad": None, "dependency_lookups": stage1}
+    assert make_report("r", correlation=correlation).dependency_network_failures() == expected
 
 
 def test_the_score_caps_generic_low_rules_and_says_so(tmp_path: Path) -> None:

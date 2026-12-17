@@ -30,7 +30,6 @@ from kitsunox.core.retention import (
     prune,
     prune_caches,
 )
-from kitsunox.core.rules import RuleContext
 from kitsunox.core.run import (
     RESCORE_INFO,
     DataDir,
@@ -127,9 +126,9 @@ from kitsunox.reporting.verdicts import (
     verdict_record,
 )
 from kitsunox.stages.code import run_code_stage
+from kitsunox.stages.intel import TRIAGE_INFO, run_triage_stage
 from kitsunox.stages.review import run_correlate_stage
 from kitsunox.stages.static import record_static
-from kitsunox.stages.triage import triage_run
 from kitsunox.util.disk import DiskSpaceError
 from kitsunox.util.env import env_value
 from kitsunox.util.files import group_writable_umask
@@ -428,12 +427,18 @@ def labels_sync(data_dir: DataDirOption = DEFAULT_DATA_DIR) -> None:
 
 
 @app.command("triage")
-def triage_cmd(run_id: str, data_dir: DataDirOption = DEFAULT_DATA_DIR) -> None:
-    """Stage 1: run the metadata rules on a recorded run; write triage.jsonl and the package
-    batches for Stage 2 (batches.jsonl) into the run directory."""
+def triage_cmd(
+    run_id: str,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    workers: Annotated[int, typer.Option(help="Parallel dependency lookups.")] = 8,
+) -> None:
+    """Stage 1: run the metadata rules and the intel rules (known malware, provenance,
+    dependency lookups in the registry) on a recorded run; write triage.jsonl, the package
+    batches for Stage 2 (batches.jsonl), triage.json and the lookups' record
+    (triage-snapshot.json) into the run directory."""
     data = DataDir(data_dir)
-    manifest = RunManifest.load_json((data.run_dir(run_id) / "manifest.json").read_bytes())
-    candidates, batches = triage_run(data.run_dir(run_id), RuleContext(as_of=manifest.as_of))
+    with data.lock():
+        candidates, batches = run_triage_stage(data, run_id, workers=workers)
     reasons: dict[str, int] = {}
     for candidate in candidates:
         decision = candidate.history[-1]
@@ -510,6 +515,13 @@ def correlate_cmd(
     run_dir = data.run_dir(run_id)
     if not (run_dir / "ast.jsonl").exists():
         typer.echo(f"no ast.jsonl in {run_dir}: run `kitsunox ast {run_id}` first", err=True)
+        raise typer.Exit(code=2)
+    if not (run_dir / TRIAGE_INFO).exists():
+        typer.echo(
+            f"no {TRIAGE_INFO} in {run_dir}: Stage 1 ran without its intel rules (before "
+            f"decision 0029); run `kitsunox triage {run_id}` and the stages after it first",
+            err=True,
+        )
         raise typer.Exit(code=2)
     with data.lock():
         versions = run_correlate_stage(

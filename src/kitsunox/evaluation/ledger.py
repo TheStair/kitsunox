@@ -44,6 +44,7 @@ from kitsunox.core.run import (
     RunManifest,
 )
 from kitsunox.ecosystems.npm.packument import is_registry_placeholder
+from kitsunox.ecosystems.npm.rules.correlate import INTEL_RULES
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.rules.static import RULES as STATIC_RULES
 from kitsunox.stages.code import CODE_RULES
@@ -101,7 +102,9 @@ class LedgerHeader(Persisted):
         description="`rules` in `correlate.json`: the fingerprint of Stage 4's rule set."
     )
     report_score: float | None
-    known_bad: str | None = Field(description="Label set Stage 4's known-malware rule used.")
+    known_bad: str | None = Field(
+        description="Label set the known-malware rules used (Stage 1's since decision 0029)."
+    )
     watchlist: str | None
     pipeline: dict[str, str] | None = Field(
         default=None,
@@ -185,7 +188,8 @@ def pipeline_fingerprints() -> dict[str, str]:
     meaningful when recorded by the process that ran the stages."""
     return {
         "tool": __version__,
-        "stage1": rules_fingerprint(RULES_BY_ECOSYSTEM["npm"]),
+        # Stage 1's metadata rules and, since decision 0029, its intel rules.
+        "stage1": rules_fingerprint([*RULES_BY_ECOSYSTEM["npm"], *INTEL_RULES]),
         "stage2": rules_fingerprint([*STATIC_RULES, *ARTIFACT_RULES_BY_ECOSYSTEM["npm"]]),
         "stage3": rules_fingerprint(CODE_RULES),
         "stage4": rules_fingerprint(CORRELATION_RULES),

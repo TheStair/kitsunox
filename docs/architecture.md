@@ -141,10 +141,10 @@ class Stage(Protocol):  # proposed: stages/ (Stage 1 is a function, stages/triag
 | Stage | Input | Fetches | Output / forward criteria |
 |---|---|---|---|
 | 0 Ingest | change window | `_changes` page(s), packuments, popularity | One `Change` per new version in the window, with the previous version resolved |
-| 1 Metadata | `Change` | nothing (uses snapshot) | Manifest and publish-info rules. Forward on MEDIUM+ or watched package; emit `PackageBatch` per package per run ([stages/triage.md](stages/triage.md)) |
+| 1 Metadata + intel | `Change` | OSV labels, the run's watchlist, packuments of added dependencies (since [0029](decisions/0029-intel-in-stage-1.md); `triage-snapshot.json`) | Manifest and publish-info rules, then the intel rules (known malware, provenance, dependency reputation, revived-with-new-dependency). Forward on a metadata rule's MEDIUM+ or watched package; emit `PackageBatch` per package per run ([stages/triage.md](stages/triage.md)) |
 | 2 Static | `PackageBatch` (all versions of one package in a run + base) | tarballs (every version + base) | Each distinct file content not in the base is analysed once (cached by content hash + rule versions across runs); findings are attributed to the first version containing them. Entropy, blob, URL/IP and keyword rules |
 | 3 AST | `Candidate` | nothing new | tree-sitter parse of changed JS/TS; per-file capability sets; **capability delta** findings |
-| 4 Correlate | every triaged `Candidate` (Stages 2-3's version where they ran) | repo refs + archive at `gitHead`/tag; with `GITHUB_TOKEN`, repository facts for clean comparisons and the previous release's commit against the release's (REST API); OSV labels | Tarball-vs-repo diff, known-malware dependencies, combination rules, score; report on MEDIUM+ or score ≥ `REPORT_SCORE` ([stages/correlate.md](stages/correlate.md)) |
+| 4 Correlate | every triaged `Candidate` (Stages 2-3's version where they ran) | repo refs + archive at `gitHead`/tag; with `GITHUB_TOKEN`, repository facts for clean comparisons and the previous release's commit against the release's (REST API); packuments of packages loaded without being declared | Tarball-vs-repo diff, undeclared-and-missing, follow-ons, git dependencies, score; report on MEDIUM+ or score ≥ `REPORT_SCORE` ([stages/correlate.md](stages/correlate.md)) |
 | Report | final candidates + ledger | n/a | `report.json` (canonical) → per-candidate Markdown + `index.md`; a daily summary per UTC day, pushed to a private reports repository ([0026](decisions/0026-daily-summaries-in-a-private-reports-repository.md)) |
 
 ### Decision records
@@ -205,7 +205,8 @@ stays pending (`STAGES_CATCH_UP`).
   all of Stage 4's outputs.
 - **JSON files** (`manifest.json`, the stage snapshots, `correlate.json`, `capture.json`,
   `rescore.json`, `stages-given-up.json`, the report) are written whole with `atomic_write`.
-  The file that marks a step as done is written last: `static.jsonl` after Stage 2's
+  The file that marks a step as done is written last: `triage.jsonl` after `triage.json` and
+  `triage-snapshot.json` (Stage 1's intel, decision 0029), `static.jsonl` after Stage 2's
   snapshot, `capture-snapshot.json` (which `collect` takes as "captured") after
   `capture.json`, and `correlate.jsonl` after Stage 4's snapshot.
 

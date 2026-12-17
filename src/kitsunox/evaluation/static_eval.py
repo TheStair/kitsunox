@@ -38,6 +38,7 @@ from kitsunox.ecosystems.npm.registry import NpmEcosystem
 from kitsunox.ecosystems.npm.repo import NpmLocator
 from kitsunox.ecosystems.npm.rules.artifact import RULES as NPM_ARTIFACT_RULES
 from kitsunox.ecosystems.npm.rules.artifact import HiddenInstallScript
+from kitsunox.ecosystems.npm.rules.correlate import INTEL_RULES
 from kitsunox.evaluation.datadog import RAW_URL, SAMPLE_LIMITS, ZIP_PASSWORD
 from kitsunox.evaluation.dataset import EvalSample, ExternalSampleSet
 from kitsunox.evaluation.labels import label_store
@@ -46,10 +47,11 @@ from kitsunox.rules.partial import omitted_files
 from kitsunox.rules.static import RULES as STATIC_RULES
 from kitsunox.stages.ast import CapabilityCache, code_change
 from kitsunox.stages.code import CODE_RULES
-from kitsunox.stages.correlate import CorrelationContext, correlate, wants_repo
+from kitsunox.stages.correlate import CorrelationContext, CorrelationRule, correlate, wants_repo
 from kitsunox.stages.gitdeps import NpmGitDependencyLookup
+from kitsunox.stages.intel import NPM, NpmDependencyLookup
 from kitsunox.stages.repo import RepoMemory, compare, with_history, with_trust
-from kitsunox.stages.review import CORRELATION_RULES, NPM, NpmDependencyLookup
+from kitsunox.stages.review import CORRELATION_RULES
 from kitsunox.stages.static import (
     BaseFiles,
     ContentCache,
@@ -76,6 +78,10 @@ Tree = Mapping[str, bytes]
 # Prefix of the `notes` that say what a result was computed with (rule fingerprint, watchlist,
 # lookup counts), as opposed to the ones that count samples something went wrong for.
 ABOUT: Final = "about: "
+# What `pipeline+4` correlates with: Stage 1's intel rules (live they run in Stage 1 since
+# decision 0029), then Stage 4's, as one rule list, so the predictor's answers don't change
+# with the move. W7's `full` collector replaces this with the live stages.
+PREDICTOR_RULES: Final[tuple[CorrelationRule, ...]] = (*INTEL_RULES, *CORRELATION_RULES)
 
 
 def strip_to_package(tree: Tree) -> dict[str, bytes]:
@@ -403,7 +409,7 @@ class Correlated(PipelineWithCode):
             cap=None,
             per_release=None,
         )
-        self.notes[f"{ABOUT}correlation rules {rules_fingerprint(CORRELATION_RULES)}"] = 1
+        self.notes[f"{ABOUT}correlation rules {rules_fingerprint(PREDICTOR_RULES)}"] = 1
         self.notes[f"{ABOUT}watchlist {watchlist_id}"] = 1
         self.notes[f"{ABOUT}labels {labels_id}"] = 1
 
@@ -466,7 +472,7 @@ class Correlated(PipelineWithCode):
             dependencies=self.dependencies,
             source_dependencies=sources,
         )
-        result = correlate(candidate, ctx, CORRELATION_RULES)
+        result = correlate(candidate, ctx, PREDICTOR_RULES)
         self._dependency_notes()
         return result
 

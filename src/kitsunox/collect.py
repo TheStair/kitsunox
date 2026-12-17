@@ -81,13 +81,13 @@ from kitsunox.core.retention import (
     prune_caches,
     update_hold,
 )
-from kitsunox.core.rules import RuleContext
 from kitsunox.core.run import (
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
     RESCORE_INFO,
     RESCORE_ORIGINALS,
     STATIC_SNAPSHOT,
+    TRIAGE_SNAPSHOT,
     DataDir,
     IngestDegradedError,
     IngestRequest,
@@ -124,9 +124,9 @@ from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.stages.capture import CaptureTarget, capture_run, capture_targets, read_triage
 from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.correlate import repo_network_failures, repo_over_budget
+from kitsunox.stages.intel import TRIAGE_INFO, registry_records, run_triage_stage
 from kitsunox.stages.review import run_correlate_stage
 from kitsunox.stages.static import WILL_RETRY, needs_retry, record_static
-from kitsunox.stages.triage import triage_run
 from kitsunox.util.disk import GIB, DiskSpaceError, free_bytes, gib
 from kitsunox.util.env import env_value
 from kitsunox.util.files import atomic_write, share_with_group
@@ -330,8 +330,11 @@ def run_stages(
     outputs are missing; `REPORT_ONLY` redoes just the report), with the capture of dropped
     versions' tarballs after Stage 2 (also on a run resumed at Stage 3 or 4 that has no
     `capture-snapshot.json` yet). Each fetching stage gets its own
-    client (fetchers close theirs). `seeded` (a re-score) starts Stages 2 and 4 and the capture
-    from the run's own snapshots, so what they recorded is served as it was then."""
+    client (fetchers close theirs). `seeded` (a re-score) starts Stages 1, 2 and 4 and the
+    capture from the run's own snapshots, so what they recorded is served as it was then. A run
+    from before Stage 1 had its intel (decision 0029) has no `triage-snapshot.json`: its Stage 1
+    is seeded with the registry records of its `correlate-snapshot.json`, which holds the same
+    dependency requests (Stage 4 made them then)."""
     run_dir = data.run_dir(run_id)
 
     def seed(name: str) -> Snapshot | None:
@@ -349,8 +352,10 @@ def run_stages(
     # (docs/proposals/streaming-stages.md).
     targets: tuple[CaptureTarget, ...] | None = None
     if start <= 2:
-        manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
-        candidates, forwarded = triage_run(run_dir, RuleContext(as_of=manifest.as_of))
+        stage1_seed = seed(TRIAGE_SNAPSHOT)
+        if seeded and stage1_seed is None and (legacy := seed(CORRELATE_SNAPSHOT)) is not None:
+            stage1_seed = registry_records(legacy)
+        candidates, forwarded = run_triage_stage(data, run_id, client=client(), seed=stage1_seed)
         triaged = len(candidates)
         stage1 = sum(c.history[-1].is_flagged() for c in candidates)
         targets = capture_targets(candidates)
@@ -432,6 +437,8 @@ def _capture(
 # What a re-score rewrites, kept once under `RESCORE_ORIGINALS` as the tick wrote it.
 RESCORED_OUTPUTS: Final = (
     "triage.jsonl",
+    TRIAGE_INFO,
+    TRIAGE_SNAPSHOT,
     "batches.jsonl",
     "static.jsonl",
     STATIC_SNAPSHOT,
@@ -448,8 +455,9 @@ def rescore_run(
     data: DataDir, run_id: str, client: Callable[[], httpx.Client | None], now: datetime
 ) -> str:
     """Stages 1-4 and the report again on a finished run, with the current rules, from the
-    run's recorded inputs: its changes, and its Stage 2 and 4 snapshots as seeds (`run_stages`
-    with `seeded`), so only requests today's rules newly need go to the network. Reports
+    run's recorded inputs: its changes, and its Stage 1, 2 and 4 snapshots as seeds
+    (`run_stages` with `seeded`; a run from before decision 0029 seeds Stage 1 from its Stage 4
+    snapshot), so only requests today's rules newly need go to the network. Reports
     written by older rules otherwise stay in the queue until their run is pruned. The first
     re-score keeps the tick's outputs under `before-rescore/`. Verdicts are by version, so they
     carry over. The caller holds the lock."""
@@ -484,13 +492,19 @@ def rescore_run(
 
 
 def _resume_from(run_dir: pathlib.Path) -> int | None:
-    """The first stage whose output is missing (or, for Stage 2, hit network failures)."""
+    """The first stage whose output is missing (or, for Stage 2, hit network failures). A run
+    whose Stage 1 had no intel (`triage.json`: written before decision 0029) and whose Stage 4
+    hasn't run starts again from Stage 1: Stage 4 no longer runs the intel rules, so resuming
+    it at Stage 3 or 4 would lose their findings."""
     static = run_dir / "static.jsonl"
     if not static.exists() or _static_needs_retry(static):
         return 1
+    correlated = (run_dir / "correlate.jsonl").exists()
+    if not correlated and not (run_dir / TRIAGE_INFO).exists():
+        return 1
     if not (run_dir / "ast.jsonl").exists():
         return 3
-    if not (run_dir / "correlate.jsonl").exists():
+    if not correlated:
         return 4
     if not _report_complete(run_dir / REPORT_DIR):
         return REPORT_ONLY

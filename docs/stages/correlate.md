@@ -23,7 +23,11 @@
 > [The package's own record](#the-packages-own-record-npmknown-malwareself-stage-version-28));
 > `STAGE_VERSION` 28. The LOW cap covers only Stage 2's seven generic regexes since step 3
 > (2026-12-17, [decision 0028](../decisions/0028-generic-low-cap.md), [Decision and
-> score](#decision-and-score)); `STAGE_VERSION` 29.
+> score](#decision-and-score)); `STAGE_VERSION` 29. The known-malware, provenance,
+> revived-with-new-dependency and declared-dependency rules, with their lookups, run in Stage 1
+> since step 3 W4 (2026-12-17, [decision 0029](../decisions/0029-intel-in-stage-1.md),
+> [triage.md](triage.md#intel-decision-0029)): Stage 4 keeps the undeclared lookups and copies
+> Stage 1's `triage.json` into `correlate.json`; `STAGE_VERSION` 30.
 
 ## Purpose
 
@@ -35,7 +39,10 @@ decides what a person should review:
 - **Looks up** outside knowledge: does the release depend on a package OSV calls malware, or on
   one registered days ago by accounts unrelated to it, or on one that doesn't exist yet? (A
   dependency-chain attack leaves the dependent's own tarball clean, so Stages 2 and 3 see
-  nothing.)
+  nothing.) Since step 3 W4 these rules run in Stage 1 (`stages/intel.py`,
+  [decision 0029](../decisions/0029-intel-in-stage-1.md)) with the same contract and arrive
+  here as findings; Stage 4 still looks up the packages Stage 3 found loaded without being
+  declared (`npm.undeclared.missing`).
 - **Compares** the release with its source repository at the commit it was built from. Code on
   npm that isn't in git is the mark of a publish with a stolen token, whatever the code does.
 - **Scores** each version and orders the review queue by score.
@@ -57,9 +64,11 @@ uv run kitsunox eval run <dataset> --predictor pipeline+4   # end to end: what w
   (see [Comparison budget](#comparison-budget)): the repository's refs and one source archive
   per commit. Recorded in
   `correlate-snapshot.json` and kept by retention like Stage 2's tarballs. The release's own
-  files come from the blob store (Stage 2 fetched them). For dependencies a release adds that
-  aren't its own, its scope's or watched: their packument (see
-  [Dependency lookups](#dependency-lookups)), recorded in the same snapshot.
+  files come from the blob store (Stage 2 fetched them). For packages Stage 3 found loaded
+  without being declared: their packument (see [Dependency lookups](#dependency-lookups)),
+  recorded in the same snapshot; a name Stage 1 already looked up is taken from
+  `triage-snapshot.json` (and copied into this snapshot), not asked again. The dependencies a
+  release adds are Stage 1's lookups since decision 0029.
 - **Follow-on pass:** the files of a reported release and of its follow-ons, through the
   same fetcher (see [Follow-on releases](#follow-on-releases-correlatefollow-on-stage-version-18));
   almost always already in the blob store. Also reads earlier runs' `follow-on.jsonl` and
@@ -72,8 +81,11 @@ uv run kitsunox eval run <dataset> --predictor pipeline+4   # end to end: what w
   `stage_version` (`STAGE_VERSION`: 2 since the network retries, 3 since failures are
   remembered per request, 4 since the watchlist and dependency lookups, 5 since dependency
   lookups are retried and limited per release; absent means 1), rule
-  fingerprint and report score used, `repo_network` (see below) and `dependency_lookups`
-  (see [Dependency lookups](#dependency-lookups)). `correlate.jsonl` is streamed to
+  fingerprint and report score used, `repo_network` (see below), `dependency_lookups`
+  (Stage 4's own, the undeclared names; see [Dependency lookups](#dependency-lookups)) and,
+  since stage version 30, `intel`: Stage 1's `triage.json` (its label set, watchlist, intel
+  rules' fingerprint and lookup counts). `known_bad` is the label set the known-malware rules
+  used (Stage 1's since then; Stage 4 no longer loads one). `correlate.jsonl` is streamed to
   `correlate.jsonl.tmp` and renamed into place last, after `correlate.json` and
   `correlate-snapshot.json`, so a run that has it has finished Stage 4 (see
   [architecture](../architecture.md#stage-outputs-are-atomic)).
@@ -187,8 +199,18 @@ the [0010 addendum](../decisions/0010-stage4-correlation-and-repo-comparison.md#
 
 ## Dependency lookups
 
+> **Since step 3 W4 ([decision 0029](../decisions/0029-intel-in-stage-1.md)) these lookups run
+> in Stage 1** with the rules that use them (`stages/intel.py`): recorded in
+> `triage-snapshot.json`, counted in `triage.json` (copied into `correlate.json` as `intel`).
+> The plan, limits, retries and failures below are unchanged. Stage 4 keeps the lookups of the
+> names `undeclared_lookups` yields: its plan replays Stage 1's declared claims without fetching
+> them and claims the undeclared names after them, under the same caps, as the single plan did
+> (`NpmDependencyLookup(names="undeclared")`); a name Stage 1 looked up is answered from its
+> recorded response. Its counts are `correlate.json`'s `dependency_lookups`, and the report adds
+> both stages' failures.
+
 `npm.dependency.fresh-foreign` needs to know when a dependency first existed and who publishes
-it, and `npm.dependency.missing` whether it exists at all. `NpmDependencyLookup` (`stages/review.py`, a `DependencyLookup`) gets it from the
+it, and `npm.dependency.missing` whether it exists at all. `NpmDependencyLookup` (`stages/intel.py`, a `DependencyLookup`) gets it from the
 dependency's packument.
 
 - **Which names:** `foreign_added_dependencies` (`ecosystems/npm/rules/correlate.py`): registry
@@ -197,10 +219,11 @@ dependency's packument.
   the run's watchlist, and not `workspace:` siblings. Both dependency rules and the lookup plan
   use it. The proposal measured ~640 such names a day (~27 an hourly tick).
 - **One request per name per pass**, the request Stage 0 sends (`NpmEcosystem.packument`,
-  `Accept: application/json`), through the run's `HttpFetcher`: recorded in
-  `correlate-snapshot.json` and replayed. Not kept across runs (packuments change).
-  `correlate_run` looks up every planned name before any rule runs, so the rules only read
-  answers and a retry pass can still change them.
+  `Accept: application/json`), through the run's `HttpFetcher`: recorded in the stage's
+  snapshot (`triage-snapshot.json` in Stage 1, `correlate-snapshot.json` before decision 0029
+  and for Stage 4's undeclared names) and replayed. Not kept across runs (packuments change).
+  Each stage looks up every planned name before any rule runs (`stages/intel.intel`,
+  `correlate_run`), so the rules only read answers and a retry pass can still change them.
 - **Plan and limits** (`plan()`, called with every version before any lookup):
   - **Updates first**, then new packages, each in run order. On an update this rule is the one
     signal Stages 2-3 can't supply; a new package's own code they read anyway.
@@ -242,8 +265,9 @@ dependency's packument.
   `MISSING`: `fresh-foreign` gives nothing for it, and since `STAGE_VERSION` 12
   `npm.dependency.missing` reports it (below). (Before `STAGE_VERSION` 5 a malformed document
   was `MISSING`, so a captive portal page silently cleared the dependency.) A 404 is recorded in
-  `correlate-snapshot.json` like any response, so a replay answers `MISSING` again.
-- **`dependency_lookups` in `correlate.json`:** `cap`, `per_release`, `names` (distinct names
+  the stage's snapshot like any response, so a replay answers `MISSING` again.
+- **`dependency_lookups` in `triage.json`** (and in `correlate.json` before decision 0029;
+  there it now counts Stage 4's undeclared names only): `cap`, `per_release`, `names` (distinct names
   the rule would look up), `capped` (over either limit), `releases_limited` (releases with
   names over the per-release limit), `looked_up`, `found`, `missing` (404), `failed` (not
   fetched, for any reason, after retries), then as for `repo_network`: `first_pass` (names
@@ -895,16 +919,21 @@ Rules over it:
 
 ## Rules
 
+The first seven rules below (through `npm.dependency.name-embeds-popular`, except
+`npm.undeclared.missing`) run in Stage 1 since step 3 W4 ([decision
+0029](../decisions/0029-intel-in-stage-1.md), marked *Stage 1*); their findings reach Stage 4
+with the candidate. Reports label them `Stage 1: intel`.
+
 | Rule | Fires when | Severity | Weight |
 |---|---|---|---|
-| `npm.provenance.githead-dropped` (v2) | the previous release recorded `gitHead`, this one doesn't. Weight 1 when Stage 1's `npm.publish-method.downgrade` fired on the same release: both then say it left the CI path, and given a downgrade a dropped `gitHead` is no commoner among malicious samples (34 of 149 `vm-day1` downgrades, 23%) than among live benign verdicts (81 of 273, 30%) (v2, [round 5 K](../proposals/precision-round5-K.md) G1) | LOW | 2 |
-| `npm.dependency.known-malware` (v3) | an added (or re-pointed) runtime dependency, or its `npm:` alias target, is malware in every version per an OSV record published by `as_of`. LOW (weight 1) when the specifier only matches npm's empty `0.0.1-security` holding package (`fs: ^0.0.1-security`, what `npm install fs` writes), or when a Unity (UPM) package (`unity` field) depends on a `com.unity.*` built-in module, which Unity resolves from its own registry while the npm names are malware squats (v3) | HIGH | 5 |
-| `npm.known-malware.self` (v1) | the package's own OSV `MAL-` record (in the run's label set, published by `as_of`) lists this version, holds it in a range, or calls every version malware; never on a registry placeholder. An all-versions record that doesn't name a release published more than 90 days after it gives an INFO note instead (The package's own record, above) | HIGH | 5 |
-| `npm.combination.revived-with-new-dependency` (v6) | `npm.dormant-revived` and `npm.dependency.added` both fired, on a release (not a prerelease). LOW (weight 1) when the previous release's publisher publishes this one: the package's own maintainer coming back (v2; since v5 also when maintainers were added, none of whom published it); LOW (weight 1) too when the release carries a provenance attestation (v3) or was published through trusted publishing (v4), starts a new major version (v6), or adds only packages the previous release already declared as dev or peer dependencies (v6) | MEDIUM | 2 |
-| `npm.dependency.fresh-foreign` (v4) | an added dependency (not the package, its scope or watched) was first published (earliest `time[v]` ≤ `as_of`) less than 7 days before this release, and none of its accounts (maintainers and `_npmUser` of its versions by `as_of`, else its top-level maintainers) is a maintainer or publisher of this release or the previous one. No account data on either side, or a failed lookup: INFO "not evaluated" instead; dependencies over the lookup limits: one INFO for all of them. LOW (weight 1) when this release is a prerelease, which npm installs only when asked for it (v3, [round 3](../proposals/precision-round3.md) X7), and when the dependency's npm scope also holds a package on the run's watchlist (v4, [round 4 C](../proposals/precision-round4-C.md) F1) | MEDIUM | 3 |
-| `npm.dependency.missing` | an added dependency (as for `fresh-foreign`) was 404 when the run looked it up, and its name is unrelated to the release's (Missing dependencies, above). INFO, weight 0, when it looks like a sibling: exact specifier equal to the release's version, a name that extends the release's or starts with the same part, or a scope kin to the release's name (watched names never count), and an alias into JSR's `@jsr/` scope (v2) | MEDIUM | 3 |
+| `npm.provenance.githead-dropped` (v2), *Stage 1* | the previous release recorded `gitHead`, this one doesn't. Weight 1 when Stage 1's `npm.publish-method.downgrade` fired on the same release: both then say it left the CI path, and given a downgrade a dropped `gitHead` is no commoner among malicious samples (34 of 149 `vm-day1` downgrades, 23%) than among live benign verdicts (81 of 273, 30%) (v2, [round 5 K](../proposals/precision-round5-K.md) G1) | LOW | 2 |
+| `npm.dependency.known-malware` (v3), *Stage 1* | an added (or re-pointed) runtime dependency, or its `npm:` alias target, is malware in every version per an OSV record published by `as_of`. LOW (weight 1) when the specifier only matches npm's empty `0.0.1-security` holding package (`fs: ^0.0.1-security`, what `npm install fs` writes), or when a Unity (UPM) package (`unity` field) depends on a `com.unity.*` built-in module, which Unity resolves from its own registry while the npm names are malware squats (v3) | HIGH | 5 |
+| `npm.known-malware.self` (v1), *Stage 1* | the package's own OSV `MAL-` record (in the run's label set, published by `as_of`) lists this version, holds it in a range, or calls every version malware; never on a registry placeholder. An all-versions record that doesn't name a release published more than 90 days after it gives an INFO note instead (The package's own record, above) | HIGH | 5 |
+| `npm.combination.revived-with-new-dependency` (v6), *Stage 1* | `npm.dormant-revived` and `npm.dependency.added` both fired, on a release (not a prerelease). LOW (weight 1) when the previous release's publisher publishes this one: the package's own maintainer coming back (v2; since v5 also when maintainers were added, none of whom published it); LOW (weight 1) too when the release carries a provenance attestation (v3) or was published through trusted publishing (v4), starts a new major version (v6), or adds only packages the previous release already declared as dev or peer dependencies (v6) | MEDIUM | 2 |
+| `npm.dependency.fresh-foreign` (v4), *Stage 1* | an added dependency (not the package, its scope or watched) was first published (earliest `time[v]` ≤ `as_of`) less than 7 days before this release, and none of its accounts (maintainers and `_npmUser` of its versions by `as_of`, else its top-level maintainers) is a maintainer or publisher of this release or the previous one. No account data on either side, or a failed lookup: INFO "not evaluated" instead; dependencies over the lookup limits: one INFO for all of them. LOW (weight 1) when this release is a prerelease, which npm installs only when asked for it (v3, [round 3](../proposals/precision-round3.md) X7), and when the dependency's npm scope also holds a package on the run's watchlist (v4, [round 4 C](../proposals/precision-round4-C.md) F1) | MEDIUM | 3 |
+| `npm.dependency.missing`, *Stage 1* | an added dependency (as for `fresh-foreign`) was 404 when the run looked it up, and its name is unrelated to the release's (Missing dependencies, above). INFO, weight 0, when it looks like a sibling: exact specifier equal to the release's version, a name that extends the release's or starts with the same part, or a scope kin to the release's name (watched names never count), and an alias into JSR's `@jsr/` scope (v2) | MEDIUM | 3 |
 | `npm.undeclared.missing` | a package Stage 3's `npm.undeclared-package` names (loaded at module load, not declared; not own scope, watched or a sibling) was 404 when the run looked it up (Undeclared and missing, above). INFO, weight 0, when the lookup failed or was over the limits | MEDIUM | 3 |
-| `npm.dependency.name-embeds-popular` | an added unscoped dependency (not watched) is, lowercased without `-_.`, a name with ≥ 1M downloads a month on the watchlist (≥ 5 characters) plus a prefix or suffix of 1-8 characters (`easy-day-js` / `dayjs`); not when its record (already looked up) shares an account with this release (`react-dom-utils` from React's maintainers) | LOW | 1 |
+| `npm.dependency.name-embeds-popular`, *Stage 1* | an added unscoped dependency (not watched) is, lowercased without `-_.`, a name with ≥ 1M downloads a month on the watchlist (≥ 5 characters) plus a prefix or suffix of 1-8 characters (`easy-day-js` / `dayjs`); not when its record (already looked up) shares an account with this release (`react-dom-utils` from React's maintainers) | LOW | 1 |
 | `npm.git-dependency` (v2) | a version adds or changes a dependency from outside the registry: the install rules' findings on a GitHub dependency's install code, each with its own rule id, severity and weight and `dep:<name>@<commit12>/` evidence; an INFO summary (commit, scripts npm runs, what the install code uses); an INFO `Not evaluated:` note when it wasn't read (Git dependencies, above) | INFO (its findings: theirs) | 0 |
 | `npm.git-dependency.build-only` | inside a git dependency: every command npm runs for it is an accepted build tool or, in `prepare` and the other git-only hooks, `tsc` / `publint` / removing build output (Git dependencies, above). Explains the dependency's `npm.install-hook` (LOW, weight 1) | INFO | 0 |
 | `repo.compared` | a comparison was attempted: what it found, or why there was none | INFO | 0 |

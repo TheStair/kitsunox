@@ -7,9 +7,12 @@ human should review.
   signals, and two weak signals together can be worth a look: on `day1`, most malicious
   updates the pipeline missed were never routed, and many had the same two LOW findings.
 - **Correlation rules** see the whole `Candidate`: the change and every finding so far. Some
-  read outside data through the `CorrelationContext` (known-malware records, the comparison
-  with the source repository, the registry records of new dependencies, the run's
-  watchlist); combination rules read only the findings.
+  read outside data through the `CorrelationContext` (the comparison with the source
+  repository, the registry records of packages loaded without being declared, the run's
+  watchlist); combination rules read only the findings. The rules that need only Stage 1's
+  view and outside data (known malware, provenance, the declared dependencies' records) share
+  this contract but run in Stage 1 since step 3 W4 (`stages/intel.py`, decision 0029); their
+  findings arrive with the candidate.
 - **Score** (`core/scoring.py`, re-exported here): each rule counts once, at its largest
   weight (Stage 2 reports one finding per file, and twenty matching files are not twenty
   signals); INFO counts nothing; the seven generic Stage 2 regexes (`GENERIC_LOW`) together
@@ -119,8 +122,12 @@ STAGE_ID: Final = "correlate"
 # 29 (step 3 W2, decision 0028): the LOW cap covers only Stage 2's seven generic regexes
 # (`core/scoring.GENERIC_LOW`, at most `GENERIC_LOW_CAP`); other LOW-only rules count in full,
 # so LOW findings alone can report a version (a takeover's metadata signals together).
+# 30 (step 3 W4, decision 0029): the known-malware, provenance and declared-dependency rules
+# and their lookups moved to Stage 1 (`stages/intel.py`); Stage 4 looks up only the packages
+# Stage 3 found loaded without being declared, and copies Stage 1's `triage.json` into
+# `correlate.json` (`intel`).
 # Output without the field is 1.
-STAGE_VERSION: Final = 29
+STAGE_VERSION: Final = 30
 CORRELATE_INFO: Final = "correlate.json"
 # Repository (and dependency) lookups that failed on the network are tried again after the
 # first pass, at most this many times, and only while a pass still recovers some (decision 0010
@@ -914,6 +921,7 @@ def correlate_run(
     follow_on: FollowOnLookup | None = None,
     history: Mapping[tuple[str, str], ReportedRelease] | None = None,
     sources: SourceDependencyLookup | None = None,
+    intel: Mapping[str, object] | None = None,
     finish: Callable[[], None] | None = None,
 ) -> CandidateFile:
     """Stage 4 over a run Stage 3 has processed. Reads every triaged version
@@ -939,6 +947,9 @@ def correlate_run(
     previous release is there instead of in this run is checked against it the same way. The
     run writes its own reported releases with payload evidence to `FOLLOW_ON_INDEX` and the
     `history` entries it used to `FOLLOW_ON_HISTORY`, so a re-score can read exactly those.
+
+    `intel`: what Stage 1's intel recorded (`triage.json`, decision 0029), copied into
+    `correlate.json` as `intel`; its label set is `known_bad` there when `ctx` has none.
 
     With `sources`, every version's dependencies installed from source are read after the
     repository comparisons (`SourceDependencyLookup.plan` first, with every version), retried
@@ -1075,7 +1086,8 @@ def correlate_run(
         errors = network.pop("errors")  # last in `repo_network`, after the counts
         info = {
             "as_of": ctx.as_of.isoformat(),
-            "known_bad": ctx.known_bad.id if ctx.known_bad else None,
+            # The label set the known-malware rules used: Stage 1's since decision 0029.
+            "known_bad": ctx.known_bad.id if ctx.known_bad else (intel or {}).get("known_bad"),
             "watchlist": ctx.watchlist.id if ctx.watchlist else None,
             "stage_version": STAGE_VERSION,
             "rules": rules_fingerprint(rules),
@@ -1115,6 +1127,8 @@ def correlate_run(
             }
         if follow_on is not None:
             info["follow_on"] = follow_info
+        if intel is not None:
+            info["intel"] = dict(intel)
         atomic_write(run_dir / CORRELATE_INFO, json.dumps(info, indent=2).encode())
         if finish is not None:
             finish()

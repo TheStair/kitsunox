@@ -18,6 +18,7 @@ from kitsunox.core.retention import DEFAULT_RETENTION, RetentionPolicy
 from kitsunox.core.run import DataDir, IngestRequest, PopularityMode, record_ingest
 from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REPLICATE_URL, NpmEcosystem
 from kitsunox.notify import Message, Tick, TickRecord, append_tick, read_ticks
+from kitsunox.stages.review import run_correlate_stage
 from kitsunox.util.disk import GIB, DiskSpaceError
 
 runner = CliRunner()
@@ -222,7 +223,10 @@ def test_triage_writes_candidates(tmp_path: Path, router: Router) -> None:
     result = runner.invoke(app, ["triage", run_id, "--data-dir", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert result.stdout.startswith("0 changes, 0 forwarded")
-    assert (DataDir(tmp_path).run_dir(run_id) / "triage.jsonl").exists()
+    run_dir = DataDir(tmp_path).run_dir(run_id)
+    # Stage 1's intel records what it used and its lookups (decision 0029).
+    for name in ("triage.jsonl", "triage.json", "triage-snapshot.json"):
+        assert (run_dir / name).exists(), name
 
 
 def test_static_needs_triage_first(tmp_path: Path, router: Router) -> None:
@@ -251,6 +255,20 @@ def test_ast_needs_static_first(tmp_path: Path, router: Router) -> None:
     result = runner.invoke(app, ["report", run_id, "--data-dir", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert result.stdout.startswith("0 versions, 0 to review")
+
+
+def test_correlate_refuses_a_run_whose_stage1_had_no_intel(tmp_path: Path, router: Router) -> None:
+    """Decision 0029: Stage 4 no longer runs the intel rules, so a run whose Stage 1 ran before
+    them (no `triage.json`) would lose their findings."""
+    run_id = recorded_run(tmp_path, router)
+    for stage in ("triage", "static", "ast"):
+        assert runner.invoke(app, [stage, run_id, "--data-dir", str(tmp_path)]).exit_code == 0
+    run_dir = DataDir(tmp_path).run_dir(run_id)
+    (run_dir / "triage.json").unlink()
+    result = runner.invoke(app, ["correlate", run_id, "--data-dir", str(tmp_path)])
+    assert result.exit_code == 2 and "without its intel rules" in result.output
+    with pytest.raises(ValueError, match="without its intel rules"):
+        run_correlate_stage(DataDir(tmp_path), run_id)
 
 
 def test_report_daily_prints_one_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

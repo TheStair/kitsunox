@@ -20,6 +20,12 @@ Reasons 3 to 6 route code to Stage 2 that has no metadata signal (the "hybrid" p
 on 2026-10-27; numbers in `docs/stages/static.md`). The decision and its reason are recorded on
 the candidate, so per-stage metrics can be computed.
 
+`triage()` is a pure function of the change and `as_of`. Since step 3 (W4, decision 0029)
+`triage_run` also runs Stage 1's intel after it when given one (`stages/intel.py`: known
+malware, provenance and the dependency rules, with the label set, the watchlist and registry
+lookups), so Stage 1 as a whole is no longer a pure function of `changes.jsonl` and `as_of`. The
+intel adds findings only; the forward decision is still the metadata rules'.
+
 Forwarded work is handed to Stage 2 as `PackageBatch`es: one per package per run, holding every
 version of that package in the run (also the unflagged ones: they are cheap once the package is
 being looked at anyway). See `PackageBatch` for why the batch is not reduced to its newest
@@ -28,7 +34,7 @@ version.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Final
 
@@ -132,13 +138,22 @@ def _publish_order(candidate: Candidate) -> tuple[str, str]:
     return (published.isoformat() if published else "", candidate.change.new.ref.version)
 
 
+# A step run over every triaged candidate before anything is written (`stages/intel.py`:
+# rules that read outside data and the network). It returns the candidates, in order.
+IntelStep = Callable[[Sequence[Candidate]], Sequence[Candidate]]
+
+
 def triage_run(
-    run_dir: Path, ctx: RuleContext
+    run_dir: Path, ctx: RuleContext, *, intel: IntelStep | None = None
 ) -> tuple[tuple[Candidate, ...], tuple[PackageBatch, ...]]:
     """Triage every change of a recorded run. Writes `triage.jsonl` (one Candidate per change,
     in the run's change order) and `batches.jsonl` (the forwarded PackageBatches, by package).
-    `ctx.as_of` should be the run's `as_of`."""
+    `ctx.as_of` should be the run's `as_of`. `intel` (Stage 1's intel, decision 0029) adds its
+    findings to the triaged candidates before the batches are formed and anything is written;
+    it doesn't change the decisions."""
     candidates = tuple(triage(c, ctx) for c in read_changes(changes_file(run_dir)))
+    if intel is not None:
+        candidates = tuple(intel(candidates))
     batches = batch_forwarded(candidates)
     write_jsonl(run_dir / "triage.jsonl", candidates)
     write_jsonl(run_dir / "batches.jsonl", batches)
