@@ -286,7 +286,7 @@ def render_sample(sample: DailySample) -> str:
         "Label-blind: chosen by hash, before any label is read. Review each version by what its "
         "code does (decision 0015) and record the verdict with:",
         "",
-        "    kitsunox live verdict RUN_ID NAME VERSION malicious|unwanted|benign --by NAME",
+        "    kitsunox live verdict RUN_ID NAME VERSION malicious|benign --by NAME",
         "    kitsunox live verdict RUN_ID NAME VERSION unverified --reason "
         "gone|remote|obfuscated|binary --by NAME",
         "",
@@ -316,12 +316,14 @@ def render_sample(sample: DailySample) -> str:
 class StratumBound(Record):
     population: int
     sampled: int
-    reviewed: int = Field(description="With a malicious, unwanted or benign verdict.")
-    malicious: int
-    unwanted: int = 0
-    upper: float | None = Field(
-        description="95% upper bound on the flag-worthy (malicious or unwanted) share."
+    reviewed: int = Field(
+        description="With a malicious or benign verdict (a legacy unwanted one counts, as benign)."
     )
+    malicious: int
+    unwanted: int = Field(
+        default=0, description="Of the reviewed, legacy `unwanted` verdicts (decision 0031)."
+    )
+    upper: float | None = Field(description="95% upper bound on the malicious share.")
 
 
 def sample_bound(
@@ -329,11 +331,11 @@ def sample_bound(
     verdicts: Mapping[tuple[str, str], VerdictRecord],
     windows: Mapping[str, tuple[date, date]] | None = None,
 ) -> dict[str, object]:
-    """Per window (by sample day) and overall: per stratum, the reviewed share found
-    flag-worthy (malicious or unwanted) and its 95% upper bound (exact `zero_bound` when none
-    was), and the population-weighted bound on unlabeled flag-worthy versions among unreported
-    ones. Reviewed means the behaviour was seen: `unverified` verdicts don't count. The bound
-    holds for malware alone too, since malicious versions are a subset."""
+    """Per window (by sample day) and overall: per stratum, the reviewed share found malicious
+    (`FLAG_WORTHY`; decision 0031 retired `unwanted`, and a legacy one counts as benign) and
+    its 95% upper bound (exact `zero_bound` when none was), and the population-weighted bound
+    on unlabeled malicious versions among unreported ones. Reviewed means the behaviour was
+    seen: `unverified` verdicts don't count."""
     chosen = list(samples)
     groups: dict[str, list[DailySample]] = {"all": chosen}
     for name, (start, end) in (windows or {}).items():

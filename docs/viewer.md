@@ -19,16 +19,16 @@ code; the only thing it writes is the verdict log.
 
 ## Reviewing
 
-Each version in the queue has buttons for the four verdicts
-([decision 0015](decisions/0015-reviewer-verdicts.md), addendum "four categories"):
-**Malicious**, **Unwanted**, **Benign**, and **Unverified: why?**, which opens (a `<details>`,
+Each version in the queue has buttons for the three verdicts
+([decision 0015](decisions/0015-reviewer-verdicts.md); [decision 0031](decisions/0031-unwanted-removed.md)
+removed *unwanted*): **Malicious**, **Benign**, and **Unverified: why?**, which opens (a `<details>`,
 no script) one button per reason: *code gone*, *remote payload*, *obfuscated*, *binary
 payload*. An unverified verdict can't be sent without its reason. The entry page has the same
 buttons with a note, the version's verdict and its history, and **Back to
 the queue** once it has one. A verdict takes the version out of the queue at once (and out of
 `queue.json` and `index.md` on the next tick); a package with no version left disappears from
-it. The header links each verdict's page (`/verdicts/malicious`, `/verdicts/unwanted`,
-`/verdicts/benign`, `/verdicts/unverified`): every version with that verdict now, most recent first, with its score,
+it. The header links each verdict's page (`/verdicts/malicious`, `/verdicts/benign`,
+`/verdicts/unverified`): every version with that verdict now, most recent first, with its score,
 severity, rules, publisher, the reviewer, the time and the note, and a link to the entry while
 its run is kept; an unverified version shows its reason as a tag. The queue page opens with the
 tally ("Verified malicious: N", then every category, unverified split by reason), and so does
@@ -39,15 +39,15 @@ A queued version that looks like one you cleared (same package, publisher and ru
 version with a benign verdict) says "like 1.2.3, which you cleared"; it stays in the queue.
 
 A version that npm has since removed, or that an OSV `MAL-` record covers, is marked
-**Confirmed since** on the queue, verdict and entry pages, and the queue page lists benign,
-unwanted or unverified verdicts confirmed since under "Review these again" (a check, never part of a
+**Confirmed since** on the queue, verdict and entry pages, and the queue page lists benign
+or unverified verdicts confirmed since under "Review these again" (a check, never part of a
 score; [decision 0016](decisions/0016-after-the-fact-confirmations.md)). The flags come from
 `queue.json`, so they appear after the next tick or `kitsunox queue`.
 
 The log is `data/verdicts/npm.jsonl` (`reporting.verdicts`), append-only: the last record for a
 version is its verdict, and the whole history is kept. Each record copies the entry as reviewed,
 so the verdict pages outlive the run's 7 days. From a shell, `kitsunox verdict <run_id> <rank>
-malicious|unwanted|benign|reopened [--note TEXT] [--by NAME] [--probe]`, or `... unverified
+malicious|benign|reopened [--note TEXT] [--by NAME] [--probe]`, or `... unverified
 --reason gone|remote|obfuscated|binary`, records the same thing (an analyst records under its
 own name, so the owner can tell its verdicts from theirs and override them), and `kitsunox
 verdicts [KIND]` lists them with the tally. `--reason` is required for `unverified` and refused
@@ -56,6 +56,10 @@ and says where it is now: a run's report is rebuilt, and its ranks can move, whe
 arrives later (or, before decision 0022 removed Stage 5, its results), so a rank copied earlier can point at another package
 (three re-review records hit the wrong version on 2026-11-10 and were restored). Records written before 2026-11-08 as `inconclusive` still load, shown as
 unverified with "no reason (was inconclusive)" until a newer record reclassifies them.
+Records written as `unwanted` (2026-11-08 to 2026-12-17) still load too: they count and are
+listed as benign, tagged "was unwanted (legacy)" (`[legacy unwanted]` in `kitsunox
+verdicts`), and only live evaluation's secondary `behaviour` matrix reads them as positives
+(decision 0031). Neither the viewer nor the commands record a new one.
 
 ### What counts as malicious
 
@@ -70,16 +74,17 @@ publish dependency-confusion and bug-bounty probes, often in bulk, and many carr
   npm and OSV agree: every probe npm removed after we reported it sent machine data out.
 - **Benign** if it only does something local with no network: opens calc.exe, writes a marker
   file in the package or project.
-- **Unwanted** when the behaviour is seen in full and is covert or intrusive but not harmful
-  enough to call malware, like an antivirus "PUA": an install-time beacon that carries only a
-  marker (no hostname, user, path, environment or credentials), or a WhatsApp Baileys fork that
-  auto-follows, joins or mutes channels, hidden or disclosed (owner, 2026-11-08; malicious only
-  with evidence that the follow spreads malware, benign when the follow is opt-in).
+- **Benign** too when the behaviour is seen in full and is covert or intrusive but not
+  malware, like an antivirus "PUA": an install-time beacon that carries only a marker (no
+  hostname, user, path, environment or credentials), or a WhatsApp Baileys fork that
+  auto-follows, joins or mutes channels (malicious only with evidence that the follow spreads
+  malware). These were **unwanted** from 2026-11-08; decision 0031 removed that category, so
+  the pipeline is judged on malware alone and a report on such a version is a false positive.
 - **Unverified** when we couldn't confirm what it does, with the reason: `gone` (unpublished or
   never captured), `remote` (the payload comes from a repository or URL we couldn't see),
   `obfuscated` (we couldn't decode it; there is no sandbox to run it since decision 0022) or `binary` (an unexplained
   native or binary payload). Code that is staged but not yet armed (it collects data but only
-  sends it to 127.0.0.1) was "inconclusive" before; it fits none of the four definitions
+  sends it to 127.0.0.1) was "inconclusive" before; it fits none of the definitions
   cleanly and is left to the owner case by case (flagged in the 2026-11-08 reclassification).
 
 Tick **Research probe** on the entry page (or the package form, or `kitsunox verdict ...
@@ -131,14 +136,14 @@ can read every report, so prefer the SSH tunnel.
 
 | Path | What |
 |---|---|
-| `/` | The dashboard: the newest live report's headline (flag-worthy recall and precision of window `all`, with their Wilson intervals and k of n) with the strict and OSV-truth matrices beside it, the number of misses, the verdict tally, the queue's size, the newest sample day's progress, and the newest run (as of, versions, reported). How old the labels and the queue are is measured against the newest run's `as_of`, not the clock. Until 2026-11-09 `/` was the queue; old bookmarks land here, one click from it. |
+| `/` | The dashboard: the newest live report's headline (malicious recall and precision of window `all`, strict truth, with their Wilson intervals and k of n) with the behaviour-truth and OSV-truth matrices beside it, the number of misses, the verdict tally, the queue's size, the newest sample day's progress, and the newest run (as of, versions, reported). How old the labels and the queue are is measured against the newest run's `as_of`, not the clock. Until 2026-11-09 `/` was the queue; old bookmarks land here, one click from it. |
 | `/queue` | The review queue (`data/queue/queue.json`, without versions that have a verdict now): the verdict tally, then packages ranked by score, then severity, then name. Each row has the score, severity, every reported version (newest first, each linking to its entry in the run that reported it most strongly, with verdict buttons), the rules with the number of versions they fired on, watched, and last publish time. Unreadable reports the queue left out are listed with links to their runs. |
 | `/results` | The newest live report (`data/eval/live/reports/live-*.json`); see [Results](#results). |
 | `/results/<dataset>` | Any live report on disk, by its dataset id (`live-YYYYMMDDTHHMMSSZ`, the label set's id). |
 | `/results/sample` | The newest day's label-blind review sample (`data/eval/live/sample/<day>.json`); see [Results](#results). |
 | `/results/sample/<day>` | One day's sample (`YYYY-MM-DD`). |
 | `/verdicts` | The verdict tally and a link to each category. |
-| `/verdicts/<kind>` | Every version whose verdict is `malicious`, `unwanted`, `benign` or `unverified` now (see [Reviewing](#reviewing)). |
+| `/verdicts/<kind>` | Every version whose verdict is `malicious`, `benign` (legacy `unwanted` records included) or `unverified` now (see [Reviewing](#reviewing)). |
 | `POST /verdict` | Records a verdict from a form, then redirects back (303): to the page that sent it, `/queue` for the queue's forms and for a missing or foreign `back`. See the security table. |
 | `/runs` | Runs with a `report/report.json`, newest first, 50 per page (`/runs/page/N`): release window, versions analysed, how many to review, counts by severity, and a note when Stage 4 couldn't compare versions with their repository because of the network. |
 | `/runs/<run_id>` | One run's report: summary, the network warning, the versions to review (rank, package, score, severity, top three rules, watched), and Stage 4's settings (`correlate.json`) in a collapsed block. |
@@ -188,23 +193,23 @@ against either. Definitions are in [evaluation.md](evaluation.md#live-evaluation
 
 - **Facts:** dataset and its SHA-256 prefix, labels as of (and whether that is before, during
   or after the rule freeze, window B, 2026-11-25 to 2026-12-02), label set, headline D,
-  versions (window `all`, and `catch-up` counted apart), flag-worthy versions and misses,
+  versions (window `all`, and `catch-up` counted apart), malicious versions and misses,
   operational loss (runs that never finished, with their changes) and pending runs. A
   collapsed "How to read the matrices" explains the cells.
 - **Per window**, `all` first, then the report's own (A, B, catch-up); a window with no
   versions says so. The headline matrix as a 2x2 grid (reported / not reported against
-  flag-worthy / benign; FP with how many are unreviewed), then every matrix:
+  malicious / benign; FP with how many are unreviewed), then every matrix:
 
   | Row | What it is |
   |---|---|
-  | Flag-worthy, behaviour truth (**headline**) | A verdict wins (malicious and unwanted positive, benign negative, unverified left out), then an OSV record. |
+  | Malicious, strict truth (**headline**, decision 0031) | A verdict wins (malicious positive, benign and a legacy unwanted negative, unverified left out), then an OSV record. |
   | Best / worst case | The headline with the unverified versions put back as the pipeline decided / the opposite: the true value lies between. |
-  | Strict (and its best / worst) | Malware only: unwanted is a negative. |
+  | Behaviour truth (and its best / worst) | The headline until decision 0031, kept for continuity with window B: a legacy unwanted verdict is a positive. Equal to the headline when there is none. |
   | OSV truth (**conservative**) | An OSV record wins over any verdict, so no reviewer can clear a labeled version. |
   | OSV only | Verdicts ignored. |
   | + takedowns | npm takedowns without an OSV record count as positives (sensitivity). |
   | Current report after re-scores | Flagged = the report after re-scores (recall only). |
-  | Operated | Behaviour truth, flagged = any report, audit catches included. The headline counts only reports enforce mode reaches by its funnel or the follow-on pass (`via`, step 3 W6). |
+  | Operated | Strict truth, flagged = any report, audit catches included. The headline counts only reports enforce mode reaches by its funnel or the follow-on pass (`via`, step 3 W6). |
   | D = 3, D = 14 | The headline with another benign delay. |
 
   Each with TP, FP (unreviewed), FN, TN, recall, precision and FP rate (each with its Wilson
@@ -217,13 +222,14 @@ against either. Definitions are in [evaluation.md](evaluation.md#live-evaluation
 - **Label timing** and the **review sample's upper bounds**, as in the Markdown. The funnel's
   per-gate loss, labelled positives by exit and enforce cost tables are in the Markdown report
   only (`data/eval/live/reports/live-<id>.md`).
-- **Misses:** every flag-worthy version that wasn't reported (name, version, run, cause,
+- **Misses:** every malicious version (headline truth) that wasn't reported (name, version, run, cause,
   shape, OSV ids, verdict at the labels' time, tarball, score). Package text is escaped like
   every other page. A miss has no entry page of its own (it wasn't reported); it links to the
   entry its current verdict was recorded on, if any, and to its run while the run's report is
   on disk.
-- **Trend:** every build in `log.jsonl`, newest first (built, dataset, versions, flag-worthy
-  recall with k/n and precision, strict reported/total, unverified, newly labeled and how many
+- **Trend:** every build in `log.jsonl`, newest first (built, dataset, versions, headline
+  recall with k/n and precision (a line from before decision 0031 is marked "behaviour
+  truth"), strict reported/total, unverified, newly labeled and how many
   of those were reported, sample versions unreviewed), and from two builds on an inline SVG
   line chart of recall (solid, circles) and precision (dashed, squares). The chart has no
   script and no `style=`: the stylesheet colours it by class, each point carries a native
@@ -233,7 +239,7 @@ against either. Definitions are in [evaluation.md](evaluation.md#live-evaluation
 
 `/results/sample` shows one day's sample: progress (how many sampled versions have a verdict,
 how many of those saw the behaviour, how many are unverified, how many are not reviewed), the
-strata (population, sampled, reviewed, flag-worthy, unverified, not reviewed), each sampled
+strata (population, sampled, reviewed, malicious, unverified, not reviewed), each sampled
 version with its stratum, run, score, traits (new, hook, watched), rules, tarball and its
 verdict now from the verdict log (or "not reviewed"), and every sampled day with its progress.
 The page is read-only: sampled versions are in no report, so verdicts on them are recorded

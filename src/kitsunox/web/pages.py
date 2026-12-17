@@ -26,8 +26,10 @@ from kitsunox.reporting.verdicts import (
     MAX_NOTE_CHARS,
     NO_REASON,
     REASON_LABELS,
+    RETIRED,
     TAG_LABELS,
     VerdictRecord,
+    counted,
     reasons,
 )
 from kitsunox.web.html import (
@@ -85,7 +87,7 @@ def failure(status: int, title: str, message: str) -> Page:
 MAX_PACKAGE_VERSIONS: Final = 50  # versions one package-wide verdict covers (the server's cap)
 VERDICT_LABELS: Final = {
     "malicious": "Malicious",
-    "unwanted": "Unwanted",
+    "unwanted": "Benign",  # retired (decision 0031): counted and listed as benign, tagged
     "benign": "Benign",
     "unverified": "Unverified",
     "reopened": "Reopened",
@@ -140,13 +142,15 @@ def _tag_boxes() -> str:
 
 
 def verdict_tags(record: VerdictRecord) -> str:
-    """An unverified verdict's reason (a legacy one has none), then its tags."""
+    """An unverified verdict's reason (a legacy one has none), a retired verdict's name, then
+    its tags."""
     reason = (
         [REASON_LABELS[record.reason] if record.reason else NO_REASON]
         if record.verdict == "unverified"
         else []
     )
-    labels = [*reason, *(TAG_LABELS[t] for t in record.tags)]
+    retired = [f"was {record.verdict} (legacy)"] if record.verdict in RETIRED else []
+    labels = [*reason, *retired, *(TAG_LABELS[t] for t in record.tags)]
     return "".join(f' <span class="tag">{label}</span>' for label in labels)
 
 
@@ -183,10 +187,11 @@ def reopen_form(token: str, record: VerdictRecord, back: str) -> str:
 
 
 def verdict_counts(verdicts: Verdicts) -> dict[str, int]:
-    """Versions per verdict now, in `KINDS` order."""
+    """Versions per verdict now, in `KINDS` order; a legacy `unwanted` counts as `benign`."""
     counts: dict[str, int] = dict.fromkeys(KINDS, 0)
     for record in verdicts.now.values():
-        counts[record.verdict] = counts.get(record.verdict, 0) + 1
+        kind = counted(record.verdict)
+        counts[kind] = counts.get(kind, 0) + 1
     return counts
 
 
@@ -264,7 +269,7 @@ def _confirmed_section(queue: Queue) -> str:
         return ""
     counts = ", ".join(
         f"{internal(f'/verdicts/{kind}', VERDICT_LABELS[kind])}: "
-        f"{sum(1 for c in queue.confirmed if c.verdict == kind)}"
+        f"{sum(1 for c in queue.confirmed if counted(c.verdict) == kind)}"
         for kind in KINDS
     )
     parts = [
@@ -514,7 +519,8 @@ def _review(
     parts = ['<section class="review" aria-label="Review">', "<h2>Review</h2>"]
     if now is not None:
         parts.append(
-            f'<p class="verdict-now v-{now.verdict}"><strong>{VERDICT_LABELS[now.verdict]}</strong>'
+            f'<p class="verdict-now v-{counted(now.verdict)}">'
+            f"<strong>{VERDICT_LABELS[now.verdict]}</strong>"
             f"{verdict_tags(now)} ({esc(now.by)}, {when(now.at)}). Not in the review queue.</p>"
         )
     else:
@@ -541,12 +547,13 @@ def _review(
 
 
 def verdicts_page(library: Library, kind: str, token: str | None = None) -> Page | None:
-    """Every version whose verdict is `kind` now, most recent verdict first."""
+    """Every version whose verdict is `kind` now (as `counted`: a legacy `unwanted` is on the
+    benign page), most recent verdict first."""
     if kind not in KINDS:
         return None
     verdicts = library.verdicts()
     records = sorted(
-        (r for r in verdicts.now.values() if r.verdict == kind),
+        (r for r in verdicts.now.values() if counted(r.verdict) == kind),
         key=lambda r: (r.at, r.name, r.version),
         reverse=True,
     )

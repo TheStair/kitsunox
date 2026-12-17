@@ -16,6 +16,7 @@ from kitsunox.core.run import DataDir
 from kitsunox.evaluation.intervals import percent
 from kitsunox.evaluation.live import (
     GATE_STEPS,
+    HEADLINE,
     MATRIX_TITLES,
     LiveDatasetHeader,
     LiveInputs,
@@ -230,7 +231,7 @@ def test_results_page_shows_the_headline_grid_and_every_matrix(library: Library)
     assert '<span class="cell-label">FP</span> 2 <span class="note">1 unreviewed</span>' in document
     for title in MATRIX_TITLES.values():
         assert title in document
-    assert "Behaviour truth, D = 3" in document and "Behaviour truth, D = 14" in document
+    assert "Strict truth, D = 3" in document and "Strict truth, D = 14" in document
     assert '<span class="tag">headline</span>' in document
     assert '<span class="tag">conservative</span>' in document
     # "all" first, then the report's own windows, as `render_live_markdown` lists them
@@ -240,7 +241,7 @@ def test_results_page_shows_the_headline_grid_and_every_matrix(library: Library)
     assert "<h2>Window B</h2>\n<p>runs from 2026-11-25 to 2026-12-02" in document
     assert "No versions yet." in document
     # the same numbers as the Markdown, in the same format
-    headline = report.windows["all"].matrices["behaviour"]
+    headline = report.windows["all"].matrices[HEADLINE]
     for rate in (headline.recall, headline.precision, headline.fpr):
         assert percent(rate) in document and percent(rate) in render_live_markdown(report)
     assert "before the rule freeze (window B, 2026-11-25 to 2026-12-02" in document
@@ -345,7 +346,8 @@ def test_dashboard_shows_the_headline_review_state_and_freshness(library: Librar
     assert '<p class="tile-value">33.3%</p>' in document  # recall 1/3
     assert '<p class="tile-value">33.3%</p>' in document  # precision 1/3
     assert "1 of 3" in document
-    assert "Strict, malicious only" in document and "OSV truth (OSV wins" in document
+    assert "Behaviour truth, legacy unwanted" in document and "OSV truth (OSV wins" in document
+    assert "Recall, malicious (headline)" in document
     assert "Verified malicious: 1" in document
     assert '<a href="/queue">Review queue: 1 packages</a> (1 versions)' in document
     assert '<a href="/results/sample/2026-11-08">Review sample 2026-11-08</a>: 1 of 2' in document

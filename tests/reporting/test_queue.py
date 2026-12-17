@@ -208,11 +208,27 @@ def test_versions_confirmed_since_are_flagged_never_scored(tmp_path: Path) -> No
         ("malicious", "stealer"),
     ]
     page = render_queue(queue)
-    assert "1 malicious, 0 unwanted, 1 benign, 0 unverified" in page
-    assert (
-        "- **benign** cleared@2.0.0: removed by the registry 2026-10-29. Review it again." in page
-    )
+    assert "1 malicious, 1 benign, 0 unverified" in page
+    line = "- **benign** cleared@2.0.0: removed by the registry 2026-10-29. Review it again."
+    assert line in page
     assert "stealer@1.0.0" not in page  # confirmed malicious: counted, not listed
+    # A legacy unwanted verdict (decision 0031) is not malware: a missed attack, like benign.
+    legacy = {
+        **reviewed,
+        ("cleared", "2.0.0"): reviewed[("cleared", "2.0.0")].model_copy(
+            update={"verdict": "unwanted"}
+        ),
+    }
+    again = build_queue(
+        data, "npm", days=7, reviewed=legacy, confirmations=Confirmations(takedowns, None, T)
+    )
+    assert again is not None and again.verdicts == {"malicious": 1, "benign": 1, "unverified": 0}
+    assert [(c.verdict, c.name) for c in again.confirmed] == [
+        ("unwanted", "cleared"),
+        ("malicious", "stealer"),
+    ]
+    assert "1 malicious, 1 benign, 0 unverified" in render_queue(again)
+    assert line in render_queue(again)
     assert page.rstrip().endswith("| removed by the registry 2026-10-29 |")
 
 

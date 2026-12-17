@@ -173,7 +173,8 @@ def build(data: Path) -> tuple[E.LiveReport, Path]:
 def test_matrices_follow_the_definitions(data: Path) -> None:
     report, _ = build(data)
     a = report.windows["A"]
-    headline = a.matrices["behaviour"]
+    headline = a.matrices[E.HEADLINE]
+    assert E.HEADLINE == "strict"  # decision 0031
     assert (headline.tp, headline.fp, headline.fn, headline.tn) == (2, 2, 1, 4)
     assert headline.fp_unreviewed == 1
     assert headline.excluded == {
@@ -182,22 +183,24 @@ def test_matrices_follow_the_definitions(data: Path) -> None:
         "provisional": 1,
         "unverified": 1,
     }
-    best, worst = a.matrices["behaviour/best"], a.matrices["behaviour/worst"]
+    best, worst = a.matrices["strict/best"], a.matrices["strict/worst"]
     assert (best.tp, best.fp) == (3, 2) and (worst.tp, worst.fp) == (2, 3)  # unsure, reported
     assert "unverified" not in best.excluded and "unverified" not in worst.excluded
-    assert a.matrices["strict"] == headline  # no unwanted verdict here
-    assert a.verdicts == {"malicious": 1, "unwanted": 0, "benign": 1, "unverified": 1}
+    assert a.matrices["behaviour"] == headline  # no legacy unwanted verdict here
+    assert a.matrices["behaviour/best"] == best and a.matrices["behaviour/worst"] == worst
+    assert a.verdicts == {"malicious": 1, "benign": 1, "unverified": 1}
     assert a.unverified_reasons == {"none": 1}
     osv = a.matrices["osv"]
     assert (osv.tp, osv.fp, osv.fn) == (3, 2, 1)  # unsure: no verdict, no OSV record, benign
     only = a.matrices["osv-only"]
     assert (only.tp, only.fp, only.fn, only.tn) == (2, 3, 1, 4)  # verd-mal, unsure: benign
-    weak = a.matrices["behaviour+takedowns"]
+    weak = a.matrices["strict+takedowns"]
     assert (weak.fn, weak.tn) == (2, 3)
-    assert a.matrices["behaviour/D3"].tn == 4
-    assert a.matrices["behaviour/D14"].excluded["provisional"] == 1
+    assert a.matrices["strict/D3"].tn == 4
+    assert a.matrices["strict/D14"].excluded["provisional"] == 1
+    assert "behaviour+takedowns" not in a.matrices and "behaviour/D3" not in a.matrices
     assert a.versions == 13
-    assert report.windows[E.CATCH_UP].matrices["behaviour"].fn == 1
+    assert report.windows[E.CATCH_UP].matrices[E.HEADLINE].fn == 1
     assert report.malicious == ("evil-a@1.0.1", "evil-b@1.0.1", "verd-mal@1.0.1")
     assert [m.name for m in report.misses] == ["evil-b"]
     assert report.misses[0].cause == "unknown"  # Stage 2 never read it, nothing replayed
@@ -242,7 +245,7 @@ def test_dataset_records_inputs_and_is_reproducible(data: Path) -> None:
     assert path.read_bytes() == first
     log = E.read_log(data.parent / "live" / "log.jsonl")
     assert len(log) == 1  # the same dataset is logged once
-    assert log[0].malicious == 3 and log[0].newly_labeled == 3
+    assert log[0].malicious == 3 and log[0].newly_labeled == 3 and log[0].headline == "strict"
     assert (log[0].strict_malicious, log[0].strict_reported, log[0].unverified) == (3, 2, 1)
 
 
@@ -257,9 +260,11 @@ def test_newly_labeled_counts_against_the_previous_build(data: Path) -> None:
 def test_markdown_escapes_and_covers_the_tables(data: Path) -> None:
     report, _ = build(data)
     md = E.render_live_markdown(report)
-    assert "Flag-worthy, behaviour truth (verdict wins; headline)" in md
-    assert "Strict, malicious only (unwanted is a negative)" in md
-    assert "Verdicts: 1 malicious, 0 unwanted, 1 benign, 1 unverified (unverified: none 1)." in md
+    assert "Malicious, strict truth (verdict wins; headline)" in md
+    assert "Behaviour truth, legacy unwanted a positive (window B continuity)" in md
+    assert "Strict truth, D = 3" in md and "Strict truth + takedowns" in md
+    assert "Verdicts: 1 malicious, 1 benign, 1 unverified (unverified: none 1)." in md
+    assert "Unwanted" not in md
     assert "| Why missed | New | Update |" in md
     assert "static.network" in md and "Single rule version: no" in md
     assert "capture -> OSV published" in md
@@ -297,7 +302,7 @@ def test_missing_label_set_and_takedowns(data: Path) -> None:
     (data / "runs" / "junk").mkdir()
     (data / "runs" / "junk" / "manifest.json").write_text("{}")
     report, _ = build(data)
-    assert report.windows["A"].matrices["behaviour+takedowns"].fn == 1
+    assert report.windows["A"].matrices["strict+takedowns"].fn == 1
 
 
 def test_wilson_and_zero_bound() -> None:
@@ -357,9 +362,10 @@ def _seen(verdict: str | None, *, osv: bool = False, rank: int | None = 1) -> E.
 @pytest.mark.parametrize(
     ("verdict", "osv", "cells"),
     [
-        # verdict, OSV record -> behaviour (flag-worthy), strict, OSV truth, OSV only
+        # verdict, OSV record -> behaviour, strict (the headline), OSV truth, OSV only
         ("malicious", False, ("M", "M", "M", "B")),
-        ("unwanted", False, ("M", "B", "M", "B")),
+        # A legacy unwanted verdict (decision 0031): a positive only under behaviour truth.
+        ("unwanted", False, ("M", "B", "B", "B")),
         ("unwanted", True, ("M", "B", "M", "M")),  # OSV doesn't override a reviewer's unwanted
         ("benign", True, ("B", "B", "M", "M")),
         ("unverified", False, ("unverified", "unverified", "B", "B")),
@@ -386,9 +392,10 @@ def test_unverified_bounds_put_the_pipeline_right_or_wrong() -> None:
     assert E.truth(_seen("unverified"), "osv", settle_by=LABELS_AT, bound="worst") == "B"
 
 
-def test_flag_worthy_strict_and_bounds_add_up() -> None:
-    """One version of each kind through `evaluate_live`: the headline counts unwanted as a
-    positive, strict as a negative, and the bounds bracket every rate."""
+def test_strict_headline_behaviour_and_bounds_add_up() -> None:
+    """One version of each kind through `evaluate_live`: the strict headline counts a legacy
+    unwanted verdict as a negative, behaviour truth (kept for window B) as a positive, and the
+    bounds bracket every rate."""
     run = E.RunInfo(
         as_of=REPORT_AS_OF, window_hours=1, stage4_version=8, stage4_rules="r", pipeline=None
     )
@@ -440,12 +447,14 @@ def test_flag_worthy_strict_and_bounds_add_up() -> None:
             low = getattr(m[f"{key}/worst"], rate).value
             high = getattr(m[f"{key}/best"], rate).value
             assert low <= getattr(m[key], rate).value <= high
-    assert m["osv"].excluded == {} and cells("osv") == (2, 2, 0, 2)  # unverified: no OSV, benign
-    assert window.verdicts == {"malicious": 1, "unwanted": 1, "benign": 1, "unverified": 2}
+    # OSV truth falls back to a verdict as strict truth does: unwanted is not malware.
+    assert m["osv"].excluded == {} and cells("osv") == (1, 3, 0, 2)  # unverified: no OSV, benign
+    assert window.verdicts == {"malicious": 1, "benign": 2, "unverified": 2}
     assert window.unverified_reasons == {"gone": 1, "binary": 1}
-    assert report.malicious == ("m@1", "u@1")
+    assert report.malicious == ("m@1",)  # the headline's positives
+    assert [x.name for x in report.misses] == []
     md = E.render_live_markdown(report)
-    assert "(unverified: gone 1, binary 1)" in md and "Flag-worthy, worst case" in md
+    assert "(unverified: gone 1, binary 1)" in md and "Malicious, worst case" in md
 
 
 SELF = "npm.known-malware.self@1:high"
@@ -516,10 +525,11 @@ def test_self_known_reports_count_only_where_a_verdict_decides() -> None:
     def cells(key: str) -> tuple[int, int, int, int]:
         return (m[key].tp, m[key].fp, m[key].fn, m[key].tn)
 
-    # behaviour: osv-only FN (OSV decides), mal TP, ben FP, unv left out, both TP
-    assert cells("behaviour") == (2, 1, 1, 0) and m["behaviour"].excluded == {"unverified": 1}
+    # strict: osv-only FN (OSV decides), mal TP, ben FP, unv left out, both TP
+    assert cells("strict") == (2, 1, 1, 0) and m["strict"].excluded == {"unverified": 1}
+    assert cells("behaviour") == cells("strict")  # no legacy unwanted verdict here
     # the bounds put `unv` back by what the pipeline decided (flagged)
-    assert cells("behaviour/best") == (3, 1, 1, 0) and cells("behaviour/worst") == (2, 2, 1, 0)
+    assert cells("strict/best") == (3, 1, 1, 0) and cells("strict/worst") == (2, 2, 1, 0)
     # OSV truth: every version is labelled, and only `both` counts as flagged
     assert cells("osv") == (1, 0, 4, 0) and cells("osv-only") == (1, 0, 4, 0)
     assert report.windows[E.ALL].by_shape["A"].tp == 2
@@ -616,7 +626,7 @@ def test_shadow_run_measures_each_gate_exactly(tmp_path: Path) -> None:
     window = report.windows[E.FUNNEL_WINDOW]
     assert window.start == REPORT_AS_OF and window.versions == 7
     m = window.matrices
-    assert (m["behaviour"].tp, m["behaviour"].fn, m["behaviour"].fp) == (1, 4, 1)  # follow
+    assert (m[E.HEADLINE].tp, m[E.HEADLINE].fn, m[E.HEADLINE].fp) == (1, 4, 1)  # follow
     assert (m["operated"].tp, m["operated"].fn, m["operated"].fp) == (2, 3, 2)  # + audits
     assert window.miss_causes == {
         "gate-caused": {"update": 1},

@@ -449,10 +449,11 @@ def _misses(live: Live | None, kept: frozenset[str] = frozenset()) -> list[str]:
         return [*out, "No live evaluation has run yet (`kitsunox live eval`)."]
     line = live.line
     share = f" ({line.recall:.0%})" if line.recall is not None else ""
+    what = "malicious" if line.headline == "strict" else "flag-worthy"  # decision 0031
     out += [
         f"Newest live evaluation by the end of the day: {_code(line.dataset, MAX_TEXT)}, built "
         f"{line.built_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC: {line.reported_malicious:,} of "
-        f"{line.malicious:,} flag-worthy versions reported{share}; {line.newly_labeled:,} "
+        f"{line.malicious:,} {what} versions reported{share}; {line.newly_labeled:,} "
         f"newly labelled, {line.newly_reported:,} of them reported.",
         "",
     ]

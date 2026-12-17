@@ -8,6 +8,7 @@ from conftest import REPORT_AS_OF, LiveVersion, write_live_run
 from kitsunox.cli import app
 from kitsunox.core.models import Severity
 from kitsunox.evaluation import sample as S
+from kitsunox.evaluation.intervals import wilson
 from kitsunox.evaluation.labels import LabelSet
 from kitsunox.evaluation.ledger import LedgerRow, backfill, ledgers
 from kitsunox.evaluation.live import LiveSources, LiveWindow, render_live_markdown, run_live_eval
@@ -117,7 +118,7 @@ def test_bound_from_reviewed_sample(tmp_path: Path) -> None:
     verdicts = {(n, "1.0.1"): verdict_on(n, "benign") for n in u1}
     verdicts[(u2[0], "1.0.1")] = verdict_on(u2[0], "malicious")
     verdicts[(u2[1], "1.0.1")] = verdict_on(u2[1], "inconclusive")  # legacy: unverified
-    verdicts[(u2[2], "1.0.1")] = verdict_on(u2[2], "unwanted")
+    verdicts[(u2[2], "1.0.1")] = verdict_on(u2[2], "unwanted")  # legacy: reviewed, not malware
     bound = S.sample_bound(
         [sample],
         verdicts,
@@ -126,7 +127,9 @@ def test_bound_from_reviewed_sample(tmp_path: Path) -> None:
     strata = bound["all"]["strata"]  # type: ignore[index]
     assert strata["U1"]["reviewed"] == 20 and strata["U1"]["malicious"] == 0
     assert strata["U1"]["upper"] == pytest.approx(1 - 0.05 ** (1 / 20))
-    assert strata["U2"]["reviewed"] == 2 and strata["U2"]["upper"] == 1.0  # 2 of 2 flag-worthy
+    # 1 of 2 malicious: the legacy unwanted counts as reviewed and benign (decision 0031)
+    assert strata["U2"]["reviewed"] == 2
+    assert strata["U2"]["upper"] == pytest.approx(wilson(1, 2).high) and strata["U2"]["upper"] < 1
     assert (strata["U2"]["malicious"], strata["U2"]["unwanted"]) == (1, 1)
     assert strata["U3"]["upper"] is None
     assert bound["all"]["unreviewed_strata"] == ["U3"]  # type: ignore[index]
@@ -155,7 +158,9 @@ def test_ledger_verdict_has_rank_zero(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="needs a reason"):
         S.ledger_verdict(header, row, "unverified", by="x", at=REPORT_AS_OF)
     with pytest.raises(ValueError, match="only an unverified"):
-        S.ledger_verdict(header, row, "unwanted", by="x", at=REPORT_AS_OF, reason="remote")
+        S.ledger_verdict(header, row, "benign", by="x", at=REPORT_AS_OF, reason="remote")
+    with pytest.raises(ValueError, match="retired"):
+        S.ledger_verdict(header, row, "unwanted", by="x", at=REPORT_AS_OF)
     with pytest.raises(LookupError):
         S.find_row(live, DAY1, "absent", "1")
     with pytest.raises(LookupError):
@@ -219,7 +224,7 @@ def test_bound_reaches_the_live_report(tmp_path: Path) -> None:
         LiveSources(data, live), built_at=labels.fetched_at, windows=(window,)
     )
     assert report.sample_bound["A"]["days"] == 1  # type: ignore[index]
-    assert "Review sample: flag-worthy versions nobody labeled" in render_live_markdown(report)
+    assert "Review sample: malicious versions nobody labeled" in render_live_markdown(report)
 
 
 def test_gate_strata() -> None:

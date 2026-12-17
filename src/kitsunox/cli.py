@@ -75,6 +75,7 @@ from kitsunox.evaluation.ledger import LIVE_DIR, backfill
 from kitsunox.evaluation.live import (
     DEFAULT_D,
     DEFAULT_WINDOWS,
+    HEADLINE,
     LiveReport,
     LiveSources,
     live_paths,
@@ -114,10 +115,12 @@ from kitsunox.reporting.reports_repo import ReportsRepoError, publish_daily, rep
 from kitsunox.reporting.verdicts import (
     OWNER,
     REASONS,
+    RETIRED,
     VERDICTS,
     Reason,
     Verdict,
     append_verdict,
+    counted,
     current,
     probes,
     read_verdicts,
@@ -236,7 +239,7 @@ LiveDirOption = Annotated[
         "data directory, nothing is written to it and no lock is taken.",
     ),
 ]
-VERDICT_HELP: Final = "malicious, unwanted, benign, unverified or reopened."
+VERDICT_HELP: Final = "malicious, benign, unverified or reopened."
 ReasonOption = Annotated[
     str | None,
     typer.Option(
@@ -718,7 +721,7 @@ def view_cmd(
     ] = False,
 ) -> None:
     """Browse the dashboard, live evaluation results, the review queue and run reports in a local
-    web page, and record reviewers' verdicts (malicious, unwanted, benign, unverified). Safe to run
+    web page, and record reviewers' verdicts (malicious, benign, unverified). Safe to run
     beside `collect`: it takes no lock and writes only the verdict log. Ctrl-C stops it."""
     from kitsunox.web import RemoteBindRefusedError, serve  # http.server only when needed
 
@@ -837,13 +840,14 @@ def verdicts_cmd(
         )
     )
     for record in sorted(now.values(), key=lambda r: r.at, reverse=True):
-        if kind is None or record.verdict == kind:
+        if kind is None or counted(record.verdict) == kind:
             note = f": {record.note}" if record.note else ""
             tags = "".join(f" [{t}]" for t in record.tags)
             reason = f" [{record.reason}]" if record.reason else ""
+            legacy = f" [legacy {record.verdict}]" if record.verdict in RETIRED else ""
             typer.echo(
-                f"{record.verdict:12} {record.name}@{record.version}{reason}{tags} ({record.by}, "
-                f"{record.at:%Y-%m-%d %H:%M}){note}"
+                f"{counted(record.verdict):12} {record.name}@{record.version}{reason}{legacy}"
+                f"{tags} ({record.by}, {record.at:%Y-%m-%d %H:%M}){note}"
             )
 
 
@@ -1240,7 +1244,7 @@ def live_eval(
             raise typer.Exit(code=2) from exc
     typer.echo(f"dataset {path} ({report.windows['all'].versions:,} versions)")
     for name, w in report.windows.items():
-        m = w.matrices.get("behaviour")
+        m = w.matrices.get(HEADLINE)
         if m is not None and w.versions:
             typer.echo(
                 f"  {name:9s} TP {m.tp:,} FP {m.fp:,} FN {m.fn:,} TN {m.tn:,} "

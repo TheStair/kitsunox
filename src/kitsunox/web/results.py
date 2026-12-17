@@ -25,6 +25,7 @@ from kitsunox.evaluation.live import (
     CONSERVATIVE,
     DEFAULT_WINDOWS,
     HEADLINE,
+    SECONDARY,
     LiveReport,
     LogLine,
     Matrix,
@@ -39,6 +40,7 @@ from kitsunox.reporting.verdicts import (
     REASON_LABELS,
     SEEN,
     VerdictRecord,
+    counted,
 )
 from kitsunox.web.html import error_box, esc, internal, page, warning_box, when
 from kitsunox.web.library import LIVE_ID, SAMPLE_DAY, Library, LiveLog, LoadError
@@ -55,7 +57,6 @@ from kitsunox.web.pages import (
     verdict_tags,
 )
 
-STRICT: Final = "strict"
 FREEZE: Final = "B"  # the rule freeze's window (decision 0019)
 SHAPES: Final = {"A": "A (update)", "B": "B (new package)"}
 TIMING_UNIT: Final = "hours"
@@ -129,7 +130,8 @@ def _verdict_cell(record: VerdictRecord | None) -> str:
     if record is None:
         return '<span class="note">not reviewed</span>'
     return (
-        f'<span class="v-{record.verdict}"><strong>{VERDICT_LABELS[record.verdict]}</strong>'
+        f'<span class="v-{counted(record.verdict)}">'
+        f"<strong>{VERDICT_LABELS[record.verdict]}</strong>"
         f"</span>{verdict_tags(record)} "
         f'<span class="note">({esc(record.by)}, {when(record.at)})</span>'
     )
@@ -195,12 +197,12 @@ def _dashboard_results(library: Library, now: datetime | None) -> str:
         return head + warning_box("This report has no window all.")
     headline = window.matrices[HEADLINE]
     tiles = [
-        _tile("Recall, flag-worthy (headline)", headline.recall),
-        _tile("Precision, flag-worthy (headline)", headline.precision),
+        _tile("Recall, malicious (headline)", headline.recall),
+        _tile("Precision, malicious (headline)", headline.precision),
     ]
     rows = [
         _summary_row(key, window.matrices[key])
-        for key in (HEADLINE, STRICT, CONSERVATIVE)
+        for key in (HEADLINE, SECONDARY, CONSERVATIVE)
         if key in window.matrices
     ]
     table = _table(
@@ -209,7 +211,7 @@ def _dashboard_results(library: Library, now: datetime | None) -> str:
         rows,
     )
     misses = (
-        f"<p>{len(report.misses):,} flag-worthy versions were not reported "
+        f"<p>{len(report.misses):,} malicious versions were not reported "
         f"({internal(f'/results/{report.dataset}', 'see the misses')}).</p>"
     )
     return "\n".join([head, f'<div class="tiles">{"".join(tiles)}</div>', table, misses])
@@ -327,7 +329,7 @@ def _facts(report: LiveReport) -> str:
             "once released that long before the labels; younger ones are provisional)",
         ),
         ("Versions", versions),
-        ("Flag-worthy versions", f"{len(report.malicious):,}; {len(report.misses):,} not reported"),
+        ("Malicious versions", f"{len(report.malicious):,}; {len(report.misses):,} not reported"),
         (
             "Operational loss",
             f"{report.unfinished_runs:,} runs that never finished "
@@ -342,20 +344,21 @@ def _facts(report: LiveReport) -> str:
 def _reading() -> str:
     return (
         "<details><summary>How to read the matrices</summary>"
-        "<p><strong>TP</strong>: reported and flag-worthy; <strong>FP</strong>: reported and "
+        "<p><strong>TP</strong>: reported and malicious; <strong>FP</strong>: reported and "
         "benign (unreviewed: of those, how many have no verdict and are presumed "
-        "benign); <strong>FN</strong>: not reported and flag-worthy; <strong>TN</strong>: "
+        "benign); <strong>FN</strong>: not reported and malicious; <strong>TN</strong>: "
         "not reported and benign. Recall = TP/(TP+FN), precision = TP/(TP+FP), FP rate = "
         "FP/(FP+TN), each with a Wilson 95% interval and its k/n.</p>"
-        "<p>The <strong>headline</strong> is behaviour truth: a reviewer's verdict wins "
-        "(malicious and unwanted are flag-worthy, benign is not, unverified is left out), "
-        "then an OSV record. <strong>Strict</strong> counts malware only (unwanted is a "
-        "negative). Best and worst cases put the unverified versions back as the pipeline "
-        "decided or the opposite; the true value lies between them. <strong>OSV "
-        "truth</strong> is the conservative view: an OSV record wins over any verdict, so no "
-        "reviewer can clear a labeled version. OSV only ignores verdicts. The rest are "
-        "sensitivity rows on the headline: npm takedowns as positives, the report after "
-        "re-scores (for recall), and other values of D. Definitions: "
+        "<p>The <strong>headline</strong> is strict truth: a reviewer's verdict wins "
+        "(malicious is the positive, benign is not, unverified is left out), then an OSV "
+        "record. <strong>Behaviour</strong> truth is kept only for continuity with window B: "
+        "it counts a legacy unwanted verdict as a positive (decision 0031 retired the "
+        "category; everywhere else it is benign). Best and worst cases put the unverified "
+        "versions back as the pipeline decided or the opposite; the true value lies between "
+        "them. <strong>OSV truth</strong> is the conservative view: an OSV record wins over "
+        "any verdict, so no reviewer can clear a labeled version. OSV only ignores verdicts. "
+        "The rest are sensitivity rows on the headline: npm takedowns as positives, the "
+        "report after re-scores (for recall), and other values of D. Definitions: "
         "<code>docs/evaluation.md</code>, decision 0019.</p></details>"
     )
 
@@ -408,7 +411,7 @@ def _grid(m: Matrix, d: int) -> str:
     return (
         '<table class="confusion">\n'
         f"<caption>Headline: {esc(matrix_title(HEADLINE))}, D = {d}</caption>\n"
-        '<thead><tr><td></td><th scope="col">Flag-worthy</th>'
+        '<thead><tr><td></td><th scope="col">Malicious</th>'
         '<th scope="col">Benign</th></tr></thead>\n<tbody>\n'
         '<tr><th scope="row">Reported</th>'
         f'<td class="cell good"><span class="cell-label">TP</span> {m.tp:,}</td>'
@@ -548,7 +551,7 @@ def _timing(report: LiveReport) -> str:
 
 
 def _sample_bound(report: LiveReport) -> str:
-    """The review sample's 95% upper bounds on flag-worthy versions nobody labeled."""
+    """The review sample's 95% upper bounds on malicious versions nobody labeled."""
     rows = []
     for group, raw in report.sample_bound.items():
         if not isinstance(raw, dict) or not raw.get("days"):
@@ -562,7 +565,7 @@ def _sample_bound(report: LiveReport) -> str:
             upper = "n/a" if b.upper is None else f"{b.upper:.2%}"
             rows.append(
                 f"<tr><td>{esc(group)}</td><td>{esc(name)}</td>{_num(b.population)}"
-                f"{_num(b.sampled)}{_num(b.reviewed)}{_num(b.malicious)}{_num(b.unwanted)}"
+                f"{_num(b.sampled)}{_num(b.reviewed)}{_num(b.malicious)}"
                 f'<td class="num">{upper}</td></tr>'
             )
         share, versions = raw.get("upper_share"), raw.get("upper_versions")
@@ -571,13 +574,13 @@ def _sample_bound(report: LiveReport) -> str:
                 f" (≤ {versions:,} versions)" if isinstance(versions, int) else ""
             )
             rows.append(
-                f'<tr><td>{esc(group)}</td><td>weighted</td><td colspan="5"></td>'
+                f'<tr><td>{esc(group)}</td><td>weighted</td><td colspan="4"></td>'
                 f'<td class="num">{bound}</td></tr>'
             )
     if not rows:
         return ""
     return (
-        f"<h2>Review sample: flag-worthy versions nobody labeled</h2>\n<p>95% upper bounds "
+        f"<h2>Review sample: malicious versions nobody labeled</h2>\n<p>95% upper bounds "
         f"from the label-blind daily sample ({internal('/results/sample', 'the sample')}).</p>\n"
         + _table(
             "Upper bounds",
@@ -588,7 +591,6 @@ def _sample_bound(report: LiveReport) -> str:
                 "Sampled",
                 "Reviewed",
                 "Malicious",
-                "Unwanted",
                 "Upper bound",
             ],
             rows,
@@ -597,10 +599,10 @@ def _sample_bound(report: LiveReport) -> str:
 
 
 def _misses(library: Library, report: LiveReport) -> str:
-    """Every flag-worthy version that wasn't reported, linked where its run still is."""
+    """Every malicious version that wasn't reported, linked where its run still is."""
     head = f"<h2>Misses ({len(report.misses):,})</h2>"
     if not report.misses:
-        return head + "\n<p>None: every flag-worthy version was reported.</p>"
+        return head + "\n<p>None: every malicious version was reported.</p>"
     now = library.verdicts().now
     rows = []
     for m in report.misses:
@@ -620,7 +622,7 @@ def _misses(library: Library, report: LiveReport) -> str:
             f'<td class="num">{m.score:g}</td></tr>'
         )
     note = (
-        "<p>Flag-worthy under the headline truth and not reported by the tick that saw them "
+        "<p>Malicious under the headline truth and not reported by the tick that saw them "
         "(catch-up versions are left out). A miss has no entry page unless a verdict was "
         "recorded on a report that listed it; the run links while its report is on disk. "
         "<code>kitsunox live misses</code> lists them for adjudication.</p>"
@@ -635,7 +637,7 @@ def _misses(library: Library, report: LiveReport) -> str:
         "Tarball",
         "Score",
     ]
-    return "\n".join([head, note, _table("Labeled flag-worthy, not reported", head_cells, rows)])
+    return "\n".join([head, note, _table("Labeled malicious, not reported", head_cells, rows)])
 
 
 # ----------------------------------------------------------------------------- trend
@@ -672,7 +674,7 @@ def _trend(library: Library, log: LiveLog | LoadError | None, current: str | Non
         rows.append(
             f"<tr><td>{when(line.built_at)}</td><td>{shown}</td>{_num(line.versions)}"
             f'<td class="num">{_value(line.recall)} <span class="note">'
-            f"({line.reported_malicious:,}/{line.malicious:,})</span></td>"
+            f"({line.reported_malicious:,}/{line.malicious:,}{_truth_note(line)})</span></td>"
             f'<td class="num">{_value(line.precision)}</td><td class="num">{strict}</td>'
             f'<td class="num">{"n/a" if line.unverified is None else f"{line.unverified:,}"}</td>'
             f'<td class="num">{line.newly_labeled:,} ({line.newly_reported:,})</td>'
@@ -680,7 +682,7 @@ def _trend(library: Library, log: LiveLog | LoadError | None, current: str | Non
         )
     parts.append(
         _table(
-            "Builds, newest first (flag-worthy, window all)",
+            "Builds, newest first (headline truth, window all)",
             [
                 "Built",
                 "Dataset",
@@ -774,10 +776,16 @@ def _chart(lines: Sequence[LogLine]) -> str:
     )
     legend = (
         '<p class="legend"><span class="key key-recall"></span> Recall (solid, circles) '
-        '<span class="key key-precision"></span> Precision (dashed, squares), flag-worthy, '
-        "window all; the table below has the numbers.</p>"
+        '<span class="key key-precision"></span> Precision (dashed, squares), headline truth '
+        "(strict since decision 0031, behaviour before), window all; the table below has the "
+        "numbers.</p>"
     )
     return f'<div class="chart-box">{svg}{legend}</div>'
+
+
+def _truth_note(line: LogLine) -> str:
+    """A log line from before decision 0031 counted behaviour truth (unwanted a positive)."""
+    return "" if line.headline == HEADLINE else f", {esc(line.headline)} truth"
 
 
 def _builds(library: Library, log: LiveLog | LoadError | None, current: str | None) -> str:
@@ -824,9 +832,10 @@ def sample_page(library: Library, day: str | None = None) -> Page | None:
         f"<h1>Review sample {esc(sample.day.isoformat())}</h1>",
         "<p>Label-blind: chosen by hash within each stratum before any label is read. Review "
         "each version by what its code does (decision 0015) and record the verdict with "
-        "<code>kitsunox live verdict RUN_ID NAME VERSION malicious|unwanted|benign --by "
+        "<code>kitsunox live verdict RUN_ID NAME VERSION malicious|benign --by "
         "NAME</code>, or <code>... unverified --reason gone|remote|obfuscated|binary</code>. "
-        "Only malicious, unwanted and benign verdicts count as reviewed in the bound. Verdicts "
+        "Only malicious and benign verdicts (and a legacy unwanted one, as benign) count as "
+        "reviewed in the bound; only malicious ones count against it. Verdicts "
         "here are the verdict log's now; a live report counts those recorded by its labels' "
         "time.</p>",
         _progress(sample, now),
@@ -844,7 +853,7 @@ def _progress(sample: DailySample, now: dict[tuple[str, str], VerdictRecord]) ->
     missing = sum(r is None for r in found)
     return (
         f'<p class="tally"><strong>{len(found) - missing} of {len(found)} sampled versions '
-        f"have a verdict</strong>: {seen} reviewed (malicious, unwanted or benign), "
+        f"have a verdict</strong>: {seen} reviewed (malicious or benign), "
         f"{unverified} unverified; {missing} not reviewed.</p>"
     )
 
@@ -867,7 +876,7 @@ def _strata(sample: DailySample, now: dict[tuple[str, str], VerdictRecord]) -> s
         "Population",
         "Sampled",
         "Reviewed",
-        "Flag-worthy",
+        "Malicious",
         "Unverified",
         "Not reviewed",
     ]

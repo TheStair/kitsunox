@@ -8,8 +8,8 @@ in decision 0019. In short:
 - **Population:** each triaged version of a finished run (the ledger's rows; before the
   funnel every one entered Stage 4), counted once, in the first run that recorded it.
   Excluded and counted: registry placeholders, OSV matches that are only "projected"
-  (decision 0005), `unverified` verdicts (behaviour truth), and benign versions younger than D
-  days at the label set's `fetched_at` (provisional). Versions
+  (decision 0005), `unverified` verdicts (strict and behaviour truth), and benign versions
+  younger than D days at the label set's `fetched_at` (provisional). Versions
   captured more than `CATCH_UP_SPAN` after their release (catch-up runs read them after npm
   may have removed the malware, so their recall is survivor-biased) are reported apart, not in
   a window.
@@ -19,16 +19,18 @@ in decision 0019. In short:
   the `operated` matrix, which has every report. A version reported only because its
   package's own OSV record covers it (`npm.known-malware.self`, `self_known_only`) is
   flagged only where a reviewer verdict decides its truth: never in the OSV matrices, and not
-  where behaviour or strict truth falls back to the OSV record (or its absence). Otherwise OSV
+  where strict or behaviour truth falls back to the OSV record (or its absence). Otherwise OSV
   labels would grade themselves.
-- **Truth:** *behaviour* (primary, "flag-worthy"): a reviewer verdict wins (`malicious` and
-  `unwanted` are positives, `benign` negative, `unverified` left out), then an OSV record;
-  *strict*: the same with `unwanted` a negative (malware only); each has a best and a worst
-  case that puts the `unverified` versions back (the pipeline right about every one of them,
-  or wrong about every one). *OSV* (alongside): an OSV record wins, then a seen verdict (an
-  `unverified` one counts as none); *OSV only*: verdicts ignored. npm takedowns without an
-  OSV record count only in a sensitivity row. Everything else is benign once settled.
-  Legacy `inconclusive` verdicts are `unverified` (decision 0015, addendum 2026-11-08).
+- **Truth:** *strict* (the headline, decision 0031): a reviewer verdict wins (`malicious` is
+  the positive, `benign` and a legacy `unwanted` negative, `unverified` left out), then an OSV
+  record; *behaviour* (secondary, kept only for continuity with window B): the same with a
+  legacy `unwanted` verdict a positive; each has a best and a worst case that puts the
+  `unverified` versions back (the pipeline right about every one of them, or wrong about
+  every one). *OSV* (alongside): an OSV record wins, then a seen verdict (an `unverified` one
+  counts as none, an `unwanted` one as not malware); *OSV only*: verdicts ignored. npm
+  takedowns without an OSV record count only in a sensitivity row. Everything else is benign
+  once settled. Legacy `inconclusive` verdicts are `unverified` (decision 0015, addendum
+  2026-11-08); new verdicts can't be `unwanted` (decision 0031).
 
 **The funnel** (step 3, W6): each gate's loss of reports (exact in shadow mode, which carries
 every drop on as the pipeline did before the gates; a Horvitz-Thompson estimate from the audit
@@ -78,7 +80,9 @@ from kitsunox.reporting.verdicts import (
     KINDS,
     LEGACY,
     REASONS,
+    SEEN,
     VerdictRecord,
+    counted,
     current,
     read_verdicts,
 )
@@ -95,6 +99,7 @@ SELF_KNOWN_WEIGHT: Final = KnownMalwareSelf.weight
 _SEVERE: Final = frozenset({Severity.MEDIUM.value, Severity.HIGH.value, Severity.CRITICAL.value})
 
 Truth = Literal["behaviour", "strict", "osv", "osv-only"]
+HEADLINE: Final = "strict"  # the headline matrix (decision 0031; `behaviour` before it)
 Cell = Literal["M", "B"]
 Bound = Literal["best", "worst"]  # where `unverified` versions go (`truth`)
 
@@ -672,10 +677,11 @@ def truth(
 ) -> Cell | str:
     """`M`, `B`, or the reason the version is left out (see the module docstring).
 
-    Behaviour and strict truth: a verdict wins over an OSV record (a reviewer's `unwanted` or
-    `benign` stands), and an `unverified` one leaves the version out, unless `bound` puts it
-    back: `best` as what the pipeline decided (`flagged` -> M, else B), `worst` as the
-    opposite. OSV truth reads an `unverified` verdict as none."""
+    Strict and behaviour truth: a verdict wins over an OSV record (a reviewer's `benign`, or a
+    legacy `unwanted`, stands), and an `unverified` one leaves the version out, unless `bound`
+    puts it back: `best` as what the pipeline decided (`flagged` -> M, else B), `worst` as the
+    opposite. OSV truth reads an `unverified` verdict as none, and a verdict it falls back to
+    as strict truth does (a legacy `unwanted` is not malware)."""
     if sample.placeholder:
         return "placeholder"
     verdict = None if mode == "osv-only" else sample.kind
@@ -690,7 +696,7 @@ def truth(
     if sample.osv:
         return "M"
     if verdict is not None:
-        return _verdict_cell(verdict, strict=False)
+        return _verdict_cell(verdict, strict=True)
     if sample.projected:
         return "projected"
     if weak_takedowns and sample.takedown is not None:
@@ -700,7 +706,8 @@ def truth(
 
 
 def _verdict_cell(verdict: str, *, strict: bool) -> Cell | str:
-    """A seen verdict's cell: `unwanted` is a positive unless `strict` (malware only)."""
+    """A seen verdict's cell: a legacy `unwanted` is a positive only under behaviour truth
+    (`strict` False); every other view counts malware only (decision 0031)."""
     if verdict == "malicious" or (verdict == "unwanted" and not strict):
         return "M"
     return "B" if verdict in ("benign", "unwanted") else verdict
@@ -733,26 +740,24 @@ class _Config:
         if self.mode in ("osv", "osv-only"):
             return False
         kind = sample.kind
-        return kind in ("malicious", "unwanted", "benign") or (
-            kind == "unverified" and self.bound is not None
-        )
+        return kind in SEEN or (kind == "unverified" and self.bound is not None)
 
 
 def configs_for(d: int) -> tuple[_Config, ...]:
     """The matrices of a report whose headline benign delay is `d` days."""
     return (
-        _Config("behaviour", "behaviour", d),
-        _Config("behaviour/best", "behaviour", d, bound="best"),
-        _Config("behaviour/worst", "behaviour", d, bound="worst"),
         _Config("strict", "strict", d),
         _Config("strict/best", "strict", d, bound="best"),
         _Config("strict/worst", "strict", d, bound="worst"),
+        _Config("behaviour", "behaviour", d),
+        _Config("behaviour/best", "behaviour", d, bound="best"),
+        _Config("behaviour/worst", "behaviour", d, bound="worst"),
         _Config("osv", "osv", d),
         _Config("osv-only", "osv-only", d),
-        _Config("behaviour+takedowns", "behaviour", d, weak=True),
-        _Config("behaviour/rescored", "behaviour", d, current=True),
-        _Config("operated", "behaviour", d, operated=True),
-        *(_Config(f"behaviour/D{x}", "behaviour", x) for x in D_SENSITIVITY if x != d),
+        _Config("strict+takedowns", "strict", d, weak=True),
+        _Config("strict/rescored", "strict", d, current=True),
+        _Config("operated", "strict", d, operated=True),
+        *(_Config(f"strict/D{x}", "strict", x) for x in D_SENSITIVITY if x != d),
     )
 
 
@@ -885,7 +890,8 @@ class GateLoss(Record):
 
 
 class Census(Record):
-    """Labelled positives (headline truth) stopped at one exit, and how many were reported."""
+    """Labelled positives (headline, strict truth) stopped at one exit, and how many were
+    reported."""
 
     positives: int = 0
     reported: int = Field(default=0, description="By the headline (`via` funnel or follow-on).")
@@ -916,7 +922,9 @@ class WindowReport(Record):
         description="Versions reported only by `npm.known-malware.self` (`self_known_only`).",
     )
     verdicts: dict[str, int] = Field(
-        default_factory=dict, description="Versions per verdict (malicious ... unverified)."
+        default_factory=dict,
+        description="Versions per verdict (malicious, benign, unverified; a legacy unwanted "
+        "counts as benign).",
     )
     unverified_reasons: dict[str, int] = Field(
         default_factory=dict, description="Unverified versions per reason (`none`: legacy)."
@@ -947,8 +955,8 @@ class LiveReport(Persisted):
     pending_runs: int
     misses: tuple[Missed, ...]
     malicious: tuple[str, ...] = Field(
-        description="`name@version` of every version labeled flag-worthy (headline truth: "
-        "malicious or unwanted)."
+        description="`name@version` of every version labeled malicious (headline, strict "
+        "truth; behaviour truth before decision 0031)."
     )
     sample_bound: dict[str, object] = Field(default_factory=dict)
     costs: dict[str, FunnelCost] = Field(
@@ -1083,7 +1091,7 @@ def evaluate_live(
             )
             for c in configs
         }
-        headline = cells["behaviour"]
+        headline = cells[HEADLINE]
         for acc in targets:
             _add(acc, sample, run, configs, cells, d)
         if headline == "M" and not late:
@@ -1140,15 +1148,15 @@ def _add(
     reviewed = sample.verdict is not None
     kind = sample.kind
     if kind is not None:
-        acc.verdicts[kind] += 1
+        acc.verdicts[counted(kind)] += 1
         if kind == "unverified":
             acc.reasons[sample.verdict_reason or "none"] += 1
     for c in configs:
         acc.matrices.setdefault(c.name, _Matrix()).add(cells[c.name], c.counted(sample), reviewed)
-    headline = cells["behaviour"]
-    behaviour = next((c for c in configs if c.name == "behaviour"), None)
-    counted = behaviour.counted(sample) if behaviour else sample.headline_reported
-    acc.shapes.setdefault(sample.shape, _Matrix()).add(headline, counted, reviewed)
+    headline = cells[HEADLINE]
+    first = next((c for c in configs if c.name == HEADLINE), None)
+    hit = first.counted(sample) if first else sample.headline_reported
+    acc.shapes.setdefault(sample.shape, _Matrix()).add(headline, hit, reviewed)
     if sample.reported:
         acc.via[sample.via or "legacy"] += 1
     if sample.exit is not None:
@@ -1163,7 +1171,7 @@ def _add(
     funnel = acc.funnel_m if headline == "M" else acc.funnel_b
     for shape in (sample.shape, ALL):
         funnel.setdefault(shape, Counter()).update(funnel_steps(sample))
-    if kind in ("malicious", "unwanted", "benign") and sample.confirmation_seen:
+    if kind in SEEN and sample.confirmation_seen:
         acc.confirmed += 1
     if sample.headline_reported:
         column = 0 if headline == "M" else 1
@@ -1305,25 +1313,38 @@ def _stats(values: Sequence[float]) -> Timing:
 
 
 MATRIX_TITLES: Final = {
-    "behaviour": "Flag-worthy, behaviour truth (verdict wins; headline)",
-    "behaviour/best": "Flag-worthy, best case (unverified as the pipeline decided)",
-    "behaviour/worst": "Flag-worthy, worst case (unverified the opposite)",
-    "strict": "Strict, malicious only (unwanted is a negative)",
-    "strict/best": "Strict, best case",
-    "strict/worst": "Strict, worst case",
+    "strict": "Malicious, strict truth (verdict wins; headline)",
+    "strict/best": "Malicious, best case (unverified as the pipeline decided)",
+    "strict/worst": "Malicious, worst case (unverified the opposite)",
+    "behaviour": "Behaviour truth, legacy unwanted a positive (window B continuity)",
+    "behaviour/best": "Behaviour truth, best case",
+    "behaviour/worst": "Behaviour truth, worst case",
     "osv": "OSV truth (OSV wins; verdict-only malicious kept)",
     "osv-only": "OSV only (verdicts ignored)",
+    "strict+takedowns": "Strict truth + takedowns as weak positives (sensitivity)",
+    "strict/rescored": "Strict truth, flagged = current report after re-scores (recall)",
+    "operated": "Strict truth, flagged = any report, audit catches included (operated)",
+}
+# The rows of reports written before decision 0031, when behaviour truth was the headline.
+LEGACY_TITLES: Final = {
     "behaviour+takedowns": "Behaviour truth + takedowns as weak positives (sensitivity)",
     "behaviour/rescored": "Behaviour truth, flagged = current report after re-scores (recall)",
-    "operated": "Behaviour truth, flagged = any report, audit catches included (operated)",
 }
-HEADLINE: Final = "behaviour"  # the headline matrix
+SECONDARY: Final = "behaviour"  # kept beside the headline, for continuity with window B
 CONSERVATIVE: Final = "osv"  # the view no reviewer verdict can clear
 
 
 def matrix_title(key: str) -> str:
     """A matrix's row title (`MATRIX_TITLES`; the D sensitivity rows by their D)."""
-    return MATRIX_TITLES.get(key, key.replace("behaviour/D", "Behaviour truth, D = "))
+    if key in MATRIX_TITLES or key in LEGACY_TITLES:
+        return MATRIX_TITLES.get(key) or LEGACY_TITLES[key]
+    for prefix, title in (
+        ("strict/D", "Strict truth, D = "),
+        ("behaviour/D", "Behaviour truth, D = "),
+    ):
+        if key.startswith(prefix):
+            return title + key.removeprefix(prefix)
+    return key
 
 
 def render_live_markdown(report: LiveReport) -> str:
@@ -1370,7 +1391,7 @@ def render_live_markdown(report: LiveReport) -> str:
             )
         out += [
             "",
-            f"Recall by unit: version {percent(window.matrices['behaviour'].recall)}, "
+            f"Recall by unit: version {percent(window.matrices[HEADLINE].recall)}, "
             f"OSV record {percent(window.recall_by_record)}, "
             f"publisher account {percent(window.recall_by_account)}.",
             "Labels later than D days after the release: "
@@ -1543,11 +1564,10 @@ def _sample_lines(bound: Mapping[str, object]) -> list[str]:
     """The review sample's upper bounds on unlabeled malware (`sample.sample_bound`)."""
     out = [
         "",
-        "## Review sample: flag-worthy versions nobody labeled (95% upper bounds)",
+        "## Review sample: malicious versions nobody labeled (95% upper bounds)",
         "",
-        "| Group | Stratum | Population | Sampled | Reviewed | Malicious | Unwanted "
-        "| Upper bound |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Group | Stratum | Population | Sampled | Reviewed | Malicious | Upper bound |",
+        "|---|---|---|---|---|---|---|",
     ]
     for group, raw in bound.items():
         if not isinstance(raw, dict) or not raw.get("days"):
@@ -1557,13 +1577,13 @@ def _sample_lines(bound: Mapping[str, object]) -> list[str]:
             upper = b.get("upper")
             out.append(
                 f"| {group} | {name} | {b.get('population', 0):,} | {b.get('sampled', 0)} "
-                f"| {b.get('reviewed', 0)} | {b.get('malicious', 0)} | {b.get('unwanted', 0)} "
+                f"| {b.get('reviewed', 0)} | {b.get('malicious', 0)} "
                 f"| {'n/a' if upper is None else f'{upper:.2%}'} |"
             )
         share = raw.get("upper_share")
         if isinstance(share, float):
             out.append(
-                f"| {group} | weighted | | | | | | {share:.2%} (≤ {raw.get('upper_versions')} "
+                f"| {group} | weighted | | | | | {share:.2%} (≤ {raw.get('upper_versions')} "
                 "versions) |"
             )
     return out
@@ -1577,7 +1597,12 @@ class LogLine(Record):
     dataset_sha256: str
     label_set: str
     versions: int
-    malicious: int = Field(description="Flag-worthy versions (headline: malicious or unwanted).")
+    headline: Truth = Field(
+        default="behaviour",
+        description="The truth `malicious`, `recall` and `precision` use: `strict` since "
+        "decision 0031, `behaviour` (malicious or unwanted) in older lines.",
+    )
+    malicious: int = Field(description="Positive versions under the headline truth.")
     reported_malicious: int = Field(description="Of those, reported.")
     recall: float | None
     precision: float | None
@@ -1588,7 +1613,7 @@ class LogLine(Record):
     unverified: int | None = Field(
         default=None, description="Versions left out of both matrices: an unverified verdict."
     )
-    newly_labeled: int = Field(description="Flag-worthy versions not in the previous build.")
+    newly_labeled: int = Field(description="Headline positives not in the previous build.")
     newly_reported: int = Field(default=0, description="Of those, how many were reported.")
     sample_unreviewed: int = Field(
         default=0, description="Sampled versions with no verdict yet (any time)."
@@ -1611,7 +1636,7 @@ def write_live_report(
     the same dataset was logged last)."""
     json_path, md_path = live_paths(live, report.dataset)
     atomic_write(md_path, markdown.encode())
-    headline = report.windows[ALL].matrices["behaviour"]
+    headline = report.windows[ALL].matrices[HEADLINE]
     strict = report.windows[ALL].matrices["strict"]
     malicious = headline.tp + headline.fn
     log_path = live / "log.jsonl"
@@ -1626,6 +1651,7 @@ def write_live_report(
         dataset_sha256=report.dataset_sha256,
         label_set=report.dataset.removeprefix("live-"),
         versions=report.windows[ALL].versions,
+        headline=HEADLINE,
         malicious=malicious,
         reported_malicious=headline.tp,
         recall=headline.recall.value,
@@ -1645,7 +1671,7 @@ def write_live_report(
 
 
 def _malicious_keys(live: Path, dataset: str) -> set[str]:
-    """Versions labeled flag-worthy (headline truth) in a dataset's report."""
+    """Versions labeled malicious (headline truth) in a dataset's report."""
     path = live_paths(live, dataset)[0]
     try:
         return set(LiveReport.load_json(path.read_bytes()).malicious)

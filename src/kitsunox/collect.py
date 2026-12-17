@@ -115,7 +115,7 @@ from kitsunox.evaluation.ledger import (
     pipeline_fingerprints,
     write_ledger,
 )
-from kitsunox.evaluation.live import LiveSources, hold_requests, run_live_eval
+from kitsunox.evaluation.live import HEADLINE, LiveSources, hold_requests, run_live_eval
 from kitsunox.evaluation.sample import write_samples
 from kitsunox.githost.github import TOKEN_ENV, is_archive_url
 from kitsunox.notify import Tick
@@ -708,9 +708,9 @@ def _live_eval(data: DataDir, now: datetime) -> str:
     report, line, _ = run_live_eval(LiveSources(data.root, live), built_at=now)
     state = data.root / "state" / LIVE_STATE
     atomic_write(state, json.dumps({"last": now.isoformat()}).encode() + b"\n")
-    headline = report.windows["all"].matrices["behaviour"]
+    headline = report.windows["all"].matrices[HEADLINE]
     return (
-        f"labels {line.label_set}: {headline.tp} of {headline.tp + headline.fn} flag-worthy "
+        f"labels {line.label_set}: {headline.tp} of {headline.tp + headline.fn} malicious "
         f"reported, {headline.fp} reported benign ({line.newly_labeled} newly labeled, "
         f"{line.newly_reported} of them reported); {len(written)} ledgers, {len(samples)} "
         f"samples drawn, {line.sample_unreviewed} sampled versions to review "

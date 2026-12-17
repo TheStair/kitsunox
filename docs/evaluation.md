@@ -239,7 +239,7 @@ whose ledger records the gates to the end of the newest run's day (`funnel_windo
 **Flagged** = in the run's report as the tick wrote it (`before-rescore/` for a re-scored run),
 reached the way enforce mode would reach it: `via` `funnel` or `follow-on` (W6). A report only an
 audit draw would make (`via` `audit`) is in the queue, tagged, but out of the headline; the
-`operated` matrix (behaviour truth) counts every report, audit catches included. Before the
+`operated` matrix (strict truth) counts every report, audit catches included. Before the
 funnel every report counts. The row "flagged = current report" uses the report after
 re-scores, for recall.
 
@@ -253,23 +253,26 @@ no other MEDIUM-or-above finding outside `WEAK_ALONE` is left, and the score les
 | Matrix | A version the rule alone reports |
 |---|---|
 | OSV truth, OSV only | not flagged (an OSV-labelled one is a FN) |
-| Flag-worthy and strict, verdict `malicious` / `unwanted` / `benign` | flagged (TP or FP as usual) |
-| Flag-worthy and strict, no verdict (truth falls back to OSV) | not flagged |
+| Strict and behaviour, verdict `malicious` / `benign` (or a legacy `unwanted`) | flagged (TP or FP as usual) |
+| Strict and behaviour, no verdict (truth falls back to OSV) | not flagged |
 | `/best`, `/worst` with an `unverified` verdict | flagged (the bound decides) |
-| by shape | as the flag-worthy headline |
+| by shape | as the strict headline |
 
 Each window counts these versions ("Reported only by the package's own OSV record"). The
 funnel, the miss causes and `live misses` still treat them as reported: they are in the queue.
 
-**Truth** for a version, in this order (`live.truth`). Verdicts come in four categories
-([0015](decisions/0015-reviewer-verdicts.md), addendum "four categories"); how each counts is
-the owner's ([0019](decisions/0019-live-evaluation.md), addendum):
+**Truth** for a version, in this order (`live.truth`). Verdicts are `malicious`, `benign` and
+`unverified` ([0015](decisions/0015-reviewer-verdicts.md)); [0031](decisions/0031-unwanted-removed.md)
+removed `unwanted` and made **strict truth the headline** (`live.HEADLINE`). Behaviour truth,
+the headline until then ([0019](decisions/0019-live-evaluation.md), addendum 2026-11-08), stays
+as a secondary matrix, only for continuity with window B: it differs only on legacy `unwanted`
+records, which it counts as positives.
 
-| | Flag-worthy (headline, `behaviour`) | Strict (`strict`) | OSV truth | OSV only |
+| | Strict (**headline**, `strict`) | Behaviour (`behaviour`, secondary) | OSV truth | OSV only |
 |---|---|---|---|---|
 | npm placeholder (`0.0.1-security`, `0.0.0-stage`) | excluded | excluded | excluded | excluded |
 | verdict `malicious` | malicious | malicious | malicious | ignored |
-| verdict `unwanted` | malicious (an OSV record doesn't change it) | benign (an OSV record doesn't change it) | malicious | ignored |
+| legacy verdict `unwanted` (none recorded since decision 0031) | benign (an OSV record doesn't change it) | malicious (an OSV record doesn't change it) | used only without an OSV record, as benign | ignored |
 | verdict `benign` | benign (an OSV record doesn't change it) | benign | used only without an OSV record | ignored |
 | verdict `unverified` (and legacy `inconclusive`) | excluded (bounded below) | excluded (bounded below) | as no verdict: the rows below | ignored |
 | OSV record *observes* it ([0005](decisions/0005-label-hygiene.md)) | malicious | malicious | malicious | malicious |
@@ -283,14 +286,18 @@ many have no verdict, so they are *presumed* benign); FN = not flagged and malic
 flagged and benign. Recall = TP / (TP + FN), precision = TP / (TP + FP), FP rate = FP / (FP +
 TN), each with a Wilson 95% interval. Excluded versions are counted by reason.
 
-**Unverified bounds.** The flag-worthy and strict matrices each have a best case
-(`behaviour/best`, `strict/best`) and a worst case (`/worst`) that put the unverified versions
+**Unverified bounds.** The strict and behaviour matrices each have a best case
+(`strict/best`, `behaviour/best`) and a worst case (`/worst`) that put the unverified versions
 back: best = the pipeline was right about each one (reported → TP, unreported → TN), worst =
 it was wrong about each one (reported → FP, unreported → FN). For reported versions, where
 nearly all verdicts are, that is "all unverified malicious" vs "all benign". Each true recall,
-precision and FP rate lies between the two. The sensitivity rows (`+ takedowns`, `rescored`, D
-= 3 and 14) use the flag-worthy headline. Each window also counts its versions per verdict
-category, and its unverified ones per reason (`none` for legacy records).
+precision and FP rate lies between the two. The sensitivity rows (`strict+takedowns`,
+`strict/rescored`, `strict/D3` and `/D14`; `behaviour+...` in reports written before decision
+0031) use the headline. Each window also counts its versions per verdict category (malicious,
+benign, unverified; a legacy `unwanted` counts as benign), and its unverified ones per reason
+(`none` for legacy records). The results log's `malicious`, `recall` and `precision` are the
+headline's; `LogLine.headline` names the truth (`strict`, or `behaviour` for a line written
+before decision 0031).
 
 **Also per window:** the matrix by shape (A = update, B = new package); recall by **OSV record**
 (a record counts as caught if any of its malicious versions was reported) and by **publisher
@@ -379,10 +386,10 @@ A reviewer records verdicts with `kitsunox live verdict RUN_ID NAME VERSION VERD
 `VerdictRecord` as `kitsunox verdict`, built from the ledger row, with **rank 0** (the version is
 in no report). The same command adjudicates the misses `kitsunox live misses` lists. The live
 report then gives, per window (by sample day) and per stratum, the reviewed versions (those with
-a malicious, unwanted or benign verdict; unverified ones don't count) found flag-worthy
-(malicious or unwanted, both shown), a 95% upper bound on that share (Wilson; the exact
-`1 − 0.05^(1/n)` when none was), and the population-weighted bound on unlabeled flag-worthy
-versions among unreported ones (it bounds malware alone too). With a
+a malicious or benign verdict, a legacy `unwanted` one counting as benign; unverified ones
+don't count) found malicious, a 95% upper bound on that share (Wilson; the exact
+`1 − 0.05^(1/n)` when none was), and the population-weighted bound on unlabeled malicious
+versions among unreported ones (decision 0031: the bound counted malicious or unwanted before). With a
 base rate near 0.02% the sample will usually find nothing: the honest output is a bound, not a
 point estimate.
 

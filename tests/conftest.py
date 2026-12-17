@@ -523,7 +523,7 @@ ALLOWED_ATTRS = frozenset(
 INTERNAL_HREF = re.compile(
     r"/(?:runs(?:/[0-9]{8}T[0-9]{6}Z-[a-z0-9]+(?:/entries/[0-9]+)?)?"
     r"|runs/page/[0-9]+|static/style\.css|queue"
-    r"|verdicts(?:/(?:malicious|unwanted|benign|unverified))?"
+    r"|verdicts(?:/(?:malicious|benign|unverified))?"
     r"|results(?:/live-[0-9]{8}T[0-9]{6}Z|/sample(?:/[0-9]{4}-[0-9]{2}-[0-9]{2})?)?)?"
 )
 
