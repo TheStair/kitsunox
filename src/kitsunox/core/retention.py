@@ -50,17 +50,19 @@ most 64 KB, 30 days) is covered by the `small-tarball` class; such entries are d
 old hold file is read.
 
 **Caches** (`prune_caches`). Stage 2's rule results and Stage 3's capabilities are cached per
-file content under `data/cache/` (pure: a hit gives what recomputing would). Each entry is a
-tiny file that takes a 4 KB block, ~14 of them per change, so the caches grew ~6 GB a day with
-no end. Entries unused for about `CACHE_KEEP_DAYS` go; a later miss recomputes the same result.
-"Unused" is the newer of the access and modification times: the VM mounts with `relatime`,
-which records a read at most once a day, so an entry can go ~1 day earlier than its last read.
+file content, each in one SQLite database (`data/cache/static.sqlite`, `ast.sqlite`; pure: a hit
+gives what recomputing would; decision 0025). Each row records the UTC day it was last used.
+Rows unused for more than `CACHE_KEEP_DAYS` whole days go (so 2 to 3 days after the last use); a
+later miss recomputes the same result. Until 2026-12-17 each entry was a tiny file (~14 per
+change, ~20 GB of 4 KB blocks a day); the first prune of the new code removes those per-file
+directories (`data/cache/static/`, `ast/`).
 """
 
 from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 from collections.abc import Callable, Collection, Iterable
 from compression import zstd
 from datetime import UTC, datetime, timedelta
@@ -72,6 +74,7 @@ from pydantic import Field, model_validator
 from kitsunox.core.models import Persisted, Record
 from kitsunox.core.run import STAGE_SNAPSHOTS, DataDir, RunManifest
 from kitsunox.stages.ingest import changes_file, iter_changes
+from kitsunox.util import sqlite_cache
 from kitsunox.util.files import atomic_write, sync_file
 from kitsunox.util.http import Snapshot, SnapshotEntry
 
@@ -88,7 +91,8 @@ HOLD_CAP_BYTES: Final = 15 * 10**9
 # Labeled pins (OSV-labeled or a malicious verdict), counted apart: over it, a warning only.
 HOLD_LABELED_CAP_BYTES: Final = 100 * 10**9
 # Pure caches under the data directory's `cache/`, by content hash (`stages.static.ContentCache`,
-# `stages.ast.CapabilityCache`). Nothing else there is swept.
+# `stages.ast.CapabilityCache`): `DataDir.cache_db(name)`, and before decision 0025 a directory
+# of one file per entry, `cache/<name>/`. Nothing else there is touched.
 CACHES: Final = ("static", "ast")
 CACHE_KEEP_DAYS: Final = 2
 HoldReason = Literal["labeled", "reported", "sample"]
@@ -197,8 +201,31 @@ class PruneReport(Record):
 
 
 class CachePruneReport(Record):
-    files_deleted: int
-    bytes_freed: int = Field(description="Disk blocks freed, not file sizes (entries are tiny).")
+    rows_deleted: int = Field(description="Cache rows unused for more than the keep days.")
+    database_bytes: int = Field(description="The databases' size on disk after the prune.")
+    old_files_deleted: int = Field(default=0, description="Entries of the old per-file caches.")
+    old_bytes_freed: int = Field(
+        default=0, description="Disk blocks the old per-file caches held, not file sizes."
+    )
+    failed: tuple[str, ...] = Field(
+        default=(), description="Caches that could not be pruned this time (busy, disk error)."
+    )
+
+    def describe(self, keep_days: int = CACHE_KEEP_DAYS) -> str:
+        """`caches: 12,345 entries unused for 2 days deleted (databases 1.23 GB)`, plus the old
+        per-file caches' removal and any cache that could not be pruned."""
+        text = (
+            f"caches: {self.rows_deleted:,} entries unused for {keep_days} days deleted "
+            f"(databases {self.database_bytes / 1e9:.2f} GB)"
+        )
+        if self.old_files_deleted:
+            text += (
+                f", old per-file caches removed ({self.old_files_deleted:,} files, "
+                f"{self.old_bytes_freed / 1e9:.2f} GB)"
+            )
+        if self.failed:
+            text += f", not pruned: {'; '.join(self.failed)}"
+        return text
 
 
 class HeldBlob(Record):
@@ -414,34 +441,53 @@ def prune(
 def prune_caches(
     data: DataDir, *, now: datetime, keep_days: int = CACHE_KEEP_DAYS
 ) -> CachePruneReport:
-    """Delete cache entries unused for about `keep_days` (reads are recorded at most once a day).
-    Callers hold `DataDir.lock()`, as the stages do; `eval run` doesn't, and its caches treat an
-    entry pruned under them as a miss."""
-    cutoff = (now - timedelta(days=keep_days)).timestamp()
-    deleted = freed = 0
-    stack = [data.root / "cache" / name for name in CACHES]
-    while stack:
-        directory = stack.pop()
+    """Delete cache rows unused for more than `keep_days` whole days, and the old per-file cache
+    directories. Callers hold `DataDir.lock()`, as the stages do; `eval run` doesn't, and may use
+    the databases at the same time (SQLite's WAL and busy timeout handle that). Never raises for
+    a cache: one that is busy past the timeout or fails is named in `failed` and pruned next
+    time; a damaged one is deleted (it is recreated empty on next use)."""
+    rows = size = 0
+    failed: list[str] = []
+    for name in CACHES:
+        path = data.cache_db(name)
         try:
-            entries = list(os.scandir(directory))
-        except FileNotFoundError:
+            rows += sqlite_cache.prune(path, now=now.timestamp(), keep_days=keep_days)
+        except (sqlite3.Error, OSError) as exc:
+            failed.append(f"{name} ({exc})")
+        size += sqlite_cache.database_bytes(path)
+    files, blocks = _remove_old_caches(data)
+    return CachePruneReport(
+        rows_deleted=rows,
+        database_bytes=size,
+        old_files_deleted=files,
+        old_bytes_freed=blocks,
+        failed=tuple(failed),
+    )
+
+
+def _remove_old_caches(data: DataDir) -> tuple[int, int]:
+    """Delete the per-file caches of before decision 0025 (`cache/static/`, `cache/ast/`):
+    (files deleted, bytes of disk blocks freed). Tolerant of files vanishing meanwhile."""
+    deleted = freed = 0
+    for name in CACHES:
+        root = data.root / "cache" / name
+        if not root.is_dir() or root.is_symlink():
             continue
-        for entry in entries:
-            if entry.is_dir(follow_symlinks=False):
-                stack.append(Path(entry.path))
-                continue
-            if not entry.is_file(follow_symlinks=False):
-                continue
+        for directory, _, names in os.walk(root, topdown=False):
+            for file in names:
+                path = Path(directory) / file
+                try:
+                    blocks = path.lstat().st_blocks * 512
+                    path.unlink()
+                except FileNotFoundError:
+                    continue
+                deleted += 1
+                freed += blocks
             try:
-                st = entry.stat(follow_symlinks=False)
-            except FileNotFoundError:  # e.g. an unlocked writer's temp file, renamed away
+                Path(directory).rmdir()
+            except OSError:  # a file appeared meanwhile: removed next time
                 continue
-            if max(st.st_atime, st.st_mtime) >= cutoff:
-                continue
-            Path(entry.path).unlink(missing_ok=True)
-            deleted += 1
-            freed += st.st_blocks * 512
-    return CachePruneReport(files_deleted=deleted, bytes_freed=freed)
+    return deleted, freed
 
 
 def _prune_run(

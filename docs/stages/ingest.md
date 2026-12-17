@@ -34,7 +34,8 @@ uv run kitsunox data prune                  # retention by data class (decision 
                                             # --keep-small-tarball-days 30 (stored <= 1 MiB)
                                             # --keep-tarball-days 7, --keep-repo-days 1 (archives)
                                             # --keep-days 7 (everything else; the queue's horizon)
-                                            # also deletes Stage 2/3 cache entries unused for 2 days
+                                            # also deletes Stage 2/3 cache rows unused for 2 days
+                                            # (SQLite, decision 0025)
 ```
 
 **Live evaluation in the tick** ([0019](../decisions/0019-live-evaluation.md)): after the

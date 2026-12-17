@@ -149,9 +149,13 @@ Measured in [partial-reads-round11-O](../proposals/partial-reads-round11-O.md).
 ## Content cache
 
 Rules only see a file's content, so their result is a pure function of
-**(content SHA-256, rule ids and versions)**. Results are cached on disk under
-`data/cache/static/<rules fingerprint>/`. A file already analysed in any earlier version or
-package costs a hash lookup. Changing any rule's version changes the fingerprint, so nothing
+**(content SHA-256, rule ids and versions)**. Results are cached in one SQLite database,
+`data/cache/static.sqlite`, by (rules fingerprint, content SHA-256) (decision
+[0025](../decisions/0025-sqlite-caches.md); until 2026-12-17 one file per entry under
+`data/cache/static/<rules fingerprint>/`). A file already analysed in any earlier version or
+package costs a lookup. The database is shared by the stage's threads and by `eval run`
+(WAL mode); a missing or damaged database is a miss and is recreated, never an error. Rows
+unused for more than 2 whole days are pruned. Changing any rule's version changes the fingerprint, so nothing
 stale is reused. Findings are stored without the path, and the path is added when they are
 attributed.
 

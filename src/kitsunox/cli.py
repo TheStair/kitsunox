@@ -25,7 +25,6 @@ from kitsunox.collect import (
     where,
 )
 from kitsunox.core.retention import (
-    CACHE_KEEP_DAYS,
     DEFAULT_RETENTION,
     RetentionPolicy,
     prune,
@@ -1197,11 +1196,7 @@ def data_prune(
     except DataDirBusyError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
-    typer.echo(
-        f"retention: {policy.describe()}\n{report.describe()}; caches: "
-        f"{caches.files_deleted} entries unused for {CACHE_KEEP_DAYS} days deleted "
-        f"({caches.bytes_freed / 1e9:.2f} GB); {hold}"
-    )
+    typer.echo(f"retention: {policy.describe()}\n{report.describe()}; {caches.describe()}; {hold}")
 
 
 @schedule_app.command("plist")

@@ -19,8 +19,8 @@ Each tick, in order:
    4-day catch-up, 2026-11-24).
 5. Prune by data class (`RetentionPolicy`, decision 0023: packuments 3 days, tarballs 30 days
    up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), with the cache
-   entries unused for `CACHE_KEEP_DAYS` (`prune_caches`), if the last prune is older than
-   `PRUNE_EVERY` or free disk space is below `PRUNE_BELOW`.
+   rows unused for `CACHE_KEEP_DAYS` (`prune_caches`, SQLite, decision 0025), if the last
+   prune is older than `PRUNE_EVERY` or free disk space is below `PRUNE_BELOW`.
 5b. Live evaluation (decision 0019), before the prune: each run whose stages ran this tick
    gets its decision ledger (`evaluation/ledger.py`) with this process's rule versions; once
    every `LIVE_EVAL_EVERY`, missing ledgers are backfilled, the due review samples drawn, and
@@ -70,7 +70,6 @@ import httpx
 from kitsunox import __version__
 from kitsunox.core.models import PackageBatch
 from kitsunox.core.retention import (
-    CACHE_KEEP_DAYS,
     DEFAULT_RETENTION,
     RetentionPolicy,
     held_digests,
@@ -583,10 +582,7 @@ def _prune(data: DataDir, now: datetime, policy: RetentionPolicy) -> str:
     path = data.root / "state" / "prune.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"last": now.isoformat()}) + "\n")
-    return (
-        f"{report.describe()}; caches: {caches.files_deleted} entries unused for "
-        f"{CACHE_KEEP_DAYS} days deleted ({caches.bytes_freed / 1e9:.2f} GB); {hold}"
-    )
+    return f"{report.describe()}; {caches.describe()}; {hold}"
 
 
 def is_npm_tarball(url: str) -> bool:

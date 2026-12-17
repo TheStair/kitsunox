@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -55,9 +56,9 @@ from kitsunox.rules.static import (
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.triage import at_least
 from kitsunox.util.archive import KeepPolicy
-from kitsunox.util.files import atomic_write
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.http import FetchError, FetchMode, HttpFetcher, Snapshot, TransientFetchError
+from kitsunox.util.sqlite_cache import SqliteCache
 
 STAGE_ID: Final = "static"
 # 16 MB, not 2: the Shai-Hulud payload (`bun_environment.js`) is ~10 MB, and 698 of 965
@@ -130,24 +131,37 @@ def new_contents(
 
 
 class ContentCache:
-    """Rule results by content hash, on disk, per rule-set fingerprint. A pure-function cache:
-    entries never need invalidating, because changing a rule changes the fingerprint."""
+    """Rule results by content hash, per rule-set fingerprint, in one SQLite database
+    (`util.sqlite_cache`, decision 0025); `path` None: nothing is cached. A pure-function cache:
+    entries never need invalidating, because changing a rule changes the fingerprint (the
+    row's scope). Thread-safe; a damaged or unavailable database is a miss, never an error."""
 
-    def __init__(self, root: Path | None, rules: Sequence[FileRule]) -> None:
+    def __init__(
+        self,
+        path: Path | None,
+        rules: Sequence[FileRule],
+        *,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self.rules = rules
-        self.dir = root / rules_fingerprint(rules) if root else None
+        self.fingerprint = rules_fingerprint(rules)
+        self.store = SqliteCache(path, self.fingerprint, clock=clock) if path else None
 
     def matches(self, digest: str, content: bytes) -> tuple[FileMatch, ...]:
-        path = self.dir / digest[:2] / f"{digest}.json" if self.dir else None
-        if path is not None and path.exists():
+        cached = self.store.get(digest) if self.store is not None else None
+        if cached is not None:
             try:
-                return tuple(FileMatch.model_validate(m) for m in json.loads(path.read_bytes()))
-            except ValueError, FileNotFoundError:
-                pass  # a damaged or just-pruned entry is a miss: recompute and overwrite it
+                return tuple(FileMatch.model_validate(m) for m in json.loads(cached))
+            except ValueError, TypeError:
+                pass  # a damaged entry is a miss: recompute and overwrite it
         result = analyse(content, self.rules)
-        if path is not None:
-            atomic_write(path, json.dumps([m.model_dump(mode="json") for m in result]).encode())
+        if self.store is not None:
+            self.store.put(digest, json.dumps([m.model_dump(mode="json") for m in result]).encode())
         return result
+
+    def close(self) -> None:
+        if self.store is not None:
+            self.store.close()
 
 
 # Files npm ships that never run: documentation, type declarations, source maps, tests.
@@ -803,10 +817,10 @@ def record_static(
         immutable_index=data.immutable_index,
         client=client,
     )
+    cache = ContentCache(data.cache_db(STAGE_ID), RULES)
     try:
         ecosystem = factory(fetcher)
         files = ArtifactFiles(ecosystem)
-        cache = ContentCache(data.root / "cache" / "static", RULES)
         batches = static_run(
             run_dir,
             files,
@@ -815,6 +829,7 @@ def record_static(
             artifact_rules=ARTIFACT_RULES_BY_ECOSYSTEM.get(ecosystem.name, ()),
         )
     finally:
+        cache.close()
         fetcher.close()
     snapshot.save(run_dir / STATIC_SNAPSHOT)
     return batches

@@ -359,8 +359,9 @@ Key invariants:
   steps and the blob store refuses writes below `util/disk.BLOB_FLOOR`; a `DiskSpaceError`
   must never be caught as one package's failure. A catch-up whose stages hit the floor is
   given up (`stages-given-up.json`), so it can't block later runs. Each prune deletes Stage 2/3
-  cache entries (`data/cache/`) unused for 2 days. Side jobs that write gigabytes check
-  `df -h /` first.
+  cache rows unused for 2 days (`data/cache/static.sqlite`, `ast.sqlite`, decision 0025: one
+  SQLite database each, WAL; on the ephemeral NVMe, so a missing or damaged one is a miss).
+  Side jobs that write gigabytes check `df -h /` first.
 - Validation results live in `docs/validation.md`. Add a new dated section after significant
   changes.
 

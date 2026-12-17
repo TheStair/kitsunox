@@ -14,6 +14,7 @@ not parsed again. See `docs/stages/ast.md`.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -45,9 +46,9 @@ from kitsunox.lang.javascript import (
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.static import ArtifactFiles, Unavailable, partial_base
 from kitsunox.stages.triage import at_least
-from kitsunox.util.files import atomic_write
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.http import FetchMode, HttpFetcher, Snapshot
+from kitsunox.util.sqlite_cache import SqliteCache
 
 STAGE_ID: Final = "ast"
 DEFAULT_THRESHOLD: Final = Severity.MEDIUM
@@ -56,23 +57,29 @@ Tree = Mapping[str, bytes]
 
 
 class CapabilityCache:
-    """Per-file capabilities by (content hash, language), on disk, per extractor version."""
+    """Per-file capabilities by (content hash, language), per extractor version, in one SQLite
+    database (`util.sqlite_cache`, decision 0025); `path` None: nothing is cached. Thread-safe;
+    a damaged or unavailable database is a miss, never an error."""
 
-    def __init__(self, root: Path | None) -> None:
-        self.dir = root / f"v{EXTRACTOR_VERSION}" if root else None
+    def __init__(self, path: Path | None, *, clock: Callable[[], float] = time.time) -> None:
+        self.store = SqliteCache(path, f"v{EXTRACTOR_VERSION}", clock=clock) if path else None
 
     def get(self, content: bytes, language: str) -> FileCapabilities:
-        digest = sha256_hex(content)
-        path = self.dir / digest[:2] / f"{digest}-{language}.json" if self.dir else None
-        if path is not None and path.exists():
+        key = f"{sha256_hex(content)}-{language}"
+        cached = self.store.get(key) if self.store is not None else None
+        if cached is not None:
             try:
-                return FileCapabilities.model_validate(json.loads(path.read_bytes()))
-            except ValueError, FileNotFoundError:
-                pass  # a damaged or just-pruned entry is a miss: recompute and overwrite it
+                return FileCapabilities.model_validate(json.loads(cached))
+            except ValueError:
+                pass  # a damaged entry is a miss: recompute and overwrite it
         result = analyse_source(content, language)
-        if path is not None:
-            atomic_write(path, result.model_dump_json().encode())
+        if self.store is not None:
+            self.store.put(key, result.model_dump_json().encode())
         return result
+
+    def close(self) -> None:
+        if self.store is not None:
+            self.store.close()
 
 
 class PathUse(Record):
@@ -420,11 +427,12 @@ def record_ast(
         immutable_index=data.immutable_index,
         client=client,
     )
+    cache = CapabilityCache(data.cache_db(STAGE_ID))
     try:
         return ast_run(
             data.run_dir(run_id),
             ArtifactFiles(factory(fetcher)),
-            CapabilityCache(data.root / "cache" / "ast"),
+            cache,
             rules,
             install_entries=install_entries,
             build_commands=build_commands,
@@ -432,4 +440,5 @@ def record_ast(
             workers=workers,
         )
     finally:
+        cache.close()
         fetcher.close()

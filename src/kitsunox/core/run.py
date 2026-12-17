@@ -181,6 +181,11 @@ class DataDir:
     def run_dir(self, run_id: str) -> Path:
         return self.root / "runs" / run_id
 
+    def cache_db(self, name: str) -> Path:
+        """The SQLite database of a pure cache (`util.sqlite_cache`), e.g. Stage 2's
+        `cache/static.sqlite`. `cache/` may be a symlink to a disk that is wiped at times."""
+        return self.root / "cache" / f"{name}.sqlite"
+
     def checkpoint_path(self, ecosystem: str) -> Path:
         return self.root / "state" / f"{ecosystem}.json"
 

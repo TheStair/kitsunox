@@ -71,7 +71,7 @@ def test_ticks_chain_and_prune_once_a_day(tmp_path: Path, registry: Router) -> N
     assert not any(line.startswith(("watchlist", "labels")) for line in log)  # both fresh
     prune_line = next(line for line in log if line.startswith("prune: "))
     assert prune_line.startswith("prune: 0 runs pruned"), prune_line
-    assert "; caches: 0 entries unused for 2 days deleted (0.00 GB); " in prune_line
+    assert "; caches: 0 entries unused for 2 days deleted (databases 0.00 GB); " in prune_line
     # Stages 1 and 2 ran on the new run; the mock serves no tarballs, so Stage 2 has no files.
     stages = next(line for line in log if line.startswith("stages: "))
     assert stages.startswith("stages: 4 triaged"), stages

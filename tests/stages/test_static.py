@@ -3,6 +3,8 @@
 import hashlib
 import json
 import shutil
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -48,6 +50,7 @@ from kitsunox.stages.static import (
     unhashed,
 )
 from kitsunox.util.archive import ArtifactTree, KeepPolicy, OmittedFile, stream_tar_gz
+from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.http import FetchError, Snapshot, TransientFetchError
 from kitsunox.util.partial import PARTIAL_CONTENT_TYPE
 
@@ -101,7 +104,9 @@ def test_new_contents_dedupes_and_keeps_first_version() -> None:
 
 def test_reverted_payload_is_attributed_to_the_version_that_had_it(tmp_path: Path) -> None:
     result = analyse_batch(
-        batch(snapshot("1.0.0")), lambda s: TREES[s.ref.version], ContentCache(tmp_path, RULES)
+        batch(snapshot("1.0.0")),
+        lambda s: TREES[s.ref.version],
+        ContentCache(tmp_path / "static.sqlite", RULES),
     )
     bad, clean = result.versions
     assert bad.history[-1].forwarded and bad.findings[0].evidence[0].path == "lib/x.js"
@@ -182,30 +187,64 @@ def test_fetch_limit_never_lowers_the_cap_and_knows_only_its_ecosystems() -> Non
 def test_static_run_reads_batches_and_writes_results(tmp_path: Path, base: str | None) -> None:
     write_jsonl(tmp_path / "batches.jsonl", [batch(snapshot(base) if base else None)])
     (result,) = static_run(
-        tmp_path, lambda s: TREES[s.ref.version], ContentCache(tmp_path / "cache", RULES)
+        tmp_path,
+        lambda s: TREES[s.ref.version],
+        ContentCache(tmp_path / "cache" / "static.sqlite", RULES),
     )
     assert [c.history[-1].forwarded for c in result.versions] == [True, False]
     assert PackageBatch.load_json((tmp_path / "static.jsonl").read_bytes()) == result
 
 
+def _rows(db: Path) -> list[tuple[str, str, bytes]]:
+    with closing(sqlite3.connect(db)) as conn:
+        return conn.execute("SELECT scope, key, value FROM entries ORDER BY scope, key").fetchall()
+
+
 def test_cache_is_reused_and_keyed_by_rule_versions(tmp_path: Path) -> None:
-    cache = ContentCache(tmp_path, RULES)
+    db = tmp_path / "static.sqlite"
+    cache = ContentCache(db, RULES)
     first = cache.matches("ab" * 32, b"eval(x)")
-    files = list(tmp_path.rglob("*.json"))
-    assert len(files) == 1
+    assert [(scope, key) for scope, key, _ in _rows(db)] == [(cache.fingerprint, "ab" * 32)]
     assert (
         cache.matches("ab" * 32, b"different bytes, same claimed hash") == first
-    )  # served from disk
-    assert ContentCache(tmp_path, RULES[:1]).dir != cache.dir
+    )  # served from the database
+    other = ContentCache(db, RULES[:1])  # another rule set: its own rows in the same database
+    assert other.fingerprint != cache.fingerprint
+    assert other.matches("ab" * 32, b"x = 1") == ()
+    assert len(_rows(db)) == 2
+    cache.close()
+    assert ContentCache(db, RULES).matches("ab" * 32, b"x = 1") == first  # a new connection
+
+
+def test_cached_results_equal_recomputed_ones(tmp_path: Path) -> None:
+    contents = [b"eval(x)", b"x = 1", b'fetch("https://discord.com/api/webhooks/1/a")']
+    cache = ContentCache(tmp_path / "static.sqlite", RULES)
+    fresh = [cache.matches(sha256_hex(c), c) for c in contents]
+    cache.close()
+    warm = ContentCache(tmp_path / "static.sqlite", RULES)
+    assert [warm.matches(sha256_hex(c), c) for c in contents] == fresh
+    assert fresh == [ContentCache(None, RULES).matches(sha256_hex(c), c) for c in contents]
 
 
 def test_damaged_cache_entry_is_recomputed(tmp_path: Path) -> None:
-    cache = ContentCache(tmp_path, RULES)
+    db = tmp_path / "static.sqlite"
+    cache = ContentCache(db, RULES)
     first = cache.matches("ab" * 32, b"eval(x)")
-    (entry,) = tmp_path.rglob("*.json")
-    entry.write_bytes(b'[{"ru\xf8le')
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("UPDATE entries SET value = ?", (b'[{"ru\xf8le',))
+        conn.commit()
     assert cache.matches("ab" * 32, b"eval(x)") == first
-    assert json.loads(entry.read_bytes())  # rewritten
+    ((_, _, value),) = _rows(db)
+    assert json.loads(value)  # rewritten
+
+
+def test_damaged_cache_database_is_a_miss_and_recreated(tmp_path: Path) -> None:
+    db = tmp_path / "static.sqlite"
+    db.write_bytes(b"not a database, e.g. a half-wiped disk" * 200)
+    cache = ContentCache(db, RULES)
+    expected = ContentCache(None, RULES).matches("ab" * 32, b"eval(x)")
+    assert cache.matches("ab" * 32, b"eval(x)") == expected
+    assert len(_rows(db)) == 1  # recreated and written
 
 
 def test_record_static_fetches_verifies_and_records(tmp_path: Path, router: Router) -> None:
@@ -291,7 +330,7 @@ def test_a_match_the_previous_version_had_is_low_and_says_so(tmp_path: Path) -> 
         ecosystem="npm", name="kx", base=snapshot("1.0.0"), versions=(candidate("1.0.1", 5),)
     )
     (result,) = analyse_batch(
-        one, lambda s: trees[s.ref.version], ContentCache(tmp_path, RULES)
+        one, lambda s: trees[s.ref.version], ContentCache(tmp_path / "static.sqlite", RULES)
     ).versions
     by_path = {
         f.evidence[0].path: f for f in result.findings if f.rule_id == "static.exfil-endpoint"
@@ -309,7 +348,7 @@ def test_a_match_the_previous_version_had_is_low_and_says_so(tmp_path: Path) -> 
         },
     }
     (only_docs,) = analyse_batch(
-        one, lambda s: fresh[s.ref.version], ContentCache(tmp_path, RULES)
+        one, lambda s: fresh[s.ref.version], ContentCache(tmp_path / "static.sqlite", RULES)
     ).versions
     (finding,) = only_docs.findings
     assert finding.severity is Severity.LOW and "doesn't run" in finding.explanation
@@ -330,7 +369,7 @@ def test_a_hashed_chunk_is_compared_with_the_base_chunk_of_the_same_name(tmp_pat
         ecosystem="npm", name="kx", base=snapshot("1.0.0"), versions=(candidate("1.0.1", 5),)
     )
     (result,) = analyse_batch(
-        one, lambda s: trees[s.ref.version], ContentCache(tmp_path, RULES)
+        one, lambda s: trees[s.ref.version], ContentCache(tmp_path / "static.sqlite", RULES)
     ).versions
     by_path = {
         f.evidence[0].path: f for f in result.findings if f.rule_id == "static.exfil-endpoint"
@@ -350,7 +389,7 @@ def test_every_base_chunk_of_a_name_is_compared(tmp_path: Path) -> None:
         ecosystem="npm", name="kx", base=snapshot("1.0.0"), versions=(candidate("1.0.1", 5),)
     )
     (result,) = analyse_batch(
-        one, lambda s: trees[s.ref.version], ContentCache(tmp_path, RULES)
+        one, lambda s: trees[s.ref.version], ContentCache(tmp_path / "static.sqlite", RULES)
     ).versions
     (found,) = [f for f in result.findings if f.rule_id == "static.exfil-endpoint"]
     assert found.severity is Severity.LOW
@@ -376,7 +415,7 @@ def test_a_new_file_is_compared_with_all_of_the_base_s_code(tmp_path: Path) -> N
         ecosystem="npm", name="kx", base=snapshot("1.0.0"), versions=(candidate("1.0.1", 5),)
     )
     (result,) = analyse_batch(
-        one, lambda s: trees[s.ref.version], ContentCache(tmp_path, RULES)
+        one, lambda s: trees[s.ref.version], ContentCache(tmp_path / "static.sqlite", RULES)
     ).versions
     severity = {
         (f.evidence[0].path, f.explanation.split(".")[0]): f.severity
@@ -423,7 +462,7 @@ def test_any_rule_matching_only_in_a_file_that_never_runs_is_low(tmp_path: Path)
         ecosystem="npm", name="kx", base=snapshot("1.0.0"), versions=(candidate("1.0.1", 5),)
     )
     (result,) = analyse_batch(
-        one, lambda s: trees[s.ref.version], ContentCache(tmp_path, RULES)
+        one, lambda s: trees[s.ref.version], ContentCache(tmp_path / "static.sqlite", RULES)
     ).versions
     by_path = {f.evidence[0].path: f for f in result.findings if f.rule_id == "static.hardcoded-ip"}
     assert by_path["node_modules/agent/README.md"].severity is Severity.LOW
@@ -435,7 +474,9 @@ def _ip_findings(tmp_path: Path, files: dict[str, bytes]) -> list[Finding]:
         ecosystem="npm", name="kx", base=snapshot("1.0.0"), versions=(candidate("1.0.1", 5),)
     )
     (result,) = analyse_batch(
-        one, lambda s: files if s.ref.version == "1.0.1" else {}, ContentCache(tmp_path, RULES)
+        one,
+        lambda s: files if s.ref.version == "1.0.1" else {},
+        ContentCache(tmp_path / "static.sqlite", RULES),
     ).versions
     return [f for f in result.findings if f.rule_id == "static.hardcoded-ip"]
 
@@ -477,7 +518,7 @@ def test_a_context_note_does_not_make_an_old_match_new(tmp_path: Path) -> None:
         ecosystem="npm", name="kx", base=snapshot("1.0.0"), versions=(candidate("1.0.1", 5),)
     )
     (result,) = analyse_batch(
-        one, lambda s: trees[s.ref.version], ContentCache(tmp_path, RULES)
+        one, lambda s: trees[s.ref.version], ContentCache(tmp_path / "static.sqlite", RULES)
     ).versions
     (finding,) = [f for f in result.findings if f.rule_id == "static.exfil-endpoint"]
     assert (finding.severity, finding.weight) == (Severity.LOW, 1.0)
@@ -535,7 +576,9 @@ def _exfil_by_path(tmp_path: Path, files: dict[str, bytes]) -> dict[str | None, 
         ecosystem="npm", name="kx", base=snapshot("1.0.0"), versions=(candidate("1.0.1", 5),)
     )
     (result,) = analyse_batch(
-        one, lambda s: files if s.ref.version == "1.0.1" else {}, ContentCache(tmp_path, RULES)
+        one,
+        lambda s: files if s.ref.version == "1.0.1" else {},
+        ContentCache(tmp_path / "static.sqlite", RULES),
     ).versions
     return {f.evidence[0].path: f for f in result.findings if f.rule_id == "static.exfil-endpoint"}
 
