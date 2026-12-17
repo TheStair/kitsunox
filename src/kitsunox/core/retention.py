@@ -1,36 +1,53 @@
-"""Retention: keep what evaluation needs, drop what only replay needs.
+"""Retention: keep each kind of data as long as it is worth its disk (decision 0023).
 
-A day of runs stores ~5.5 GB of packument bodies (zstd) and ~0.8 GB of `changes.jsonl`. Replay
-needs the bodies; prospective labeling only needs the Change records, plus the raw packument of
-anything that turns out to be malicious. So for each run older than `keep_days`:
+Every blob (a zstd-compressed HTTP body under `data/blobs/`) belongs to a **data class**, and
+each class has a lifetime in `RetentionPolicy`, measured from the `as_of` of the runs whose
+snapshots reference the blob:
 
-1. **Pin** the packument blobs of packages that appear in the newest label set (any OSV record
-   for that name), and the tarballs Stage 2 fetched for them (`static-snapshot.json`). These are
-   what a later analysis of a malicious sample needs: npm deletes malicious tarballs.
-2. Write `retention.json` with the pinned snapshot entries. The run can no longer be replayed
-   (`replay_ingest` refuses it with a clear message), but `snapshot.json` stays as a record of
-   what was fetched.
-3. **Compress** `changes.jsonl` to `changes.jsonl.zst` (about 10x smaller).
+| Class | What | Default |
+|---|---|---|
+| `packument` | Stage 0's registry metadata (`snapshot.json`): what replay needs | 3 days |
+| `small-tarball` | a package tarball (`is_tarball`) whose stored blob is <= 1 MiB | 30 days |
+| `tarball` | a larger package tarball | 7 days |
+| `archive` | a repository archive (`is_archive`, Stage 4) | 1 day |
+| `other` | everything else the stages fetched (API responses, refs, dependency metadata) | 7 days |
 
-Then **collect garbage**: delete every immutable-index entry and every blob that no unpruned
-run's snapshots and no pruned run's pinned set reference. Repository archives (Stage 4, ~30 GB
-a day) can have a shorter life: with `keep_archive_days`, a run older than that stops
-referencing the snapshot entries `is_archive` picks, so Stage 4 of that run can't be replayed
-from cache any more (its archives are fetched again if needed). The immutable index is only a
-cross-run fetch cache (every hit is also recorded in the fetching run's snapshot), so it must not
-keep tarballs alive by itself: at ~14 GB of tarballs a day it would fill the disk. Callers must
-hold `DataDir.lock()`: a run that is still recording has blobs no snapshot references yet.
+Small tarballs are 88% of the files but 20% of the bytes (measured 2026-12-17), and they are
+what a late OSV label most often needs to read: npm deletes malicious tarballs within hours.
+
+`prune` does two things:
+
+1. **Prune runs** older than the packument lifetime (they can no longer be replayed):
+   **pin** the packument blobs of packages named in the newest label set (any OSV record for
+   that name) and the tarballs the stages fetched for them; write `retention.json` with the
+   pinned snapshot entries (`replay_ingest` then refuses the run with a clear message;
+   `snapshot.json` stays as a record of what was fetched); **compress** `changes.jsonl` to
+   `changes.jsonl.zst` (about 10x smaller); and delete the intermediate stage outputs
+   (`INTERMEDIATE_OUTPUTS`), which nothing reads once a run is pruned: a re-score rebuilds
+   them from the changes, and everything else reads `correlate.jsonl`, the report, the stage
+   snapshots and `FOLLOW_ON_INDEX`, which stay.
+2. **Collect garbage** (`_collect_garbage`): a blob stays while any run that references it is
+   at most its class's lifetime old, or it is pinned by a pruned run, or held (below);
+   everything else goes, with the immutable-index entries that point at it. A pruned run's
+   stage snapshots still count (its small tarballs outlive its packuments); its
+   `snapshot.json` doesn't. A blob referenced as two classes lives as long as the longer.
+   The immutable index is only a cross-run fetch cache (every hit is also recorded in the
+   fetching run's snapshot), so it keeps nothing alive by itself. Callers must hold
+   `DataDir.lock()`: a run that is still recording has blobs no snapshot references yet.
 
 **The label hold** (decision 0019). Pins are decided once, from the label set of prune time, so
 a version labeled after its run was pruned had lost its tarball (51 of 139 in window A). The
-hold, `data/eval/live/hold.json`, keeps blobs for `HOLD_DAYS` past their run whatever the
-labels say: every captured tarball of at most `HOLD_SMALL_BYTES` (`small_tarballs`), and what
-live evaluation asks for (reported versions and their diff bases, the review sample).
-`_collect_garbage` treats held digests as referenced. A version that is later labeled, or whose
-reviewer verdict is malicious (`evaluation.live.hold_requests`), is held for good (`until`
-None). The hold is capped at `HOLD_CAP_BYTES`: past it, the lowest priority
-and oldest go first (`small`, then `sample`, then `reported`; `labeled` never), and the
-update reports what was dropped. Blobs no longer on disk leave the hold.
+hold, `data/eval/live/hold.json`, keeps blobs `HOLD_DAYS` past their run whatever the class
+lifetime says: what live evaluation asks for (reported versions and their diff bases, the
+review sample). A version that is later labeled, or whose reviewer verdict is malicious
+(`evaluation.live.hold_requests`), is held for good (`until` None). Labeled pins have their own
+budget, `HOLD_LABELED_CAP_BYTES`: past it the hold report warns, but a labeled pin is never
+dropped. The others are capped at `HOLD_CAP_BYTES`, counting only themselves: past it, the
+lower priority and older go first (`sample`, then `reported`). Until 2026-12-17 labeled pins
+counted against the one cap, so once they filled it every other pin was dropped (devlog
+2026-12-07). Blobs no longer on disk leave the hold. The old `small` reason (tarballs of at
+most 64 KB, 30 days) is covered by the `small-tarball` class; such entries are dropped when an
+old hold file is read.
 
 **Caches** (`prune_caches`). Stage 2's rule results and Stage 3's capabilities are cached per
 file content under `data/cache/` (pure: a hit gives what recomputing would). Each entry is a
@@ -46,11 +63,11 @@ import os
 import shutil
 from collections.abc import Callable, Collection, Iterable
 from compression import zstd
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from kitsunox.core.models import Persisted, Record
 from kitsunox.core.run import STAGE_SNAPSHOTS, DataDir, RunManifest
@@ -59,23 +76,92 @@ from kitsunox.util.files import atomic_write, sync_file
 from kitsunox.util.http import Snapshot, SnapshotEntry
 
 COMPRESS_CHUNK: Final = 1 << 20
+MIB: Final = 1 << 20
+# Stage outputs that only feed the next stage. A pruned run loses them (a re-score rebuilds
+# them from the changes); its `correlate.jsonl`, report, stage snapshots and follow-on index
+# stay, since the ledger, the queue, the viewer and later runs' follow-on pass read those.
+INTERMEDIATE_OUTPUTS: Final = ("triage.jsonl", "batches.jsonl", "static.jsonl", "ast.jsonl")
 HOLD_FILE: Final = Path("eval") / "live" / "hold.json"  # under the data directory
 HOLD_DAYS: Final = 30
-HOLD_SMALL_BYTES: Final = 64 * 1024
-# The owner approved ~10 GB (decision 0019): 0.59 GB of small tarballs in 2 days, so ~9 GB in 30.
+# Reported and sampled pins. The owner approved ~10 GB for the hold (decision 0019).
 HOLD_CAP_BYTES: Final = 15 * 10**9
+# Labeled pins (OSV-labeled or a malicious verdict), counted apart: over it, a warning only.
+HOLD_LABELED_CAP_BYTES: Final = 100 * 10**9
 # Pure caches under the data directory's `cache/`, by content hash (`stages.static.ContentCache`,
 # `stages.ast.CapabilityCache`). Nothing else there is swept.
 CACHES: Final = ("static", "ast")
 CACHE_KEEP_DAYS: Final = 2
-HoldReason = Literal["labeled", "reported", "sample", "small"]
-HOLD_PRIORITY: Final[tuple[HoldReason, ...]] = ("labeled", "reported", "sample", "small")
+HoldReason = Literal["labeled", "reported", "sample"]
+HOLD_PRIORITY: Final[tuple[HoldReason, ...]] = ("labeled", "reported", "sample")
+DataClass = Literal["packument", "small-tarball", "tarball", "archive", "other"]
+DATA_CLASSES: Final[tuple[DataClass, ...]] = (
+    "packument",
+    "small-tarball",
+    "tarball",
+    "archive",
+    "other",
+)
+# Buckets of the prune report besides the data classes: kept only because a pruned run pinned
+# it or the hold keeps it; freed with no run referencing it within the longest lifetime.
+PINNED: Final = "pinned"
+HELD: Final = "held"
+UNREFERENCED: Final = "unreferenced"
+# Prunes run about daily (`collect.PRUNE_EVERY`), so a blob usually expires up to a day before
+# the prune that deletes it: its run's snapshots are still read that long, for the report only.
+ATTRIBUTION_SLACK: Final = timedelta(days=2)
+
+
+class RetentionPolicy(Record):
+    """How long each data class's blobs are kept, in days after the `as_of` of the newest run
+    that references them. A run's directory is pruned once it is older than `packument_days`
+    (it can no longer be replayed). `kitsunox collect`, `data prune` and `schedule systemd`
+    expose each field: `--keep-days` sets `other_days` (and, as before, the review queue's
+    horizon), `--keep-repo-days` sets `archive_days`."""
+
+    packument_days: int = Field(default=3, ge=1, description="Stage 0 metadata: replay.")
+    small_tarball_days: int = Field(default=30, ge=1)
+    tarball_days: int = Field(default=7, ge=1, description="Tarballs over the small size.")
+    archive_days: int = Field(default=1, ge=1, description="Repository archives (Stage 4).")
+    other_days: int = Field(default=7, ge=1)
+    small_tarball_bytes: int = Field(default=MIB, ge=0, description="Stored (zstd) size.")
+
+    def lifetime(self, data_class: DataClass) -> timedelta:
+        days = {
+            "packument": self.packument_days,
+            "small-tarball": self.small_tarball_days,
+            "tarball": self.tarball_days,
+            "archive": self.archive_days,
+            "other": self.other_days,
+        }[data_class]
+        return timedelta(days=days)
+
+    @property
+    def longest(self) -> timedelta:
+        return max(self.lifetime(c) for c in DATA_CLASSES)
+
+    def tarball_class(self, stored_bytes: int) -> DataClass:
+        return "small-tarball" if stored_bytes <= self.small_tarball_bytes else "tarball"
+
+    def describe(self) -> str:
+        return (
+            f"packuments {self.packument_days}d, tarballs <= {_size(self.small_tarball_bytes)} "
+            f"{self.small_tarball_days}d, larger {self.tarball_days}d, archives "
+            f"{self.archive_days}d, other {self.other_days}d"
+        )
+
+
+DEFAULT_RETENTION: Final = RetentionPolicy()
 
 
 class RetentionMarker(Persisted):
     pruned_at: datetime
-    keep_days: int
+    keep_days: int = Field(description="The packument lifetime the run was pruned at.")
     retained: dict[str, SnapshotEntry]
+
+
+class ClassBytes(Record):
+    blobs: int = 0
+    bytes: int = 0
 
 
 class PruneReport(Record):
@@ -84,6 +170,30 @@ class PruneReport(Record):
     blobs_deleted: int
     bytes_freed: int
     blobs_held: int = 0
+    intermediates_deleted: int = Field(0, description="Stage outputs of pruned runs (files).")
+    intermediate_bytes: int = 0
+    freed: dict[str, ClassBytes] = Field(
+        default_factory=dict, description="By data class, `unreferenced` (blobs)."
+    )
+    kept: dict[str, ClassBytes] = Field(
+        default_factory=dict, description="By data class, then `pinned`, `held` (blobs)."
+    )
+
+    def describe(self) -> str:
+        """The log line: runs, blobs and bytes freed and kept per class."""
+
+        def per(buckets: dict[str, ClassBytes]) -> str:
+            return (
+                ", ".join(f"{name} {_gb(b.bytes)} ({b.blobs})" for name, b in buckets.items())
+                or "nothing"
+            )
+
+        return (
+            f"{len(self.runs_pruned)} runs pruned ({self.intermediates_deleted} intermediate "
+            f"outputs deleted, {_gb(self.intermediate_bytes)}), {self.blobs_pinned} blobs "
+            f"pinned, {self.blobs_deleted} blobs deleted ({_gb(self.bytes_freed)}); freed: "
+            f"{per(self.freed)}; kept: {per(self.kept)}"
+        )
 
 
 class CachePruneReport(Record):
@@ -101,8 +211,22 @@ class HeldBlob(Record):
 
 class Hold(Persisted):
     updated_at: datetime
-    cap_bytes: int
+    cap_bytes: int = Field(description="The cap on pins other than `labeled`.")
     blobs: dict[str, HeldBlob] = Field(default_factory=dict, description="SHA-256 -> why.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_small(cls, data: Any) -> Any:
+        """Hold files written before 2026-12-17 have `small` entries (tarballs of at most
+        64 KB, 30 days); the `small-tarball` data class keeps those blobs now."""
+        if isinstance(data, dict) and isinstance(data.get("blobs"), dict):
+            blobs = {
+                sha: held
+                for sha, held in data["blobs"].items()
+                if not (isinstance(held, dict) and held.get("reason") == "small")
+            }
+            data = {**data, "blobs": blobs}
+        return data
 
     def digests(self, now: datetime) -> set[str]:
         return {sha for sha, b in self.blobs.items() if b.until is None or b.until > now}
@@ -111,6 +235,10 @@ class Hold(Persisted):
     def held_bytes(self) -> int:
         return sum(b.size for b in self.blobs.values())
 
+    @property
+    def labeled_bytes(self) -> int:
+        return sum(b.size for b in self.blobs.values() if b.reason == "labeled")
+
 
 class HoldReport(Record):
     held: int
@@ -118,8 +246,15 @@ class HoldReport(Record):
     added: int
     expired: int
     missing: int = Field(description="Left the hold: the blob is no longer on disk.")
-    dropped: int = Field(description="Left the hold over the cap.")
+    dropped: int = Field(description="Left the hold over the cap (never `labeled`).")
     dropped_bytes: int
+    labeled: int = 0
+    labeled_bytes: int = 0
+    labeled_cap_bytes: int = HOLD_LABELED_CAP_BYTES
+
+    @property
+    def labeled_over_cap(self) -> bool:
+        return self.labeled_bytes > self.labeled_cap_bytes
 
 
 def hold_path(data: DataDir) -> Path:
@@ -137,47 +272,19 @@ def held_digests(data: DataDir, now: datetime) -> set[str]:
     return hold.digests(now) if hold else set()
 
 
-def small_tarballs(
-    data: DataDir, *, is_artifact: Callable[[str], bool], max_bytes: int = HOLD_SMALL_BYTES
-) -> list[tuple[str, HeldBlob]]:
-    """Every artifact Stage 2 captured in an unpruned run at most `max_bytes` long, held
-    `HOLD_DAYS` past its run (its blobs still exist; a pruned run's are decided already)."""
-    found: list[tuple[str, HeldBlob]] = []
-    runs_root = data.root / "runs"
-    for run_dir in (
-        sorted(p for p in runs_root.iterdir() if p.is_dir()) if runs_root.exists() else ()
-    ):
-        path = run_dir / STAGE_SNAPSHOTS[0]
-        if (run_dir / "retention.json").exists() or not path.exists():
-            continue
-        as_of = RunManifest.load_json((run_dir / "manifest.json").read_bytes()).as_of
-        for entry in Snapshot.load(path).entries.values():
-            if entry.status == 200 and entry.size <= max_bytes and is_artifact(entry.url):
-                found.append(
-                    (
-                        entry.sha256,
-                        HeldBlob(
-                            until=as_of + timedelta(days=HOLD_DAYS),
-                            size=entry.size,
-                            reason="small",
-                            ref=entry.url.rsplit("/", 1)[-1],
-                            run_id=run_dir.name,
-                        ),
-                    )
-                )
-    return found
-
-
 def update_hold(
     data: DataDir,
     requests: Iterable[tuple[str, HeldBlob]],
     *,
     now: datetime,
     cap_bytes: int = HOLD_CAP_BYTES,
+    labeled_cap_bytes: int = HOLD_LABELED_CAP_BYTES,
 ) -> tuple[Hold, HoldReport]:
     """Merge `requests` (SHA-256, why) into the hold: the later `until` and the higher
-    priority win. Expired entries and blobs no longer on disk leave; then the cap is applied.
-    Written atomically. The caller holds the lock."""
+    priority win. Expired entries and blobs no longer on disk leave; then the pins other than
+    `labeled` are capped at `cap_bytes` (their own bytes only). Labeled pins are never
+    dropped: past `labeled_cap_bytes` the report says so (`labeled_over_cap`). Written
+    atomically. The caller holds the lock."""
     old = read_hold(data)
     blobs = dict(old.blobs) if old else {}
     added = 0
@@ -199,7 +306,7 @@ def update_hold(
             del blobs[sha]
         elif on_disk != blobs[sha].size:
             blobs[sha] = blobs[sha].model_copy(update={"size": on_disk})
-    total = sum(b.size for b in blobs.values())
+    others = sum(b.size for b in blobs.values() if b.reason != "labeled")
     dropped = dropped_bytes = 0
     order = sorted(
         (s for s, b in blobs.items() if b.reason != "labeled"),
@@ -210,9 +317,9 @@ def update_hold(
         ),
     )
     for sha in order:
-        if total <= cap_bytes:
+        if others <= cap_bytes:
             break
-        total -= blobs[sha].size
+        others -= blobs[sha].size
         dropped_bytes += blobs[sha].size
         dropped += 1
         del blobs[sha]
@@ -226,6 +333,9 @@ def update_hold(
         missing=len(missing),
         dropped=dropped,
         dropped_bytes=dropped_bytes,
+        labeled=sum(b.reason == "labeled" for b in blobs.values()),
+        labeled_bytes=hold.labeled_bytes,
+        labeled_cap_bytes=labeled_cap_bytes,
     )
 
 
@@ -250,39 +360,54 @@ def prune(
     data: DataDir,
     *,
     now: datetime,
-    keep_days: int,
+    policy: RetentionPolicy = DEFAULT_RETENTION,
     pinned_names: Collection[str],
     metadata_url: Callable[[str], str],
-    keep_archive_days: int | None = None,
-    is_archive: Callable[[str], bool] | None = None,
+    is_tarball: Callable[[str], bool],
+    is_archive: Callable[[str], bool],
     held: Collection[str] = (),
 ) -> PruneReport:
-    """Prune runs older than `keep_days`, then delete unreferenced blobs. `metadata_url` maps a
-    package name to the URL its metadata was fetched from (ecosystem-specific). Fetches that
-    `is_archive` picks are kept only `keep_archive_days`. `held` digests (the label hold) are
+    """Prune runs older than the packument lifetime, then delete the blobs no class lifetime,
+    pin or hold keeps (module docstring). `metadata_url` maps a package name to the URL its
+    metadata was fetched from; `is_tarball` and `is_archive` pick package tarballs and
+    repository archives by URL (all ecosystem-specific). `held` digests (the label hold) are
     never deleted."""
-    cutoff = now - timedelta(days=keep_days)
+    cutoff = now - policy.lifetime("packument")
     runs_root = data.root / "runs"
     run_dirs = sorted(p for p in runs_root.iterdir() if p.is_dir()) if runs_root.exists() else []
-    archive_cutoff = now - timedelta(days=keep_archive_days or keep_days)
+    runs: list[tuple[Path, datetime]] = []
     pruned: list[str] = []
-    expired: set[Path] = set()  # runs whose repository archives may go
-    pinned = 0
+    pinned = dropped = dropped_bytes = 0
     for run_dir in run_dirs:
         manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
-        if is_archive is not None and manifest.as_of < archive_cutoff:
-            expired.add(run_dir)
-        if manifest.as_of >= cutoff or (run_dir / "retention.json").exists():
-            continue
-        pinned += _prune_run(run_dir, now, keep_days, pinned_names, metadata_url)
-        pruned.append(manifest.run_id)
-    deleted, freed = _collect_garbage(data, run_dirs, expired, is_archive, held)
+        runs.append((run_dir, manifest.as_of))
+        marker = run_dir / "retention.json"
+        if manifest.as_of < cutoff and not marker.exists():
+            pinned += _prune_run(run_dir, now, policy.packument_days, pinned_names, metadata_url)
+            pruned.append(manifest.run_id)
+        if marker.exists():  # also a run pruned earlier, or by a crash before this step
+            files, size = _drop_intermediates(run_dir)
+            dropped += files
+            dropped_bytes += size
+    kept, freed = _collect_garbage(
+        data,
+        runs,
+        now=now,
+        policy=policy,
+        is_tarball=is_tarball,
+        is_archive=is_archive,
+        held=frozenset(held),
+    )
     return PruneReport(
         runs_pruned=tuple(pruned),
         blobs_pinned=pinned,
-        blobs_deleted=deleted,
-        bytes_freed=freed,
+        blobs_deleted=sum(b.blobs for b in freed.values()),
+        bytes_freed=sum(b.bytes for b in freed.values()),
         blobs_held=len(held),
+        intermediates_deleted=dropped,
+        intermediate_bytes=dropped_bytes,
+        freed=freed,
+        kept=kept,
     )
 
 
@@ -358,6 +483,20 @@ def _prune_run(
     return len(retained)
 
 
+def _drop_intermediates(run_dir: Path) -> tuple[int, int]:
+    """Delete a pruned run's `INTERMEDIATE_OUTPUTS`: files deleted, bytes freed."""
+    files = size = 0
+    for name in INTERMEDIATE_OUTPUTS:
+        path = run_dir / name
+        try:
+            size += path.stat().st_size
+        except FileNotFoundError:
+            continue
+        path.unlink()
+        files += 1
+    return files, size
+
+
 def _compress(source: Path, target: Path) -> None:
     """zstd level 9, streamed in `COMPRESS_CHUNK` pieces. The frames can differ from a one-shot
     `zstd.compress`; nothing hashes them, and the decompressed bytes are the same."""
@@ -365,47 +504,157 @@ def _compress(source: Path, target: Path) -> None:
         shutil.copyfileobj(plain, packed, COMPRESS_CHUNK)
 
 
+_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND: Final = timedelta(microseconds=1)
+
+
+def _micros(moment: datetime) -> int:
+    return (moment - _EPOCH) // _MICROSECOND
+
+
+def _pack(deadline: datetime, data_class: DataClass) -> int:
+    """A deadline and its class in one int (millions of digests are tracked); the later
+    deadline compares greater."""
+    return _micros(deadline) * 8 + DATA_CLASSES.index(data_class)
+
+
 def _collect_garbage(
     data: DataDir,
-    run_dirs: list[Path],
-    expired: Collection[Path],
-    is_archive: Callable[[str], bool] | None,
-    held: Collection[str] = (),
-) -> tuple[int, int]:
-    referenced: set[str] = set(held)
-    for run_dir in run_dirs:
+    runs: list[tuple[Path, datetime]],
+    *,
+    now: datetime,
+    policy: RetentionPolicy,
+    is_tarball: Callable[[str], bool],
+    is_archive: Callable[[str], bool],
+    held: Collection[str],
+) -> tuple[dict[str, ClassBytes], dict[str, ClassBytes]]:
+    """Delete what nothing keeps; returns (kept, freed) by bucket. A run's snapshots are read
+    while it is at most `policy.longest` old, plus `ATTRIBUTION_SLACK` so that what expires
+    between two prunes is still counted under its class (an older run can keep nothing alive);
+    a pruned run's `snapshot.json` never counts again."""
+    pinned: set[str] = set()
+    # Per digest: the latest deadline of its size-independent references, packed with its
+    # class (`_pack`); and, for tarballs, the newest run that references it, since a tarball's
+    # class depends on the size of its blob on disk.
+    deadlines: dict[str, int] = {}
+    tarballs: dict[str, datetime] = {}
+    for run_dir, as_of in runs:
         marker_path = run_dir / "retention.json"
-        if marker_path.exists():
+        is_pruned = marker_path.exists()
+        if is_pruned:
             marker = RetentionMarker.load_json(marker_path.read_bytes())
-            referenced.update(e.sha256 for e in marker.retained.values())
+            pinned.update(e.sha256 for e in marker.retained.values())
+        if now - as_of > policy.longest + ATTRIBUTION_SLACK:
+            continue
+        for name in ("snapshot.json", *STAGE_SNAPSHOTS):
+            snapshot = _read_snapshot(run_dir, name, as_of, now, policy, is_pruned)
+            for entry in snapshot.entries.values() if snapshot else ():
+                sha = entry.sha256
+                data_class: DataClass
+                deadline: datetime | None = None
+                if name == "snapshot.json":
+                    data_class = "packument"
+                    if is_pruned:  # can't be replayed: named for the report, kept for nothing
+                        deadline = as_of
+                elif is_archive(entry.url):
+                    data_class = "archive"
+                elif is_tarball(entry.url):
+                    if sha not in tarballs or tarballs[sha] < as_of:
+                        tarballs[sha] = as_of
+                    continue
+                else:
+                    data_class = "other"
+                packed = _pack(deadline or as_of + policy.lifetime(data_class), data_class)
+                if packed > deadlines.get(sha, -1):
+                    deadlines[sha] = packed
+
+    now_us = _micros(now)
+    alive: set[str] = set()
+    doomed: list[tuple[Path, int, str]] = []
+    kept: dict[str, list[int]] = {}
+    blob_root = data.root / "blobs"
+    for path in blob_root.glob("??/*.zst") if blob_root.exists() else ():
+        sha = path.name.removesuffix(".zst")
+        size = path.stat().st_size
+        best = deadlines.get(sha, -1)
+        if sha in tarballs:
+            data_class = policy.tarball_class(size)
+            best = max(best, _pack(tarballs[sha] + policy.lifetime(data_class), data_class))
+        referenced = DATA_CLASSES[best % 8] if best >= 0 else None
+        if referenced is not None and best // 8 >= now_us:
+            bucket: str = referenced
+        elif sha in pinned:
+            bucket = PINNED
+        elif sha in held:
+            bucket = HELD
         else:
-            # A snapshot that fails to load raises here, before anything is deleted.
-            for name in ("snapshot.json", *STAGE_SNAPSHOTS):
-                if name == "snapshot.json" or (run_dir / name).exists():
-                    snapshot = Snapshot.load(run_dir / name)
-                    referenced.update(
-                        e.sha256
-                        for e in snapshot.entries.values()
-                        if not (run_dir in expired and is_archive and is_archive(e.url))
-                    )
+            doomed.append((path, size, referenced or UNREFERENCED))
+            continue
+        alive.add(sha)
+        counts = kept.setdefault(bucket, [0, 0])
+        counts[0] += 1
+        counts[1] += size
+
     if data.immutable_index.exists():
         # Index entries go first: a crash then leaves an orphan blob (collected next time),
-        # never an index entry pointing at a deleted blob.
+        # never an index entry pointing at a deleted blob. An entry whose blob is already
+        # gone goes too: it can only be a miss.
         for path in data.immutable_index.rglob("*.json"):
             try:
-                sha = SnapshotEntry.model_validate_json(path.read_bytes()).sha256
+                indexed = SnapshotEntry.model_validate_json(path.read_bytes()).sha256
             except ValueError:
-                sha = None  # damaged: fetching treats it as a miss, so it can go
-            if sha not in referenced:
+                indexed = None  # damaged: fetching treats it as a miss, so it can go
+            if indexed not in alive:
                 path.unlink()
 
-    deleted = freed = 0
-    blob_root = data.root / "blobs"
-    if not blob_root.exists():
-        return 0, 0
-    for path in blob_root.glob("??/*.zst"):
-        if path.name.removesuffix(".zst") not in referenced:
-            freed += path.stat().st_size
-            path.unlink()
-            deleted += 1
-    return deleted, freed
+    freed: dict[str, list[int]] = {}
+    for path, size, bucket in doomed:
+        path.unlink()
+        counts = freed.setdefault(bucket, [0, 0])
+        counts[0] += 1
+        counts[1] += size
+    return _buckets(kept), _buckets(freed)
+
+
+def _read_snapshot(
+    run_dir: Path,
+    name: str,
+    as_of: datetime,
+    now: datetime,
+    policy: RetentionPolicy,
+    is_pruned: bool,
+) -> Snapshot | None:
+    """A run's snapshot for garbage collection, or None when it can't matter. Stage snapshots
+    are optional; Stage 0's is required while the run is unpruned. Once pruned, Stage 0's is
+    read only for the report, within `ATTRIBUTION_SLACK` of the prune, and a damaged one is
+    skipped. Any other snapshot that fails to load raises, before anything is deleted."""
+    path = run_dir / name
+    if name != "snapshot.json":
+        return Snapshot.load(path) if path.exists() else None
+    if not is_pruned:
+        return Snapshot.load(path)
+    if now - as_of > policy.lifetime("packument") + ATTRIBUTION_SLACK:
+        return None
+    try:
+        return Snapshot.load(path)
+    except OSError, ValueError:
+        return None
+
+
+_BUCKET_ORDER: Final = (*DATA_CLASSES, PINNED, HELD, UNREFERENCED)
+
+
+def _buckets(counts: dict[str, list[int]]) -> dict[str, ClassBytes]:
+    return {
+        name: ClassBytes(blobs=counts[name][0], bytes=counts[name][1])
+        for name in _BUCKET_ORDER
+        if name in counts
+    }
+
+
+def _gb(size: int) -> str:
+    return f"{size / 1e9:.2f} GB"
+
+
+def _size(size: int) -> str:
+    return f"{size / MIB:g} MiB" if size % MIB == 0 else f"{size} bytes"

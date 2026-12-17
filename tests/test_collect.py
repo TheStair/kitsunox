@@ -22,6 +22,7 @@ from kitsunox.collect import (
     run_stages,
 )
 from kitsunox.core.models import Candidate, Finding, PackageBatch, Severity, StageDecision
+from kitsunox.core.retention import INTERMEDIATE_OUTPUTS, RetentionPolicy
 from kitsunox.core.run import MAX_RUN_FEED_SPAN, Checkpoint, DataDir
 from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REPLICATE_URL
 from kitsunox.evaluation.labels import LabelSet, label_store
@@ -85,6 +86,32 @@ def test_ticks_chain_and_prune_once_a_day(tmp_path: Path, registry: Router) -> N
     assert second is not None
     assert second.chained_from == first.run_id
     assert not any(line.startswith("prune") for line in log)  # pruned an hour ago
+
+
+def test_a_tick_prunes_by_data_class(tmp_path: Path, registry: Router) -> None:
+    """Decision 0023: a run older than the packument lifetime is pruned and loses its
+    intermediate outputs; the log line gives what was freed and kept per class."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    feed_from(registry, 200)
+    log: list[str] = []
+    first = collect(data, now=AS_OF, log=log.append, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    log.clear()
+    policy = RetentionPolicy(packument_days=2, other_days=9)
+    later = AS_OF + timedelta(days=2, hours=1)
+    save_watchlist(data, later - timedelta(hours=1))
+    collect(data, now=later, policy=policy, log=log.append, clients=registry.client)
+    prune_line = next(line for line in log if line.startswith("prune: "))
+    assert prune_line.startswith("prune: 1 runs pruned (4 intermediate outputs deleted"), prune_line
+    assert "; kept: packument " in prune_line and "; freed: " in prune_line
+    assert (run_dir / "retention.json").exists()
+    assert not any((run_dir / name).exists() for name in INTERMEDIATE_OUTPUTS)
+    assert (run_dir / "correlate.jsonl").exists() and (run_dir / "report/report.json").exists()
+    assert any(line.startswith("queue: ") for line in log)
 
 
 def test_a_catch_up_slice_is_logged(tmp_path: Path, registry: Router) -> None:

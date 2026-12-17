@@ -14,9 +14,10 @@ Each tick, in order:
    stages hit the blob store's floor is given up (`GIVEN_UP` in its run directory): the disk
    can't hold it, and retrying it every tick re-fetched and pruned ~22 GB an hour and kept
    every later run's stages waiting (the last slice of the 4-day catch-up, 2026-11-24).
-5. Prune runs older than `keep_days` (repository archives: `keep_repo_days`, default the same),
-   with the cache entries unused for `CACHE_KEEP_DAYS` (`prune_caches`), if the last prune is
-   older than `PRUNE_EVERY` or free disk space is below `PRUNE_BELOW`.
+5. Prune by data class (`RetentionPolicy`, decision 0023: packuments 3 days, tarballs 30 days
+   up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), with the cache
+   entries unused for `CACHE_KEEP_DAYS` (`prune_caches`), if the last prune is older than
+   `PRUNE_EVERY` or free disk space is below `PRUNE_BELOW`.
 5b. Live evaluation (decision 0019), before the prune: each run whose stages ran this tick
    gets its decision ledger (`evaluation/ledger.py`) with this process's rule versions; once
    every `LIVE_EVAL_EVERY`, missing ledgers are backfilled, the due review samples drawn, and
@@ -25,7 +26,8 @@ Each tick, in order:
 6. Scan runs not scanned yet for registry takedowns (npm's `0.0.1-security` holder), kept in
    `data/takedowns/` (`evaluation/confirmations.py`): the queue flags reviewed and queued
    versions removed after the fact. A flag only, never a score.
-7. Rebuild the review queue (`reporting/queue.py`) over the last `keep_days` of reports.
+7. Rebuild the review queue (`reporting/queue.py`) over the last `policy.other_days` (the
+   `--keep-days` horizon), at least `QUEUE_DAYS`, of reports.
 
 The tick returns a `Tick` (manifest, reports written, failed steps); `kitsunox collect` posts it
 as a brief Discord update when a webhook is configured (`notify.py`, decision 0011).
@@ -66,10 +68,11 @@ from kitsunox import __version__
 from kitsunox.core.models import PackageBatch
 from kitsunox.core.retention import (
     CACHE_KEEP_DAYS,
+    DEFAULT_RETENTION,
+    RetentionPolicy,
     held_digests,
     prune,
     prune_caches,
-    small_tarballs,
     update_hold,
 )
 from kitsunox.core.rules import RuleContext
@@ -137,7 +140,7 @@ STAGES_CATCH_UP = timedelta(hours=48)
 # In a run directory: its stages hit the blob floor as a catch-up and won't be resumed. Its
 # versions are an operational loss, like a run left unfinished past STAGES_CATCH_UP.
 GIVEN_UP: Final = "stages-given-up.json"
-DEFAULT_KEEP_DAYS = 7
+DEFAULT_KEEP_DAYS: Final = DEFAULT_RETENTION.other_days  # `--keep-days`: 7
 REPORT_ONLY = 5  # a `start` for `_stages`: Stages 1-4 are done, only the report is missing
 
 LIVE_STATE: Final = "live-eval.json"  # in data/state/: when live-eval last ran
@@ -150,8 +153,7 @@ def collect(
     data: DataDir,
     *,
     now: datetime,
-    keep_days: int = DEFAULT_KEEP_DAYS,
-    keep_repo_days: int | None = None,
+    policy: RetentionPolicy = DEFAULT_RETENTION,
     log: Log,
     clients: Callable[[], httpx.Client] | None = None,
 ) -> Tick:
@@ -190,7 +192,7 @@ def collect(
     def prune_now(why: str) -> None:
         nonlocal pruned
         pruned = True
-        best_effort(f"prune{why}", lambda: _prune(data, now, keep_days, keep_repo_days))
+        best_effort(f"prune{why}", lambda: _prune(data, now, policy))
 
     def finish(manifest: RunManifest | None) -> Tick:
         free = free_bytes(data.root)
@@ -284,7 +286,7 @@ def collect(
     elif not pruned and (last_prune is None or now - last_prune > PRUNE_EVERY):
         prune_now("")
     best_effort("takedowns", lambda: _takedowns(data))
-    best_effort("queue", lambda: _queue(data, max(keep_days, QUEUE_DAYS)))
+    best_effort("queue", lambda: _queue(data, max(policy.other_days, QUEUE_DAYS)))
     tick = finish(manifest)
     log(f"disk: {gib(tick.disk_free or 0)} free (lowest this tick {gib(tick.disk_lowest or 0)})")
     return tick
@@ -526,7 +528,7 @@ def _labels(data: DataDir, now: datetime, client: httpx.Client | None) -> str:
     return f"synced {labels.id} ({labels.record_count} records)"
 
 
-def _prune(data: DataDir, now: datetime, keep_days: int, keep_repo_days: int | None) -> str:
+def _prune(data: DataDir, now: datetime, policy: RetentionPolicy) -> str:
     store = label_store(data)
     labels_id = store.latest_id(NPM)
     if labels_id is None:
@@ -536,10 +538,10 @@ def _prune(data: DataDir, now: datetime, keep_days: int, keep_repo_days: int | N
     report = prune(
         data,
         now=now,
-        keep_days=keep_days,
+        policy=policy,
         pinned_names=labels.labels.keys(),
         metadata_url=packument_url,
-        keep_archive_days=keep_repo_days,
+        is_tarball=is_npm_tarball,
         is_archive=is_archive_url,
         held=held,
     )
@@ -548,10 +550,8 @@ def _prune(data: DataDir, now: datetime, keep_days: int, keep_repo_days: int | N
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"last": now.isoformat()}) + "\n")
     return (
-        f"{len(report.runs_pruned)} runs pruned, {report.blobs_pinned} blobs pinned, "
-        f"{report.blobs_deleted} blobs deleted ({report.bytes_freed / 1e9:.2f} GB); "
-        f"caches: {caches.files_deleted} entries unused for {CACHE_KEEP_DAYS} days deleted "
-        f"({caches.bytes_freed / 1e9:.2f} GB); {hold}"
+        f"{report.describe()}; caches: {caches.files_deleted} entries unused for "
+        f"{CACHE_KEEP_DAYS} days deleted ({caches.bytes_freed / 1e9:.2f} GB); {hold}"
     )
 
 
@@ -564,12 +564,7 @@ def hold_now(data: DataDir, now: datetime) -> tuple[set[str], str]:
     update fails, the hold as last written is kept; if that can't be read either, the prune
     goes ahead without it: a full disk crashes the VM, a lost tarball doesn't."""
     try:
-        live = data.root / LIVE_DIR
-        requests = [
-            *small_tarballs(data, is_artifact=is_npm_tarball),
-            *hold_requests(data.root, live),
-        ]
-        hold, report = update_hold(data, requests, now=now)
+        hold, report = update_hold(data, hold_requests(data.root, data.root / LIVE_DIR), now=now)
     except Exception as exc:  # the prune must still run
         try:
             kept = held_digests(data, now)
@@ -582,9 +577,16 @@ def hold_now(data: DataDir, now: datetime) -> tuple[set[str], str]:
         if report.dropped
         else ""
     )
+    over = (
+        f"; WARNING: labeled pins over their {report.labeled_cap_bytes / 1e9:.0f} GB budget "
+        "(none dropped: add disk or raise HOLD_LABELED_CAP_BYTES)"
+        if report.labeled_over_cap
+        else ""
+    )
     return hold.digests(now), (
-        f"hold: {report.held} blobs ({report.held_bytes / 1e9:.2f} GB), +{report.added}, "
-        f"{report.expired} expired, {report.missing} gone{capped}"
+        f"hold: {report.held} blobs ({report.held_bytes / 1e9:.2f} GB; labeled "
+        f"{report.labeled}, {report.labeled_bytes / 1e9:.2f} GB), +{report.added}, "
+        f"{report.expired} expired, {report.missing} gone{capped}{over}"
     )
 
 

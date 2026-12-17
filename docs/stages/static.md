@@ -1225,8 +1225,10 @@ should be separated.
 ## Tarball retention
 
 Tarballs fetched by the pipeline go into `data/blobs` and follow
-[0006](../decisions/0006-scheduled-collection-and-retention.md): 7 days, and indefinitely for
-packages named in OSV records (pruning pins them from the run's `static-snapshot.json`). A
+[0023](../decisions/0023-retention-by-data-class.md): 30 days after the newest run that fetched
+them when the stored blob is at most 1 MiB, 7 days when larger, and indefinitely for packages
+named in OSV records (pruning pins them from the run's `static-snapshot.json`); the label hold
+keeps reported, sampled and labeled versions' tarballs longer. A
 partial read's re-pack is recorded under the tarball's URL, so it is kept, pinned and held
 the same way (decision 0021). The
 immutable index is a fetch cache only: an entry whose blob no run references is deleted with

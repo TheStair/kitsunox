@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 from conftest import AS_OF, Router
 from kitsunox import __version__, cli
 from kitsunox.cli import app
+from kitsunox.core.retention import DEFAULT_RETENTION, RetentionPolicy
 from kitsunox.core.run import DataDir, IngestRequest, PopularityMode, record_ingest
 from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REPLICATE_URL, NpmEcosystem
 from kitsunox.notify import Message, Tick, TickRecord, append_tick, read_ticks
@@ -114,6 +115,77 @@ def test_schedule_systemd_runs_collect(tmp_path: Path, monkeypatch: pytest.Monke
     timer = (units / "kitsunox-collect.timer").read_text()
     assert "OnUnitActiveSec=60min" in timer
     assert "WantedBy=timers.target" in timer
+
+
+@pytest.mark.parametrize("command", ["systemd", "plist"])
+def test_schedule_passes_every_retention_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    options = [
+        "--keep-small-tarball-days",
+        "20",
+        "--keep-packument-days",
+        "4",
+        "--keep-tarball-days",
+        "5",
+        "--keep-repo-days",
+        "2",
+    ]
+    extra = ["--unit-dir", str(tmp_path / "units")] if command == "systemd" else []
+    result = runner.invoke(
+        app, ["schedule", command, "--data-dir", str(tmp_path / "data"), *extra, *options]
+    )
+    assert result.exit_code == 0, result.output
+    if command == "systemd":
+        text = (tmp_path / "units" / "kitsunox-collect.service").read_text()
+    else:
+        text = " ".join(plistlib.loads(result.stdout_bytes)["ProgramArguments"])
+    # In a fixed order; --keep-days, not given, is left to collect's default.
+    expected = (
+        "--keep-repo-days 2 --keep-packument-days 4 --keep-tarball-days 5 "
+        "--keep-small-tarball-days 20"
+    )
+    assert expected in text and "--keep-days" not in text
+
+
+def test_retention_options_set_the_policy() -> None:
+    policy, argv = cli._retention(9, None, 4, None, 40)
+    assert policy == RetentionPolicy(other_days=9, packument_days=4, small_tarball_days=40)
+    assert argv == [
+        "--keep-days",
+        "9",
+        "--keep-packument-days",
+        "4",
+        "--keep-small-tarball-days",
+        "40",
+    ]
+    assert cli._retention(None, None, None, None, None) == (DEFAULT_RETENTION, [])
+
+
+def test_collect_and_prune_take_the_retention_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[RetentionPolicy] = []
+
+    def fake_collect(data: DataDir, *, policy: RetentionPolicy, **_: object) -> None:
+        seen.append(policy)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(cli, "collect", fake_collect)
+    result = runner.invoke(
+        app,
+        [
+            *("collect", "--no-notify", "--data-dir", str(tmp_path)),
+            *("--keep-days", "1", "--keep-repo-days", "3"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert seen == [RetentionPolicy(other_days=1, archive_days=3)]
+    result = runner.invoke(
+        app, ["data", "prune", "--data-dir", str(tmp_path), "--keep-tarball-days", "0"]
+    )
+    assert result.exit_code == 2  # every lifetime is at least a day
 
 
 def test_prune_needs_labels(tmp_path: Path) -> None:

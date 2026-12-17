@@ -8,11 +8,14 @@ from pathlib import Path
 import pytest
 
 from conftest import AS_OF, Router
+from kitsunox.collect import is_npm_tarball
 from kitsunox.core import retention
 from kitsunox.core.retention import (
     CACHE_KEEP_DAYS,
+    DEFAULT_RETENTION,
     PruneReport,
     RetentionMarker,
+    RetentionPolicy,
     prune,
     prune_caches,
 )
@@ -43,13 +46,17 @@ def blob_count(data: DataDir) -> int:
     return len(list((data.root / "blobs").glob("??/*.zst")))
 
 
-def prune_at(data: DataDir, days: int, pinned: set[str]) -> PruneReport:
+def prune_at(
+    data: DataDir, days: float, pinned: set[str], policy: RetentionPolicy = DEFAULT_RETENTION
+) -> PruneReport:
     return prune(
         data,
         now=AS_OF + timedelta(days=days),
-        keep_days=7,
+        policy=policy,
         pinned_names=pinned,
         metadata_url=packument_url,
+        is_tarball=is_npm_tarball,
+        is_archive=is_archive_url,
     )
 
 
@@ -74,6 +81,7 @@ def test_old_run_keeps_labeled_packuments_and_changes(tmp_path: Path, registry: 
     assert report.blobs_deleted > 0
 
     marker = RetentionMarker.load_json((run_dir / "retention.json").read_bytes())
+    assert marker.keep_days == DEFAULT_RETENTION.packument_days
     (entry,) = marker.retained.values()
     assert entry.url == f"{REGISTRY_URL}/kx-fixture"
     assert data.blobs.get(entry.sha256)  # still readable and verified
@@ -174,21 +182,37 @@ def test_tarballs_follow_retention(tmp_path: Path, registry: Router, labeled: bo
     prune_at(data, 1, set())  # recent: the immutable index entries stay
     assert index_count(data) >= len(urls)
 
+    # Pruned with its packuments; its small tarballs stay for their own 30 days.
     report = prune_at(data, 8, {"kx-fixture"} if labeled else set())
+    assert report.runs_pruned == (manifest.run_id,)
     marker = RetentionMarker.load_json(
         (data.run_dir(manifest.run_id) / "retention.json").read_bytes()
     )
     kept = {e.url for e in marker.retained.values()}
+    assert all(data.blobs.exists(_sha(data, manifest.run_id, url)) for url in urls)
+    assert report.kept["small-tarball"].blobs == len(urls)
     if labeled:
         assert set(urls) <= kept and report.blobs_pinned == 1 + len(urls)
-        assert all(data.blobs.get(e.sha256) for e in marker.retained.values())
     else:
-        assert kept == set() and blob_count(data) == 0
+        assert kept == set()
+
+    report = prune_at(data, 31, {"kx-fixture"} if labeled else set())
+    if labeled:
+        assert all(data.blobs.get(e.sha256) for e in marker.retained.values())
+        assert report.kept["pinned"].blobs == 1 + len(urls)
+    else:
+        assert blob_count(data) == 0
+        assert report.freed["small-tarball"].blobs == len(urls)
     # The index is a fetch cache only: it keeps no blob alive by itself, and every entry left
     # points at a blob that still exists.
     assert index_count(data) == (len(urls) if labeled else 0)
     for path in data.immutable_index.rglob("*.json"):
         assert data.blobs.get(SnapshotEntry.model_validate_json(path.read_bytes()).sha256)
+
+
+def _sha(data: DataDir, run_id: str, url: str) -> str:
+    entries = Snapshot.load(data.run_dir(run_id) / STATIC_SNAPSHOT).entries.values()
+    return next(e.sha256 for e in entries if e.url == url)
 
 
 def test_stage4_fetches_are_kept_with_the_run_and_damaged_index_entries_go(
@@ -241,15 +265,7 @@ def test_repository_archives_can_go_before_the_run(tmp_path: Path, registry: Rou
     entries = snapshot.entries.values()
 
     def prune_archives(days: int) -> None:
-        prune(
-            data,
-            now=AS_OF + timedelta(days=days),
-            keep_days=7,
-            pinned_names=set(),
-            metadata_url=packument_url,
-            keep_archive_days=2,
-            is_archive=is_archive_url,
-        )
+        prune_at(data, days, set(), RetentionPolicy(packument_days=7, archive_days=2))
 
     prune_archives(1)
     assert all(data.blobs.exists(e.sha256) for e in entries)

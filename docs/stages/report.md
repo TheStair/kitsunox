@@ -72,7 +72,8 @@ Manifests are not copied into the report (they are large; the findings quote wha
 A run's report lists *versions*. Read across runs, that has two problems: a package that
 releases often fills the list (27 `@lightdash/cli` versions in one day were 27 entries), and
 chained runs overlap by 15 minutes, so a version can be reported twice. `reporting/queue.py`
-reads every `report/report.json` whose `as_of` is within `--days` (default 7, the run retention)
+reads every `report/report.json` whose `as_of` is within `--days` (default 7; `collect` uses
+its `--keep-days`, at least 7)
 of the newest one and writes:
 
 | File | What |

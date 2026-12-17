@@ -29,7 +29,11 @@ uv run kitsunox ingest record --chain
 
 # Unattended: what the hourly agent (systemd or launchd) runs (watchlist/labels refresh, chained run, prune)
 uv run kitsunox collect
-uv run kitsunox data prune --keep-days 7    # --keep-repo-days N: GitHub archives (Stage 4) sooner
+uv run kitsunox data prune                  # retention by data class (decision 0023), defaults:
+                                            # --keep-packument-days 3 (runs pruned after, no replay)
+                                            # --keep-small-tarball-days 30 (stored <= 1 MiB)
+                                            # --keep-tarball-days 7, --keep-repo-days 1 (archives)
+                                            # --keep-days 7 (everything else; the queue's horizon)
                                             # also deletes Stage 2/3 cache entries unused for 2 days
 ```
 
@@ -83,7 +87,7 @@ Output lives in `data/runs/<run_id>/`:
 | `snapshot.json` | Every HTTP response the run used (request key → blob hash, status, fetch time) |
 | `changes.jsonl` | One `Change` per line, sorted by (ecosystem, name, version) |
 | `skipped.jsonl` | Packages that couldn't be processed, with the reason |
-| `retention.json` | Only on pruned runs (older than 7 days): the pinned snapshot entries. `changes.jsonl` is then `changes.jsonl.zst` and the run can't be replayed |
+| `retention.json` | Only on pruned runs (older than the packument lifetime, 3 days; decision 0023): the pinned snapshot entries. `changes.jsonl` is then `changes.jsonl.zst`, the intermediate stage outputs (`triage.jsonl`, `batches.jsonl`, `static.jsonl`, `ast.jsonl`) are deleted, and the run can't be replayed |
 
 The manifest's `changes_sha256` is the SHA-256 of the `changes.jsonl` lines followed by the
 `skipped.jsonl` lines, joined by newlines; `ingest replay` recomputes it from the replayed

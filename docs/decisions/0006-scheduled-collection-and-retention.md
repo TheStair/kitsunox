@@ -249,3 +249,13 @@ A hand-run `find -delete` between ticks every few days: works, but depends on so
 remembering during the presentation week. Keeping 1 day: halves the steady-state size (~7-13 GB
 instead of ~13-20 GB) but recomputes more of each day's repeats. No rule or score changes:
 pipeline fingerprints are unchanged.
+
+## Addendum (2026-12-17): retention by data class
+
+Superseded for retention by [0023](0023-retention-by-data-class.md): each kind of blob has its
+own lifetime from the newest run that references it (packuments 3 days, npm tarballs 30 days
+up to 1 MiB stored and 7 days above, repository archives 1 day, everything else 7 days), and a
+run is pruned once it is older than the packument lifetime. `--keep-days` now sets the
+"everything else" lifetime and the review queue's horizon; `--keep-repo-days` the archives'
+(default 1 day). The label hold's `small` reason is gone, and labeled pins have their own
+budget.
