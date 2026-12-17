@@ -110,6 +110,7 @@ install -o root -g root -m 0644 "$here/kitsunox-nvme.service" /etc/systemd/syste
 systemctl daemon-reload
 systemctl enable --quiet kitsunox-nvme.service
 mountpoint -q /srv/kitsunox || die "/srv/kitsunox is not mounted"
+not_a_link "$DATA"
 [ -d "$DATA" ] || install -d -o "$SVC_USER" -g "$SVC_USER" -m 2775 "$DATA"
 
 # --- 4. Everything below runs with the data directory locked ------------------------------------
@@ -132,16 +133,17 @@ deploy_code "$ref"
 
 # Data: the kitsunox user's; group-writable and setgid directories, so the reviewer (group
 # member) reads everything and records verdicts, and what either writes stays shared. Only
-# what differs is changed, so a re-run is quick.
+# what differs is changed, so a re-run is quick. find never follows a link (-P), chown -h
+# changes a link itself, and chmod only meets real directories and files; no tick runs
+# meanwhile (the data lock), so none can be swapped in between. The tree's root is refused
+# if it is a link. Logs go to the journal (the service writes no log file: deploy.py).
 share_tree() {
+  not_a_link "$1"
   find "$1" \( ! -user "$SVC_USER" -o ! -group "$SVC_USER" \) -exec chown -h "$SVC_USER:$SVC_USER" {} +
   find "$1" -type d ! -perm -2070 -exec chmod g+rwxs {} +
   find "$1" -type f ! -perm -0060 -exec chmod g+rw {} +
   find "$1" ! -type l -perm -0002 -exec chmod o-w {} +
 }
-install -d -o "$SVC_USER" -g "$SVC_USER" -m 2775 "$DATA/logs"
-[ -e "$DATA/logs/collect.log" ] ||
-  install -o "$SVC_USER" -g "$SVC_USER" -m 0664 /dev/null "$DATA/logs/collect.log"
 for tree in "$DATA" "$reports" "$nvme"; do
   if [ -d "$tree" ]; then
     say "handing $tree to $SVC_USER:$SVC_USER (group-writable, setgid directories)"
@@ -222,7 +224,9 @@ Done. Next:
     (GitHub: Settings > Deploy keys), then the next tick pushes:
       $(cat "$key.pub")
   - $reviewer: log in again (or run \`newgrp $SVC_USER\`) to get the $SVC_USER group; keep umask 0002.
-    To use git in the reports clone: git config --global --add safe.directory $reports
-  - Logs: $DATA/logs/collect.log; status: systemctl status $UNIT.service
+    Read the daily summaries on GitHub, or in a clone of your own. Never run git in $reports
+    (and never add it to safe.directory): the service writes its .git/config and hooks.
+  - Logs: journalctl -u $UNIT.service (as a member of adm or systemd-journal);
+    status: systemctl status $UNIT.service
   - Later code updates: sudo $PREFIX/app/tools/deploy/update.sh REF
 EOF

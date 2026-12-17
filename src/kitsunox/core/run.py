@@ -513,7 +513,8 @@ def _persist(
     manifest = manifest.model_copy(
         update={"snapshot_sha256": sha256_hex((run_dir / "snapshot.json").read_bytes())}
     )
-    (run_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2) + "\n")
+    # Last, and atomic: a run directory with a manifest is complete, never torn.
+    atomic_write(run_dir / "manifest.json", (manifest.model_dump_json(indent=2) + "\n").encode())
     return manifest
 
 

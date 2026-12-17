@@ -34,6 +34,12 @@ versions of a forwarded package are already read by Stage 2, so they are not fet
   again) and its integrity checked against the registry's digest, as Stage 2's fetch does.
   Nothing is analysed, extracted or executed. A version with no digest is not fetched; a
   tarball whose digest doesn't match is left out of the snapshot.
+- **At most 4 MiB a body** (`CAPTURE_MAX_BYTES`; added in the step 2 review). The declared
+  unpacked size and the digest are both the publisher's, so a false `unpackedSize` could
+  otherwise bring in a tarball of any size the fetcher allows (256 MiB, eight at a time in
+  memory) and keep it for days. A gzipped tarball of 1 MiB of files is about that size at
+  worst, plus tar's headers; a larger body is refused before it is stored and recorded as not
+  captured (`exceeds 4194304 bytes`).
 - **Recorded** in the run's `capture-snapshot.json`, which is one of `STAGE_SNAPSHOTS`: retention
   keeps its blobs by class like Stage 2's, and an OSV-named package's are pinned the same way.
   `capture.json` holds the counts and every version not captured, with the reason.
@@ -68,7 +74,10 @@ versions of a forwarded package are already read by Stage 2, so they are not fet
 ## Consequences
 
 - **Network and disk.** About 1,650 more tarballs an hour at the measured rate, almost all small
-  enough for the 30-day class. They share the blob store's floor with the stages.
+  enough for the 30-day class. A small tarball is ~25% of its declared unpacked size (run
+  `20261217T144433Z-npm`: 412 MB unpacked, 104 MB stored), so ~3.5 GB a day, ~105 GB at
+  steady state (decision 0023's disk estimate counts it since the step 2 review). They share
+  the blob store's floor with the stages.
 - **Late labels** on small dropped releases can be read for 30 days after their run.
 - **No rule or score changes:** pipeline fingerprints and reports are unchanged. Hand-run stage
   commands (`kitsunox static RUN`) don't capture; only `collect`, `kitsunox run` and

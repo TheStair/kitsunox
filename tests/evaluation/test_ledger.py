@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 from conftest import REPORT_AS_OF, LiveVersion, write_live_run
 from kitsunox import collect
 from kitsunox.cli import app
+from kitsunox.core import retention
 from kitsunox.core.models import Severity
 from kitsunox.core.run import CAPTURE_SNAPSHOT
 from kitsunox.evaluation import ledger as L
@@ -155,7 +156,7 @@ def test_rescored_run_keeps_the_ticks_decisions(tmp_path: Path) -> None:
 
 
 def test_constants_match_collect() -> None:
-    assert L.RESCORE_ORIGINALS == collect.RESCORE_ORIGINALS
+    assert L.RESCORE_ORIGINALS == collect.RESCORE_ORIGINALS == retention.RESCORE_ORIGINALS
     assert L.RESCORE_INFO == collect.RESCORE_INFO
 
 

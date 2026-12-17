@@ -55,8 +55,12 @@ recorded and the Discord posts, when `KITSUNOX_REPORTS_REPO` (environment or `.e
 clone:
 
 1. write `daily/YYYY-MM-DD.md` for every complete UTC day of the last 7 (from the first day in
-   the tick log) whose file is not in the clone yet: a day already written is never rewritten,
-   and a day with no tick says collection was down;
+   the tick log) whose file is not in the clone yet, and a day with no tick says collection was
+   down. A day already written is rewritten only when its own runs' reports changed: each file
+   ends with an HTML comment holding a fingerprint of them (`daily.reports_fingerprint`: each
+   run of the day and its `report.json` digest, or none yet). So a run of day D whose report is
+   written after D's file (a catch-up resumed the next day, a run whose stages were skipped for
+   disk, a rebuilt report) is added to D's file at the next tick;
 2. rewrite `latest.md` with today so far;
 3. `git add`, `git commit` (a fixed message, `Kitsunox daily summary`; only those paths) when
    something changed, then `git push origin HEAD`.
@@ -90,13 +94,19 @@ clone rather than at its top.
   phones, often quickly; a malicious package's URLs are the last thing to make clickable.
   Defanged text keeps the indicator readable and copyable.
 - **Rewrite every day each tick** (so late catch-ups and live evaluations show up): files
-  would churn and history would mean less. A day is written once, at the first tick after it
-  ends; the run reports and the live evaluation hold the later picture.
+  would churn and history would mean less. Until the step 2 review a day was written once, at
+  the first tick after it ended; that dropped late reports, which can be the malicious ones
+  (a catch-up's run is still day D's). Now a day is rewritten when, and only when, its runs'
+  reports change; a newer live evaluation or hold alone doesn't rewrite it.
 
 ## Consequences
 
-- A run of day D whose report is written after the first tick of D+1 (a catch-up) is not in
-  D's file. Its report and the review queue have it.
+- A run of day D whose report is written after the first tick of D+1 (a catch-up) is added
+  to D's file at the next tick, within the 7 days written back. When that happens the file's
+  other sections (the live evaluation, which tarballs are kept) are refreshed too.
+- A labelled miss says "tarball kept (label hold)" only when the label hold holds its tarball
+  and the blob is on disk now; a capture alone says "tarball captured but not in the label
+  hold (it may be deleted)": retention may have deleted it before the label came.
 - The misses listed are those of the newest live evaluation by the end of the day, from any
   run (labels arrive days after a release); "new" means labelled since the build before.
 - The tick log keeps 14 days, so at most 7 complete days are written back; older days are

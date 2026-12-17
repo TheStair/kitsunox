@@ -107,15 +107,30 @@ def test_writes_commits_and_pushes_the_days_not_yet_written(
     )
     log = git("--git-dir", str(remote), "log", "--format=%an <%ae>|%s", "main")
     assert log.strip() == f"Kitsunox <kitsunox@localhost>|{COMMIT_MESSAGE}"
-    # A written day is never rewritten; latest.md is, each tick.
-    (clone / "daily" / "2026-12-15.md").write_text("kept as it is\n")
-    git("commit", "--quiet", "-am", "edited by hand", cwd=clone)
+    assert first.splitlines()[-1].startswith("<!-- kitsunox reports ")
+    # A written day is not rewritten while its runs' reports stay the same; latest.md is, each
+    # tick.
+    before = (clone / "daily" / "2026-12-16.md").read_text()
     summary = publish_daily(data, clone, now=NOW + timedelta(minutes=60))
     assert summary == "wrote latest.md, committed; pushed"
-    assert (clone / "daily" / "2026-12-15.md").read_text() == "kept as it is\n"
+    assert (clone / "daily" / "2026-12-16.md").read_text() == before
     # Nothing changed: no commit, the push is a no-op.
     assert publish_daily(data, clone, now=NOW + timedelta(minutes=60)) == (
         "wrote latest.md, nothing new to commit; pushed"
+    )
+    # A run of 12-16 whose report is written only after the day's file (a catch-up resumed the
+    # next day): the day is rewritten with it.
+    late = f"{NOW - timedelta(days=1):%Y%m%dT%H%M%SZ}-npm"
+    report = make_report(late, report_entry(1, "late-pkg", "2.0.0", 15, Severity.HIGH))
+    path = data / "runs" / late / "report" / "report.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(report.model_dump_json())
+    summary = publish_daily(data, clone, now=NOW + timedelta(minutes=120))
+    assert summary == "wrote daily/2026-12-16.md (updated) and latest.md, committed; pushed"
+    assert "`late-pkg@2.0.0`: score 15" in (clone / "daily" / "2026-12-16.md").read_text()
+    assert "late-pkg" in git("--git-dir", str(remote), "show", "main:daily/2026-12-16.md")
+    assert publish_daily(data, clone, now=NOW + timedelta(minutes=120)).endswith(
+        "nothing new to commit; pushed"
     )
 
 

@@ -7,6 +7,8 @@ from pathlib import Path
 
 from conftest import linkable, make_report, prose, report_entry
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
+from kitsunox.core.retention import HeldBlob, Hold, hold_path
+from kitsunox.core.run import DataDir
 from kitsunox.evaluation.ledger import LIVE_DIR
 from kitsunox.evaluation.live import LiveReport, LogLine, Missed, live_paths
 from kitsunox.notify import TickRecord, append_tick
@@ -308,11 +310,47 @@ def test_osv_labelled_misses_new_ones_first(tmp_path: Path) -> None:
     ]
     assert "**new**" in listed[1] and "**new**" not in listed[2]
     assert "`MAL-[x](hxxps://evil[.]example)`" in listed[0]
-    assert "`MAL-2026-2`, `GHSA-x`; run" in listed[1] and "; tarball kept" in listed[1]
+    assert "`MAL-2026-2`, `GHSA-x`; run" in listed[1]
+    assert "; tarball captured but not in the label hold (it may be deleted)" in listed[1]
     assert not linkable(prose(text))
     # The day after: build c, whose report is gone.
     later = render_day(tmp_path, DAY + timedelta(days=1))
     assert "`live-c`" in later and "missing or unreadable" in later
+
+
+def test_a_miss_is_kept_only_while_held_and_on_disk(tmp_path: Path) -> None:
+    # A ledger capture means the tarball was fetched once: retention may have deleted it before
+    # the label came. "kept" needs the label hold to hold it and the blob to be on disk.
+    data = DataDir(tmp_path)
+    held, gone, unheld = (missed(n, run_id(1), "MAL-1") for n in ("held", "gone", "unheld"))
+    write_live(
+        tmp_path,
+        (log_line("live-a", T0), live_report("live-a", (), (held, gone, unheld))),
+    )
+    on_disk = data.blobs.put(b"held tarball")
+    blobs = {
+        on_disk: HeldBlob(until=None, size=1, reason="labeled", ref="held@1.0.0", run_id=run_id(1)),
+        "0" * 64: HeldBlob(
+            until=None, size=1, reason="labeled", ref="gone@1.0.0", run_id=run_id(1)
+        ),
+    }
+    path = hold_path(data)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(Hold(updated_at=T0, cap_bytes=1, blobs=blobs).model_dump_json())
+
+    inputs = day_inputs(tmp_path, DAY)
+    assert inputs.kept == frozenset({f"{run_id(1)} held@1.0.0"})
+    lines = {
+        x.split("`")[1]: x for x in render_day(tmp_path, DAY).splitlines() if x.startswith("- `")
+    }
+    assert lines["held@1.0.0"].endswith("; tarball kept (label hold)")
+    for name in ("gone@1.0.0", "unheld@1.0.0"):
+        assert lines[name].endswith(
+            "; tarball captured but not in the label hold (it may be deleted)"
+        )
+
+    path.write_text("not json")  # an unreadable hold keeps nothing, and doesn't crash
+    assert day_inputs(tmp_path, DAY).kept == frozenset()
 
 
 def test_misses_are_capped_and_new_is_unknown_without_the_earlier_report(tmp_path: Path) -> None:

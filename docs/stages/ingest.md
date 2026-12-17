@@ -78,7 +78,9 @@ On macOS (the laptop, until 2026-10-29), the same job is a launchd agent:
 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.kitsunox.collect.plist`. Remove
 it with `launchctl bootout gui/$(id -u)/local.kitsunox.collect`.
 
-Either way, the log is `data/logs/collect.log`. Design:
+Either way, the log is `data/logs/collect.log`. The isolated system service on the VM
+(`tools/deploy/`, decision 0027) logs to the journal instead (`journalctl -u kitsunox-collect`):
+it must never log to a file it can write, since systemd opens that file as root. Design:
 [0006](../decisions/0006-scheduled-collection-and-retention.md).
 
 **Run updates.** If `KITSUNOX_DISCORD_WEBHOOK` is set (in `.env` or the environment), the first

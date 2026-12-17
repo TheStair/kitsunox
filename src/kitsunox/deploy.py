@@ -19,7 +19,12 @@ sandbox systemd builds from the unit:
 - memory is capped below the VM's 16 GB (`MemoryHigh=11G`, `MemoryMax=13G`: the kernel kills a
   runaway tick before the machine runs out), CPU and I/O priority are low;
 - it starts only when both data disks are mounted (`ConditionPathIsMountPoint=`): without them
-  a tick would fill the OS disk or lose its cache directory.
+  a tick would fill the OS disk or lose its cache directory;
+- it logs to the journal (`journalctl -u kitsunox-collect`; the reviewer reads it as a member of
+  `adm` or `systemd-journal`), never to a file the service can write: systemd opens an
+  `append:` file as root before it drops privileges, and follows symlinks, so a service that
+  could replace its own log file with a link would have root append its output to any file
+  on the host (a shell profile, a crontab). The journal is also capped in size.
 
 The fetched packages are still only ever read as data (no stage runs package code); the unit is
 a second wall, so that a bug in a parser or archive reader can't reach anything but the data.
@@ -79,10 +84,6 @@ class SystemService:
     interval_minutes: int = 60
 
     @property
-    def log(self) -> Path:
-        return self.data_dir / "logs" / "collect.log"
-
-    @property
     def argv(self) -> tuple[str, ...]:
         return (str(self.executable), "collect", "--data-dir", str(self.data_dir), *self.retention)
 
@@ -112,7 +113,6 @@ def system_units(service: SystemService) -> dict[str, str]:
     if service.interval_minutes < 10:
         raise UnitValueError("the interval must be at least 10 minutes")
     user = _name(service.user)
-    log = _path(service.log)
     exec_start = " ".join(_path(Path(a)) if i == 0 else _arg(a) for i, a in enumerate(service.argv))
     writable = " ".join(_path(p) for p in (service.data_dir, *service.read_write))
     mounts = [_path(p) for p in service.mounts]
@@ -136,8 +136,10 @@ def system_units(service: SystemService) -> dict[str, str]:
             f"EnvironmentFile=-{_path(service.env_file)}\n",
             "Environment=PATH=/usr/bin:/bin\n",
             f"ExecStart={exec_start}\n",
-            f"StandardOutput=append:{log}\n",
-            f"StandardError=append:{log}\n",
+            # Never `append:` a path the service can write (module docstring).
+            "StandardOutput=journal\n",
+            "StandardError=journal\n",
+            f"SyslogIdentifier={SERVICE_NAME}\n",
             "Nice=10\n",
             "IOSchedulingClass=idle\n",
             f"MemoryHigh={MEMORY_HIGH}\n",

@@ -49,10 +49,14 @@ def test_service_is_isolated_as_the_brief_says(tmp_path: Path) -> None:
         "RequiresMountsFor=/srv/kitsunox /mnt/nvme",
         "ConditionPathIsMountPoint=/srv/kitsunox",
         "ConditionPathIsMountPoint=/mnt/nvme",
-        "StandardOutput=append:/srv/kitsunox/data/logs/collect.log",
-        "StandardError=append:/srv/kitsunox/data/logs/collect.log",
+        "StandardOutput=journal",
+        "StandardError=journal",
+        "SyslogIdentifier=kitsunox-collect",
     ):
         assert line in service, line
+    # systemd opens an `append:`/`file:` log as root and follows symlinks: the service must
+    # never log to a path it can write, or it could have root append to any file.
+    assert not any("append:" in line or "file:" in line for line in service)
     exec_start = next(line for line in service if line.startswith("ExecStart="))
     assert exec_start.startswith(
         "ExecStart=/opt/kitsunox/venv/bin/kitsunox collect --data-dir /srv/kitsunox/data "
@@ -219,6 +223,34 @@ def test_the_script_lock_is_the_data_directory_lock(tmp_path: Path) -> None:
     assert free.returncode == 0 and free.stdout.endswith("held\n")
 
 
+def test_root_refuses_links_the_service_user_could_plant(tmp_path: Path) -> None:
+    # The data directory is the service user's: a link there (say `logs` -> /etc/sudoers.d, or
+    # `.lock` -> /etc/nologin) must never make root create, chown or chmod its target.
+    (tmp_path / "data").mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    (tmp_path / "data" / ".lock").symlink_to(target / "created-by-root")
+    planted = lib(tmp_path, "take_data_lock 0\necho held")
+    assert planted.returncode == 1 and "symbolic link: refusing" in planted.stderr
+    assert not (target / "created-by-root").exists()
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    refused = lib(tmp_path, f'not_a_link "{target}" && echo plain\nnot_a_link "{link}"')
+    assert refused.stdout == "plain\n" and refused.returncode == 1
+    text = (DEPLOY / "install.sh").read_text()
+    assert 'not_a_link "$DATA"' in text and 'not_a_link "$1"' in text
+    assert "$DATA/logs" not in text  # the service logs to the journal (no file it could swap)
+
+
+def test_the_reviewer_is_never_told_to_trust_the_reports_clone() -> None:
+    # The clone's .git/config and hooks are the service's to write: `safe.directory` would let
+    # them run as the reviewer, who has sudo.
+    for name in ("install.sh", "README.md"):
+        text = (DEPLOY / name).read_text()
+        assert "--add safe.directory" not in text, name
+        assert "Never run git in" in text, name
+
+
 @pytest.mark.skipif(not shutil.which("git"), reason="needs git")
 def test_refs_resolve_branch_first_and_plain_refs_only(tmp_path: Path) -> None:
     source = tmp_path / "source"
@@ -253,8 +285,16 @@ def test_refs_resolve_branch_first_and_plain_refs_only(tmp_path: Path) -> None:
 
 def test_nvme_script_hands_the_cache_to_the_service_user() -> None:
     text = (DEPLOY / "kitsunox-nvme-mount").read_text()
-    owned = "install -d -o kitsunox -g kitsunox -m 2775 /mnt/nvme/kitsunox /mnt/nvme/kitsunox/cache"
-    assert owned in text and "azureuser" not in text
+    assert "azureuser" not in text
+    # Root never follows the cache path, which the kitsunox user can replace with a link:
+    # `install -d` there would chown and chmod the link's target (any directory on the host).
+    assert 'install -d -o kitsunox -g kitsunox -m 2775 "$base"' in text
+    assert (
+        'refuse_link "$cache"' in text and "install -d" not in text.split('refuse_link "$cache"')[1]
+    )
+    assert 'runuser -u kitsunox -- mkdir -- "$cache"' in text
+    assert 'chown -h kitsunox:kitsunox -- "$cache"' in text
+    assert 'runuser -u kitsunox -- chmod 2775 -- "$cache"' in text
     unit = (DEPLOY / "kitsunox-nvme.service").read_text()
     assert "ExecStart=/usr/local/sbin/kitsunox-nvme-mount" in unit
 

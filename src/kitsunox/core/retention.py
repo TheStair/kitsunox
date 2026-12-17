@@ -23,9 +23,12 @@ what a late OSV label most often needs to read: npm deletes malicious tarballs w
    pinned snapshot entries (`replay_ingest` then refuses the run with a clear message;
    `snapshot.json` stays as a record of what was fetched); **compress** `changes.jsonl` to
    `changes.jsonl.zst` (about 10x smaller); and delete the intermediate stage outputs
-   (`INTERMEDIATE_OUTPUTS`), which nothing reads once a run is pruned: a re-score rebuilds
-   them from the changes, and everything else reads `correlate.jsonl`, the report, the stage
-   snapshots and `FOLLOW_ON_INDEX`, which stay.
+   (`INTERMEDIATE_OUTPUTS`, also the copies a re-score kept in `before-rescore/`), which
+   nothing reads once a run is pruned: a re-score rebuilds them from the changes, and
+   everything else reads `correlate.jsonl`, the report, the stage snapshots and
+   `FOLLOW_ON_INDEX`, which stay. A run directory without a readable manifest (a tick killed
+   inside `_persist`) is never pruned and never stops the prune: its readable snapshots keep
+   their blobs by class, aged from the time in its run id, and the log line names it.
 2. **Collect garbage** (`_collect_garbage`): a blob stays while any run that references it is
    at most its class's lifetime old, or it is pinned by a pruned run, or held (below);
    everything else goes, with the immutable-index entries that point at it. A pruned run's
@@ -84,6 +87,8 @@ MIB: Final = 1 << 20
 # them from the changes); its `correlate.jsonl`, report, stage snapshots and follow-on index
 # stay, since the ledger, the queue, the viewer and later runs' follow-on pass read those.
 INTERMEDIATE_OUTPUTS: Final = ("triage.jsonl", "batches.jsonl", "static.jsonl", "ast.jsonl")
+# Where a re-score keeps the tick's outputs: `collect.RESCORE_ORIGINALS` (collect imports us).
+RESCORE_ORIGINALS: Final = "before-rescore"
 HOLD_FILE: Final = Path("eval") / "live" / "hold.json"  # under the data directory
 HOLD_DAYS: Final = 30
 # Reported and sampled pins. The owner approved ~10 GB for the hold (decision 0019).
@@ -170,6 +175,9 @@ class ClassBytes(Record):
 
 class PruneReport(Record):
     runs_pruned: tuple[str, ...]
+    runs_incomplete: tuple[str, ...] = Field(
+        default=(), description="Run directories without a readable manifest (a crashed tick)."
+    )
     blobs_pinned: int
     blobs_deleted: int
     bytes_freed: int
@@ -197,6 +205,14 @@ class PruneReport(Record):
             f"outputs deleted, {_gb(self.intermediate_bytes)}), {self.blobs_pinned} blobs "
             f"pinned, {self.blobs_deleted} blobs deleted ({_gb(self.bytes_freed)}); freed: "
             f"{per(self.freed)}; kept: {per(self.kept)}"
+            + (
+                f"; {len(self.runs_incomplete)} run directories without a readable manifest "
+                f"(a crashed tick; nothing reads them, remove by hand): "
+                f"{', '.join(self.runs_incomplete[:3])}"
+                + (", ..." if len(self.runs_incomplete) > 3 else "")
+                if self.runs_incomplete
+                else ""
+            )
         )
 
 
@@ -404,9 +420,21 @@ def prune(
     run_dirs = sorted(p for p in runs_root.iterdir() if p.is_dir()) if runs_root.exists() else []
     runs: list[tuple[Path, datetime]] = []
     pruned: list[str] = []
+    incomplete: list[str] = []
     pinned = dropped = dropped_bytes = 0
     for run_dir in run_dirs:
-        manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
+        try:
+            manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
+        except OSError, ValueError:
+            # A tick killed inside `_persist` (out of memory, a full disk) leaves a directory
+            # without its manifest, which is written last. No reader uses such a run. Its
+            # snapshots still keep their blobs by class, aged from the time in its id, so
+            # one broken directory never stops every prune.
+            incomplete.append(run_dir.name)
+            started = _as_of_from_id(run_dir.name)
+            if started is not None:
+                runs.append((run_dir, started))
+            continue
         runs.append((run_dir, manifest.as_of))
         marker = run_dir / "retention.json"
         if manifest.as_of < cutoff and not marker.exists():
@@ -424,9 +452,11 @@ def prune(
         is_tarball=is_tarball,
         is_archive=is_archive,
         held=frozenset(held),
+        incomplete=frozenset(incomplete),
     )
     return PruneReport(
         runs_pruned=tuple(pruned),
+        runs_incomplete=tuple(incomplete),
         blobs_pinned=pinned,
         blobs_deleted=sum(b.blobs for b in freed.values()),
         bytes_freed=sum(b.bytes for b in freed.values()),
@@ -530,10 +560,15 @@ def _prune_run(
 
 
 def _drop_intermediates(run_dir: Path) -> tuple[int, int]:
-    """Delete a pruned run's `INTERMEDIATE_OUTPUTS`: files deleted, bytes freed."""
+    """Delete a pruned run's `INTERMEDIATE_OUTPUTS`, and the copies a re-score kept of them
+    under `RESCORE_ORIGINALS` (nothing reads those either; the ledger reads only that
+    directory's `correlate.jsonl`, report and snapshots): files deleted, bytes freed."""
     files = size = 0
-    for name in INTERMEDIATE_OUTPUTS:
-        path = run_dir / name
+    for path in (
+        directory / name
+        for directory in (run_dir, run_dir / RESCORE_ORIGINALS)
+        for name in INTERMEDIATE_OUTPUTS
+    ):
         try:
             size += path.stat().st_size
         except FileNotFoundError:
@@ -541,6 +576,14 @@ def _drop_intermediates(run_dir: Path) -> tuple[int, int]:
         path.unlink()
         files += 1
     return files, size
+
+
+def _as_of_from_id(run_id: str) -> datetime | None:
+    """The `as_of` a run id names (`core.run`: `%Y%m%dT%H%M%SZ-<ecosystem>`), if it is one."""
+    try:
+        return datetime.strptime(run_id.split("-", 1)[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 def _compress(source: Path, target: Path) -> None:
@@ -573,11 +616,13 @@ def _collect_garbage(
     is_tarball: Callable[[str], bool],
     is_archive: Callable[[str], bool],
     held: Collection[str],
+    incomplete: Collection[str] = frozenset(),
 ) -> tuple[dict[str, ClassBytes], dict[str, ClassBytes]]:
     """Delete what nothing keeps; returns (kept, freed) by bucket. A run's snapshots are read
     while it is at most `policy.longest` old, plus `ATTRIBUTION_SLACK` so that what expires
     between two prunes is still counted under its class (an older run can keep nothing alive);
-    a pruned run's `snapshot.json` never counts again."""
+    a pruned run's `snapshot.json` never counts again. The `incomplete` runs (no manifest)
+    count what of their snapshots can be read."""
     pinned: set[str] = set()
     # Per digest: the latest deadline of its size-independent references, packed with its
     # class (`_pack`); and, for tarballs, the newest run that references it, since a tarball's
@@ -593,7 +638,9 @@ def _collect_garbage(
         if now - as_of > policy.longest + ATTRIBUTION_SLACK:
             continue
         for name in ("snapshot.json", *STAGE_SNAPSHOTS):
-            snapshot = _read_snapshot(run_dir, name, as_of, now, policy, is_pruned)
+            snapshot = _read_snapshot(
+                run_dir, name, as_of, now, policy, is_pruned, run_dir.name in incomplete
+            )
             for entry in snapshot.entries.values() if snapshot else ():
                 sha = entry.sha256
                 data_class: DataClass
@@ -669,12 +716,20 @@ def _read_snapshot(
     now: datetime,
     policy: RetentionPolicy,
     is_pruned: bool,
+    incomplete: bool = False,
 ) -> Snapshot | None:
     """A run's snapshot for garbage collection, or None when it can't matter. Stage snapshots
     are optional; Stage 0's is required while the run is unpruned. Once pruned, Stage 0's is
     read only for the report, within `ATTRIBUTION_SLACK` of the prune, and a damaged one is
-    skipped. Any other snapshot that fails to load raises, before anything is deleted."""
+    skipped. Any other snapshot that fails to load raises, before anything is deleted, except
+    in an `incomplete` run (no manifest: a tick killed while writing it), which nothing reads:
+    there a missing or damaged one is skipped."""
     path = run_dir / name
+    if incomplete:
+        try:
+            return Snapshot.load(path) if path.exists() else None
+        except OSError, ValueError:
+            return None
     if name != "snapshot.json":
         return Snapshot.load(path) if path.exists() else None
     if not is_pruned:

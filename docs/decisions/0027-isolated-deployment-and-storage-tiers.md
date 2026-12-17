@@ -50,7 +50,9 @@ of packuments, 21.5 GB of GitHub archives, ~220 MB per hourly run directory, and
   `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, the kernel protections, `MemoryHigh=11G` /
   `MemoryMax=13G` (the 16 GB VM has no swap: a runaway tick is throttled, then killed, before the
   machine goes down), `Nice=10`, `IOSchedulingClass=idle`, and it starts only when both data
-  disks are mounted (`RequiresMountsFor=`, `ConditionPathIsMountPoint=`);
+  disks are mounted (`RequiresMountsFor=`, `ConditionPathIsMountPoint=`); it logs to the
+  journal (`journalctl -u kitsunox-collect`), not to `data/logs/collect.log` as the brief
+  asked: see "Root never follows the service's paths" below;
 - secrets move from the reviewer's `.env` to `/etc/kitsunox/env` (`root:kitsunox` 0640), read
   by systemd (`EnvironmentFile=`). The reports clone pushes over SSH with a deploy key that can
   write to that repository only (`/etc/kitsunox/reports_deploy_key`, `kitsunox` 0400), with
@@ -67,6 +69,29 @@ every other file: the data directory's `.lock`, the verdict log, and the SQLite 
 creates the file first). The service can't make set-group-ID files itself, but a directory
 created inside a setgid directory inherits the bit from the kernel, which
 `RestrictSUIDSGID=` doesn't block.
+
+**Root never follows the service's paths** (review of step 2). The service owns the data
+directory, the reports clone and `/mnt/nvme/kitsunox`, so a compromised tick could put a
+symbolic link anywhere in them, and anything root does there would act on the link's target:
+
+- an `append:` log file is opened by systemd as root, before privileges are dropped, and links
+  are followed (checked with systemd 255 on this VM): `collect.log` linked to `/root/.bashrc`
+  would have root append the tick's output, some of it chosen by the attacker, there. So the
+  unit logs to the journal (`StandardOutput=journal`; a test refuses `append:` and `file:`),
+  which is also capped in size, unlike a file on the OS disk;
+- `install -d -o kitsunox -m 2775 PATH` as root follows a link at PATH and chowns and chmods
+  its target (checked with coreutils 9.4): the NVMe script did this at every boot for
+  `/mnt/nvme/kitsunox/cache` (a link to `/home/azureuser` would have handed the reviewer's
+  home to `kitsunox`), and `install.sh` for `data/logs`. Now a link is refused (`not_a_link`,
+  `refuse_link`), the cache directory is created and its mode set as `kitsunox` (who can change
+  only its own files) and its owner set with `chown -h`; `data/logs` isn't touched;
+- the data lock is created as `kitsunox` and opened read-only by root (a tick may still run
+  while the scripts wait for it, and could swap the file for a link);
+- the reviewer never runs git in the reports clone. Its `.git/config` and hooks are the
+  service's to write, and git runs what they name (`core.fsmonitor`, `core.pager`, hooks) as
+  the user running git. Git refuses another user's repository for exactly that reason
+  (`safe.directory`), so the README says to read the summaries on GitHub, in a clone of one's
+  own, or as plain files.
 
 **One collector at a time.** The install stops if the reviewer's old user timer is still on,
 unless `--uninstall-user-timer` disables it; then it waits for the data lock, so a tick the old
@@ -117,8 +142,10 @@ signature at all and now hands `/mnt/nvme/kitsunox` to `kitsunox` on every boot.
 - The collector can no longer read the reviewer's home, change its own code, or write outside
   the three data paths (and `/tmp`, private to it).
 - The reviewer must be in the `kitsunox` group (from their next login) and keep the umask at
-  `0002` when writing in the data directory; git in the reports clone needs a `safe.directory`
-  entry. The README lists this.
+  `0002` when writing in the data directory, and must not run git in the reports clone (never
+  a `safe.directory` entry for it). The README lists this.
+- Logs are in the journal: `journalctl -u kitsunox-collect` (the reviewer is in `adm`). The
+  Discord summary's footer names both places.
 - The reviewer's group can read `/etc/kitsunox/env` (the GitHub token, the Discord webhook);
   that user is the owner and has sudo anyway. The deploy key is readable by `kitsunox` only.
 - `install.sh` is idempotent and is how units, retention or the reviewer change; `update.sh`

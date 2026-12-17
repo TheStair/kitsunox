@@ -358,12 +358,14 @@ Key invariants:
 - A systemd timer runs `kitsunox collect` hourly. On the VM it is the isolated system service
   (`kitsunox-collect.timer` as the `kitsunox` user against `/srv/kitsunox/data`,
   `tools/deploy/install.sh`, decision 0027: read-only code, `ProtectSystem=strict`, writes
-  only the data paths, `UMask=0002` so the reviewer's group shares them; never run a second
-  collector next to it). Elsewhere: `kitsunox schedule systemd` (a user timer) or launchd's
-  `schedule plist` on macOS, against `data/`. A tick is:
-  ingest, then Stages 1-4; Stage 2 captures tarballs (~14 GB/day) before npm deletes them,
-  and right after it the tarballs of small versions (<= 1 MiB declared) Stage 1 dropped are
-  captured as data, never read (`stages/capture.py`, `capture-snapshot.json`, decision 0024).
+  only the data paths, `UMask=0002` so the reviewer's group shares them; logs to the journal,
+  `journalctl -u kitsunox-collect`; root never follows a path the service can write, and
+  nobody runs git in the reports clone; never run a second collector next to it). Elsewhere:
+  `kitsunox schedule systemd` (a user timer) or launchd's `schedule plist` on macOS, against
+  `data/`. A tick is: ingest, then Stages 1-4; Stage 2 captures tarballs (~47 GB/day on this
+  VM, measured 2026-12-17; ~122 GB/day of blobs in all) before npm deletes them, and right
+  after it the tarballs of small versions (<= 1 MiB declared) Stage 1 dropped are captured as
+  data, never read (~3.5 GB/day; `stages/capture.py`, `capture-snapshot.json`, decision 0024).
   Network failures are retried, never silently skipped (decision 0009): don't catch
   `TransientFetchError` as if it were a missing package.
   Anything that writes runs or deletes blobs takes `DataDir.lock()`. Don't hand-edit

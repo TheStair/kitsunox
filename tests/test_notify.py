@@ -80,7 +80,7 @@ def test_tick_update_is_brief_and_groups_versions_by_package() -> None:
         r"Top packages: 🔴 **lightdash\-cli** · score 11, HIGH, 2 versions",
         "Caught up: `20261029T200500Z-npm`: 1 to review",
         "⚠️ Failed: prune",
-        "-- Details: data/logs/collect.log",
+        "-- Details: data/logs/collect.log, or journalctl -u kitsunox-collect",
     ]
     assert message[0]["color"] != GREEN  # a failed step
 
@@ -324,7 +324,7 @@ def test_the_daily_summary_counts_a_version_two_runs_reported_once() -> None:
         "⚠️ Offline: 1 tick: registry offline or an outage, nothing written (the next tick "
         "catches up).",
         "⚠️ Network skips: 3 packages skipped on the network (retried the next tick).",
-        "-- Details: data/logs/collect.log",
+        "-- Details: data/logs/collect.log, or journalctl -u kitsunox-collect",
     ]
     quiet = render_daily(DAY, ticks_of_a_day()[:1], [])
     assert len(quiet) == 1 and quiet[0]["color"] == GREEN

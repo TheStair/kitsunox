@@ -237,20 +237,23 @@ def test_ast_needs_static_first(tmp_path: Path, router: Router) -> None:
     assert result.stdout.startswith("0 versions, 0 to review")
 
 
-def test_report_daily_prints_one_day(tmp_path: Path) -> None:
-    yesterday = (datetime.now(UTC) - timedelta(days=1)).date()
+def test_report_daily_prints_one_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A fixed clock: the wall clock could cross midnight UTC between the test and the command.
+    now = datetime(2026, 12, 17, 23, 59, 59, tzinfo=UTC)
+    monkeypatch.setattr(cli, "_utc_now", lambda: now)
+    yesterday = (now - timedelta(days=1)).date()
     append_tick(
         tmp_path / "state",
-        TickRecord(started=datetime.now(UTC) - timedelta(days=1), minutes=3, run_id="r"),
+        TickRecord(started=now - timedelta(days=1), minutes=3, run_id="r"),
     )
     args = ["--data-dir", str(tmp_path)]
     result = runner.invoke(app, ["report", "daily", yesterday.isoformat(), *args])
     assert result.exit_code == 0, result.output
     assert result.stdout.startswith(f"# Kitsunox daily summary: {yesterday} (UTC)\n")
     assert "- Ticks: 1" in result.stdout
-    today = datetime.now(UTC).date()
+    today = now.date()
     result = runner.invoke(app, ["report", "daily", today.isoformat(), *args])
-    assert result.stdout.startswith(f"# Kitsunox today so far: {today} (UTC), as of ")
+    assert result.stdout.startswith(f"# Kitsunox today so far: {today} (UTC), as of 23:59 UTC")
     assert not (tmp_path / "runs").exists()  # it only reads
     tomorrow = (today + timedelta(days=1)).isoformat()
     for bad in (["daily"], ["daily", "17-12-2026"], ["daily", tomorrow], ["r1", "2026-12-17"]):

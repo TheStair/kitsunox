@@ -115,15 +115,27 @@ deploy_code() {
   chmod 0644 "$DEPLOYED"
 }
 
+# Root never follows a path the service user can replace (it owns the data directory, the
+# reports clone and the NVMe cache directory): a symbolic link planted there would otherwise make
+# root create, chown or chmod whatever it points at. Refuse PATH if it is a link.
+not_a_link() {
+  [ ! -L "$1" ] || die "$1 is a symbolic link: refusing (root never follows links the service user can plant)"
+}
+
 # Wait (up to MINUTES) for the data directory's lock, the one every `kitsunox` command that
 # writes runs or deletes blobs takes (`DataDir.lock`, flock), then hold it on fd 9 until
 # release_data_lock: a tick that starts meanwhile finds the directory busy and skips.
+# The lock file is in the service user's directory, and a running tick could swap it for a link
+# while this waits: it is created as the service user, and root opens it read-only, without
+# creating anything (flock needs no write access), so a link can make root neither create nor
+# change a file.
 take_data_lock() {
   local lock=$DATA/.lock minutes=$1
+  not_a_link "$lock"
   if [ ! -e "$lock" ]; then
-    install -o "$SVC_USER" -g "$SVC_USER" -m 0664 /dev/null "$lock"
+    as_service install -m 0664 /dev/null "$lock"
   fi
-  exec 9<>"$lock"
+  exec 9<"$lock"
   say "waiting for the data lock (a running tick finishes first; up to $minutes min)"
   flock -w "$((minutes * 60))" 9 || die "the data directory stayed busy for $minutes min"
 }

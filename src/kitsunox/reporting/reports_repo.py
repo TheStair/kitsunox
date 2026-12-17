@@ -3,7 +3,10 @@ last, best-effort step when `KITSUNOX_REPORTS_REPO` (environment or `.env`) name
 (decision 0026).
 
 Each tick writes `daily/YYYY-MM-DD.md` for every complete UTC day (of the last
-`BACKFILL_DAYS`) whose file isn't in the clone yet, rewrites `latest.md` with today so far,
+`BACKFILL_DAYS`) whose file isn't in the clone yet, rewrites a written day whose runs' reports
+changed since (a report written late: a catch-up, a run whose stages were skipped for disk, a
+rebuilt report; each file ends with a fingerprint of them, `daily.reports_fingerprint`),
+rewrites `latest.md` with today so far,
 then `git add`, `git commit` with a fixed message and `git push origin HEAD`. A push that
 fails is logged and happens on the next tick (the commits wait in the clone); one rejected
 because the remote moved on (someone edited the repository on GitHub) is rebased once onto
@@ -29,7 +32,7 @@ from pathlib import Path
 from typing import Final
 
 from kitsunox.notify import read_ticks
-from kitsunox.reporting.daily import complete_days, day_inputs, render_daily
+from kitsunox.reporting.daily import complete_days, day_inputs, render_daily, reports_fingerprint
 from kitsunox.util.env import DOTENV, env_value
 from kitsunox.util.files import atomic_write
 
@@ -40,6 +43,8 @@ COMMIT_MESSAGE: Final = "Kitsunox daily summary"
 BACKFILL_DAYS: Final = 7  # complete days looked back on; the tick log holds 14
 GIT_TIMEOUT: Final = 120.0  # seconds, per git command
 COMMITTER: Final = ("Kitsunox", "kitsunox@localhost")  # when the clone has no identity
+# The last line of a day's file: what its runs' reports were when it was written.
+FINGERPRINT: Final = "<!-- kitsunox reports {} -->"
 _SECRET_IN_URL: Final = re.compile(r"(\w+://)[^/@\s]+@")
 
 type Runner = Callable[[Sequence[str], float], subprocess.CompletedProcess[str]]
@@ -140,10 +145,13 @@ def publish_daily(data_root: Path, repo: Path, *, now: datetime, runner: Runner 
     written = []
     for day in complete_days(ticks, today, back=BACKFILL_DAYS):
         path = root / DAILY_DIR / f"{day:%Y-%m-%d}.md"
-        if path.exists():
-            continue
-        atomic_write(path, render_daily(day_inputs(data_root, day, ticks)).encode())
-        written.append(path.name)
+        mark = FINGERPRINT.format(reports_fingerprint(data_root, day))
+        update = path.exists()
+        if update and _last_line(path) == mark:
+            continue  # written, and none of its runs' reports changed since
+        text = render_daily(day_inputs(data_root, day, ticks)) + f"\n{mark}\n"
+        atomic_write(path, text.encode())
+        written.append(f"{path.name} (updated)" if update else path.name)
     latest = render_daily(day_inputs(data_root, today, ticks), as_of=now)
     atomic_write(root / LATEST, latest.encode())
     paths = [LATEST, *((DAILY_DIR,) if (root / DAILY_DIR).is_dir() else ())]
@@ -163,6 +171,14 @@ def publish_daily(data_root: Path, repo: Path, *, now: datetime, runner: Runner 
     else:
         summary += ", nothing new to commit"
     return f"{summary}; {push(git)}"
+
+
+def _last_line(path: Path) -> str:
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    return lines[-1] if lines else ""
 
 
 def push(git: Git) -> str:

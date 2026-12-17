@@ -8,7 +8,10 @@ A day's summary is built from three things the data directory already holds:
 - the reports (`report/report.json`) of the runs recorded that day (by run id, which is the
   run's `as_of`): every reported version, once, at its highest score;
 - the newest live evaluation built by the end of the day (`data/eval/live/log.jsonl` and its
-  report): OSV-labelled versions that were not reported, the new ones first.
+  report): OSV-labelled versions that were not reported, the new ones first. A miss whose
+  tarball was captured says whether it is still kept: in the label hold
+  (`data/eval/live/hold.json`) and on disk now. A capture alone doesn't mean that: retention
+  may have deleted the blob before the label came (decision 0023).
 
 All package text is untrusted. Each piece is cut to a short length, stripped of hidden
 characters (flagged, as in the report pages), defanged (`util.text.defang`: `hxxps://`,
@@ -22,6 +25,7 @@ today so far (`latest.md`) names the time it was written (`as_of`)."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
 from collections.abc import Sequence
@@ -31,8 +35,10 @@ from pathlib import Path
 from typing import Final
 
 from kitsunox.core.models import Evidence, Finding
+from kitsunox.core.retention import read_hold
+from kitsunox.core.run import DataDir
 from kitsunox.evaluation.ledger import LIVE_DIR
-from kitsunox.evaluation.live import LiveReport, LogLine, live_paths, read_log
+from kitsunox.evaluation.live import LiveReport, LogLine, Missed, live_paths, read_log
 from kitsunox.notify import TickRecord, read_ticks
 from kitsunox.reporting.markdown import code_span, hidden_flag, text
 from kitsunox.reporting.report import REPORT_DIR, Report, ReportEntry
@@ -63,6 +69,8 @@ class DayInputs:
     runs: tuple[str, ...]  # run ids recorded that day
     reports: tuple[Report, ...]  # the readable reports of those runs
     live: Live | None
+    # `run_id name@version` of the misses whose tarball is in the label hold and on disk.
+    kept: frozenset[str] = frozenset()
 
 
 def runs_of_day(runs_root: Path, day: date) -> tuple[str, ...]:
@@ -90,12 +98,53 @@ def day_inputs(data_root: Path, day: date, ticks: Sequence[TickRecord] | None = 
             reports.append(Report.load_json(path.read_bytes()))
         except OSError, ValueError:  # unfinished, given up, damaged or another schema
             continue
+    live = newest_live(data_root / LIVE_DIR, day)
     return DayInputs(
         day=day,
         ticks=tuple(t for t in ticks if t.started.astimezone(UTC).date() == day),
         runs=runs,
         reports=tuple(reports),
-        live=newest_live(data_root / LIVE_DIR, day),
+        live=live,
+        kept=kept_tarballs(data_root, live),
+    )
+
+
+def reports_fingerprint(data_root: Path, day: date) -> str:
+    """A digest of the run reports `day`'s summary lists: each run of the day and its
+    `report.json` bytes (or none yet). It changes when a run's report is written late (a
+    catch-up, a run whose stages were skipped for disk, a rebuilt report), not when the live
+    evaluation or the hold does, so a written day is rewritten only for its own runs."""
+    digest = hashlib.sha256()
+    for run_id in runs_of_day(data_root / "runs", day):
+        path = data_root / "runs" / run_id / REPORT_DIR / "report.json"
+        try:
+            found = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            found = "-"
+        digest.update(f"{run_id} {found}\n".encode())
+    return digest.hexdigest()[:32]
+
+
+def kept_tarballs(data_root: Path, live: Live | None) -> frozenset[str]:
+    """`run_id name@version` of the live misses with a captured tarball that the label hold
+    holds and whose blob is on disk now. A capture recorded in the ledger only says the tarball
+    was fetched once; its class lifetime may have run out before the label came."""
+    if live is None or live.report is None:
+        return frozenset()
+    wanted = {f"{m.run_id} {m.name}@{m.version}" for m in live.report.misses if m.tarball}
+    if not wanted:
+        return frozenset()
+    data = DataDir(data_root)
+    try:
+        hold = read_hold(data)
+    except OSError, ValueError:  # unreadable: nothing can be said to be kept
+        return frozenset()
+    if hold is None:
+        return frozenset()
+    return frozenset(
+        key
+        for sha, held in hold.blobs.items()
+        if (key := f"{held.run_id} {held.ref}") in wanted and data.blobs.exists(sha)
     )
 
 
@@ -155,7 +204,7 @@ def render_daily(inputs: DayInputs, *, as_of: datetime | None = None) -> str:
         "",
         *_reported(inputs),
         "",
-        *_misses(inputs.live),
+        *_misses(inputs.live, inputs.kept),
     ]
     return "\n".join(lines) + "\n"
 
@@ -292,7 +341,7 @@ def _evidence_text(item: Evidence) -> str | None:
     return None
 
 
-def _misses(live: Live | None) -> list[str]:
+def _misses(live: Live | None, kept: frozenset[str] = frozenset()) -> list[str]:
     out = ["## OSV-labelled releases not reported", ""]
     if live is None:
         return [*out, "No live evaluation has run yet (`kitsunox live eval`)."]
@@ -332,12 +381,19 @@ def _misses(live: Live | None) -> list[str]:
         )
         out.append(
             f"- {_code(f'{m.name}@{m.version}', MAX_NAME, defang_at=False)}{mark}: {osv}; "
-            f"run {_code(m.run_id, 40)}; {_inline(m.cause, MAX_TEXT)}"
-            + ("; tarball kept" if m.tarball else "")
+            f"run {_code(m.run_id, 40)}; {_inline(m.cause, MAX_TEXT)}" + _tarball(m, kept)
         )
     if left:
         out += ["", f"... and {left:,} more left out of this list."]
     return out
+
+
+def _tarball(m: Missed, kept: frozenset[str]) -> str:
+    if not m.tarball:
+        return ""
+    if f"{m.run_id} {m.name}@{m.version}" in kept:
+        return "; tarball kept (label hold)"
+    return "; tarball captured but not in the label hold (it may be deleted)"
 
 
 def _best(reports: Sequence[Report]) -> list[tuple[ReportEntry, str]]:

@@ -15,6 +15,7 @@ from kitsunox.core.retention import (
     DEFAULT_RETENTION,
     INTERMEDIATE_OUTPUTS,
     MIB,
+    RESCORE_ORIGINALS,
     ClassBytes,
     DataClass,
     PruneReport,
@@ -279,6 +280,55 @@ def test_pruning_deletes_intermediate_outputs_only(tmp_path: Path) -> None:
     assert again.runs_pruned == () and again.intermediates_deleted == 1
     assert not (run_dir / "ast.jsonl").exists()
     assert "0 runs pruned (1 intermediate outputs deleted" in again.describe()
+
+
+def test_pruning_deletes_the_intermediates_a_rescore_kept(tmp_path: Path) -> None:
+    # A re-score copies the tick's outputs to `before-rescore/`; the ledger reads only its
+    # correlate output, report and snapshots there, so the intermediate copies go too.
+    data = DataDir(tmp_path)
+    run_dir = make_run(data, "r1", AS_OF, {})
+    originals = run_dir / RESCORE_ORIGINALS
+    kept = ["correlate.jsonl", "correlate.json", STATIC_SNAPSHOT, "report/report.json"]
+    for name in (*INTERMEDIATE_OUTPUTS, *kept):
+        (originals / name).parent.mkdir(parents=True, exist_ok=True)
+        (originals / name).write_text("{}\n")
+    (run_dir / "triage.jsonl").write_text("{}\n")
+
+    report = prune_at(data, AS_OF + timedelta(days=4))
+    assert (report.intermediates_deleted, report.intermediate_bytes) == (5, 15)
+    assert not any((originals / name).exists() for name in INTERMEDIATE_OUTPUTS)
+    assert all((originals / name).exists() for name in kept)
+    assert not (run_dir / "triage.jsonl").exists()
+
+
+def test_a_run_directory_without_a_manifest_never_stops_the_prune(tmp_path: Path) -> None:
+    # A tick killed inside `_persist` (OOM at MemoryMax, a full disk) leaves `snapshot.json`
+    # and no `manifest.json`. Pruning goes on: such a run's readable snapshots keep their blobs
+    # by class, aged from the time in its id; it is never pruned itself, and the log names it.
+    data = DataDir(tmp_path)
+    crashed = f"{AS_OF:%Y%m%dT%H%M%SZ}-npm"
+    run_dir = make_run(data, crashed, AS_OF, {CAPTURE_SNAPSHOT: [entry(TARBALL)]})
+    (run_dir / "manifest.json").unlink()
+    (run_dir / STATIC_SNAPSHOT).write_text("{torn")  # damaged too: skipped, not fatal
+    torn = data.run_dir("20261101T000000Z-npm")
+    torn.mkdir()
+    (torn / "manifest.json").write_text("{torn")  # a torn manifest is the same case
+    data.run_dir("not-a-run-id").mkdir()
+    old = make_run(data, "r-old", AS_OF - timedelta(days=40), {})
+    blob(data, sha(TARBALL), 10)
+    blob(data, sha("https://x/unreferenced"), 10)
+
+    report = prune_at(data, AS_OF + timedelta(days=29))
+    assert report.runs_incomplete == (crashed, "20261101T000000Z-npm", "not-a-run-id")
+    assert report.runs_pruned == ("r-old",) and (old / "retention.json").exists()
+    assert (data.root / "blobs" / sha(TARBALL)[:2] / f"{sha(TARBALL)}.zst").exists()
+    assert report.blobs_deleted == 1  # the unreferenced one: deletion goes on
+    assert not (run_dir / "retention.json").exists()
+    assert "3 run directories without a readable manifest" in report.describe()
+    assert f"remove by hand): {crashed}, 20261101T000000Z-npm, not-a-run-id" in report.describe()
+
+    later = prune_at(data, AS_OF + timedelta(days=31))  # past the small-tarball lifetime
+    assert later.blobs_deleted == 1 and not any((data.root / "blobs").rglob("*.zst"))
 
 
 def test_policy_defaults_and_validation() -> None:

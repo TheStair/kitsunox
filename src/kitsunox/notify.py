@@ -64,7 +64,9 @@ MAX_FIELD: Final = 1000
 MAX_FIELDS: Final = 25
 MAX_MESSAGE: Final = 6000
 MORE_ROOM: Final = 20  # for "… and N more"
-LOG_HINT: Final = "Details: data/logs/collect.log"
+# The user timer logs to the data directory; the isolated system service to the journal
+# (decision 0027: never a file the service can write).
+LOG_HINT: Final = "Details: data/logs/collect.log, or journalctl -u kitsunox-collect"
 TIMEOUT: Final = 10.0
 ATTEMPTS: Final = 2
 MAX_RETRY_AFTER: Final = 10.0

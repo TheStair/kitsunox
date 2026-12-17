@@ -550,13 +550,19 @@ def report_cmd(
     typer.echo(f"saved to {run_dir}/report/index.md")
 
 
+def _utc_now() -> datetime:
+    """The wall clock, in one place a test can replace (`report daily` decides by it whether a
+    day is over)."""
+    return datetime.now(UTC)
+
+
 def _daily_summary(data: DataDir, day: str | None) -> None:
     try:
         wanted = date.fromisoformat(day or "")
     except ValueError:
         typer.echo("give the day as YYYY-MM-DD: kitsunox report daily 2026-12-17", err=True)
         raise typer.Exit(code=2) from None
-    now = datetime.now(UTC)
+    now = _utc_now()
     if wanted > now.date():
         typer.echo(f"{wanted} has not started yet (UTC)", err=True)
         raise typer.Exit(code=2)

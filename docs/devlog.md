@@ -2,6 +2,65 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-17: step 2 review fixes: root never follows the service's links, honest disk figures
+
+**Stage(s):** deployment, retention, the capture, the daily summaries. No rule or score
+changes.
+**Context:** A review of step 2 (the entry below) found three ways the sandboxed collector could
+get root to act on files it chose, a disk estimate that left out what the step itself adds, and
+smaller gaps in retention, the capture and the daily summaries.
+
+### Decisions
+- **The service logs to the journal, not to `data/logs/collect.log`**
+  ([0027](decisions/0027-isolated-deployment-and-storage-tiers.md)): systemd opens an
+  `append:` file as root and follows links (checked with systemd 255 here), so a tick could
+  replace its log with a link to `/root/.bashrc` and have root append text it partly chose.
+  Alternatives: a root-owned log directory (needs rotation on the 30 GB OS disk); the service
+  opening its own file (loses tracebacks of a crash at import). The journal is capped and the
+  reviewer (`adm`) reads it with `journalctl -u kitsunox-collect`.
+- **Root never follows a path the service owns.** `install -d -o kitsunox -m 2775` follows a
+  link and chowns its target (coreutils 9.4): the NVMe script ran it at every boot on
+  `/mnt/nvme/kitsunox/cache`, `install.sh` on `data/logs`. Links are now refused, the cache
+  directory is created and chmodded as `kitsunox`, its owner set with `chown -h`; the data lock
+  is created as `kitsunox` and opened read-only by root.
+- **No `safe.directory` for the reports clone.** The service writes its `.git/config` and hooks;
+  git would run `core.fsmonitor`, a pager or a hook from there as the reviewer, who has sudo.
+  The reviewer reads the summaries on GitHub, in an own clone, or as plain files.
+- **A daily file is rewritten when its runs' reports change** (a fingerprint in an HTML comment
+  at its end, [0026](decisions/0026-daily-summaries-in-a-private-reports-repository.md)):
+  this closes the open question below about catch-ups, without rewriting days for every new
+  live evaluation. "Tarball kept" now needs the label hold and the blob on disk.
+- **The capture fetches at most 4 MiB a body** ([0024](decisions/0024-capture-dropped-tarballs.md)):
+  the declared size and the digest are both the publisher's.
+- **Prune deletes the intermediate copies a re-score keeps** in `before-rescore/` (~160 MB a
+  re-scored run, never deleted before), and **a run directory without a manifest no longer stops
+  every prune**: a tick killed inside `_persist` left one, and from then on no blob would have
+  been deleted. `_persist` writes the manifest atomically now.
+
+### Challenges
+- **The disk estimate was ~150-200 GB low.** The entry below says ~650-700 GB "plus run
+  directories and the hold", but the per-class figures alone already add up to 645-695 GB.
+  - **Resolution:** [0023](decisions/0023-retention-by-data-class.md) now adds the capture
+    (measured: a small tarball is ~25% of its declared unpacked size, so ~3.5 GB a day, ~105 GB
+    at 30 days), the young run directories (~20 GB), the pruned ones, which keep
+    `correlate.jsonl` for good (~1.5-2 GB a day without bound) and the hold (up to 115 GB):
+    about **820-870 GB** after 30 days, nearly the whole disk with a full hold.
+  - **Why it worked:** unproven until 30 days of live data; the levers are
+    `--keep-tarball-days` and `--keep-small-tarball-days`, and old run directories have no
+    retention yet.
+- **The replay window shrinks on this VM, it doesn't grow.** The user timer here runs
+  `--keep-days 7`, so the new 3-day packument lifetime prunes runs 3-7 days old at the first
+  prune of the new code (0023 corrected; `--keep-packument-days 7` keeps the old window).
+- **CLAUDE.md said tarballs were ~14 GB a day** (the old VM's figure); it is ~47 GB here.
+- **A flaky test:** `test_report_daily_prints_one_day` read the wall clock several times and
+  would fail across midnight UTC; `report daily` now reads it through `cli._utc_now`, which the
+  test fixes.
+
+### Open questions / next steps
+- Retention for pruned run directories (`correlate.jsonl` and the rest are kept for good).
+- `install.sh` still runs a few read-only git commands as `kitsunox` in the reports clone
+  outside the sandbox (`rev-parse`, `remote get-url`); none runs configured programs today.
+
 ## 2026-12-17: step 2: a smaller VM's baseline, blobs kept by data class, Stage 5 removed, the collector isolated
 
 **Stage(s):** collection, retention, a capture after Stage 2, the Stage 2/3 caches, reporting,

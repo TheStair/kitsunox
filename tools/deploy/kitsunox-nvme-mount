@@ -19,4 +19,17 @@ fi
 # The collector's cache directory (data/cache links here): owned by the kitsunox system user,
 # group-writable and setgid so the reviewer, a member of the kitsunox group, shares it
 # (decision 0027). Run on every start, so a re-run also repairs the two directories.
-install -d -o kitsunox -g kitsunox -m 2775 /mnt/nvme/kitsunox /mnt/nvme/kitsunox/cache
+# /mnt/nvme is root's, so nothing can stand in for /mnt/nvme/kitsunox. The cache directory is
+# inside the kitsunox user's directory, so it may be a link the service planted: root never
+# follows it (`install -d` would chown and chmod the link's target, say a home directory). A link
+# is refused; the directory is created and its mode set as kitsunox, who can change only its own
+# files, and its owner set with chown -h, which changes a link itself, never what it points at.
+base=/mnt/nvme/kitsunox
+cache=$base/cache
+refuse_link() { [ ! -L "$1" ] || { echo "$1 is a symbolic link: refusing" >&2; exit 1; }; }
+refuse_link "$base"
+install -d -o kitsunox -g kitsunox -m 2775 "$base"
+refuse_link "$cache"
+[ -d "$cache" ] || runuser -u kitsunox -- mkdir -- "$cache"
+chown -h kitsunox:kitsunox -- "$cache"
+runuser -u kitsunox -- chmod 2775 -- "$cache"

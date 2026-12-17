@@ -33,8 +33,24 @@ every `--keep-*` option written out, as `User=kitsunox`, `UMask=0002`, hourly
 `ReadWritePaths=` the three data paths, `PrivateTmp=yes`,
 `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, the kernel protections, `MemoryHigh=11G`,
 `MemoryMax=13G`, `Nice=10`, `IOSchedulingClass=idle`, only when `/srv/kitsunox` and `/mnt/nvme`
-are mounted, logging to `/srv/kitsunox/data/logs/collect.log`. See it with
+are mounted, logging to the journal (`journalctl -u kitsunox-collect`). See it with
 `systemctl cat kitsunox-collect.service`.
+
+**Root never follows a path the service can change.** The service owns the data directory, the
+reports clone and `/mnt/nvme/kitsunox`, so it could plant a symbolic link in any of them, and
+root, following it, would act on the link's target:
+
+- The service logs to the journal, not to a file. systemd opens an `append:` log file as root
+  before it drops privileges, and follows links: with `data/logs/collect.log` replaced by a link
+  to `/root/.bashrc`, root would append the tick's output there, and the tick chooses some of
+  what it logs. The old user timer's `data/logs/` is no longer written.
+- `install.sh`, `update.sh` and the NVMe script refuse a link where they expect a directory or
+  the lock file (`not_a_link`, `refuse_link`); `find` never follows links and `chown -h` changes
+  the link itself. The NVMe script creates `cache/` and sets its mode as `kitsunox` (who can
+  change only its own files): `install -d` as root would chown and chmod whatever a link there
+  points at (say `/home/azureuser`, or `/etc/sudoers.d`). The data lock is created by `kitsunox`
+  and opened read-only by root, which creates nothing.
+- The reviewer never runs git in the reports clone (below).
 
 ## Install
 
@@ -88,10 +104,14 @@ lists all five, defaults included, so a code update never changes how long data 
   retries on the next.
 - **The reviewer** gets the `kitsunox` group at their next login (or `newgrp kitsunox`). Keep
   the umask at `0002` (Ubuntu's default) so files you write in the data directory stay
-  group-writable. Git refuses a clone another user owns: to use git in the reports clone, run
-  `git config --global --add safe.directory /srv/kitsunox/reports`.
+  group-writable. **Never run git in `/srv/kitsunox/reports`**, and never add it to
+  `safe.directory`: the service can write that clone's `.git/config` and hooks, and git would
+  run what they name (`core.fsmonitor`, `core.pager`, a hook) as you, and you have sudo. Git
+  refuses it by default for exactly this reason. Read the daily summaries on GitHub, in a clone
+  of your own, or as plain files (`less /srv/kitsunox/reports/latest.md`).
 - **Check it:** `systemctl list-timers kitsunox-collect.timer`, `systemctl status
-  kitsunox-collect.service`, `tail -f /srv/kitsunox/data/logs/collect.log`. A tick now:
+  kitsunox-collect.service`, `journalctl -u kitsunox-collect -f` (as a member of `adm` or
+  `systemd-journal`, which Azure's default user is). A tick now:
   `sudo systemctl start --no-block kitsunox-collect.service`.
 
 ## Update the code
