@@ -2,6 +2,55 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-18: step 4 W2: the offline live replay and M1/M2
+
+**Stage(s):** Evaluation only (`evaluation/replay_copy.py`, `replay_run.py`,
+`replay_summary.py`; an `OfflineNetwork` client in `util/http.py`; `collect.run_stages` and
+`rescore_run` take it; `cli.py`). No rule, stage version or score changed.
+**Context:** DataDog measures what a rule catches, not what it costs live. Step 4 needs that
+cost (M1 releases a day, M2 review items a day) for every candidate cut without waiting a week
+of ticks, so the ticks' runs are copied out before retention prunes them and re-scored offline.
+Decision [0032](decisions/0032-step4-evaluation-protocol.md#the-offline-live-replay-w2).
+
+### Decisions
+- **The copy opens nothing in the source for writing**, and copies bytes (never a hard or
+  symbolic link), checking the 300 GB floor before it writes and every GB after. The test
+  spies on `open`, `os.open`, `os.link` and `os.symlink` over a read-only source tree.
+- **Offline means a client that refuses**, turned into a plain `FetchError` at once (no retry,
+  not transient), so an unrecorded input is "not evaluated" exactly like a replay miss, and
+  counted by kind. `unshare -rn` was the second wall the brief offered; the VM blocks
+  unprivileged user namespaces, so it isn't used.
+- **The audit salt is not copied** (the deployment's secret, unreadable to the reviewer
+  anyway). Workspaces use a fixed public salt; in shadow mode nothing reported depends on it.
+- **A replay recomputes its follow-on input** from the workspace's earlier runs instead of
+  reusing the tick's pinned `follow-on-history.jsonl`, so a cut that stops a parent also stops
+  its follow-ons in a `full` replay.
+- **M2** joins releases by (package, UTC day), follow-ons under their reported parent, and
+  releases of one repository on one day with the same non-empty deciding-evidence fingerprint
+  (MEDIUM+ findings' rule, path and snippet with versions masked). The repository alone never
+  joins (tested: two packages of one repository with different evidence stay two items).
+
+### Challenges
+- **The first replay spent 10 minutes on its immutable index**: about 100,000 entries, each
+  written with the blob store's fsync and read-back. The replay's index is rebuilt from the copy
+  whenever in doubt, so it is now written and renamed without a sync (1-2 s a run after the first).
+- **Refused requests looked like a gap** (41 over four runs) until each was traced: 38 GitHub
+  archives over the 256 MiB response cap, which the tick couldn't use either, and 3 tarballs the
+  tick's Stage 3 fetched through its own immutable index, which isn't copied. None changed a
+  finding.
+
+### Evaluation snapshot
+- Baseline replay (`2537b30`'s rules) of the four step-3 runs: **104 releases against the
+  ticks' 103** (M2 73 against 72). The extra one, `kage-baileys@26.12.85`, comes from the 01:24Z
+  tick, which ran the step-2 code 16 minutes before step 3 went live. Every version's findings
+  are identical in all four runs; in the other three runs, histories too. 0 network requests.
+- Copy-out: 27 runs, 106.2 GB (about 3.9 GB a run). Replay: 16-19 minutes a run.
+
+### Open questions / next steps
+- The 24-run baseline (the brief's 1,033) needs a day of gaps at one run per gap; not done yet.
+- At about 94 GB a day, the copy reaches the 300 GB floor in about 4.5 days: bound step 4's
+  replay window or prune the oldest copied runs.
+
 ## 2026-12-18: step 4 W1: a frozen DataDog split, the OSV-labelled miss rate, `eval redecide`
 
 **Stage(s):** Evaluation only (`evaluation/split.py`, `redecide.py`, `metrics.py`,

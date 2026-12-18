@@ -154,6 +154,28 @@ Step 4 changes rules and judges them on DataDog, so it freezes a split first
   OSV-labelled share. It takes about 10 seconds on `baseline-1217` (one 1 h 38 min `eval run` for the
   `full` dump first), but it only measures removals and demotions. Its result is saved as `<name>--redecide--<digest>.json`.
 
+### The offline live replay (decision 0032, W2)
+
+DataDog measures what a rule catches; the replay measures what it costs on live traffic,
+without waiting for ticks ([0032](decisions/0032-step4-evaluation-protocol.md#the-offline-live-replay-w2)):
+
+1. **`replay copy --data-dir DATA --to COPY`** after each tick copies every finished run that
+   isn't copied yet: its manifest, changes, snapshots, follow-on indexes, `correlate.jsonl`
+   and the small files a re-score reads, every blob its snapshots name, and the label sets and
+   watchlist it used (plus the newest label set). Read-only on `DATA`: copies, never links. It
+   refuses to run during a tick and stops before writing if it would leave under 300 GB free
+   (`--min-free-gb`). `COPY/copy-log.jsonl` records the GB each run added.
+2. **`replay run --copy COPY --to WORKSPACE --label NAME --tier sample --next 1`** re-scores
+   the next copied run of the tier offline (`rescore --offline`: every request the recorded
+   inputs can't answer is refused and counted as not evaluated) in a workspace of its own (one
+   per code version) and logs its minutes in `WORKSPACE/replay.jsonl`. `sample` is every 4th
+   run, `full` every run; one run per gap between ticks.
+3. **`replay summary WORKSPACE [--against BASE] --out FILE.json`** compares two replays of the
+   same copy (default: the ticks' own outcome): M1 releases and M2 review items per run and per
+   day, each rule's fires and alone-marginal, added and removed releases with their deciding
+   findings, labelled releases reported and missed under the newest label set, the
+   not-evaluated counts and minutes per feed-hour per stage.
+
 ### Why malicious samples will be scarce at first
 
 npm replaces malicious versions with a placeholder (`0.0.1-security`, and in the 2026-10-27 run
@@ -642,5 +664,6 @@ Target sizes for the first iteration: ~500 known-bad (with as many shape A as we
 | 2026-11-15 | Stage 4 (round 12 P: `npm.known-malware.self`, branch, vs main `039aed5`) | every live tick ledger on disk (241, 2026-10-28 22:18 to 2026-11-15 01:13, 17.1 days, 1,581,270 distinct versions; the real rule on each row with the run's own label set); the 3,716 verdicted live versions (rule on every recorded candidate, the 3 it fires on replayed with r5/K's harness); `vm-day1` (rule on all 4,944 samples, `pipeline+4` on the 68 the 10-31 report missed, main vs branch) | `npm.known-malware.self` (new, HIGH 5, `STAGE_VERSION` 28): the package's own OSV record covers the release; all-versions projections only within 90 days of the record; live evaluation counts a version it alone reports as flagged only where a verdict decides | `vm-day1`: **+18 malicious** (A +3/965, B +2/905, B follow-ons +13/1,093; main already reports 50 of the 68), 0 of 1,500 benign touched; partly OSV grading itself | live: **+5** reported, 0 benign-looking (`@ifasn/ms-doc-mcp` 2.0.9, 2.1.1, catch-up, OSV-observed; `@kelvdra/baileys@1.0.7-rc.1`, `sauruspro-bail@5.3.1`, `spencer-baileys@1.0.5`; none verdicted); the window turns 8 benign-looking into INFO (`@emilgroup/discount-sdk` ×5, `@magda/semantic-indexer-sdk@7.1.1`, `uol-simple-api-futebol` ×2); without it +13 | replay set: 0 positives lost, 0 decisions changed (+1 benign without the window); OSV matrices unchanged by construction | M's estimate (~17 positive) used the newest label set; the run's own set lacked those records (export lag up to 7 days); proposal `self-known-malware-round12-P.md` |
 | 2026-12-18 | Stages 1-4, the funnel (step 3, `3b20c71`; rules frozen) | `baseline-1217` (DataDog `c8768edd47d3`, 3,444; 1,306 benign, 957 provisional) | `full` (the dump) and `funnel` (enforce mode re-decided from it); `funnel@3` = the honest Stages 1-3 column | **99.0%** (follow-on 97.5%; upper 98.1%) | **74.6%** (follow-on 69.9%) | **0.48%** weighted (the same 4 provisional A as step 1; 0 of 349 settled) | All 83.1% (2,863): the same samples as step 1's `pipeline+4`, so the LOW fix (0028) and intel in Stage 1 (0029) change nothing here. Gate loss 0 at g1-g3, funnel-not-full 0, 17 reports rest on `known-malware.self` alone. `funnel@3` 83.1% (2,861; the 2 more are git dependencies), `funnel@2` 75.0%, `funnel@1` 52.1%; step 1's `pipeline` (72.2%) is Stages 1-2, not 1-3. Gate 2 is barely exercised: 848 of the 922 follow-ons that reach it have no base. `full` 1 h 38 min, 3.9 GB peak. Notes: `/srv/kitsunox/notes/step3/README.md` (VM) |
 | 2026-12-18 | Evaluation (step 4 W1: split, M3, `eval redecide`; no rule change) | `baseline-1217` with its split (`eval split`: 2,023 groups; tune 1,725, held 1,719) | step 3's `full` dump re-decided (`eval redecide`, no cuts) | tune: A 98.4%, A follow-on 98.5%; held: A 99.6%, A follow-on 96.3% | tune: B 85.7%, B follow-on 72.4%; held: B 64.6%, B follow-on 67.5% | benign unchanged (0 of 349 settled) | Reproduces the brief's split table exactly: tune 1,725 samples, 1,503 caught (87.13%), OSV-labelled 1,547, missed 156 (**M3 10.08%**); held 1,719, 1,360 (79.12%), 1,536, **260 (16.93%)**, under both label sets (`20261217T044121Z`, `20261218T012406Z`). Without the 207 inspected samples: tune M3 6.49%, held M3 13.37%. `eval redecide` reproduces the prototype's cut losses (all 0 OSV-labelled): A (`--remove npm.install-download:unchanged`) 10 (tune, `esoftplay`); F (+ `npm.install-persistence:unchanged`) 12 (10 tune, 2 held); F+J (+ `--low-cap-all`) 16 (14 tune, 2 held); F + `--weak npm.install-script-changed` 14. Each also clears 2 benign live samples. A 200-sample tuning subset of `full` (`--subset tune --samples-file`) ran in 5 min 31 s and matched step 3 on all 200. Decision 0032 |
+| 2026-12-18 | Evaluation (step 4 W2: offline live replay; no rule change) | the four step-3 live runs (`012406Z` to `042534Z`, 16,187 changes, 4.03 feed-hours), copied out with `replay copy` | `2537b30`'s rules replayed offline (`replay run`, label `baseline-2537b30`) against the ticks' own outcome (`replay summary`) | n/a | n/a | M1 103 → 104 releases (614 → 620 a day), M2 72 → 73 items (429 → 435 a day) | +1: `kage-baileys@26.12.85`, which the 01:24Z tick decided with the step-2 code (Stage 2 stopped it); findings identical on every version of the four runs; 41 requests refused offline, none changing a finding (38 oversized archives the ticks couldn't use either, 3 Stage 3 tarballs from the live immutable index); 0 network requests; 16-19 min a run. The 24-run baseline (brief: 1,033) is not replayed yet |
 | 2026-10-27 | Stage 1 | `day1` | baseline `popularity-only` | 21.8% | 0.0% | 13.9% weighted | |
 | 2026-10-27 | Phase 3 label fixes | `first-24h` | baseline `popularity-only` | n/a | n/a | 13.5% weighted (A 14.0%, B 0%; raw sample 33.3%) | 14,743 of 105,350 shape-A releases are watched. Before the fixes, this row read "recall 0/29", every one a label artifact |

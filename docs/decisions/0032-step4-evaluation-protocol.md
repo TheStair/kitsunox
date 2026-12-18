@@ -1,13 +1,16 @@
 # 0032: Step 4 evaluation protocol: a frozen DataDog split, held-out looks, OSV-labelled misses
 
 **Date:** 2026-12-18
-**Status:** Accepted (step 4 brief, item W1; the design notes `notes/step4/design-5.md` §6 and
-`design-6.md` §4 on the VM). The replay part (W2) is added to this note when it lands.
+**Status:** Accepted (step 4 brief, items W1 and W2; the design notes `notes/step4/design-5.md`
+§6 and `design-6.md` §4 on the VM).
 **Code:** `evaluation/split.py` (the split, the per-half measures, the looks log),
 `evaluation/redecide.py` (`eval redecide`), `evaluation/metrics.py` (`EvalReport.halves`,
 `judge`), `evaluation/harness.py` (`make_split`, `select`, `run_eval`, `run_redecide`),
 `core/scoring.py` (`cap_every_low`, used only by `eval redecide`), `cli.py` (`eval split`,
 `eval run --subset/--samples-file/--osv-labels/--inspected/--looks-log`, `eval redecide`).
+The replay (W2): `evaluation/replay_copy.py` (`replay copy`),
+`evaluation/replay_run.py` (`replay run`), `evaluation/replay_summary.py` (`replay summary`),
+`util/http.OfflineNetwork` and `collect.rescore_run(offline=...)` (`rescore --offline`).
 Evaluation only: no stage, rule or score changes.
 
 ## Context
@@ -153,3 +156,113 @@ how many of the dropped ones are OSV-labelled. A new detection is not a cut: it 
   `docs/evaluation.md`, results log, 2026-12-18).
 - A held-out number costs a look, so tuning happens on `--subset tune` runs and
   `eval redecide`.
+
+## The offline live replay (W2)
+
+DataDog says what a rule catches; it can't say what it costs. The live ticks can, but a rule
+change can't wait a week of ticks for its answer. So step 4 replays the ticks' recorded runs
+offline with each candidate commit and compares the result with the baseline replay.
+
+### Copy-out
+
+Retention prunes a run's packuments after 3 days, its large tarballs after 4 and the run after
+7, so the runs are copied out as they finish: `kitsunox replay copy --data-dir DATA --to COPY`
+after each tick, for the whole of step 4 (on the VM `COPY` is
+`/srv/kitsunox/scratch-step4/replay/data`).
+
+- **What:** each finished run's `manifest.json`, changes, every `*snapshot.json`,
+  `follow-on*.jsonl`, `correlate.jsonl` (the live outcome) and the small files a re-score reads
+  (`triage.json`, `correlate.json`, `capture.json`, `report/report.json`); every blob those
+  snapshots name; the label sets the run names, the newest label set and its watchlist.
+- **Read-only on the source.** Source files are only opened for reading; everything is copied
+  byte for byte through a temporary file and renamed. Never a hard link (a write to the copy
+  would reach live data; `fs.protected_hardlinks` forbids them anyway) and never a symbolic
+  link. A run is copied once its report's `index.md` exists (written last), and not while a
+  tick holds the data directory's lock.
+- **Space.** The bytes to copy are added up first; a copy that would leave less than 300 GB free
+  stops with an error before writing, and the check repeats every GB. Each run appends a line
+  to `COPY/copy-log.jsonl` (bytes new, bytes named, blobs missing), which gives the GB a day.
+- **Not copied:** the deployment's audit salt. It is the service's secret (mode 0640). The
+  replays use a fixed public salt instead, never a random one. The copied runs are shadow-mode
+  runs, where the salt only decides which drops the audit counters name: no finding, report or
+  `via` depends on it (`funnel.report_via`).
+
+### Offline re-score
+
+`kitsunox rescore --offline --data-dir SCRATCH` puts an `OfflineNetwork` client on every
+fetcher. A fetcher still serves what its snapshot and the immutable index hold; any request
+that reaches the client is refused at once (`NetworkDisabledError`, turned into a plain
+`FetchError`: never retried, never transient), so the input is recorded as not evaluated, the
+same as a replay miss. A seed's answers whose blob is gone are dropped first and refused the
+same way. The run's summary and `rescore.json` count both by kind (`tarball`, the registry,
+GitHub), plus the recorded failures a stage asked for again (Stage 3 re-asks the network for a
+tarball Stage 2 got a 404 for, because the immutable index holds successes only; the tick got
+no body either). An offline re-score skips the capture (it could only re-record its seed) and
+runs Stage 4 without a GitHub token (the ticks have none).
+
+`unshare -rn` would add a second wall (no network namespace at all), but unprivileged user
+namespaces are blocked on the VM (`kernel.apparmor_restrict_unprivileged_userns = 1`), so it
+isn't used; the refusing client is the only wall.
+
+### Replay workspaces
+
+`kitsunox replay run --copy COPY --to WORKSPACE --label NAME [--tier sample|full] [--next N]`
+re-scores copied runs in a workspace of their own: one per code version, so two replays never
+mix outputs. The workspace links the copy's blobs, label sets and watchlists, and holds a copy
+of every copied run's files. A run is restored from the copy before it is replayed, and its
+immutable index is rebuilt from the copy's Stage 2 and capture snapshots of the runs up to its
+own `as_of` (a tarball a later run fetched was not there for this one). The run's pinned
+follow-on input (`follow-on-history.jsonl`, which a seeded re-score would reuse) is removed, so
+its follow-on pass reads the workspace's earlier runs' `follow-on.jsonl`: the replay's own for
+runs the workspace replayed, the tick's for the others. A cut that stops a release being
+reported then also stops its follow-ons in a `full` replay, as it would live; in the `sample`
+tier the parents come from the ticks. Each replayed run appends its minutes, the stages'
+seconds and what was not evaluated to `replay.jsonl`.
+
+- **Tiers:** `sample` is every 4th copied run (from the oldest), for iteration; `full` is every
+  copied run, at checkpoints only. One run per gap between ticks, at `nice -n 15`.
+- **Baseline:** the step-3 commit `2537b30`'s rules replayed by this harness. W1 and W2 change
+  no rule, so W2's own commit replays them (`pipeline_fingerprints()` are those of `2537b30`).
+
+### `replay summary`
+
+`kitsunox replay summary WORKSPACE [--against BASE_WORKSPACE] [--run RUN] --out FILE.json`
+compares two sides of the same copied runs (default base: the ticks' own outcome, kept under
+`before-rescore/`) and writes JSON and Markdown:
+
+- **M1, releases a day:** unique releases reported via the funnel or the follow-on pass, × 24
+  / feed-hours. Feed-hours are each run's window less what an earlier copied run covered, so
+  they add up over the runs. Reports only an audit draw would make in enforce mode are counted
+  apart.
+- **M2, review items a day:** releases joined by package and UTC day, follow-ons under their
+  reported parent (an item of its own when the parent isn't reported on that side: an upper
+  bound in the `sample` tier), and, on one day, releases of one repository with the same
+  non-empty deciding-evidence fingerprint ((rule, path, snippet with versions masked) of every
+  MEDIUM+ finding). The repository alone never joins.
+- per run and per day; each rule's fires, fires on reported releases and alone-marginal (the
+  reported releases `correlate.decide` drops without the rule's findings); the added and
+  removed releases with their deciding findings; labelled releases reported and missed under
+  the newest label set (placeholders excluded); the not-evaluated counts; minutes per
+  feed-hour per stage.
+
+### Measured (2026-12-18)
+
+- **Copy-out:** 27 finished runs (`20261217T051806Z` to `20261218T062650Z`), 106.2 GB of
+  blobs, none missing; about 3.9 GB a run, so about 94 GB a day of ticks, at about 55 MB/s.
+  735 GB were left free of 1,007 GB: at that rate the copy reaches the 300 GB floor in about
+  4.5 more days, so step 4 has to bound its window or drop the oldest copied runs.
+- **Baseline replay of the four step-3 runs:** 104 unique releases against the ticks' 103
+  (M2 73 against 72). The one difference is `kage-baileys@26.12.85` in `012406Z`: that tick ran
+  at 01:24Z on the step-2 code (Stage 4 version 28) before step 3 went live at 01:40Z, and its
+  Stage 2 stopped the release; the step-3 shadow funnel stops nothing, and Stage 4 scores it 7
+  (`code.capability-gained` MEDIUM). Every version's findings are identical in all four runs,
+  and in the three runs the step-3 code ticked every version's history is identical too.
+- **Not evaluated:** 41 requests refused, none of which changed a finding: 38 GitHub archives
+  the ticks couldn't use either (over the 256 MiB response cap, so never recorded) and 3
+  tarballs the ticks' Stage 3 fetched outside any snapshot (the live immutable index isn't
+  copied).
+- **Time:** 16-19 minutes a run at `nice -n 15` (Stage 3 about 1.8 times the tick's, as the
+  workspace starts with no Stage 2/3 cache), so a `full` replay of 24 runs takes a day of
+  gaps. The first run of a workspace also writes the immutable index (about 100,000 entries;
+  written and renamed without a sync, since it is rebuilt from the copy when in doubt).
+- Notes: `/srv/kitsunox/notes/step4/w2-replay.json` and `w2-baseline-summary.{json,md}` on the VM.

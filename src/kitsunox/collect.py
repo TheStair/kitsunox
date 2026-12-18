@@ -133,7 +133,7 @@ from kitsunox.stages.static import WILL_RETRY, needs_retry, record_static
 from kitsunox.util.disk import GIB, DiskSpaceError, free_bytes, gib
 from kitsunox.util.env import env_value
 from kitsunox.util.files import atomic_write, share_with_group
-from kitsunox.util.http import FetchError, Snapshot
+from kitsunox.util.http import FetchError, OfflineNetwork, Snapshot
 
 WATCHLIST_MAX_AGE = timedelta(days=7)
 LABELS_MAX_AGE = timedelta(hours=20)
@@ -338,6 +338,7 @@ def run_stages(
     *,
     seeded: bool = False,
     funnel: FunnelMode = "shadow",
+    offline: OfflineNetwork | None = None,
 ) -> tuple[str, Report]:
     """Stages 1-4 and the report on one run, from Stage `start` (a catch-up resumes where
     outputs are missing; `REPORT_ONLY` redoes just the report), with the capture of dropped
@@ -353,13 +354,23 @@ def run_stages(
     0030): `shadow` drops nothing; `enforce` has Stage 2 read the audited gate-1 drops too,
     Stage 3 analyse only what gate 2 or an audit let through, and Stage 4 work only on the
     versions that enter it. Each stage's seconds go to `correlate.json` (`funnel.timings`;
-    those of this call only)."""
+    those of this call only).
+
+    `offline` (a re-score with the network off, `rescore --offline`, step 4 W2; `client` then
+    makes its refusing clients): a seed's answers whose blob is gone are dropped first, so a
+    request for them is refused like any unrecorded one and its input is not evaluated
+    (`OfflineNetwork` counts both, and the summary says how many); the capture is skipped
+    (offline it could only re-record its seed), and Stage 4 runs without a GitHub token (the
+    live ticks have none, and an offline replay can't ask the API)."""
     run_dir = data.run_dir(run_id)
     timings: dict[str, float] = {}
 
     def seed(name: str) -> Snapshot | None:
         path = run_dir / name
-        return Snapshot.load(path) if seeded and path.exists() else None
+        if not seeded or not path.exists():
+            return None
+        snapshot = Snapshot.load(path)
+        return offline.drop_missing(snapshot, data.blobs) if offline else snapshot
 
     parts = []
     if start <= 4:
@@ -409,7 +420,9 @@ def run_stages(
         )
     # Right after Stage 2, before tarballs of dropped versions can be deleted. A run resumed
     # past Stage 2 (a tick stopped after it) captures if it hasn't yet.
-    if start <= 2 or (start <= 4 and not (run_dir / CAPTURE_SNAPSHOT).exists()):
+    if offline is not None:
+        parts.append("capture skipped (offline)")
+    elif start <= 2 or (start <= 4 and not (run_dir / CAPTURE_SNAPSHOT).exists()):
         clock = time.monotonic()
         parts.append(_capture(data, run_id, targets, client, seed(CAPTURE_SNAPSHOT)))
         timings["capture"] = time.monotonic() - clock
@@ -427,7 +440,7 @@ def run_stages(
             run_id,
             client=client(),
             seed=seed(CORRELATE_SNAPSHOT),
-            github_token=env_value(TOKEN_ENV),
+            github_token=None if offline else env_value(TOKEN_ENV),
             funnel=funnel,
             timings=timings,
         )
@@ -450,6 +463,8 @@ def run_stages(
     if start <= 4 and (failing := report.dependency_network_failures()[0]):
         parts.append(f"{failing} dependency lookups failed (network)")
     parts.append(f"{report.reported} to review (report/index.md)")
+    if offline is not None:
+        parts.append(offline.describe())
     return "; ".join(parts), report
 
 
@@ -491,7 +506,12 @@ RESCORED_OUTPUTS: Final = (
 
 
 def rescore_run(
-    data: DataDir, run_id: str, client: Callable[[], httpx.Client | None], now: datetime
+    data: DataDir,
+    run_id: str,
+    client: Callable[[], httpx.Client | None],
+    now: datetime,
+    *,
+    offline: OfflineNetwork | None = None,
 ) -> str:
     """Stages 1-4 and the report again on a finished run, with the current rules, from the
     run's recorded inputs: its changes, and its Stage 1, 2 and 4 snapshots as seeds
@@ -499,7 +519,9 @@ def rescore_run(
     snapshot), so only requests today's rules newly need go to the network. Reports
     written by older rules otherwise stay in the queue until their run is pruned. The first
     re-score keeps the tick's outputs under `before-rescore/`. Verdicts are by version, so they
-    carry over. The caller holds the lock."""
+    carry over. `offline` (`client` is then `offline.client`): nothing goes to the network
+    (`run_stages`), and `RESCORE_INFO` records what was not evaluated. The caller holds the
+    lock."""
     run_dir = data.run_dir(run_id)
     if not (run_dir / "correlate.jsonl").exists():
         raise ValueError(f"{run_id}: Stage 4 has not run; `collect` finishes it")
@@ -519,13 +541,17 @@ def rescore_run(
         share_with_group(staging)
         staging.rename(originals)
     before = Report.model_validate_json((originals / REPORT_DIR / "report.json").read_bytes())
-    summary, report = run_stages(data, run_id, client, seeded=True, funnel=run_funnel(run_dir))
-    info = {
+    summary, report = run_stages(
+        data, run_id, client, seeded=True, funnel=run_funnel(run_dir), offline=offline
+    )
+    info: dict[str, object] = {
         "rescored_at": now.isoformat(),
         "tool_version": __version__,
         "reported_before": before.reported,
         "reported": report.reported,
     }
+    if offline is not None:
+        info["offline"] = offline.counts()
     atomic_write(run_dir / RESCORE_INFO, json.dumps(info, indent=2).encode() + b"\n")
     return f"{summary}; was {before.reported} to review"
 

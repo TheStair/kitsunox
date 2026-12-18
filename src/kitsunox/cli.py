@@ -1,5 +1,6 @@
 """Command-line entry point. Pipeline commands are added as each stage lands."""
 
+import json
 import os
 import plistlib
 import shutil
@@ -90,6 +91,25 @@ from kitsunox.evaluation.live import (
 from kitsunox.evaluation.metrics import render_markdown
 from kitsunox.evaluation.redecide import Cut, Cuts, render_redecision
 from kitsunox.evaluation.replay import parse_ref, record_replay, replay_version
+from kitsunox.evaluation.replay_copy import (
+    MIN_FREE,
+    CopySpaceError,
+    copied_runs,
+    copy_rates,
+    copy_runs,
+    finished_runs,
+    read_copy_log,
+)
+from kitsunox.evaluation.replay_run import (
+    TIERS,
+    WORKSPACE,
+    recorded_failures,
+    replay_runs,
+    replayed,
+    select_runs,
+)
+from kitsunox.evaluation.replay_summary import LIVE, SideSource, summarize
+from kitsunox.evaluation.replay_summary import render as render_summary
 from kitsunox.evaluation.sample import find_row, ledger_verdict, read_samples, write_samples
 from kitsunox.evaluation.split import HALVES, Half, cell_counts, read_keys, record_look
 from kitsunox.githost.github import TOKEN_ENV, is_archive_url
@@ -140,9 +160,10 @@ from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.intel import TRIAGE_INFO, run_triage_stage
 from kitsunox.stages.review import run_correlate_stage
 from kitsunox.stages.static import record_static
-from kitsunox.util.disk import DiskSpaceError
+from kitsunox.util.disk import GIB, DiskSpaceError
 from kitsunox.util.env import env_value
-from kitsunox.util.files import group_writable_umask
+from kitsunox.util.files import atomic_write, group_writable_umask
+from kitsunox.util.http import OfflineNetwork
 
 app = typer.Typer(help="Flag likely software supply chain attacks in recent npm releases.")
 ingest_app = typer.Typer(help="Stage 0: collect recent releases into Change records.")
@@ -163,6 +184,10 @@ data_app = typer.Typer(help="Data directory maintenance.")
 app.add_typer(data_app, name="data")
 funnel_app = typer.Typer(help="The funnel's gates (decision 0030): offline replays of a miss.")
 app.add_typer(funnel_app, name="funnel")
+replay_app = typer.Typer(
+    help="Offline replays of copied live runs (step 4 W2, decision 0032): copy, run, summary."
+)
+app.add_typer(replay_app, name="replay")
 schedule_app = typer.Typer(
     help="Run `kitsunox collect` on a schedule (macOS launchd or Linux systemd)."
 )
@@ -673,11 +698,20 @@ def rescore_cmd(
     skip_rescored: Annotated[
         bool, typer.Option("--skip-rescored", help="Leave runs that were re-scored already.")
     ] = False,
+    offline: Annotated[
+        bool,
+        typer.Option(
+            "--offline",
+            help="No network at all: what the recorded inputs can't answer is not evaluated "
+            "(counted in the summary and rescore.json). For replays of copied runs (W2).",
+        ),
+    ] = False,
 ) -> None:
     """Run Stages 1-4 and the report again on finished runs with the current rules, from each
-    run's recorded inputs (only requests the current rules newly need go to the network), then
-    rebuild the queue. The tick's outputs are kept once under `before-rescore/`. Takes the lock
-    one run at a time, so a scheduled tick can run in between."""
+    run's recorded inputs (only requests the current rules newly need go to the network, or
+    none with --offline), then rebuild the queue. The tick's outputs are kept once under
+    `before-rescore/`. Takes the lock one run at a time, so a scheduled tick can run in
+    between."""
     data = DataDir(data_dir)
     runs = list(run_ids or [])
     if queued:
@@ -694,7 +728,18 @@ def rescore_cmd(
     try:
         for run_id in runs:
             with data.lock(), group_writable_umask():
-                summary = rescore_run(data, run_id, lambda: None, datetime.now(UTC))
+                network = (
+                    OfflineNetwork(failed_before=recorded_failures(data.run_dir(run_id)))
+                    if offline
+                    else None
+                )
+                summary = rescore_run(
+                    data,
+                    run_id,
+                    network.client if network else lambda: None,
+                    datetime.now(UTC),
+                    offline=network,
+                )
                 queue = build_queue(data, NPM, days=days)
                 if queue is not None:
                     write_queue(data, queue)
@@ -1602,6 +1647,141 @@ def funnel_replay(
         with _maybe_locked(data, inside):
             path = record_replay(live, result)
         typer.echo(f"recorded in {path}")
+
+
+@replay_app.command("copy")
+def replay_copy(
+    run_ids: Annotated[
+        list[str] | None, typer.Argument(help="Runs to copy (default: every finished run).")
+    ] = None,
+    to: Annotated[Path, typer.Option("--to", help="The copy (a data directory of its own).")] = (
+        Path("replay-copy")
+    ),
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    min_free_gb: Annotated[
+        int, typer.Option(min=0, help="Stop rather than leave less free on the copy's disk.")
+    ] = MIN_FREE // GIB,
+) -> None:
+    """Copy finished runs, the blobs their snapshots name, and the label sets, watchlist and
+    audit salt they used out of the data directory (read-only there; copies, never links).
+    Runs copied already are skipped. Refuses while a tick holds the data directory's lock."""
+    source = DataDir(data_dir)
+    if source.in_use():
+        typer.echo(f"{data_dir} is in use (a tick is running): try after it", err=True)
+        raise typer.Exit(code=3)
+    runs = run_ids or [r for r in finished_runs(source) if r not in set(copied_runs(to))]
+    if not runs:
+        typer.echo("nothing to copy")
+        return
+    try:
+        records = copy_runs(source, to, runs, now=datetime.now(UTC), min_free=min_free_gb * GIB)
+    except (CopySpaceError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    for record in records:
+        typer.echo(
+            f"{record.run_id}: {record.files} files, {record.blobs_new} of {record.blobs} "
+            f"blobs new ({record.bytes_new / GIB:.2f} GB), {record.blobs_missing} missing"
+            + (" (pruned run)" if record.pruned else "")
+        )
+    for day, rate in copy_rates(read_copy_log(to)).items():
+        typer.echo(
+            f"  {day}: {rate['runs']:g} runs, {rate['gb_new']:.2f} GB new, "
+            f"{rate['gb_named']:.2f} GB named"
+        )
+
+
+@replay_app.command("run")
+def replay_run_cmd(
+    run_ids: Annotated[
+        list[str] | None, typer.Argument(help="Copied runs to replay (default: the tier's).")
+    ] = None,
+    copy: Annotated[Path, typer.Option("--copy", help="The copy (`replay copy --to`).")] = Path(
+        "replay-copy"
+    ),
+    to: Annotated[
+        Path, typer.Option("--to", help="This replay's workspace (one per code version).")
+    ] = Path("replay-workspace"),
+    label: Annotated[
+        str, typer.Option(help="What this workspace replays, e.g. baseline-2537b30.")
+    ] = "replay",
+    tier: Annotated[str, typer.Option(help="sample: every 4th copied run; full: every one.")] = (
+        "sample"
+    ),
+    next_runs: Annotated[
+        int | None,
+        typer.Option("--next", min=1, help="Only the first N of the tier not replayed yet."),
+    ] = None,
+) -> None:
+    """Re-score copied runs offline (`rescore --offline`) in a workspace of their own, oldest
+    first, and log each run's minutes, stage seconds and what was not evaluated
+    (WORKSPACE/replay.jsonl). One run per gap between ticks: start it right after a tick."""
+    if tier not in TIERS:
+        typer.echo(f"--tier must be one of {', '.join(TIERS)}", err=True)
+        raise typer.Exit(code=2)
+    chosen = list(run_ids or select_runs(copied_runs(copy), "full" if tier == "full" else "sample"))
+    if not run_ids:
+        done = replayed(to) if to.exists() else {}
+        chosen = [r for r in chosen if r not in done]
+        if next_runs is not None:
+            chosen = chosen[:next_runs]
+    if not chosen:
+        typer.echo("nothing to replay")
+        return
+    try:
+        replay_runs(copy, to, chosen, label=label, now=lambda: datetime.now(UTC), log=typer.echo)
+    except (ValueError, DataDirBusyError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+
+
+@replay_app.command("summary")
+def replay_summary_cmd(
+    workspace: Annotated[Path, typer.Argument(help="The candidate replay's workspace.")],
+    against: Annotated[
+        Path | None,
+        typer.Option(
+            "--against",
+            help="The base replay's workspace (same copy); default: the live ticks' outcome "
+            "of the candidate's runs.",
+        ),
+    ] = None,
+    run_ids: Annotated[
+        list[str] | None, typer.Option("--run", help="Only these runs (repeatable).")
+    ] = None,
+    out: Annotated[
+        Path | None, typer.Option(help="Write the summary as JSON here (Markdown next to it).")
+    ] = None,
+) -> None:
+    """M1 (releases a day) and M2 (review items a day) per run and per day, each rule's fires
+    and alone-marginal, the releases added and removed, labelled releases reported and missed,
+    what was not evaluated, and minutes per feed-hour per stage (decision 0032)."""
+    candidate = SideSource(_workspace_label(workspace), workspace)
+    base = (
+        SideSource(_workspace_label(against), against)
+        if against is not None
+        else SideSource(LIVE, workspace, live=True)
+    )
+    try:
+        result = summarize(base, candidate, runs=run_ids)
+    except (ValueError, FileNotFoundError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    text = render_summary(result)
+    typer.echo(text, nl=False)
+    if out is not None:
+        atomic_write(out, result.model_dump_json(indent=2).encode() + b"\n")
+        atomic_write(out.with_suffix(".md"), text.encode())
+        typer.echo(f"saved to {out} and {out.with_suffix('.md')}")
+
+
+def _workspace_label(workspace: Path) -> str:
+    try:
+        info = json.loads((workspace / WORKSPACE).read_bytes())
+    except OSError, ValueError:
+        return workspace.name
+    label = info.get("label") if isinstance(info, dict) else None
+    return label if isinstance(label, str) else workspace.name
 
 
 @data_app.command("prune")

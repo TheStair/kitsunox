@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from compression import zstd
 from dataclasses import dataclass
@@ -48,6 +49,90 @@ class FetchError(RuntimeError):
 class TransientFetchError(FetchError):
     """Retries ran out on network errors or retryable statuses (429, 5xx): the resource may well
     exist, the network or server just wasn't answering. Worth trying again later."""
+
+
+class NetworkDisabledError(httpx.RequestError):
+    """An offline client refused the request (`OfflineNetwork`). Not a transport error: the
+    fetcher turns it into a plain `FetchError` at once, never retried and never transient, the
+    same as a replay miss, so every reader records the input as not evaluated."""
+
+
+class OfflineNetwork:
+    """HTTP clients for an offline re-score (`kitsunox rescore --offline`, step 4 W2): every
+    request that reaches one is refused (`NetworkDisabledError`) and counted by kind
+    (`request_kind`), and `drop_missing` takes out of a recorded snapshot the answers whose
+    blob is no longer stored, counting those too. A fetcher still serves what its snapshot
+    and the immutable index hold; only what the recorded inputs can't answer is refused.
+    `failed_before`: URLs the run recorded a failure for (a 404 tarball). A stage that asks
+    for one again (Stage 3 re-asks the network for a tarball Stage 2 got no 2xx for, since the
+    immutable index holds successes only) is refused too, but counted apart (`reasked`): the
+    tick got no body for it either, so nothing is lost."""
+
+    def __init__(self, failed_before: frozenset[str] = frozenset()) -> None:
+        self._lock = threading.Lock()
+        self.failed_before = failed_before
+        self.refused: Counter[str] = Counter()
+        self.reasked: Counter[str] = Counter()
+        self.gone: Counter[str] = Counter()
+
+    def client(self) -> httpx.Client:
+        return httpx.Client(transport=httpx.MockTransport(self._refuse))
+
+    def _refuse(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        kind = request_kind(url)
+        with self._lock:
+            if url in self.failed_before:
+                self.reasked[kind] += 1
+            else:
+                self.refused[kind] += 1
+        raise NetworkDisabledError(f"network disabled: {url}", request=request)
+
+    def drop_missing(self, snapshot: Snapshot, store: BlobStore) -> Snapshot:
+        """`snapshot` without the entries whose body `store` no longer holds (retention, or a
+        blob the copy could not take): asked for, they are refused like any unrecorded
+        request instead of failing on a missing file."""
+        kept = {}
+        for key, entry in snapshot.entries.items():
+            if store.exists(entry.sha256):
+                kept[key] = entry
+            else:
+                with self._lock:
+                    self.gone[request_kind(entry.url)] += 1
+        return Snapshot(entries=kept)
+
+    def describe(self) -> str:
+        """The run summary's words for what was not evaluated."""
+        with self._lock:
+            refused, gone = sum(self.refused.values()), sum(self.gone.values())
+            parts = [
+                f"offline: {refused} requests not recorded (refused; not evaluated)"
+                + (f" [{_kinds(self.refused)}]" if refused else "")
+            ]
+            if gone:
+                parts.append(f"{gone} recorded answers whose blob is gone [{_kinds(self.gone)}]")
+            if reasked := sum(self.reasked.values()):
+                parts.append(f"{reasked} re-asked that the tick recorded as failed")
+        return ", ".join(parts)
+
+    def counts(self) -> dict[str, dict[str, int]]:
+        with self._lock:
+            return {
+                "refused": dict(sorted(self.refused.items())),
+                "gone": dict(sorted(self.gone.items())),
+                "reasked": dict(sorted(self.reasked.items())),
+            }
+
+
+def _kinds(counts: Counter[str]) -> str:
+    return ", ".join(f"{kind} {n}" for kind, n in sorted(counts.items()))
+
+
+def request_kind(url: str) -> str:
+    """A refused or missing request's kind for the counts: `tarball` for a `.tgz`, else the
+    host (the registry's packuments, GitHub's archives and API)."""
+    parsed = httpx.URL(url)
+    return "tarball" if parsed.path.endswith(".tgz") else parsed.host or "other"
 
 
 SNAPSHOT_SCHEMA_VERSION: Final = 1
@@ -348,6 +433,8 @@ class HttpFetcher:
                         )
                     last_error = f"HTTP {resp.status_code}"
                     retry_after = _parse_retry_after(resp.headers.get("retry-after"))
+            except NetworkDisabledError as exc:  # offline: not recorded, so not evaluated
+                raise FetchError(f"GET {url}: not recorded, and the network is disabled") from exc
             except httpx.TransportError as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
             except httpx.HTTPError as exc:  # decoding errors, redirect loops: not retryable
@@ -374,8 +461,7 @@ class HttpFetcher:
     def _immutable_path(self, key: str) -> Path | None:
         if self.immutable_index is None:
             return None
-        digest = sha256_hex(key.encode())
-        return self.immutable_index / digest[:2] / f"{digest}.json"
+        return immutable_path(self.immutable_index, key)
 
     def _immutable_lookup(self, key: str) -> SnapshotEntry | None:
         path = self._immutable_path(key)
@@ -392,9 +478,20 @@ class HttpFetcher:
         return entry if self.store.exists(entry.sha256) else None
 
     def _immutable_store(self, key: str, entry: SnapshotEntry) -> None:
-        path = self._immutable_path(key)
-        if path is not None:
-            atomic_write(path, entry.model_dump_json().encode())
+        if self.immutable_index is not None:
+            index_immutable(self.immutable_index, key, entry)
+
+
+def immutable_path(index: Path, key: str) -> Path:
+    """Where the immutable index `index` keeps the answer to request `key`."""
+    digest = sha256_hex(key.encode())
+    return index / digest[:2] / f"{digest}.json"
+
+
+def index_immutable(index: Path, key: str, entry: SnapshotEntry) -> None:
+    """Record `entry` as the answer to `key` in the immutable index `index` (what a fetcher
+    does after an immutable success; an offline replay rebuilds its index this way)."""
+    atomic_write(immutable_path(index, key), entry.model_dump_json().encode())
 
 
 def derived_key(url: str, variant: str) -> str:
