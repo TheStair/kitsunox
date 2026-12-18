@@ -113,9 +113,10 @@ uv run kitsunox ingest record --since-seq N --until-seq M --window-hours 2   # s
 uv run kitsunox ingest replay <run_id>             # offline replay; must print "identical"
 uv run kitsunox labels sync                        # OSV malware labels (~220 MB)
 uv run kitsunox collect                            # hourly tick: refresh lists, chained ingest, prune
-uv run kitsunox data prune --keep-days 7           # retention (takes the data-dir lock)
-                                                   # --keep-repo-days N: Stage 4 archives (default = keep-days)
-uv run kitsunox schedule systemd --keep-days 1 --keep-repo-days 1 # write the hourly systemd user timer (see stages/ingest.md)
+uv run kitsunox data prune                         # retention by data class (decision 0023; takes the data-dir lock)
+                                                   # --keep-packument-days 3, --keep-small-tarball-days 30 (<= 1 MiB),
+                                                   # --keep-tarball-days 7, --keep-repo-days 1 (archives), --keep-days 7 (the rest)
+uv run kitsunox schedule systemd --keep-days 1 --keep-repo-days 1 # write the hourly systemd user timer (see stages/ingest.md; same --keep-* options)
                                                    # collect posts a daily Discord summary if KITSUNOX_DISCORD_WEBHOOK is in .env
 uv run kitsunox samples datadog --intent 2000      # DataDog malware samples (encrypted, metadata only)
 uv run kitsunox eval build <name> && uv run kitsunox eval run <name> --predictor stage1-rules
@@ -317,8 +318,9 @@ Stage 5 (the OpenSSF package-analysis sandbox, decisions 0012 and 0014) was remo
 (decision 0022): the pipeline ends at Stage 4 and the report.
 Live evaluation (Phase 9, decision 0019; `evaluation/ledger.py`, `live.py`, `sample.py`):
 `collect` writes each finished run's decision ledger, runs `live-eval` daily before the prune
-(confusion matrices, behaviour truth primary, D = 7), and holds small / reported / sampled
-tarballs 30 days (`core/retention.py`). Rule freeze 2026-11-16 to 2026-12-02 00:00Z: window B is the fresh week 2026-11-25 to 12-02
+(confusion matrices, behaviour truth primary, D = 7), and holds reported / sampled tarballs
+30 days and labeled ones for good (`core/retention.py`; labeled pins have their own 100 GB
+budget, decision 0023). Rule freeze 2026-11-16 to 2026-12-02 00:00Z: window B is the fresh week 2026-11-25 to 12-02
 (a host outage from 11-19 08:12Z to 11-23 16:14Z cut the first week, now window B0; decision
 0019 addendum 2026-11-23). No rule changes until window B ends. See `docs/evaluation.md`.
 Stage 4 and the report stream a run's versions from disk (`CandidateFile`, `RunVersions`):
@@ -336,14 +338,19 @@ Key invariants:
 - Stage 0 must never crash on one package: per-package errors go to `skipped.jsonl`.
 - A systemd user timer (`kitsunox-collect.timer`, from `kitsunox schedule systemd`; launchd's
   `schedule plist` on macOS) runs `kitsunox collect` hourly against `data/`:
-  ingest, then Stages 1-4; Stage 2 captures tarballs (~14 GB/day) before npm deletes them.
+  ingest, then Stages 1-4; Stage 2 captures tarballs (~14 GB/day) before npm deletes them,
+  and right after it the tarballs of small versions (<= 1 MiB declared) Stage 1 dropped are
+  captured as data, never read (`stages/capture.py`, `capture-snapshot.json`, decision 0024).
   Network failures are retried, never silently skipped (decision 0009): don't catch
   `TransientFetchError` as if it were a missing package.
   Anything that writes runs or deletes blobs takes `DataDir.lock()`. Don't hand-edit
-  `data/state/` or delete blobs while the agent might be running. Runs older than `--keep-days`
-  are pruned and can't be replayed (default 7; the VM's timer uses 1 since 2026-11-13). Stage 4's GitHub
-  archives (~30 GB/day) have their own `--keep-repo-days` (the VM's timer: 1). See
-  `docs/decisions/0006-scheduled-collection-and-retention.md`. After a long gap a chained run
+  `data/state/` or delete blobs while the agent might be running. Retention is by data class
+  (`RetentionPolicy`, decision 0023): a blob lives its class's lifetime after the newest run
+  that references it (packuments 3 days, npm tarballs 30 days up to 1 MiB stored and 7 days
+  above, GitHub archives 1 day, the rest `--keep-days`, 7), unless pinned (OSV-named) or held.
+  Runs older than the packument lifetime are pruned: they can't be replayed and lose their
+  intermediate outputs (`triage`, `batches`, `static`, `ast` `.jsonl`). See
+  `docs/decisions/0006-scheduled-collection-and-retention.md` and `0023`. After a long gap a chained run
   reads at most `MAX_RUN_FEED_SPAN` of the feed, so the catch-up is split over several ticks
   (a single 4-day run of 405k changes peaked at 27.6 GB in Stage 0 on the 30 GB VM).
   Stage 4 compares at most `MAX_REPO_COMPARISONS` versions a run with their repository,
@@ -352,8 +359,9 @@ Key invariants:
   steps and the blob store refuses writes below `util/disk.BLOB_FLOOR`; a `DiskSpaceError`
   must never be caught as one package's failure. A catch-up whose stages hit the floor is
   given up (`stages-given-up.json`), so it can't block later runs. Each prune deletes Stage 2/3
-  cache entries (`data/cache/`) unused for 2 days. Side jobs that write gigabytes check
-  `df -h /` first.
+  cache rows unused for 2 days (`data/cache/static.sqlite`, `ast.sqlite`, decision 0025: one
+  SQLite database each, WAL; on the ephemeral NVMe, so a missing or damaged one is a miss).
+  Side jobs that write gigabytes check `df -h /` first.
 - Validation results live in `docs/validation.md`. Add a new dated section after significant
   changes.
 

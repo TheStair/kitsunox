@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 from datetime import timedelta
@@ -9,7 +10,9 @@ from conftest import REPORT_AS_OF, LiveVersion, write_live_run
 from kitsunox import collect
 from kitsunox.cli import app
 from kitsunox.core.models import Severity
+from kitsunox.core.run import CAPTURE_SNAPSHOT
 from kitsunox.evaluation import ledger as L
+from kitsunox.util.http import Snapshot, SnapshotEntry
 
 RUN = "20261029T210500Z-npm"
 
@@ -71,6 +74,43 @@ def test_ledger_rows_record_each_stage(tmp_path: Path) -> None:
     popular = by["popular"]
     assert (popular.s1, popular.s2, popular.score) == ("watched", "clear", 2.0)
     assert popular.base_tarball_size == 60_000 and popular.watched
+
+
+def test_ledger_takes_tarballs_of_dropped_versions_from_the_capture(tmp_path: Path) -> None:
+    """Decision 0024: a version Stage 2 never read has the tarball the capture fetched; Stage
+    2's own record wins for a URL both hold, and the capture snapshot is a hashed input."""
+    runs = tmp_path / "runs"
+    run_dir = write_live_run(runs, RUN, versions())
+    quiet, evil = LiveVersion("quiet"), LiveVersion("evil")
+
+    def captured(url: str, size: int, status: int = 200) -> SnapshotEntry:
+        return SnapshotEntry(
+            url=url,
+            status=status,
+            content_type=None,
+            sha256=hashlib.sha256(f"capture {url}".encode()).hexdigest(),
+            size=size,
+            fetched_at=REPORT_AS_OF,
+        )
+
+    entries = {
+        "a": captured(quiet.tarball_url, 321),
+        "b": captured(evil.tarball_url, 5),  # Stage 2's 900-byte record is kept
+        "c": captured(LiveVersion("big").tarball_url, 7, status=404),  # not captured
+    }
+    Snapshot(entries=entries).save(run_dir / CAPTURE_SNAPSHOT)
+    path = L.write_ledger(runs, tmp_path / "live", RUN)
+    assert path is not None
+    header, rows = L.read_ledger(path)
+    by = {r.name: r for r in rows}
+    assert (by["quiet"].s2, by["quiet"].tarball_size) == ("unread", 321)
+    assert by["quiet"].tarball == entries["a"].sha256
+    assert by["evil"].tarball_size == 900
+    assert by["big"].tarball is None
+    assert (
+        header.inputs[CAPTURE_SNAPSHOT]
+        == hashlib.sha256((run_dir / CAPTURE_SNAPSHOT).read_bytes()).hexdigest()
+    )
 
 
 def test_ledger_is_deterministic_and_written_once(tmp_path: Path) -> None:

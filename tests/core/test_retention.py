@@ -1,18 +1,22 @@
 """Retention: prune old runs, pin packuments of labeled packages, collect unreferenced blobs."""
 
-import os
+import sqlite3
 from compression import zstd
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
 from conftest import AS_OF, Router
+from kitsunox.collect import is_npm_tarball
 from kitsunox.core import retention
 from kitsunox.core.retention import (
     CACHE_KEEP_DAYS,
+    DEFAULT_RETENTION,
     PruneReport,
     RetentionMarker,
+    RetentionPolicy,
     prune,
     prune_caches,
 )
@@ -31,7 +35,9 @@ from kitsunox.ecosystems.npm.registry import REGISTRY_URL, NpmEcosystem, packume
 from kitsunox.githost.github import is_archive_url
 from kitsunox.stages import ingest
 from kitsunox.stages.ingest import changes_file, read_changes
+from kitsunox.util import sqlite_cache
 from kitsunox.util.http import FetchMode, HttpFetcher, Snapshot, SnapshotEntry
+from kitsunox.util.sqlite_cache import SqliteCache
 
 
 def run(data: DataDir, registry: Router) -> RunManifest:
@@ -43,13 +49,17 @@ def blob_count(data: DataDir) -> int:
     return len(list((data.root / "blobs").glob("??/*.zst")))
 
 
-def prune_at(data: DataDir, days: int, pinned: set[str]) -> PruneReport:
+def prune_at(
+    data: DataDir, days: float, pinned: set[str], policy: RetentionPolicy = DEFAULT_RETENTION
+) -> PruneReport:
     return prune(
         data,
         now=AS_OF + timedelta(days=days),
-        keep_days=7,
+        policy=policy,
         pinned_names=pinned,
         metadata_url=packument_url,
+        is_tarball=is_npm_tarball,
+        is_archive=is_archive_url,
     )
 
 
@@ -74,6 +84,7 @@ def test_old_run_keeps_labeled_packuments_and_changes(tmp_path: Path, registry: 
     assert report.blobs_deleted > 0
 
     marker = RetentionMarker.load_json((run_dir / "retention.json").read_bytes())
+    assert marker.keep_days == DEFAULT_RETENTION.packument_days
     (entry,) = marker.retained.values()
     assert entry.url == f"{REGISTRY_URL}/kx-fixture"
     assert data.blobs.get(entry.sha256)  # still readable and verified
@@ -174,21 +185,37 @@ def test_tarballs_follow_retention(tmp_path: Path, registry: Router, labeled: bo
     prune_at(data, 1, set())  # recent: the immutable index entries stay
     assert index_count(data) >= len(urls)
 
+    # Pruned with its packuments; its small tarballs stay for their own 30 days.
     report = prune_at(data, 8, {"kx-fixture"} if labeled else set())
+    assert report.runs_pruned == (manifest.run_id,)
     marker = RetentionMarker.load_json(
         (data.run_dir(manifest.run_id) / "retention.json").read_bytes()
     )
     kept = {e.url for e in marker.retained.values()}
+    assert all(data.blobs.exists(_sha(data, manifest.run_id, url)) for url in urls)
+    assert report.kept["small-tarball"].blobs == len(urls)
     if labeled:
         assert set(urls) <= kept and report.blobs_pinned == 1 + len(urls)
-        assert all(data.blobs.get(e.sha256) for e in marker.retained.values())
     else:
-        assert kept == set() and blob_count(data) == 0
+        assert kept == set()
+
+    report = prune_at(data, 31, {"kx-fixture"} if labeled else set())
+    if labeled:
+        assert all(data.blobs.get(e.sha256) for e in marker.retained.values())
+        assert report.kept["pinned"].blobs == 1 + len(urls)
+    else:
+        assert blob_count(data) == 0
+        assert report.freed["small-tarball"].blobs == len(urls)
     # The index is a fetch cache only: it keeps no blob alive by itself, and every entry left
     # points at a blob that still exists.
     assert index_count(data) == (len(urls) if labeled else 0)
     for path in data.immutable_index.rglob("*.json"):
         assert data.blobs.get(SnapshotEntry.model_validate_json(path.read_bytes()).sha256)
+
+
+def _sha(data: DataDir, run_id: str, url: str) -> str:
+    entries = Snapshot.load(data.run_dir(run_id) / STATIC_SNAPSHOT).entries.values()
+    return next(e.sha256 for e in entries if e.url == url)
 
 
 def test_stage4_fetches_are_kept_with_the_run_and_damaged_index_entries_go(
@@ -241,15 +268,7 @@ def test_repository_archives_can_go_before_the_run(tmp_path: Path, registry: Rou
     entries = snapshot.entries.values()
 
     def prune_archives(days: int) -> None:
-        prune(
-            data,
-            now=AS_OF + timedelta(days=days),
-            keep_days=7,
-            pinned_names=set(),
-            metadata_url=packument_url,
-            keep_archive_days=2,
-            is_archive=is_archive_url,
-        )
+        prune_at(data, days, set(), RetentionPolicy(packument_days=7, archive_days=2))
 
     prune_archives(1)
     assert all(data.blobs.exists(e.sha256) for e in entries)
@@ -259,34 +278,92 @@ def test_repository_archives_can_go_before_the_run(tmp_path: Path, registry: Rou
     assert (data.run_dir(manifest.run_id) / "changes.jsonl").exists()  # not pruned
 
 
-def test_cache_entries_unused_for_the_keep_days_go(tmp_path: Path) -> None:
+def test_cache_rows_unused_for_the_keep_days_go(tmp_path: Path) -> None:
     data = DataDir(tmp_path)
     now = AS_OF.timestamp()
-    old = now - (CACHE_KEEP_DAYS + 1) * 86400
-    recent = now - 3600
+    day = 86400.0
 
-    def entry(rel: str, atime: float, mtime: float) -> Path:
-        path = tmp_path / "cache" / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"[]")
-        os.utime(path, (atime, mtime))
-        return path
+    def at(seconds_ago: float) -> SqliteCache:
+        clock = lambda: now - seconds_ago  # noqa: E731
+        return SqliteCache(data.cache_db("static"), "fp", clock=clock)
 
-    stale_static = entry("static/fp/ab/ab01.json", old, old)
-    stale_ast = entry("ast/v9/cd/cd01-js.json", old, old)
-    written = entry("ast/v9/cd/cd02-js.json", old, recent)
-    read = entry("static/fp/ab/ab02.json", recent, old)  # read lately: kept
-    other = entry("other/ef01.json", old, old)  # not a known cache: never swept
+    at((CACHE_KEEP_DAYS + 1) * day).put("stale", b"[]")  # last used 3 days ago
+    at(CACHE_KEEP_DAYS * day).put("edge", b"[]")  # 2 days ago: not more than 2 whole days
+    at(3600).put("recent", b"[]")
+    read = at((CACHE_KEEP_DAYS + 1) * day)
+    read.put("read", b"[]")
+    assert at(3600).get("read") == b"[]"  # read lately: its day moves on, so it is kept
+    ast = SqliteCache(data.cache_db("ast"), "v9", clock=lambda: now - 5 * day)
+    ast.put("old-javascript", b"{}")
 
     report = prune_caches(data, now=AS_OF)
 
-    assert report.files_deleted == 2
-    assert report.bytes_freed > 0
-    assert not stale_static.exists() and not stale_ast.exists()
-    assert written.exists() and read.exists() and other.exists()
-    assert prune_caches(data, now=AS_OF).files_deleted == 0
+    assert report.rows_deleted == 2
+    assert report.database_bytes > 0 and report.failed == ()
+    assert [at(0).get(k) for k in ("stale", "edge", "recent", "read")] == [
+        None,
+        b"[]",
+        b"[]",
+        b"[]",
+    ]
+    assert ast.get("old-javascript") is None
+    assert prune_caches(data, now=AS_OF).rows_deleted == 0
+    assert report.describe().startswith("caches: 2 entries unused for 2 days deleted (databases ")
+
+
+def test_cache_prune_removes_the_old_per_file_caches(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+
+    def entry(rel: str) -> Path:
+        path = tmp_path / "cache" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"[]")
+        return path
+
+    entry("static/fp/ab/ab01.json")
+    entry("ast/v9/cd/cd01-js.json")
+    other = entry("other/ef01.json")  # not a known cache: never touched
+
+    report = prune_caches(data, now=AS_OF)
+
+    assert report.old_files_deleted == 2 and report.old_bytes_freed > 0
+    assert not (tmp_path / "cache" / "static").exists()
+    assert not (tmp_path / "cache" / "ast").exists()
+    assert other.exists()
+    assert ", old per-file caches removed (2 files, " in report.describe()
+    assert prune_caches(data, now=AS_OF).old_files_deleted == 0
+
+
+def test_cache_prune_deletes_a_damaged_database(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+    db = data.cache_db("static")
+    db.parent.mkdir(parents=True)
+    db.write_bytes(b"garbage, not SQLite" * 500)
+    report = prune_caches(data, now=AS_OF)
+    assert not db.exists() and report.failed == ()
+    assert report.rows_deleted == 0
+
+
+def test_cache_prune_of_a_busy_database_is_reported_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = DataDir(tmp_path)
+    SqliteCache(data.cache_db("ast"), "v9", clock=lambda: 0.0).put("k", b"{}")
+    with closing(sqlite3.connect(data.cache_db("ast"))) as other:
+        other.execute("BEGIN IMMEDIATE")  # another process is writing
+        real_prune = sqlite_cache.prune
+        monkeypatch.setattr(
+            sqlite_cache,
+            "prune",
+            lambda path, **kw: real_prune(path, **kw, timeout=0.05),
+        )
+        report = prune_caches(data, now=AS_OF)
+        other.rollback()
+    assert len(report.failed) == 1 and report.failed[0].startswith("ast (")
+    assert ", not pruned: ast (" in report.describe()
 
 
 def test_cache_prune_without_caches_is_a_no_op(tmp_path: Path) -> None:
     report = prune_caches(DataDir(tmp_path), now=AS_OF)
-    assert (report.files_deleted, report.bytes_freed) == (0, 0)
+    assert (report.rows_deleted, report.database_bytes, report.old_files_deleted) == (0, 0, 0)
+    assert not (tmp_path / "cache").exists()  # nothing created

@@ -249,3 +249,21 @@ A hand-run `find -delete` between ticks every few days: works, but depends on so
 remembering during the presentation week. Keeping 1 day: halves the steady-state size (~7-13 GB
 instead of ~13-20 GB) but recomputes more of each day's repeats. No rule or score changes:
 pipeline fingerprints are unchanged.
+
+## Addendum (2026-12-17): retention by data class
+
+Superseded for retention by [0023](0023-retention-by-data-class.md): each kind of blob has its
+own lifetime from the newest run that references it (packuments 3 days, npm tarballs 30 days
+up to 1 MiB stored and 7 days above, repository archives 1 day, everything else 7 days), and a
+run is pruned once it is older than the packument lifetime. `--keep-days` now sets the
+"everything else" lifetime and the review queue's horizon; `--keep-repo-days` the archives'
+(default 1 day). The label hold's `small` reason is gone, and labeled pins have their own
+budget.
+
+## Addendum (2026-12-17, later): the caches are SQLite databases
+
+The per-file caches of the 2026-11-24 addendum are replaced by one SQLite database each,
+`data/cache/static.sqlite` and `ast.sqlite` ([0025](0025-sqlite-caches.md)), the "one file per
+shard or a SQLite file" alternative listed there. Each row records the UTC day it was last
+used, and `prune_caches` deletes rows unused for more than `CACHE_KEEP_DAYS` whole days; the
+first prune of the new code deletes the old per-file directories.

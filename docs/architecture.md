@@ -147,7 +147,10 @@ class Stage(Protocol):  # proposed: stages/ (Stage 1 is a function, stages/triag
 
 Ingest volume, measured once on 2026-10-27: about 6,000 distinct packages changed in roughly
 80 minutes of `_changes` sequence. That's on the order of 100k package changes per day, so
-Stage 0 and Stage 1 must cope with all of them. Tarballs are fetched only from Stage 2 on.
+Stage 0 and Stage 1 must cope with all of them. Tarballs are fetched only from Stage 2 on:
+Stage 2's, and right after it those of the small versions (at most 1 MiB declared) Stage 1
+dropped, captured as data and never read, for labels that arrive later
+([0024](decisions/0024-capture-dropped-tarballs.md)).
 
 ## Data sources
 

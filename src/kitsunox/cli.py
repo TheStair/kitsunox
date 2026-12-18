@@ -19,11 +19,17 @@ from kitsunox.collect import (
     RESCORE_INFO,
     collect,
     hold_now,
+    is_npm_tarball,
     rescore_run,
     run_stages,
     where,
 )
-from kitsunox.core.retention import CACHE_KEEP_DAYS, prune, prune_caches
+from kitsunox.core.retention import (
+    DEFAULT_RETENTION,
+    RetentionPolicy,
+    prune,
+    prune_caches,
+)
 from kitsunox.core.rules import RuleContext
 from kitsunox.core.run import (
     DataDir,
@@ -143,6 +149,65 @@ DataDirOption = Annotated[
     ),
 ]
 DEFAULT_DATA_DIR = Path(os.environ.get("KITSUNOX_DATA_DIR", "data"))
+# Retention by data class (decision 0023), on `collect`, `data prune` and `schedule`. Unset:
+# the `RetentionPolicy` default (`schedule` then leaves the option off the command line).
+_R = DEFAULT_RETENTION
+KeepDaysOption = Annotated[
+    int | None,
+    typer.Option(
+        min=1,
+        help="Keep what no other --keep option names (API responses, refs, dependency "
+        f"metadata) this many days; also the review queue's horizon (default {_R.other_days}).",
+    ),
+]
+KeepRepoDaysOption = Annotated[
+    int | None,
+    typer.Option(
+        min=1, help=f"Keep Stage 4's repository archives this long (default {_R.archive_days})."
+    ),
+]
+KeepPackumentDaysOption = Annotated[
+    int | None,
+    typer.Option(
+        min=1,
+        help="Keep Stage 0's packuments this long; older runs are pruned and can't be "
+        f"replayed (default {_R.packument_days}).",
+    ),
+]
+KeepTarballDaysOption = Annotated[
+    int | None,
+    typer.Option(
+        min=1,
+        help=f"Keep tarballs over {_R.small_tarball_bytes >> 20} MiB (stored) this long "
+        f"(default {_R.tarball_days}).",
+    ),
+]
+KeepSmallTarballDaysOption = Annotated[
+    int | None,
+    typer.Option(
+        min=1,
+        help=f"Keep tarballs of at most {_R.small_tarball_bytes >> 20} MiB (stored) this long "
+        f"(default {_R.small_tarball_days}).",
+    ),
+]
+# Option name -> `RetentionPolicy` field, in command-line order.
+RETENTION_OPTIONS: Final = (
+    ("--keep-days", "other_days"),
+    ("--keep-repo-days", "archive_days"),
+    ("--keep-packument-days", "packument_days"),
+    ("--keep-tarball-days", "tarball_days"),
+    ("--keep-small-tarball-days", "small_tarball_days"),
+)
+
+
+def _retention(*days: int | None) -> tuple[RetentionPolicy, list[str]]:
+    """The policy for the `--keep-*` values given in `RETENTION_OPTIONS` order (None: the
+    default), and the options as they were given, for a scheduled command line."""
+    given = [(o, f, d) for (o, f), d in zip(RETENTION_OPTIONS, days, strict=True) if d is not None]
+    policy = RetentionPolicy.model_validate({field: d for _, field, d in given})
+    return policy, [arg for option, _, d in given for arg in (option, str(d))]
+
+
 LiveDirOption = Annotated[
     Path | None,
     typer.Option(
@@ -766,13 +831,11 @@ def eval_run(
 @app.command("collect")
 def collect_cmd(
     data_dir: DataDirOption = DEFAULT_DATA_DIR,
-    keep_days: Annotated[int, typer.Option(min=1)] = DEFAULT_KEEP_DAYS,
-    keep_repo_days: Annotated[
-        int | None,
-        typer.Option(
-            min=1, help="Keep Stage 4's repository archives this long (default: KEEP_DAYS)."
-        ),
-    ] = None,
+    keep_days: KeepDaysOption = None,
+    keep_repo_days: KeepRepoDaysOption = None,
+    keep_packument_days: KeepPackumentDaysOption = None,
+    keep_tarball_days: KeepTarballDaysOption = None,
+    keep_small_tarball_days: KeepSmallTarballDaysOption = None,
     notify: Annotated[
         bool,
         typer.Option(
@@ -793,6 +856,9 @@ def collect_cmd(
     def log(message: str) -> None:
         typer.echo(f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ} {message}")
 
+    policy, _ = _retention(
+        keep_days, keep_repo_days, keep_packument_days, keep_tarball_days, keep_small_tarball_days
+    )
     webhook: str | None = None
     if notify:
         try:
@@ -808,8 +874,7 @@ def collect_cmd(
                 tick = collect(
                     data,
                     now=started,
-                    keep_days=keep_days,
-                    keep_repo_days=keep_repo_days,
+                    policy=policy,
                     log=log,
                 )
             except Exception as exc:
@@ -1093,17 +1158,20 @@ def live_verdict(
 @data_app.command("prune")
 def data_prune(
     data_dir: DataDirOption = DEFAULT_DATA_DIR,
-    keep_days: Annotated[int, typer.Option(min=1)] = DEFAULT_KEEP_DAYS,
-    keep_repo_days: Annotated[
-        int | None,
-        typer.Option(
-            min=1, help="Keep Stage 4's repository archives this long (default: KEEP_DAYS)."
-        ),
-    ] = None,
+    keep_days: KeepDaysOption = None,
+    keep_repo_days: KeepRepoDaysOption = None,
+    keep_packument_days: KeepPackumentDaysOption = None,
+    keep_tarball_days: KeepTarballDaysOption = None,
+    keep_small_tarball_days: KeepSmallTarballDaysOption = None,
 ) -> None:
-    """Drop HTTP bodies of runs older than KEEP_DAYS (they can no longer be replayed), keeping
-    packuments of packages with OSV malware records, and compress their changes. Cache entries
-    unused for 2 days go too."""
+    """Delete blobs past their data class's lifetime (decision 0023), keeping those pinned for
+    packages with OSV malware records and those the label hold keeps. Runs older than the
+    packument lifetime are pruned: they can no longer be replayed, their changes are
+    compressed and their intermediate stage outputs deleted. Cache entries unused for 2 days
+    go too."""
+    policy, _ = _retention(
+        keep_days, keep_repo_days, keep_packument_days, keep_tarball_days, keep_small_tarball_days
+    )
     data = DataDir(data_dir)
     labels_id = label_store(data).latest_id(NPM)
     if labels_id is None:
@@ -1117,10 +1185,10 @@ def data_prune(
             report = prune(
                 data,
                 now=now,
-                keep_days=keep_days,
+                policy=policy,
                 pinned_names=labels.labels.keys(),
                 metadata_url=packument_url,
-                keep_archive_days=keep_repo_days,
+                is_tarball=is_npm_tarball,
                 is_archive=is_archive_url,
                 held=held,
             )
@@ -1128,34 +1196,26 @@ def data_prune(
     except DataDirBusyError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
-    typer.echo(
-        f"{len(report.runs_pruned)} runs pruned, {report.blobs_pinned} blobs pinned, "
-        f"{report.blobs_deleted} blobs deleted ({report.bytes_freed / 1e9:.2f} GB freed); "
-        f"caches: "
-        f"{caches.files_deleted} entries unused for {CACHE_KEEP_DAYS} days deleted "
-        f"({caches.bytes_freed / 1e9:.2f} GB); {hold}"
-    )
+    typer.echo(f"retention: {policy.describe()}\n{report.describe()}; {caches.describe()}; {hold}")
 
 
 @schedule_app.command("plist")
 def schedule_plist(
     data_dir: DataDirOption = DEFAULT_DATA_DIR,
     interval_minutes: Annotated[int, typer.Option(min=10)] = 60,
-    keep_days: Annotated[
-        int | None,
-        typer.Option(min=1, help="Prune runs older than this (default: collect's, 7 days)."),
-    ] = None,
-    keep_repo_days: Annotated[
-        int | None,
-        typer.Option(
-            min=1, help="Keep Stage 4's repository archives this long (default: KEEP_DAYS)."
-        ),
-    ] = None,
+    keep_days: KeepDaysOption = None,
+    keep_repo_days: KeepRepoDaysOption = None,
+    keep_packument_days: KeepPackumentDaysOption = None,
+    keep_tarball_days: KeepTarballDaysOption = None,
+    keep_small_tarball_days: KeepSmallTarballDaysOption = None,
 ) -> None:
     """Print a launchd agent that runs `kitsunox collect` every INTERVAL_MINUTES. Install it
     with: kitsunox schedule plist > ~/Library/LaunchAgents/local.kitsunox.collect.plist &&
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.kitsunox.collect.plist"""
-    job = _collect_job(data_dir, keep_repo_days, keep_days)
+    _, retention = _retention(
+        keep_days, keep_repo_days, keep_packument_days, keep_tarball_days, keep_small_tarball_days
+    )
+    job = _collect_job(data_dir, retention)
     agent = {
         "Label": LAUNCHD_LABEL,
         "ProgramArguments": job.argv,
@@ -1175,23 +1235,21 @@ def schedule_plist(
 def schedule_systemd(
     data_dir: DataDirOption = DEFAULT_DATA_DIR,
     interval_minutes: Annotated[int, typer.Option(min=10)] = 60,
-    keep_days: Annotated[
-        int | None,
-        typer.Option(min=1, help="Prune runs older than this (default: collect's, 7 days)."),
-    ] = None,
-    keep_repo_days: Annotated[
-        int | None,
-        typer.Option(
-            min=1, help="Keep Stage 4's repository archives this long (default: KEEP_DAYS)."
-        ),
-    ] = None,
+    keep_days: KeepDaysOption = None,
+    keep_repo_days: KeepRepoDaysOption = None,
+    keep_packument_days: KeepPackumentDaysOption = None,
+    keep_tarball_days: KeepTarballDaysOption = None,
+    keep_small_tarball_days: KeepSmallTarballDaysOption = None,
     unit_dir: Annotated[Path, typer.Option(help="Where to write the units.")] = SYSTEMD_USER_DIR,
 ) -> None:
     """Write a systemd user service and timer that run `kitsunox collect` every
     INTERVAL_MINUTES, counted from the start of the previous tick (a tick never overlaps
     itself). Enable it with: systemctl --user daemon-reload && systemctl --user enable --now
     kitsunox-collect.timer, and `loginctl enable-linger` so it runs while logged out."""
-    job = _collect_job(data_dir, keep_repo_days, keep_days)
+    _, retention = _retention(
+        keep_days, keep_repo_days, keep_packument_days, keep_tarball_days, keep_small_tarball_days
+    )
+    job = _collect_job(data_dir, retention)
     log = _systemd_path(job.log)
     service = (
         "[Unit]\n"
@@ -1233,10 +1291,9 @@ class _CollectJob:
     path: str  # PATH for the job: system binaries and uv
 
 
-def _collect_job(
-    data_dir: Path, keep_repo_days: int | None, keep_days: int | None = None
-) -> _CollectJob:
-    """The scheduled command line, shared by the launchd and systemd units."""
+def _collect_job(data_dir: Path, retention: list[str]) -> _CollectJob:
+    """The scheduled command line, shared by the launchd and systemd units, with the
+    `--keep-*` options given (`_retention`)."""
     uv = shutil.which("uv")
     if uv is None:
         typer.echo("uv not found on PATH", err=True)
@@ -1260,8 +1317,7 @@ def _collect_job(
         "collect",
         "--data-dir",
         str(data),
-        *(["--keep-days", str(keep_days)] if keep_days else []),
-        *(["--keep-repo-days", str(keep_repo_days)] if keep_repo_days else []),
+        *retention,
     ]
     return _CollectJob(argv=argv, project=project, log=log, path=f"/usr/bin:/bin:{Path(uv).parent}")
 

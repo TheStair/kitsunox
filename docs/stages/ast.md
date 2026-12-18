@@ -48,7 +48,9 @@ without the `node:` prefix. `.d.ts` files are skipped, since no code runs.
 
 **Performance.** Name filters run inside the tree-sitter query, in C. One hourly run (about
 760 MB of distinct JS/TS, base versions included) parses in 81 s on 8 threads. Per-file
-results are cached by (content hash, language, `EXTRACTOR_VERSION`) under `data/cache/ast/`.
+results are cached by (content hash, language, `EXTRACTOR_VERSION`) in one SQLite database,
+`data/cache/ast.sqlite` (decision [0025](../decisions/0025-sqlite-caches.md); a missing or
+damaged database is a miss, never an error).
 
 ## Contract
 

@@ -95,11 +95,13 @@ class IngestDegradedError(RuntimeError):
     """Too many packages failed on the network; nothing was written."""
 
 
-# Later stages' fetch records for a run (Stage 2: tarballs; Stage 4: repository refs and
-# archives). Retention keeps their blobs like those of `snapshot.json`.
+# Later stages' fetch records for a run (Stage 2: tarballs; the capture after it: tarballs of
+# small versions Stage 1 dropped, `stages/capture.py`; Stage 4: repository refs and archives).
+# Retention keeps their blobs by data class (decision 0023).
 STATIC_SNAPSHOT = "static-snapshot.json"
+CAPTURE_SNAPSHOT = "capture-snapshot.json"
 CORRELATE_SNAPSHOT = "correlate-snapshot.json"
-STAGE_SNAPSHOTS = (STATIC_SNAPSHOT, CORRELATE_SNAPSHOT)
+STAGE_SNAPSHOTS = (STATIC_SNAPSHOT, CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT)
 CHAIN_OVERLAP = timedelta(minutes=15)
 # A run catches up on a gap this long (the machine was off or offline). Matches retention.
 MAX_CHAIN_GAP = timedelta(days=7)
@@ -178,6 +180,11 @@ class DataDir:
 
     def run_dir(self, run_id: str) -> Path:
         return self.root / "runs" / run_id
+
+    def cache_db(self, name: str) -> Path:
+        """The SQLite database of a pure cache (`util.sqlite_cache`), e.g. Stage 2's
+        `cache/static.sqlite`. `cache/` may be a symlink to a disk that is wiped at times."""
+        return self.root / "cache" / f"{name}.sqlite"
 
     def checkpoint_path(self, ecosystem: str) -> Path:
         return self.root / "state" / f"{ecosystem}.json"

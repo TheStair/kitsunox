@@ -1,0 +1,320 @@
+"""Retention by data class (decision 0023): each class's lifetime, from the newest run that
+references a blob; pruned runs lose their intermediate outputs; pins and the hold outlive
+every class."""
+
+import hashlib
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from conftest import AS_OF, run_manifest
+from kitsunox.collect import is_npm_tarball
+from kitsunox.core.retention import (
+    DEFAULT_RETENTION,
+    INTERMEDIATE_OUTPUTS,
+    MIB,
+    ClassBytes,
+    DataClass,
+    PruneReport,
+    RetentionMarker,
+    RetentionPolicy,
+    prune,
+)
+from kitsunox.core.run import CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT, STATIC_SNAPSHOT, DataDir
+from kitsunox.ecosystems.npm.registry import REGISTRY_URL, packument_url
+from kitsunox.githost.github import is_archive_url
+from kitsunox.stages.correlate import FOLLOW_ON_INDEX
+from kitsunox.util.http import Snapshot, SnapshotEntry
+
+PACKUMENT = f"{REGISTRY_URL}/kx-a"
+TARBALL = f"{REGISTRY_URL}/kx-a/-/kx-a-1.0.0.tgz"
+ARCHIVE = "https://codeload.github.com/o/r/tar.gz/" + "a" * 40
+API = "https://api.github.com/repos/o/r"
+SECOND = timedelta(seconds=1)
+
+
+def sha(url: str) -> str:
+    return hashlib.sha256(url.encode()).hexdigest()
+
+
+def entry(url: str, digest: str | None = None) -> SnapshotEntry:
+    return SnapshotEntry(
+        url=url,
+        status=200,
+        content_type=None,
+        sha256=digest or sha(url),
+        size=1,
+        fetched_at=AS_OF,
+    )
+
+
+def make_run(
+    data: DataDir, run_id: str, as_of: datetime, snapshots: dict[str, list[SnapshotEntry]]
+) -> Path:
+    """A run directory with a manifest, empty changes and the given snapshots (Stage 0's
+    `snapshot.json` is always written)."""
+    run_dir = data.run_dir(run_id)
+    run_dir.mkdir(parents=True)
+    (run_dir / "manifest.json").write_text(run_manifest(run_id, as_of=as_of).model_dump_json())
+    (run_dir / "changes.jsonl").write_text("")
+    for name in ("snapshot.json", *snapshots):
+        found = snapshots.get(name, [])
+        Snapshot(entries={e.url: e for e in found}).save(run_dir / name)
+    return run_dir
+
+
+def blob(data: DataDir, digest: str, size: int) -> Path:
+    path = data.root / "blobs" / digest[:2] / f"{digest}.zst"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+    return path
+
+
+def prune_at(
+    data: DataDir,
+    now: datetime,
+    *,
+    pinned: frozenset[str] = frozenset(),
+    held: frozenset[str] = frozenset(),
+    policy: RetentionPolicy = DEFAULT_RETENTION,
+) -> PruneReport:
+    return prune(
+        data,
+        now=now,
+        policy=policy,
+        pinned_names=pinned,
+        metadata_url=packument_url,
+        is_tarball=is_npm_tarball,
+        is_archive=is_archive_url,
+        held=held,
+    )
+
+
+CLASSES = [
+    # class, snapshot, URL, stored size, lifetime in days
+    ("packument", "snapshot.json", PACKUMENT, 10, 3),
+    ("small-tarball", STATIC_SNAPSHOT, TARBALL, MIB, 30),  # exactly 1 MiB is small
+    ("tarball", STATIC_SNAPSHOT, TARBALL, MIB + 1, 7),
+    ("small-tarball", CAPTURE_SNAPSHOT, TARBALL, MIB, 30),  # dropped versions (decision 0024)
+    ("tarball", CAPTURE_SNAPSHOT, TARBALL, MIB + 1, 7),
+    ("archive", CORRELATE_SNAPSHOT, ARCHIVE, 10, 1),
+    ("other", CORRELATE_SNAPSHOT, API, 10, 7),
+    ("other", CORRELATE_SNAPSHOT, PACKUMENT, 10, 7),  # Stage 4's metadata lookups
+]
+
+
+@pytest.mark.parametrize(("data_class", "snapshot", "url", "size", "days"), CLASSES)
+def test_each_class_lives_its_lifetime(
+    tmp_path: Path, data_class: DataClass, snapshot: str, url: str, size: int, days: int
+) -> None:
+    data = DataDir(tmp_path)
+    make_run(data, "r1", AS_OF, {snapshot: [entry(url)]})
+    path = blob(data, sha(url), size)
+    assert DEFAULT_RETENTION.lifetime(data_class) == timedelta(days=days)
+
+    report = prune_at(data, AS_OF + timedelta(days=days))  # exactly the lifetime: kept
+    assert path.exists()
+    assert report.kept == {data_class: ClassBytes(blobs=1, bytes=size)}
+    assert report.freed == {} and report.blobs_deleted == 0
+
+    report = prune_at(data, AS_OF + timedelta(days=days) + SECOND)
+    assert not path.exists()
+    assert report.freed == {data_class: ClassBytes(blobs=1, bytes=size)}
+    assert (report.blobs_deleted, report.bytes_freed) == (1, size)
+    assert f"freed: {data_class} " in report.describe()
+
+
+def test_runs_are_pruned_at_the_packument_lifetime(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+    run_dir = make_run(data, "r1", AS_OF, {STATIC_SNAPSHOT: [entry(TARBALL)]})
+    small = blob(data, sha(TARBALL), 100)
+
+    assert prune_at(data, AS_OF + timedelta(days=3)).runs_pruned == ()
+    report = prune_at(data, AS_OF + timedelta(days=3) + SECOND)
+    assert report.runs_pruned == ("r1",)
+    marker = RetentionMarker.load_json((run_dir / "retention.json").read_bytes())
+    assert marker.keep_days == 3
+    # Pruned, but its Stage 2 snapshot still counts: the small tarball has 27 days left.
+    report = prune_at(data, AS_OF + timedelta(days=29))
+    assert small.exists() and report.kept["small-tarball"].blobs == 1
+    assert (run_dir / "changes.jsonl.zst").exists()
+
+
+def test_a_blob_lives_as_long_as_its_newest_and_longest_reference(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+    shared = sha("shared")
+    # The same body as an archive in one run and as Stage 4 "other" in a later one; and a
+    # tarball referenced by two runs five days apart.
+    make_run(data, "r1", AS_OF, {CORRELATE_SNAPSHOT: [entry(ARCHIVE, shared), entry(TARBALL)]})
+    make_run(
+        data,
+        "r2",
+        AS_OF + timedelta(days=5),
+        {CORRELATE_SNAPSHOT: [entry(API, shared)], STATIC_SNAPSHOT: [entry(TARBALL)]},
+    )
+    both = blob(data, shared, 10)
+    large = blob(data, sha(TARBALL), MIB + 1)
+
+    prune_at(data, AS_OF + timedelta(days=12))  # r2 + 7 days
+    assert both.exists() and large.exists()
+    report = prune_at(data, AS_OF + timedelta(days=12) + SECOND)
+    assert not both.exists() and not large.exists()
+    assert report.freed == {
+        "tarball": ClassBytes(blobs=1, bytes=MIB + 1),
+        "other": ClassBytes(blobs=1, bytes=10),
+    }
+
+
+def test_a_reported_or_labeled_large_tarball_survives(tmp_path: Path) -> None:
+    """A tarball over 1 MiB has 7 days; the hold (a reported version, 30 days, or a labeled one,
+    for good) and the OSV pins keep it past that."""
+    data = DataDir(tmp_path)
+    reported, labeled, plain = (f"{REGISTRY_URL}/kx-{n}/-/kx-{n}-1.0.0.tgz" for n in "rlp")
+    make_run(data, "r1", AS_OF, {STATIC_SNAPSHOT: [entry(reported), entry(labeled), entry(plain)]})
+    for url in (reported, labeled, plain):
+        blob(data, sha(url), MIB + 1)
+
+    report = prune_at(
+        data, AS_OF + timedelta(days=20), held=frozenset({sha(reported), sha(labeled)})
+    )
+    assert report.kept == {"held": ClassBytes(blobs=2, bytes=2 * (MIB + 1))}
+    assert report.freed == {"tarball": ClassBytes(blobs=1, bytes=MIB + 1)}
+    assert data.blobs.exists(sha(reported)) and data.blobs.exists(sha(labeled))
+    assert not data.blobs.exists(sha(plain))
+
+
+def test_pinned_blobs_outlive_every_class(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+    run_dir = make_run(data, "r1", AS_OF, {STATIC_SNAPSHOT: [entry(TARBALL)]})
+    path = blob(data, sha(TARBALL), MIB + 1)
+    marker = RetentionMarker(
+        pruned_at=AS_OF + timedelta(days=4), keep_days=3, retained={TARBALL: entry(TARBALL)}
+    )
+    (run_dir / "retention.json").write_text(marker.model_dump_json())
+    report = prune_at(data, AS_OF + timedelta(days=400))
+    assert path.exists() and report.kept == {"pinned": ClassBytes(blobs=1, bytes=MIB + 1)}
+
+
+def test_runs_past_the_longest_lifetime_are_not_read(tmp_path: Path) -> None:
+    """Nothing an old run references can be alive, so its snapshots aren't read (a damaged one
+    can't stop the prune), and a blob only it referenced is `unreferenced`."""
+    data = DataDir(tmp_path)
+    run_dir = make_run(data, "r1", AS_OF, {STATIC_SNAPSHOT: [entry(TARBALL)]})
+    path = blob(data, sha(TARBALL), 10)
+    prune_at(data, AS_OF + timedelta(days=4))  # pruned, its tarball kept
+    assert path.exists()
+    (run_dir / STATIC_SNAPSHOT).write_bytes(b"\x00 damaged")
+    (run_dir / "snapshot.json").write_bytes(b"\x00 damaged")
+    report = prune_at(data, AS_OF + timedelta(days=40))
+    assert not path.exists() and report.freed == {"unreferenced": ClassBytes(blobs=1, bytes=10)}
+
+
+def test_a_pruned_runs_packuments_are_named_but_never_kept(tmp_path: Path) -> None:
+    """Once pruned, a run can't be replayed: its `snapshot.json` keeps nothing alive, even
+    under a longer packument lifetime than it was pruned with, but what it held is still
+    reported as packuments for a while (a damaged one is skipped)."""
+    data = DataDir(tmp_path)
+    run_dir = make_run(data, "r1", AS_OF, {"snapshot.json": [entry(PACKUMENT)]})
+    path = blob(data, sha(PACKUMENT), 10)
+    (run_dir / "retention.json").write_text(
+        RetentionMarker(pruned_at=AS_OF, keep_days=1, retained={}).model_dump_json()
+    )
+    report = prune_at(data, AS_OF + timedelta(days=2))
+    assert not path.exists() and report.freed == {"packument": ClassBytes(blobs=1, bytes=10)}
+    (run_dir / "snapshot.json").write_bytes(b"\x00 damaged")
+    blob(data, sha(PACKUMENT), 10)
+    report = prune_at(data, AS_OF + timedelta(days=2))
+    assert report.freed == {"unreferenced": ClassBytes(blobs=1, bytes=10)}
+
+
+def test_a_damaged_snapshot_of_a_live_run_stops_the_prune(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+    run_dir = make_run(data, "r1", AS_OF, {STATIC_SNAPSHOT: [entry(TARBALL)]})
+    path = blob(data, sha(TARBALL), 10)
+    other = blob(data, sha("orphan"), 10)
+    (run_dir / STATIC_SNAPSHOT).write_bytes(b"\x00 damaged")
+    with pytest.raises(ValueError):
+        prune_at(data, AS_OF + timedelta(days=20))
+    assert path.exists() and other.exists()
+
+
+def test_index_entries_go_with_their_blobs(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+    make_run(data, "r1", AS_OF, {CORRELATE_SNAPSHOT: [entry(ARCHIVE), entry(API)]})
+    blob(data, sha(ARCHIVE), 10)
+    blob(data, sha(API), 10)
+    index = data.immutable_index
+    for name, url in (("archive", ARCHIVE), ("api", API), ("missing", "https://x/gone")):
+        (index / name[:2]).mkdir(parents=True, exist_ok=True)
+        (index / name[:2] / f"{name}.json").write_text(entry(url).model_dump_json())
+    prune_at(data, AS_OF + timedelta(days=2))  # the archive's day is over; the API's isn't
+    left = sorted(p.stem for p in index.rglob("*.json"))
+    assert left == ["api"]  # an entry whose blob was never there goes too
+
+
+def test_pruning_deletes_intermediate_outputs_only(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+    run_dir = make_run(data, "r1", AS_OF, {STATIC_SNAPSHOT: []})
+    kept = ["correlate.jsonl", "correlate.json", FOLLOW_ON_INDEX, "report/report.json"]
+    for name in (*INTERMEDIATE_OUTPUTS, *kept):
+        (run_dir / name).parent.mkdir(parents=True, exist_ok=True)
+        (run_dir / name).write_text("{}\n")
+    young = make_run(data, "r2", AS_OF + timedelta(days=2), {})
+    (young / "triage.jsonl").write_text("{}\n")
+
+    report = prune_at(data, AS_OF + timedelta(days=4))
+    assert report.runs_pruned == ("r1",)
+    assert (report.intermediates_deleted, report.intermediate_bytes) == (4, 12)
+    assert not any((run_dir / name).exists() for name in INTERMEDIATE_OUTPUTS)
+    assert all((run_dir / name).exists() for name in kept)
+    assert (run_dir / STATIC_SNAPSHOT).exists() and (run_dir / "snapshot.json").exists()
+    assert (young / "triage.jsonl").exists()  # not pruned yet
+
+    # A re-score of a pruned run writes them again (or a crash left them after the marker):
+    # the next prune deletes them.
+    (run_dir / "ast.jsonl").write_text("{}\n")
+    again = prune_at(data, AS_OF + timedelta(days=4))
+    assert again.runs_pruned == () and again.intermediates_deleted == 1
+    assert not (run_dir / "ast.jsonl").exists()
+    assert "0 runs pruned (1 intermediate outputs deleted" in again.describe()
+
+
+def test_policy_defaults_and_validation() -> None:
+    policy = RetentionPolicy()
+    assert (
+        policy.packument_days,
+        policy.small_tarball_days,
+        policy.tarball_days,
+        policy.archive_days,
+        policy.other_days,
+        policy.small_tarball_bytes,
+    ) == (3, 30, 7, 1, 7, MIB)
+    assert policy.longest == timedelta(days=30)
+    assert policy.tarball_class(MIB) == "small-tarball"
+    assert policy.tarball_class(MIB + 1) == "tarball"
+    assert policy.describe() == (
+        "packuments 3d, tarballs <= 1 MiB 30d, larger 7d, archives 1d, other 7d"
+    )
+    assert (
+        RetentionPolicy(small_tarball_bytes=1000)
+        .describe()
+        .startswith("packuments 3d, tarballs <= 1000 bytes 30d")
+    )
+    assert RetentionPolicy(archive_days=40).longest == timedelta(days=40)
+    with pytest.raises(ValidationError):
+        RetentionPolicy(packument_days=0)
+    with pytest.raises(ValidationError):
+        RetentionPolicy.model_validate({"surprise": 1})
+
+
+def test_a_custom_policy_moves_the_boundaries(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+    make_run(data, "r1", AS_OF, {STATIC_SNAPSHOT: [entry(TARBALL)]})
+    path = blob(data, sha(TARBALL), 2000)
+    policy = RetentionPolicy(small_tarball_bytes=1000, tarball_days=2)  # 2000 B is "large"
+    prune_at(data, AS_OF + timedelta(days=2), policy=policy)
+    assert path.exists()
+    report = prune_at(data, AS_OF + timedelta(days=2) + SECOND, policy=policy)
+    assert not path.exists() and report.freed["tarball"].blobs == 1

@@ -1,6 +1,8 @@
 """Stage 3 core: per-version capability profiles, deltas and the on-disk cache."""
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from kitsunox.core.models import (
@@ -33,7 +35,7 @@ NEW = BASE | {"lib/x.js": b'require("https").get(u); send(JSON.stringify(process
 
 
 def test_delta_is_what_the_new_version_gained(tmp_path: Path) -> None:
-    cache = CapabilityCache(tmp_path)
+    cache = CapabilityCache(tmp_path / "ast.sqlite")
     base, new = profile(BASE, cache), profile(NEW, cache)
     assert base.capabilities == {Capability.FILESYSTEM}  # README is not code
     assert added(base, new) == {Capability.NETWORK, Capability.ENV_ALL}
@@ -48,12 +50,16 @@ def test_profile_of_selected_paths(tmp_path: Path) -> None:
 
 
 def test_cache_serves_repeat_contents(tmp_path: Path) -> None:
-    cache = CapabilityCache(tmp_path)
+    cache = CapabilityCache(tmp_path / "ast.sqlite")
     first = cache.get(b"fetch(u)", "javascript")
-    (path,) = tmp_path.rglob("*.json")
-    assert path.name.endswith("-javascript.json")
-    assert path.parent.parent.name == f"v{EXTRACTOR_VERSION}"  # a new extractor: a new cache
+    with closing(sqlite3.connect(tmp_path / "ast.sqlite")) as conn:
+        ((scope, key, value),) = conn.execute("SELECT scope, key, value FROM entries").fetchall()
+    assert key.endswith("-javascript")
+    assert scope == f"v{EXTRACTOR_VERSION}"  # a new extractor: new rows
+    assert json.loads(value) == first.model_dump(mode="json")
     assert cache.get(b"fetch(u)", "javascript") == first
+    assert CapabilityCache(tmp_path / "ast.sqlite").get(b"fetch(u)", "javascript") == first
+    assert CapabilityCache(None).get(b"fetch(u)", "javascript") == first  # same as recomputing
     assert cache.get(b"fetch(u)", "typescript") == first.model_copy(
         update={"language": "typescript"}
     )

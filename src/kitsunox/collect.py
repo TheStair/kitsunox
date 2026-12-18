@@ -8,15 +8,19 @@ Each tick, in order:
 4. Triage the run (Stage 1), run Stage 2 on its batches, then Stage 3 on the same versions,
    then Stage 4 (correlation, repository comparison, score) and the run's report. Stage 2 is
    what captures tarballs: npm deletes malicious ones, often within hours, so they are fetched
-   in the same tick. Runs from the last `STAGES_CATCH_UP` with unfinished stages are resumed
-   first, oldest first, from the first stage whose output is missing (from Stage 1 if Stage 2
-   hit network failures; cached tarballs and results make this cheap). A catch-up whose
-   stages hit the blob store's floor is given up (`GIVEN_UP` in its run directory): the disk
-   can't hold it, and retrying it every tick re-fetched and pruned ~22 GB an hour and kept
-   every later run's stages waiting (the last slice of the 4-day catch-up, 2026-11-24).
-5. Prune runs older than `keep_days` (repository archives: `keep_repo_days`, default the same),
-   with the cache entries unused for `CACHE_KEEP_DAYS` (`prune_caches`), if the last prune is
-   older than `PRUNE_EVERY` or free disk space is below `PRUNE_BELOW`.
+   in the same tick. Right after Stage 2, the tarballs of the small versions Stage 1 dropped
+   (declared unpacked size at most 1 MiB) are captured as data, unread, for labels that arrive
+   later (`stages/capture.py`, decision 0024). Runs from the last `STAGES_CATCH_UP` with
+   unfinished stages are resumed first, oldest first, from the first stage whose output is
+   missing (from Stage 1 if Stage 2 hit network failures; cached tarballs and results make
+   this cheap). A catch-up whose stages hit the blob store's floor is given up (`GIVEN_UP` in
+   its run directory): the disk can't hold it, and retrying it every tick re-fetched and
+   pruned ~22 GB an hour and kept every later run's stages waiting (the last slice of the
+   4-day catch-up, 2026-11-24).
+5. Prune by data class (`RetentionPolicy`, decision 0023: packuments 3 days, tarballs 30 days
+   up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), with the cache
+   rows unused for `CACHE_KEEP_DAYS` (`prune_caches`, SQLite, decision 0025), if the last
+   prune is older than `PRUNE_EVERY` or free disk space is below `PRUNE_BELOW`.
 5b. Live evaluation (decision 0019), before the prune: each run whose stages ran this tick
    gets its decision ledger (`evaluation/ledger.py`) with this process's rule versions; once
    every `LIVE_EVAL_EVERY`, missing ledgers are backfilled, the due review samples drawn, and
@@ -25,7 +29,8 @@ Each tick, in order:
 6. Scan runs not scanned yet for registry takedowns (npm's `0.0.1-security` holder), kept in
    `data/takedowns/` (`evaluation/confirmations.py`): the queue flags reviewed and queued
    versions removed after the fact. A flag only, never a score.
-7. Rebuild the review queue (`reporting/queue.py`) over the last `keep_days` of reports.
+7. Rebuild the review queue (`reporting/queue.py`) over the last `policy.other_days` (the
+   `--keep-days` horizon), at least `QUEUE_DAYS`, of reports.
 
 The tick returns a `Tick` (manifest, reports written, failed steps); `kitsunox collect` posts it
 as a brief Discord update when a webhook is configured (`notify.py`, decision 0011).
@@ -65,15 +70,16 @@ import httpx
 from kitsunox import __version__
 from kitsunox.core.models import PackageBatch
 from kitsunox.core.retention import (
-    CACHE_KEEP_DAYS,
+    DEFAULT_RETENTION,
+    RetentionPolicy,
     held_digests,
     prune,
     prune_caches,
-    small_tarballs,
     update_hold,
 )
 from kitsunox.core.rules import RuleContext
 from kitsunox.core.run import (
+    CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
     STATIC_SNAPSHOT,
     DataDir,
@@ -109,6 +115,7 @@ from kitsunox.notify import Tick
 from kitsunox.reporting.publish import publish_report
 from kitsunox.reporting.queue import build_queue, write_queue
 from kitsunox.reporting.report import REPORT_DIR, Report
+from kitsunox.stages.capture import CaptureTarget, capture_run, capture_targets, read_triage
 from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.correlate import repo_network_failures, repo_over_budget
 from kitsunox.stages.review import run_correlate_stage
@@ -137,7 +144,7 @@ STAGES_CATCH_UP = timedelta(hours=48)
 # In a run directory: its stages hit the blob floor as a catch-up and won't be resumed. Its
 # versions are an operational loss, like a run left unfinished past STAGES_CATCH_UP.
 GIVEN_UP: Final = "stages-given-up.json"
-DEFAULT_KEEP_DAYS = 7
+DEFAULT_KEEP_DAYS: Final = DEFAULT_RETENTION.other_days  # `--keep-days`: 7
 REPORT_ONLY = 5  # a `start` for `_stages`: Stages 1-4 are done, only the report is missing
 
 LIVE_STATE: Final = "live-eval.json"  # in data/state/: when live-eval last ran
@@ -150,8 +157,7 @@ def collect(
     data: DataDir,
     *,
     now: datetime,
-    keep_days: int = DEFAULT_KEEP_DAYS,
-    keep_repo_days: int | None = None,
+    policy: RetentionPolicy = DEFAULT_RETENTION,
     log: Log,
     clients: Callable[[], httpx.Client] | None = None,
 ) -> Tick:
@@ -190,7 +196,7 @@ def collect(
     def prune_now(why: str) -> None:
         nonlocal pruned
         pruned = True
-        best_effort(f"prune{why}", lambda: _prune(data, now, keep_days, keep_repo_days))
+        best_effort(f"prune{why}", lambda: _prune(data, now, policy))
 
     def finish(manifest: RunManifest | None) -> Tick:
         free = free_bytes(data.root)
@@ -284,7 +290,7 @@ def collect(
     elif not pruned and (last_prune is None or now - last_prune > PRUNE_EVERY):
         prune_now("")
     best_effort("takedowns", lambda: _takedowns(data))
-    best_effort("queue", lambda: _queue(data, max(keep_days, QUEUE_DAYS)))
+    best_effort("queue", lambda: _queue(data, max(policy.other_days, QUEUE_DAYS)))
     tick = finish(manifest)
     log(f"disk: {gib(tick.disk_free or 0)} free (lowest this tick {gib(tick.disk_lowest or 0)})")
     return tick
@@ -311,9 +317,11 @@ def run_stages(
     seeded: bool = False,
 ) -> tuple[str, Report]:
     """Stages 1-4 and the report on one run, from Stage `start` (a catch-up resumes where
-    outputs are missing; `REPORT_ONLY` redoes just the report). Each fetching stage gets its own
-    client (fetchers close theirs). `seeded` (a re-score) starts Stages 2 and 4 from the run's
-    own snapshots, so what they recorded is served as it was then."""
+    outputs are missing; `REPORT_ONLY` redoes just the report), with the capture of dropped
+    versions' tarballs after Stage 2 (also on a run resumed at Stage 3 or 4 that has no
+    `capture-snapshot.json` yet). Each fetching stage gets its own
+    client (fetchers close theirs). `seeded` (a re-score) starts Stages 2 and 4 and the capture
+    from the run's own snapshots, so what they recorded is served as it was then."""
     run_dir = data.run_dir(run_id)
 
     def seed(name: str) -> Snapshot | None:
@@ -329,11 +337,13 @@ def run_stages(
     # next stage starts: a stage returns its whole output (Stage 1 ~33 KB a change), so holding
     # them all is what made Stage 3 of the 4-day catch-up start with ~21 GB already in use
     # (docs/proposals/streaming-stages.md).
+    targets: tuple[CaptureTarget, ...] | None = None
     if start <= 2:
         manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
         candidates, forwarded = triage_run(run_dir, RuleContext(as_of=manifest.as_of))
         triaged = len(candidates)
         stage1 = sum(c.history[-1].reason.startswith("rules:") for c in candidates)
+        targets = capture_targets(candidates)
         del candidates, forwarded
         batches = record_static(
             data, run_id, NpmEcosystem, client=client(), seed=seed(STATIC_SNAPSHOT)
@@ -349,6 +359,10 @@ def run_stages(
             f"{triaged} triaged, {stage1} flagged by Stage 1; {read} versions "
             f"read by Stage 2, {stage2} flagged, {missing} without files{retry}"
         )
+    # Right after Stage 2, before tarballs of dropped versions can be deleted. A run resumed
+    # past Stage 2 (a tick stopped after it) captures if it hasn't yet.
+    if start <= 2 or (start <= 4 and not (run_dir / CAPTURE_SNAPSHOT).exists()):
+        parts.append(_capture(data, run_id, targets, client, seed(CAPTURE_SNAPSHOT)))
     if start <= 3:
         coded = run_code_stage(data, run_id, client=client())
         stage3 = sum(c.history[-1].forwarded for b in coded for c in b.versions)
@@ -385,12 +399,33 @@ def run_stages(
     return "; ".join(parts), report
 
 
+def _capture(
+    data: DataDir,
+    run_id: str,
+    targets: tuple[CaptureTarget, ...] | None,
+    client: Callable[[], httpx.Client | None],
+    seed: Snapshot | None,
+) -> str:
+    """Capture the tarballs of the small versions Stage 1 dropped (`stages/capture.py`).
+    `targets` None: read them from `triage.jsonl`. Best-effort within the stages: a failure
+    other than a full disk is logged and Stages 3-4 still run."""
+    try:
+        if targets is None:
+            targets = capture_targets(read_triage(data.run_dir(run_id)))
+        return capture_run(data, run_id, targets, client=client(), seed=seed).describe()
+    except DiskSpaceError:
+        raise
+    except Exception as exc:  # the stages that score matter more than the capture
+        return f"capture: FAILED ({type(exc).__name__}: {exc}) at {where(exc)}"
+
+
 # What a re-score rewrites, kept once under `RESCORE_ORIGINALS` as the tick wrote it.
 RESCORED_OUTPUTS: Final = (
     "triage.jsonl",
     "batches.jsonl",
     "static.jsonl",
     STATIC_SNAPSHOT,
+    CAPTURE_SNAPSHOT,  # a re-score's capture adds to it (seeded); the ledger reads the tick's
     "ast.jsonl",
     "correlate.jsonl",
     "correlate.json",
@@ -526,7 +561,7 @@ def _labels(data: DataDir, now: datetime, client: httpx.Client | None) -> str:
     return f"synced {labels.id} ({labels.record_count} records)"
 
 
-def _prune(data: DataDir, now: datetime, keep_days: int, keep_repo_days: int | None) -> str:
+def _prune(data: DataDir, now: datetime, policy: RetentionPolicy) -> str:
     store = label_store(data)
     labels_id = store.latest_id(NPM)
     if labels_id is None:
@@ -536,10 +571,10 @@ def _prune(data: DataDir, now: datetime, keep_days: int, keep_repo_days: int | N
     report = prune(
         data,
         now=now,
-        keep_days=keep_days,
+        policy=policy,
         pinned_names=labels.labels.keys(),
         metadata_url=packument_url,
-        keep_archive_days=keep_repo_days,
+        is_tarball=is_npm_tarball,
         is_archive=is_archive_url,
         held=held,
     )
@@ -547,12 +582,7 @@ def _prune(data: DataDir, now: datetime, keep_days: int, keep_repo_days: int | N
     path = data.root / "state" / "prune.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"last": now.isoformat()}) + "\n")
-    return (
-        f"{len(report.runs_pruned)} runs pruned, {report.blobs_pinned} blobs pinned, "
-        f"{report.blobs_deleted} blobs deleted ({report.bytes_freed / 1e9:.2f} GB); "
-        f"caches: {caches.files_deleted} entries unused for {CACHE_KEEP_DAYS} days deleted "
-        f"({caches.bytes_freed / 1e9:.2f} GB); {hold}"
-    )
+    return f"{report.describe()}; {caches.describe()}; {hold}"
 
 
 def is_npm_tarball(url: str) -> bool:
@@ -564,12 +594,7 @@ def hold_now(data: DataDir, now: datetime) -> tuple[set[str], str]:
     update fails, the hold as last written is kept; if that can't be read either, the prune
     goes ahead without it: a full disk crashes the VM, a lost tarball doesn't."""
     try:
-        live = data.root / LIVE_DIR
-        requests = [
-            *small_tarballs(data, is_artifact=is_npm_tarball),
-            *hold_requests(data.root, live),
-        ]
-        hold, report = update_hold(data, requests, now=now)
+        hold, report = update_hold(data, hold_requests(data.root, data.root / LIVE_DIR), now=now)
     except Exception as exc:  # the prune must still run
         try:
             kept = held_digests(data, now)
@@ -582,9 +607,16 @@ def hold_now(data: DataDir, now: datetime) -> tuple[set[str], str]:
         if report.dropped
         else ""
     )
+    over = (
+        f"; WARNING: labeled pins over their {report.labeled_cap_bytes / 1e9:.0f} GB budget "
+        "(none dropped: add disk or raise HOLD_LABELED_CAP_BYTES)"
+        if report.labeled_over_cap
+        else ""
+    )
     return hold.digests(now), (
-        f"hold: {report.held} blobs ({report.held_bytes / 1e9:.2f} GB), +{report.added}, "
-        f"{report.expired} expired, {report.missing} gone{capped}"
+        f"hold: {report.held} blobs ({report.held_bytes / 1e9:.2f} GB; labeled "
+        f"{report.labeled}, {report.labeled_bytes / 1e9:.2f} GB), +{report.added}, "
+        f"{report.expired} expired, {report.missing} gone{capped}{over}"
     )
 
 

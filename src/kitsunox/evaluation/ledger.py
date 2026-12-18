@@ -36,7 +36,7 @@ from pydantic import Field
 from kitsunox import __version__
 from kitsunox.core.models import Candidate, Persisted, Record, Severity, VersionSnapshot
 from kitsunox.core.rules import rules_fingerprint
-from kitsunox.core.run import STATIC_SNAPSHOT, RunManifest
+from kitsunox.core.run import CAPTURE_SNAPSHOT, STATIC_SNAPSHOT, RunManifest
 from kitsunox.ecosystems.npm.packument import is_registry_placeholder
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.rules.static import RULES as STATIC_RULES
@@ -284,7 +284,8 @@ def ledger_row(
 
 
 def captured_tarballs(path: Path) -> dict[str, tuple[str, int]]:
-    """URL -> (SHA-256, size) of every artifact a Stage 2 snapshot fetched successfully."""
+    """URL -> (SHA-256, size) of every artifact a snapshot (Stage 2's or the capture's) fetched
+    successfully."""
     if not path.exists():
         return {}
     raw = json.loads(path.read_bytes())
@@ -320,10 +321,12 @@ def build_ledger(
     info = json.loads(info_bytes)
     report_bytes = (out / REPORT_JSON).read_bytes()
     ranks = report_ranks(out / REPORT_JSON)
-    snapshot = out / STATIC_SNAPSHOT
-    if not snapshot.exists():
-        snapshot = run_dir / STATIC_SNAPSHOT
+    snapshot = _snapshot_path(run_dir, out, STATIC_SNAPSHOT)
     tarballs = captured_tarballs(snapshot)
+    # The tarballs of small versions Stage 1 dropped, which Stage 2 never read (decision 0024).
+    capture = _snapshot_path(run_dir, out, CAPTURE_SNAPSHOT)
+    for url, found in captured_tarballs(capture).items():
+        tarballs.setdefault(url, found)
     rescored_at = None
     if variant == "rescored":
         rescored_at = str(json.loads((run_dir / RESCORE_INFO).read_bytes()).get("rescored_at"))
@@ -346,8 +349,9 @@ def build_ledger(
         "report.json": sha256_hex(report_bytes),
         "changes": manifest.changes_sha256,
     }
-    if snapshot.exists():
-        inputs[STATIC_SNAPSHOT] = sha256_hex(snapshot.read_bytes())
+    for name, path in ((STATIC_SNAPSHOT, snapshot), (CAPTURE_SNAPSHOT, capture)):
+        if path.exists():
+            inputs[name] = sha256_hex(path.read_bytes())
     header = LedgerHeader(
         run_id=manifest.run_id,
         ecosystem=manifest.ecosystem,
@@ -371,6 +375,13 @@ def build_ledger(
     head = zstd.ZstdCompressor(level=ZSTD_LEVEL)
     first = head.compress(header.model_dump_json().encode() + b"\n") + head.flush()
     return first + bytes(rows) + compressor.flush()
+
+
+def _snapshot_path(run_dir: Path, out: Path, name: str) -> Path:
+    """A stage snapshot of the variant's outputs, else the run's own (re-scoring keeps only
+    some of them under `before-rescore/`)."""
+    path = out / name
+    return path if path.exists() else run_dir / name
 
 
 def _int(value: object) -> int | None:

@@ -144,8 +144,8 @@ class StaticRules:
                 immutable_index=root / "http-immutable",
             )
         )
-        self.cache = ContentCache(data.root / "cache" / "static", STATIC_RULES)
-        self.capabilities = CapabilityCache(data.root / "cache" / "ast")
+        self.cache = ContentCache(data.cache_db("static"), STATIC_RULES)
+        self.capabilities = CapabilityCache(data.cache_db("ast"))
         self.malware = BlobStore(data.root / "eval" / "malware" / "blobs")
         self.zip_blobs: dict[str, str] = {}
         for sample_set in external:

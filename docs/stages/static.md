@@ -149,9 +149,13 @@ Measured in [partial-reads-round11-O](../proposals/partial-reads-round11-O.md).
 ## Content cache
 
 Rules only see a file's content, so their result is a pure function of
-**(content SHA-256, rule ids and versions)**. Results are cached on disk under
-`data/cache/static/<rules fingerprint>/`. A file already analysed in any earlier version or
-package costs a hash lookup. Changing any rule's version changes the fingerprint, so nothing
+**(content SHA-256, rule ids and versions)**. Results are cached in one SQLite database,
+`data/cache/static.sqlite`, by (rules fingerprint, content SHA-256) (decision
+[0025](../decisions/0025-sqlite-caches.md); until 2026-12-17 one file per entry under
+`data/cache/static/<rules fingerprint>/`). A file already analysed in any earlier version or
+package costs a lookup. The database is shared by the stage's threads and by `eval run`
+(WAL mode); a missing or damaged database is a miss and is recreated, never an error. Rows
+unused for more than 2 whole days are pruned. Changing any rule's version changes the fingerprint, so nothing
 stale is reused. Findings are stored without the path, and the path is added when they are
 attributed.
 
@@ -1222,11 +1226,27 @@ The rest were:
 These are the expected cost of HIGH-recall rules; Stage 3 and Stage 4 scoring are where they
 should be separated.
 
+## Capture of dropped versions (decision 0024)
+
+Stage 2 reads only what Stage 1 routes to it. Right after it, `collect` captures the tarballs
+of the small versions Stage 1 dropped, so a late OSV label on one of them still finds the
+code: every version that no batch holds (its package had no forwarded version) with a declared
+unpacked size of at most 1 MiB (`stages/capture.py`, `CAPTURE_MAX_UNPACKED`). They are fetched
+and integrity-checked like Stage 2's, into the same blob store and immutable index, and
+recorded in the run's `capture-snapshot.json` (`capture.json`: counts and what wasn't
+captured). Nothing is extracted or analysed. Network failures are retried once in the tick,
+then left; a full disk stops the capture like a stage. The live decision ledger takes the
+`tarball` of these versions from the capture. See
+[0024](../decisions/0024-capture-dropped-tarballs.md).
+
 ## Tarball retention
 
 Tarballs fetched by the pipeline go into `data/blobs` and follow
-[0006](../decisions/0006-scheduled-collection-and-retention.md): 7 days, and indefinitely for
-packages named in OSV records (pruning pins them from the run's `static-snapshot.json`). A
+[0023](../decisions/0023-retention-by-data-class.md): 30 days after the newest run that fetched
+them when the stored blob is at most 1 MiB, 7 days when larger, and indefinitely for packages
+named in OSV records (pruning pins them from the run's `static-snapshot.json` and
+`capture-snapshot.json`); the label hold
+keeps reported, sampled and labeled versions' tarballs longer. A
 partial read's re-pack is recorded under the tarball's URL, so it is kept, pinned and held
 the same way (decision 0021). The
 immutable index is a fetch cache only: an entry whose blob no run references is deleted with

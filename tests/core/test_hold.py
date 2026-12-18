@@ -1,4 +1,5 @@
 import hashlib
+import json
 from datetime import timedelta
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from kitsunox.core.run import DataDir
 from kitsunox.evaluation.ledger import LIVE_DIR, backfill
 from kitsunox.evaluation.live import LiveReport, LogLine, hold_requests, live_paths
 from kitsunox.evaluation.sample import write_samples
+from kitsunox.githost.github import is_archive_url
 from kitsunox.reporting.verdicts import VerdictRecord, append_verdict
 from kitsunox.util.http import Snapshot
 
@@ -42,12 +44,12 @@ def test_update_merges_expires_and_drops_missing_blobs(tmp_path: Path) -> None:
     hold, report = R.update_hold(
         data,
         [
-            ("a" * 64, held("small")),
+            ("a" * 64, held("sample")),
             ("a" * 64, held("reported", 40)),  # higher priority, later
-            ("b" * 64, held("small", -1)),  # expired
+            ("b" * 64, held("sample", -1)),  # expired
             ("c" * 64, held("sample", 5)),
-            ("c" * 64, held("small", None)),  # until None wins
-            ("d" * 64, held("small")),  # no blob
+            ("c" * 64, held("reported", None)),  # until None wins
+            ("d" * 64, held("sample")),  # no blob
         ],
         now=NOW,
     )
@@ -55,7 +57,7 @@ def test_update_merges_expires_and_drops_missing_blobs(tmp_path: Path) -> None:
     a = hold.blobs["a" * 64]
     assert a.reason == "reported" and a.until == NOW + timedelta(days=40) and a.size == 10
     c = hold.blobs["c" * 64]
-    assert c.reason == "sample" and c.until is None
+    assert c.reason == "reported" and c.until is None
     assert R.read_hold(data) == hold
     assert R.held_digests(data, NOW) == {"a" * 64, "c" * 64}
     assert R.held_digests(data, NOW + timedelta(days=41)) == {"c" * 64}
@@ -66,27 +68,78 @@ def test_update_merges_expires_and_drops_missing_blobs(tmp_path: Path) -> None:
 def test_cap_drops_the_lowest_priority_oldest_first(tmp_path: Path) -> None:
     data = DataDir(tmp_path)
     names: dict[str, R.HoldReason] = {
-        "l": "labeled",
         "r": "reported",
+        "q": "reported",
         "s": "sample",
-        "o": "small",
-        "n": "small",
+        "o": "sample",
     }
     for key in names:
         blob(data, key * 64, size=100)
-    requests = [(k * 64, held(r, None if r == "labeled" else 30)) for k, r in names.items()]
-    requests[3] = ("o" * 64, held("small", 10))  # the older small one
+    requests = [(k * 64, held(r)) for k, r in names.items()]
+    requests[1] = ("q" * 64, held("reported", 10))  # the older reported one
+    requests[3] = ("o" * 64, held("sample", 10))  # the older sample
     hold, report = R.update_hold(data, requests, now=NOW, cap_bytes=250)
-    assert set(hold.blobs) == {"l" * 64, "r" * 64}
-    assert (report.dropped, report.dropped_bytes, report.held_bytes) == (3, 300, 200)
-    hold, report = R.update_hold(data, [], now=NOW, cap_bytes=50)
-    assert set(hold.blobs) == {"l" * 64}  # labeled is never dropped
+    assert set(hold.blobs) == {"r" * 64, "q" * 64}
+    assert (report.dropped, report.dropped_bytes, report.held_bytes) == (2, 200, 200)
+    hold, report = R.update_hold(data, [], now=NOW, cap_bytes=150)
+    assert set(hold.blobs) == {"r" * 64}  # the older reported one goes first
+    assert hold.cap_bytes == 150
+
+
+def test_labeled_pins_have_their_own_budget(tmp_path: Path) -> None:
+    """Devlog 2026-12-07: 15.12 GB of labeled pins filled the one 15 GB cap, so every reported
+    and sampled pin was dropped. Labeled bytes no longer count against the others' cap; past
+    their own budget the report warns, and nothing labeled is dropped."""
+    data = DataDir(tmp_path)
+    for key in "lmrs":
+        blob(data, key * 64, size=100)
+    requests = [
+        ("l" * 64, held("labeled", None)),
+        ("m" * 64, held("labeled", None)),
+        ("r" * 64, held("reported")),
+        ("s" * 64, held("sample")),
+    ]
+    hold, report = R.update_hold(data, requests, now=NOW, cap_bytes=200, labeled_cap_bytes=150)
+    assert set(hold.blobs) == {"l" * 64, "m" * 64, "r" * 64, "s" * 64}  # nothing dropped
+    assert (report.labeled, report.labeled_bytes, report.dropped) == (2, 200, 0)
+    assert report.labeled_over_cap and hold.labeled_bytes == 200
+    hold, report = R.update_hold(data, [], now=NOW, cap_bytes=150, labeled_cap_bytes=200)
+    assert set(hold.blobs) == {"l" * 64, "m" * 64, "r" * 64}  # only the sample went
+    assert not report.labeled_over_cap and report.dropped == 1
+    hold, report = R.update_hold(data, [], now=NOW, cap_bytes=0, labeled_cap_bytes=0)
+    assert set(hold.blobs) == {"l" * 64, "m" * 64}  # labeled is never dropped
+    assert report.labeled_over_cap
+
+
+def test_an_old_hold_file_loses_its_small_entries(tmp_path: Path) -> None:
+    """Hold files from before decision 0023 have `small` entries (tarballs of at most 64 KB):
+    the small-tarball class keeps those blobs now, so they are dropped on read."""
+    data = DataDir(tmp_path)
+    blob(data, "a" * 64)
+    blob(data, "b" * 64)
+    path = R.hold_path(data)
+    path.parent.mkdir(parents=True)
+    old = {
+        "schema_version": 1,
+        "updated_at": NOW.isoformat(),
+        "cap_bytes": R.HOLD_CAP_BYTES,
+        "blobs": {
+            "a" * 64: {**held("reported").model_dump(mode="json")},
+            "b" * 64: {**held("reported").model_dump(mode="json"), "reason": "small"},
+        },
+    }
+    path.write_text(json.dumps(old))
+    hold = R.read_hold(data)
+    assert hold is not None and set(hold.blobs) == {"a" * 64}
+    hold, report = R.update_hold(data, [], now=NOW)
+    assert set(hold.blobs) == {"a" * 64} and report.held == 1
+    assert '"small"' not in path.read_text()
 
 
 def test_empty_blob_counts_as_absent(tmp_path: Path) -> None:
     data = DataDir(tmp_path)
     blob(data, "e" * 64, size=0)
-    hold, report = R.update_hold(data, [("e" * 64, held("small"))], now=NOW)
+    hold, report = R.update_hold(data, [("e" * 64, held("sample"))], now=NOW)
     assert hold.blobs == {} and report.missing == 1
     assert R.held_digests(DataDir(tmp_path / "none"), NOW) == set()
 
@@ -104,20 +157,6 @@ def finished_run(data: DataDir) -> None:
     Snapshot().save(run_dir / "snapshot.json")
 
 
-def test_small_tarballs_of_unpruned_runs(tmp_path: Path) -> None:
-    data = DataDir(tmp_path)
-    finished_run(data)
-    found = R.small_tarballs(data, is_artifact=is_npm_tarball)
-    assert {s for s, _ in found} == {
-        sha(LiveVersion("tiny").tarball_url),
-        sha(LiveVersion("tiny").base_url),
-    }
-    assert all(h.until == REPORT_AS_OF + timedelta(days=R.HOLD_DAYS) for _, h in found)
-    (data.run_dir(RUN) / "retention.json").write_text("{}")
-    assert R.small_tarballs(data, is_artifact=is_npm_tarball) == []
-    assert R.small_tarballs(DataDir(tmp_path / "x"), is_artifact=is_npm_tarball) == []
-
-
 def test_prune_keeps_held_blobs(tmp_path: Path) -> None:
     data = DataDir(tmp_path)
     finished_run(data)
@@ -125,13 +164,17 @@ def test_prune_keeps_held_blobs(tmp_path: Path) -> None:
     report = R.prune(
         data,
         now=REPORT_AS_OF + timedelta(days=3),
-        keep_days=2,
+        policy=R.RetentionPolicy(packument_days=2),
         pinned_names=(),
         metadata_url=str,
+        is_tarball=is_npm_tarball,
+        is_archive=is_archive_url,
         held={"1" * 64},
     )
     assert report.runs_pruned == (RUN,) and report.blobs_held == 1
     assert kept.exists() and not gone.exists()
+    assert report.kept["held"] == R.ClassBytes(blobs=1, bytes=10)
+    assert report.freed["unreferenced"] == R.ClassBytes(blobs=1, bytes=10)
 
 
 def test_live_requests_reported_sampled_and_labeled(tmp_path: Path) -> None:
@@ -230,33 +273,50 @@ def test_malicious_verdict_held_for_good_before_any_report(tmp_path: Path) -> No
 def test_hold_now_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     data = DataDir(tmp_path)
     finished_run(data)
-    for v in (LiveVersion("tiny"),):
-        blob(data, sha(v.tarball_url))
+    tiny = sha(LiveVersion("tiny").tarball_url)
+    blob(data, tiny)
+    monkeypatch.setattr(
+        kitsunox.collect,
+        "hold_requests",
+        lambda *_: [(tiny, held("reported")), (sha("gone"), held("sample"))],
+    )
     digests, summary = hold_now(data, NOW)
-    assert digests == {sha(LiveVersion("tiny").tarball_url)}
+    assert digests == {tiny}
     assert summary.startswith("hold: 1 blobs") and "1 gone" in summary
+    assert "labeled 0, 0.00 GB" in summary and "WARNING" not in summary
 
     def boom(*_: object, **__: object) -> None:
         raise OSError("disk")
 
     monkeypatch.setattr(kitsunox.collect, "update_hold", boom)
     digests, summary = hold_now(data, NOW)
-    assert digests == {sha(LiveVersion("tiny").tarball_url)} and "update FAILED" in summary
+    assert digests == {tiny} and "update FAILED" in summary
     R.hold_path(data).write_text("garbage")
     digests, summary = hold_now(data, NOW)
     assert digests == set() and "UNREADABLE" in summary
 
 
-def test_cap_is_logged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cap_and_labeled_budget_are_logged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     data = DataDir(tmp_path)
     finished_run(data)
-    blob(data, sha(LiveVersion("tiny").tarball_url), size=100)
-    blob(data, sha(LiveVersion("tiny").base_url), size=100)
-    monkeypatch.setattr(R, "HOLD_CAP_BYTES", 150)
+    for key in "lrs":
+        blob(data, key * 64, size=100)
+    monkeypatch.setattr(
+        kitsunox.collect,
+        "hold_requests",
+        lambda *_: [
+            ("l" * 64, held("labeled", None)),
+            ("r" * 64, held("reported")),
+            ("s" * 64, held("sample")),
+        ],
+    )
     monkeypatch.setattr(
         kitsunox.collect,
         "update_hold",
-        lambda d, r, *, now: R.update_hold(d, r, now=now, cap_bytes=150),
+        lambda d, r, *, now: R.update_hold(d, r, now=now, cap_bytes=150, labeled_cap_bytes=50),
     )
-    _, summary = hold_now(data, NOW)
+    digests, summary = hold_now(data, NOW)
+    assert digests == {"l" * 64, "r" * 64}
     assert "1 dropped over the 0 GB cap" in summary
+    assert "labeled 1, 0.00 GB" in summary
+    assert "WARNING: labeled pins over their 0 GB budget (none dropped" in summary
