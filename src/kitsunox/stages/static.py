@@ -235,10 +235,13 @@ class FileDemotion:
     the cache holds matches before they are lowered.
     2 (step 4 W4): a documentation name counts only for a file that isn't code
     (`non_executing`), and nothing is lowered as documentation, a test or data when the
-    package loads code it doesn't name (`LoadedFiles.unnamed`)."""
+    package loads code it doesn't name (`LoadedFiles.unnamed`).
+    3 (step 4 W5): the files the package names to run are read with escapes decoded
+    (`lang.fold.fold_string`, through `lang.javascript.local_paths`): `require("./\\x70ayload")`
+    names `./payload`."""
 
     id: Final = "static.file-demotion"
-    version: Final = 2
+    version: Final = 3
 
 
 FILE_DEMOTION: Final = FileDemotion()

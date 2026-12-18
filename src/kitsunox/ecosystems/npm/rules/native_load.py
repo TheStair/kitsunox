@@ -118,7 +118,9 @@ def swallowed_native_loads(
     """Each `require("./x.node")` in `path` of a shipped file, as a statement of its own
     inside a `try` with an empty `catch`: (line, the addon's package path, snippet)."""
     language = language_for(path)
-    if language is None or b".node" not in content or len(content) > MAX_SOURCE_BYTES:
+    if language is None or len(content) > MAX_SOURCE_BYTES:
+        return
+    if b".node" not in content and b"\\" not in content:  # v2: or written with escapes
         return
     parser, _ = _parser(language)
     stack = [parser.parse(content).root_node]
@@ -146,9 +148,11 @@ def swallowed_native_loads(
 
 class SilentNativeLoad(BaseRule):
     """Code the package runs loads a bundled `.node` addon with every failure swallowed, and
-    nothing in the package builds or lays out prebuilt addons (module docstring)."""
+    nothing in the package builds or lays out prebuilt addons (module docstring). v2 (step 4
+    W5): the specifier is read with its escapes decoded (`require("./x\\x2enode")`)."""
 
     id = "static.silent-native-load"
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Loads a bundled native addon and swallows any failure"

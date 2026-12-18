@@ -1,0 +1,127 @@
+"""Stage 3 rule over folded strings (step 4 W5): text that only exists once the code runs.
+
+`lang.fold` folds what code builds from constants (`"child_" + "process"`, `"\\x63..."`,
+`["webhook", "site"].join(".")`, `atob("...")`, `String.fromCharCode(...)`), and Stage 3 keeps
+the strings that exist only after folding (`Profile.folded_strings`). Stage 2's regular
+expressions read the file as written, so they never see them. `code.folded-indicator` runs
+Stage 2's own patterns over those strings, and fires when one matches text that is in no
+single literal of the file: a match Stage 2 would have made had the string been written
+plainly. Ecosystem-agnostic.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator, Sequence
+from typing import Final
+
+from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
+from kitsunox.core.rules import BaseRule
+from kitsunox.lang.fold import visible
+from kitsunox.lang.javascript import FoldedString
+from kitsunox.rules.static import (
+    TELEGRAM_NOTE,
+    TUNNEL_SUFFIX_NOTE,
+    WEBHOOK_SITE_NOTE,
+    ExfilEndpoint,
+    HardcodedIp,
+    RegexRule,
+    SensitivePath,
+    WebhookPlaceholder,
+)
+from kitsunox.stages.ast import CodeChange, PathFolded, Profile
+
+# Stage 2's patterns at MEDIUM or above (a match a rule keeps at its own severity, not one it
+# lowers), plus `sensitive-path` (LOW in Stage 2: a path anyone may write, but not one code
+# assembles from pieces).
+PATTERNS: Final[tuple[RegexRule, ...]] = (
+    ExfilEndpoint(),
+    WebhookPlaceholder(),
+    HardcodedIp(),
+    SensitivePath(),
+)
+KEEP_LOWERED: Final = frozenset({SensitivePath.id})
+# `exfil-endpoint` lowers these when the *file* collects nothing to send (v8: a notifier for
+# the user's own bot, a bare tunnel suffix). A folded string is not the file, and a service
+# named in pieces is not a notifier written plainly, so they don't lower a folded match.
+FILE_CONTEXT_NOTES: Final = frozenset({TELEGRAM_NOTE, WEBHOOK_SITE_NOTE, TUNNEL_SUFFIX_NOTE})
+# The module that runs commands, as a specifier (`node:` or not).
+CHILD_PROCESS: Final = re.compile(r"(?<![\w$])(?:node:)?child_process(?![\w$])")
+CHILD_PROCESS_ID: Final = "child_process"
+MAX_SHOWN: Final = 3
+VALUE_CHARS: Final = 120  # of the folded value shown in the evidence
+
+
+def indicators(folded: FoldedString) -> Iterator[tuple[str, str]]:
+    """(what matched: a Stage 2 rule id or `child_process`, the matched text) for each
+    match in `folded.value` that crosses out of the verbatim spans (`lang.fold.visible`)."""
+    value = folded.value
+    for rule in PATTERNS:
+        for match in rule.pattern.finditer(value):
+            if visible(folded.verbatim, match.start(), match.end()):
+                continue
+            if not rule.accept(match):
+                continue
+            note = rule.lowered(match)
+            if rule.id not in KEEP_LOWERED and note is not None and note not in FILE_CONTEXT_NOTES:
+                continue
+            yield rule.id, match.group(0)
+    for match in CHILD_PROCESS.finditer(value):
+        if not visible(folded.verbatim, match.start(), match.end()):
+            yield CHILD_PROCESS_ID, match.group(0)
+
+
+def found(profile: Profile) -> dict[tuple[str, str], PathFolded]:
+    """Each (what matched, matched text) in `profile`'s folded strings, at its first place."""
+    out: dict[tuple[str, str], PathFolded] = {}
+    for item in profile.folded_strings:
+        for key in indicators(item.folded):
+            out.setdefault(key, item)
+    return out
+
+
+class FoldedIndicator(BaseRule):
+    """Code builds, from pieces, a string that Stage 2 would flag if it were written plainly:
+    an exfiltration endpoint or webhook, a URL to a public IP address, a credential store's
+    path, or `child_process`. Writing such a string in pieces (concatenation, escapes,
+    `join`, a reversed split, character codes, base64 or hex) only keeps it from being found
+    by searching the file; nothing else needs it. New packages count; on an update, only an
+    indicator the previous version's code didn't build. MEDIUM, weight 3."""
+
+    id = "code.folded-indicator"
+    version = 1
+    severity = Severity.MEDIUM
+    weight = 3.0
+    title = "Builds a flagged string from pieces"
+
+    def evaluate_code(self, change: CodeChange) -> Sequence[Finding]:
+        before = found(change.before) if change.before is not None else {}
+        new = {k: v for k, v in found(change.after).items() if k not in before}
+        if not new:
+            return ()
+        shown = sorted(new.items(), key=lambda item: (item[1].path, item[1].folded.line))
+        names = sorted({f"`{text[:80]}`" for (_, text) in new})
+        return (
+            self.finding(
+                "This version's code assembles "
+                + ", ".join(names[:MAX_SHOWN])
+                + (f" and {len(names) - MAX_SHOWN} more" if len(names) > MAX_SHOWN else "")
+                + " from pieces (concatenation, escapes, `join`, character codes, base64 or"
+                " hex), so the text appears in no literal of the file: a search of the file,"
+                " Stage 2's included, can't find it.",
+                *(
+                    Evidence(
+                        kind=EvidenceKind.FILE_SPAN,
+                        path=item.path,
+                        line_start=item.folded.line,
+                        line_end=item.folded.line,
+                        snippet=f"[{what}] {item.folded.snippet} => "
+                        f"{item.folded.value[:VALUE_CHARS]!r}",
+                    )
+                    for (what, _), item in shown[:MAX_SHOWN]
+                ),
+            ),
+        )
+
+
+RULES: Final = (FoldedIndicator(),)

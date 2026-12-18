@@ -42,6 +42,7 @@ from kitsunox.lang.javascript import (
     EXTRACTOR_VERSION,
     Capability,
     FileCapabilities,
+    FoldedString,
     PackageLoad,
     Use,
     analyse_source,
@@ -97,12 +98,18 @@ class PathPackage(Record):
     load: PackageLoad
 
 
+class PathFolded(Record):
+    path: str
+    folded: FoldedString
+
+
 class Profile(Record):
     """Capabilities of one version's code, with where each is used (paths sorted); the
     packages its own files load by name (not files under `node_modules/`), the packages
     it ships under `node_modules/`, the reads of the machine's identity that run when a
-    file is loaded (`FileCapabilities.identity_at_load`), and the commands that run then
-    (`FileCapabilities.commands_at_load`)."""
+    file is loaded (`FileCapabilities.identity_at_load`), the commands that run then
+    (`FileCapabilities.commands_at_load`), and the strings that exist only after folding
+    (`FileCapabilities.folded_strings`, step 4 W5)."""
 
     uses: tuple[PathUse, ...] = ()
     files_parsed: int = 0
@@ -111,6 +118,7 @@ class Profile(Record):
     bundled: frozenset[str] = frozenset()
     identity: tuple[PathUse, ...] = ()
     commands: tuple[PathUse, ...] = ()
+    folded_strings: tuple[PathFolded, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -125,6 +133,7 @@ def profile(tree: Tree, cache: CapabilityCache, *, paths: frozenset[str] | None 
     uses: list[PathUse] = []
     identity: list[PathUse] = []
     commands: list[PathUse] = []
+    folded: list[PathFolded] = []
     packages: list[PathPackage] = []
     bundled: set[str] = set()
     parsed = errors = 0
@@ -143,6 +152,7 @@ def profile(tree: Tree, cache: CapabilityCache, *, paths: frozenset[str] | None 
         uses.extend(PathUse(path=path, use=use) for use in result.uses)
         identity.extend(PathUse(path=path, use=use) for use in result.identity_at_load)
         commands.extend(PathUse(path=path, use=use) for use in result.commands_at_load)
+        folded.extend(PathFolded(path=path, folded=f) for f in result.folded_strings)
         if vendored is None:
             packages.extend(PathPackage(path=path, load=load) for load in result.packages)
     return Profile(
@@ -153,6 +163,7 @@ def profile(tree: Tree, cache: CapabilityCache, *, paths: frozenset[str] | None 
         bundled=frozenset(bundled),
         identity=tuple(identity),
         commands=tuple(commands),
+        folded_strings=tuple(folded),
     )
 
 

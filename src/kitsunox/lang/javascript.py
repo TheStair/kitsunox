@@ -8,7 +8,11 @@ bundles affordable.
 Compared with Stage 2's regular expressions, the parse:
 
 - ignores comments and plain strings: a URL in a doc comment is not a `require("https")`;
-- folds string concatenation, so `require("child_" + "process")` is still `child_process`;
+- folds string concatenation, so `require("child_" + "process")` is still `child_process`, and
+  (step 4 W5, `lang.fold`) escapes, `const` names, `[..].join`, reversed splits,
+  `String.fromCharCode`, `atob` and `Buffer.from(.., "base64").toString()`;
+- follows `const` names for Node's objects (`const p = process; p.env`) and reaches them
+  through the global object (`globalThis["pro" + "cess"].env`, `module.require`);
 - sees bracket access with literal keys (`global["eval"]`, `process["env"]`);
 - tells reading one variable (`process.env.HOME`) from taking the whole environment
   (`JSON.stringify(process.env)`), which only the second is a harvesting capability.
@@ -32,6 +36,19 @@ import tree_sitter_typescript as tsts
 
 from kitsunox.core.models import Record
 from kitsunox.lang.at_load import commands, identity_reads
+from kitsunox.lang.fold import (
+    BROWSER_GLOBALS,
+    CANONICAL_NAMES,
+    FUNCTION_NODES,
+    MAX_FOLD_DEPTH,
+    NODE_GLOBALS,
+    Fold,
+    Folder,
+    has_hiding_escape,
+    reached,
+    unparenthesized,
+)
+from kitsunox.lang.fold import fold_string as fold_string
 
 # Bump whenever extraction changes: it keys the on-disk cache (`stages/ast.py`).
 # 2: `eval`, `Function(...)` and `new Function(...)` whose every argument is a short constant
@@ -55,12 +72,33 @@ from kitsunox.lang.at_load import commands, identity_reads
 # 9: the commands that run when the file is loaded (`FileCapabilities.commands_at_load`,
 #    `lang.at_load.commands`), for `npm.publish-at-load` (the `*_z3n` spam family runs
 #    `npm publish` from its `main`, 2026-11-09).
-EXTRACTOR_VERSION: Final = 9
+# 10 (step 4 W5): strings are read as JavaScript reads them (`lang.fold`): escapes decoded
+#    (`"\x63hild_process"` read as `hild_process` until now), `const` strings, `[..].join`,
+#    reversed splits, `String.fromCharCode`, `atob` and `Buffer.from(..).toString()` folded
+#    where a module, a key or a specifier is read; `const` names for `process`, `require`,
+#    `module` and the global object followed; constant code with a hiding escape is not
+#    constant; and the strings that exist only after folding (`folded_strings`).
+EXTRACTOR_VERSION: Final = 10
+
+
+class Extractor:
+    """The extractor, versioned like a rule so that a change shows in the ledger's `stage3`
+    fingerprint (step 4 W5), as `stages.static.TEXT_READING` does for Stage 2."""
+
+    id: Final = "ast.extractor"
+    version: Final = EXTRACTOR_VERSION
+
+
+EXTRACTOR: Final = Extractor()
 MAX_CONSTANT_CODE: Final = 120  # characters of constant code `_constant_code` lets through
 MAX_SOURCE_BYTES: Final = 16 * 1024 * 1024  # same as Stage 2's file limit
 SNIPPET_CHARS: Final = 160
 MAX_EVIDENCE: Final = 3  # per capability and detail, per file
 MAX_COMMANDS: Final = 50  # commands run at load kept per file (distinct texts)
+MAX_FOLDED_STRINGS: Final = 256  # folded strings kept per file (distinct values, in order)
+MAX_FOLDED_CHARS: Final = 4096  # of each folded value kept
+MAX_FOLDED_TOTAL: Final = 64 * 1024  # characters of folded values kept per file
+MAX_FOLD_ROOTS: Final = 20_000  # expressions tried as folds per file
 
 
 class Capability(StrEnum):
@@ -103,6 +141,18 @@ class PackageLoad(Record):
         return not self.guarded and not self.deferred
 
 
+class FoldedString(Record):
+    """A string the file builds from constants that exists only after folding (`lang.fold`):
+    its value (cut at MAX_FOLDED_CHARS), where it is built, and the spans of the value written
+    as they are within one literal (`Fold.verbatim`): text outside them, or across two of
+    them, is in no literal of the file."""
+
+    value: str
+    line: int
+    snippet: str
+    verbatim: tuple[tuple[int, int], ...] = ()
+
+
 class FileCapabilities(Record):
     language: str
     parse_errors: bool
@@ -117,6 +167,10 @@ class FileCapabilities(Record):
     # whose detail is the command's text as written (`""` when it can't be read), each
     # distinct text once, at most MAX_COMMANDS.
     commands_at_load: tuple[Use, ...] = ()
+    # Strings that exist only after folding (step 4 W5): built from two or more literals,
+    # from escapes that write ordinary characters another way, or by a decoder. Each distinct
+    # value once, in source order, at most MAX_FOLDED_STRINGS and MAX_FOLDED_TOTAL characters.
+    folded_strings: tuple[FoldedString, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -215,7 +269,13 @@ def _any_of(names: Iterable[str]) -> str:
 _CONSTRUCTOR_KEYS: Final = '"\\"constructor\\"" "\'constructor\'" "`constructor`"'
 
 # One pattern per kind of construct, filtered by name in the query itself (matched in C), so
-# Python only sees relevant nodes. `@arg`, `@source` and `@key` are folded as strings.
+# Python only sees relevant nodes. `@arg`, `@source` and `@key` are folded as strings. Step 4
+# W5 adds, in the same query (one walk of the tree is most of a query's cost): `const`
+# declarators whose value may stand for one of Node's objects (`@declarator`, `_aliases`), and
+# expressions that may build a string only folding shows (`@fold`, `_folded_strings`): strings
+# and templates with escapes, templates with substitutions, `+` with a literal operand, and
+# the decoders `lang.fold` reads; and `a + b` of two names (`@fold_pair`), tried only when
+# one of them is a `const` declared with a string, a template or a `+` (`@const_name`).
 _QUERY: Final = f"""
 ((call_expression
   function: (identifier) @callee
@@ -226,15 +286,36 @@ _QUERY: Final = f"""
 (import_statement source: (string) @source) @import
 (export_statement source: (string) @source) @import
 ((member_expression object: (identifier) @obj property: (property_identifier) @prop) @member
- (#any-of? @obj "process" "Reflect" {_any_of(GLOBAL_OBJECTS)}))
+ (#any-of? @obj "process" "Reflect" "module" {_any_of(GLOBAL_OBJECTS)}))
 ((subscript_expression object: (identifier) @obj index: (_) @key) @member
- (#any-of? @obj "process" {_any_of(GLOBAL_OBJECTS)}))
+ (#any-of? @obj "process" "module" {_any_of(GLOBAL_OBJECTS)}))
 ((member_expression property: (property_identifier) @ctor_prop) @ctor_access
  (#eq? @ctor_prop "constructor"))
 ((subscript_expression index: [(string) (template_string)] @ctor_key) @ctor_access
  (#any-of? @ctor_key {_CONSTRUCTOR_KEYS}))
 (subscript_expression index: (binary_expression left: [(string) (binary_expression)])) @ctor_access
 ((arguments (identifier) @passed) (#any-of? @passed {_any_of(LOADER_NAMES)}))
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @alias_name
+    value: [(identifier) (member_expression) (subscript_expression) (call_expression)
+            (parenthesized_expression)] @alias_value) @declarator)
+(string (escape_sequence)) @fold
+(template_string (escape_sequence)) @fold
+(template_string (template_substitution)) @fold
+(binary_expression left: [(string) (template_string)]) @fold
+(binary_expression right: [(string) (template_string)]) @fold
+((call_expression function: (member_expression property: (property_identifier) @fold_method))
+  @fold
+ (#any-of? @fold_method "join" "fromCharCode" "toString"))
+((call_expression function: (identifier) @fold_function) @fold (#eq? @fold_function "atob"))
+(binary_expression left: (identifier) right: (identifier)) @fold_pair
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @const_name
+    value: [(string) (template_string) (binary_expression)]))
 """
 
 # Where a file loads other files of its package from (`local_paths`): a relative `require`,
@@ -324,25 +405,6 @@ def language_for(path: str) -> str | None:
     return None
 
 
-def fold_string(node: ts.Node | None) -> str | None:
-    """The string value of a literal, a template without substitutions, or a `+` of those."""
-    if node is None:
-        return None
-    if node.type == "string":
-        return "".join(_text(c) for c in node.named_children if c.type == "string_fragment")
-    if node.type == "template_string":
-        if any(c.type == "template_substitution" for c in node.named_children):
-            return None
-        return "".join(_text(c) for c in node.named_children if c.type == "string_fragment")
-    if node.type == "parenthesized_expression" and node.named_child_count == 1:
-        return fold_string(node.named_children[0])
-    if node.type == "binary_expression" and _text(node.child_by_field_name("operator")) == "+":
-        left = fold_string(node.child_by_field_name("left"))
-        right = fold_string(node.child_by_field_name("right"))
-        return left + right if left is not None and right is not None else None
-    return None
-
-
 def module_capability(specifier: str) -> Capability | None:
     name = specifier.removeprefix("node:")
     if name.endswith(".node"):
@@ -360,7 +422,12 @@ def analyse_source(content: bytes, language: str) -> FileCapabilities:
     uses: dict[Capability, list[Use]] = {}
     kept: dict[tuple[Capability, str], int] = {}
     loads: list[tuple[str, ts.Node]] = []
-    for capability, detail, node in _uses(query, tree.root_node, content, loads):
+    folder = Folder()
+    declarators: list[dict[str, list[ts.Node]]] = []
+    folds: list[dict[str, list[ts.Node]]] = []
+    found = list(_uses(query, tree.root_node, content, loads, folder, declarators, folds))
+    found += _aliases(declarators, content, folder, loads)
+    for capability, detail, node in found:
         key = (capability, detail[:80])
         if kept.get(key, 0) < MAX_EVIDENCE:
             kept[key] = kept.get(key, 0) + 1
@@ -380,6 +447,7 @@ def analyse_source(content: bytes, language: str) -> FileCapabilities:
         packages=_packages(content, loads),
         identity_at_load=_identity_at_load(tree.root_node, language, content),
         commands_at_load=_commands_at_load(tree.root_node, language, content),
+        folded_strings=_folded_strings(folds, content, folder),
     )
 
 
@@ -463,17 +531,7 @@ def _in_try(node: ts.Node) -> bool:
     return False
 
 
-_FUNCTIONS: Final = frozenset(
-    {
-        "function_declaration",
-        "generator_function_declaration",
-        "function_expression",
-        "function",
-        "generator_function",
-        "arrow_function",
-        "method_definition",
-    }
-)
+_FUNCTIONS: Final = FUNCTION_NODES
 
 
 def _deferred(node: ts.Node) -> bool:
@@ -516,27 +574,43 @@ def _type_only(node: ts.Node) -> bool:
     )
 
 
+Found = Iterator[tuple[Capability, str, ts.Node]]
+
+
 def _uses(
-    query: ts.Query, root: ts.Node, content: bytes, loads: list[tuple[str, ts.Node]]
-) -> Iterator[tuple[Capability, str, ts.Node]]:
+    query: ts.Query,
+    root: ts.Node,
+    content: bytes,
+    loads: list[tuple[str, ts.Node]],
+    folder: Folder,
+    declarators: list[dict[str, list[ts.Node]]],
+    folds: list[dict[str, list[ts.Node]]],
+) -> Found:
     """Capability uses; also appends each constant specifier loaded, with its node, to
-    `loads`."""
+    `loads`, the `const` declarators that may be aliases to `declarators` and the expressions
+    that may fold to `folds`."""
     accesses: list[ts.Node] = []
     passes_loader = False
     for _, match in ts.QueryCursor(query).matches(root):
+        if "declarator" in match:
+            declarators.append(match)
+            continue
+        if "fold" in match or "fold_pair" in match or "const_name" in match:
+            folds.append(match)
+            continue
         if "passed" in match:
             passes_loader = True
             continue
         if "import" in match or ("call" in match and _text(match["callee"][0]) in _LOADERS):
             node = match["import" if "import" in match else "call"][0]
             source = match["source"][0] if "source" in match else match.get("arg", [None])[0]
-            if (specifier := fold_string(source)) is not None and not _type_only(node):
+            if (specifier := folder.value(source)) is not None and not _type_only(node):
                 loads.append((specifier, node))
         if "ctor_access" in match:
             if _is_constructor_access(match["ctor_access"][0]):
                 accesses.append(match["ctor_access"][0])
         elif "call" in match:
-            yield from _call(match)
+            yield from _call(match, folder)
         elif "new" in match:
             name = _text(match["ctor"][0])
             if name == "Function" and _constant_code(match["new"][0]):
@@ -544,31 +618,36 @@ def _uses(
             if name in CONSTRUCTORS:
                 yield CONSTRUCTORS[name], f"new {name}", match["new"][0]
         elif "import" in match:
-            specifier = fold_string(match["source"][0])
+            specifier = folder.value(match["source"][0])
             capability = module_capability(specifier) if specifier else None
             if capability is not None and specifier is not None:
                 yield capability, specifier, match["import"][0]
         elif "member" in match:
-            yield from _member(match)
+            yield from _member(match, folder, loads)
     yield from _function_constructors(accesses, content, passes_loader)
 
 
-def _call(match: dict[str, list[ts.Node]]) -> Iterator[tuple[Capability, str, ts.Node]]:
+def _call(match: dict[str, list[ts.Node]], folder: Folder) -> Found:
     callee, node = match["callee"][0], match["call"][0]
     name = "import" if callee.type == "import" else _text(callee)
     arg = match["arg"][0] if "arg" in match else None
     if name in ("require", "import"):
-        specifier = fold_string(arg)
-        if specifier is None:
-            yield Capability.DYNAMIC_REQUIRE, f"{name}(<computed>)", node
-            return
-        capability = module_capability(specifier)
-        if capability is not None:
-            yield capability, specifier, node
+        yield from _loaded(name, node, folder.value(arg))
     elif name in GLOBAL_CALLS:
         if GLOBAL_CALLS[name] is Capability.DYNAMIC_CODE and _constant_code(node):
             return
         yield GLOBAL_CALLS[name], name, node
+
+
+def _loaded(name: str, call: ts.Node, specifier: str | None) -> Found:
+    """What `require(specifier)` (or `import(...)`) gives: a module's capability, or dynamic
+    loading when the specifier isn't a constant."""
+    if specifier is None:
+        yield Capability.DYNAMIC_REQUIRE, f"{name}(<computed>)", call
+        return
+    capability = module_capability(specifier)
+    if capability is not None:
+        yield capability, specifier, call
 
 
 def _constant_code(node: ts.Node) -> bool:
@@ -576,12 +655,14 @@ def _constant_code(node: ts.Node) -> bool:
     file as written, so it hides nothing. `Function("return this")()`, bundlers' way to the global
     object, was the commonest `dynamic-code` on the first live days (66 of 216 reports that
     `code.capability-gained` made alone). A variable, a call or a template with a substitution
-    still counts."""
+    still counts, and so does a constant written with escapes that hide ordinary characters
+    (`eval("\\x72equire(...)")`, step 4 W5): that code is not in the file as written."""
     arguments = node.child_by_field_name("arguments")
     if arguments is None:
         return False
-    values = [fold_string(c) for c in arguments.named_children if c.type != "comment"]
-    if any(v is None for v in values):
+    given = [c for c in arguments.named_children if c.type != "comment"]
+    values = [fold_string(c) for c in given]
+    if any(v is None for v in values) or any(has_hiding_escape(c) for c in given):
         return False
     # A long constant can be a payload: obfuscator output is often passed to `Function` as one
     # literal (`calculatorscool346`), so only short code is let through.
@@ -796,22 +877,83 @@ def _called_with_constant_code(node: ts.Node) -> bool:
     return parent.child_by_field_name(field) == node and _constant_code(parent)
 
 
-def _member(match: dict[str, list[ts.Node]]) -> Iterator[tuple[Capability, str, ts.Node]]:
+def _member(
+    match: dict[str, list[ts.Node]], folder: Folder, loads: list[tuple[str, ts.Node]]
+) -> Found:
     obj, node = _text(match["obj"][0]), match["member"][0]
-    key = _text(match["prop"][0]) if "prop" in match else fold_string(match["key"][0])
+    key = _text(match["prop"][0]) if "prop" in match else folder.value(match["key"][0])
     if key is None:
         return
     if obj in GLOBAL_OBJECTS and key in GLOBAL_CALLS:
         yield GLOBAL_CALLS[key], f"{obj}[{key}]", node  # e.g. global["eval"]
-    elif obj == "process" and key in PROCESS_NATIVE:
+    elif obj == "process":
+        yield from _process_member(key, node, folder, loads, 0)
+    elif (obj, key) == ("Reflect", "get"):
+        yield from _indirect(key, node, folder)
+    elif obj in NODE_GLOBALS or obj == "module":
+        # `globalThis.process.env`, `global["req" + "uire"]("fs")`, `module.require("fs")`
+        what = reached("global" if obj in NODE_GLOBALS else "module", key)
+        if what is not None:
+            yield from _reached_uses(node, what, folder, loads, 1)
+
+
+def _process_member(
+    key: str, node: ts.Node, folder: Folder, loads: list[tuple[str, ts.Node]], depth: int
+) -> Found:
+    """The uses of `process`'s property `key`, read at `node` (`process.env`,
+    `process["binding"]`, an alias's `p.getBuiltinModule(...)`)."""
+    if key in PROCESS_NATIVE:
         yield Capability.NATIVE, f"process.{key}", node
-    elif obj == "process" and key == "env" and _whole_env(node):
+    elif key == "env" and _whole_env(node):
         yield Capability.ENV_ALL, "process.env", node
-    elif (obj, key) in (("process", "getBuiltinModule"), ("Reflect", "get")):
-        yield from _indirect(obj, key, node)
+    elif key == "getBuiltinModule":
+        yield from _indirect(key, node, folder)
+    elif (what := reached("process", key)) is not None:
+        yield from _reached_uses(node, what, folder, loads, depth + 1)
 
 
-def _indirect(obj: str, key: str, member: ts.Node) -> Iterator[tuple[Capability, str, ts.Node]]:
+def _reached_uses(
+    value: ts.Node, what: str, folder: Folder, loads: list[tuple[str, ts.Node]], depth: int
+) -> Found:
+    """The uses of `value`, an expression that is Node's `what` (`lang.fold.Folder.canonical`):
+    a call when it is `require`, a property read otherwise (`p.env`, `g["eval"]`,
+    `g.process.env`). Step 4 W5: what `const p = process` and `globalThis["process"]` lead to,
+    read as the plain names are."""
+    if depth > MAX_FOLD_DEPTH:
+        return
+    child, parent = value, value.parent
+    while parent is not None and parent.type == "parenthesized_expression":
+        child, parent = parent, parent.parent
+    if parent is None:
+        return
+    if parent.type == "call_expression" and parent.child_by_field_name("function") == child:
+        if what == "require":
+            arguments = parent.child_by_field_name("arguments")
+            given = (
+                [c for c in arguments.named_children if c.type != "comment"] if arguments else []
+            )
+            specifier = folder.value(given[0]) if given else None
+            if specifier is not None:
+                loads.append((specifier, parent))
+            yield from _loaded("require", parent, specifier)
+        return
+    if (
+        parent.type not in ("member_expression", "subscript_expression")
+        or parent.child_by_field_name("object") != child
+    ):
+        return
+    key = folder.key(parent)
+    if key is None:
+        return
+    if what in ("global", "window") and key in GLOBAL_CALLS:
+        yield GLOBAL_CALLS[key], f"{'globalThis' if what == 'global' else what}[{key}]", parent
+    elif what == "process":
+        yield from _process_member(key, parent, folder, loads, depth)
+    elif (next_what := reached(what, key)) is not None:
+        yield from _reached_uses(parent, next_what, folder, loads, depth + 1)
+
+
+def _indirect(key: str, member: ts.Node, folder: Folder) -> Found:
     """`process.getBuiltinModule(x)`, which is `require(x)` for Node's own modules, and
     `Reflect.get(process, "env")`, which is `process.env`."""
     call = member.parent
@@ -824,18 +966,164 @@ def _indirect(obj: str, key: str, member: ts.Node) -> Iterator[tuple[Capability,
     arguments = call.child_by_field_name("arguments")
     args = [c for c in arguments.named_children if c.type != "comment"] if arguments else []
     if key == "getBuiltinModule":
-        specifier = fold_string(args[0]) if args else None
+        specifier = folder.value(args[0]) if args else None
         if specifier is None:
             yield Capability.DYNAMIC_REQUIRE, "process.getBuiltinModule(<computed>)", call
         elif (capability := module_capability(specifier)) is not None:
             yield capability, specifier, call
     elif (
         len(args) >= 2
-        and _text(args[0]) == "process"
-        and fold_string(args[1]) == "env"
+        and folder.canonical(args[0]) == "process"
+        and folder.value(args[1]) == "env"
         and _whole_env(call)
     ):
         yield Capability.ENV_ALL, "Reflect.get(process, 'env')", call
+
+
+def _aliases(
+    declarators: list[dict[str, list[ts.Node]]],
+    content: bytes,
+    folder: Folder,
+    loads: list[tuple[str, ts.Node]],
+) -> list[tuple[Capability, str, ts.Node]]:
+    """Uses through `const` names for Node's objects (step 4 W5): `const p = process` then
+    `p.env`, `const r = require` then `r("child_process")`, `const g = globalThis` then
+    `g["eval"]`, and names for those names. A reference counts only where the name resolves
+    to that `const` (`Folder.binding`); at most MAX_REFERENCES are examined per name."""
+    candidates = []
+    for match in declarators:
+        declaration = match["declarator"][0].parent
+        if declaration is not None:
+            candidates.append((match["alias_name"][0], match["alias_value"][0], declaration))
+    known = set(CANONICAL_NAMES | NODE_GLOBALS | BROWSER_GLOBALS)
+    out: list[tuple[Capability, str, ts.Node]] = []
+    aliases: dict[int, tuple[ts.Node, ts.Node, ts.Node, str]] = {}
+    for _ in range(MAX_FOLD_DEPTH):
+        grew = False
+        for name, value, declaration in candidates:
+            if name.start_byte in aliases or _root_name(value) not in known:
+                continue
+            what = folder.canonical(value)
+            if what is not None:
+                aliases[name.start_byte] = (name, value, declaration, what)
+                known.add(_text(name))
+                grew = True
+        if not grew:
+            break
+    for start in sorted(aliases):
+        name, value, declaration, what = aliases[start]
+        scope = declaration.parent
+        if scope is not None and scope.type == "export_statement":
+            scope = scope.parent
+        if scope is None or not _IDENTIFIER.fullmatch(_text(name)):
+            continue
+        word = re.compile(rb"(?<![\w$])" + re.escape(name.text or b"") + rb"(?![\w$])")
+        for count, found in enumerate(word.finditer(content, scope.start_byte, scope.end_byte)):
+            if count >= MAX_REFERENCES:
+                break
+            ref = scope.descendant_for_byte_range(found.start(), found.end())
+            if ref is None or ref.type != "identifier" or ref.start_byte == name.start_byte:
+                continue
+            bound = folder.binding(ref)
+            if bound is not None and bound.start_byte == value.start_byte:
+                out.extend(_reached_uses(ref, what, folder, loads, 1))
+    return out
+
+
+def _root_name(node: ts.Node) -> str:
+    """The name an expression starts from: `a` for `a`, `a.b["c"]`, `a(x)`, `(a)`."""
+    current: ts.Node | None = node
+    for _ in range(MAX_FOLD_DEPTH * 4):
+        current = unparenthesized(current)
+        if current is None:
+            return ""
+        if current.type == "identifier":
+            return _text(current)
+        field = "function" if current.type == "call_expression" else "object"
+        if current.type not in ("member_expression", "subscript_expression", "call_expression"):
+            return ""
+        current = current.child_by_field_name(field)
+    return ""
+
+
+def _folded_strings(
+    folds: list[dict[str, list[ts.Node]]], content: bytes, folder: Folder
+) -> tuple[FoldedString, ...]:
+    """The strings the file builds that exist only after folding (step 4 W5): outermost
+    first, each fold grown through the `+` around it while that still folds. A lone string
+    or template counts only with an escape that hides an ordinary character (`\\x63`, not
+    `\\n`); anything else counts when some of its value is outside one literal
+    (`Fold.hidden`)."""
+    constants = {_text(m["const_name"][0]) for m in folds if "const_name" in m}
+    nodes = {}
+    for match in folds:
+        if "fold" in match:
+            node = match["fold"][0]
+        elif "fold_pair" in match and constants:
+            node = match["fold_pair"][0]
+            left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+            if _text(left) not in constants and _text(right) not in constants:
+                continue
+        else:
+            continue
+        nodes[(node.start_byte, -node.end_byte)] = node
+    out: dict[str, FoldedString] = {}
+    total = 0
+    covered = -1
+    for tried, key in enumerate(sorted(nodes)):
+        if tried >= MAX_FOLD_ROOTS or len(out) >= MAX_FOLDED_STRINGS:
+            break
+        node = nodes[key]
+        if node.start_byte < covered:
+            continue
+        lone = node.type in ("string", "template_string") and not any(
+            c.type == "template_substitution" for c in node.named_children
+        )
+        if lone and not has_hiding_escape(node):
+            continue
+        folded = folder.fold(node)
+        if folded is None:
+            continue
+        top = node
+        while (parent := _plus_parent(top)) is not None:
+            bigger = folder.fold(parent)
+            if bigger is None:
+                break
+            top, folded = parent, bigger
+        covered = top.end_byte
+        if ((lone and top is node) or folded.hidden) and folded.value not in out:
+            item = _folded_string(folded, top, content)
+            total += len(item.value)
+            if total > MAX_FOLDED_TOTAL:
+                break
+            out[folded.value] = item
+    return tuple(out.values())
+
+
+def _plus_parent(node: ts.Node) -> ts.Node | None:
+    """The `+` `node` is an operand of (through parentheses), or None."""
+    parent = node.parent
+    while parent is not None and parent.type == "parenthesized_expression":
+        parent = parent.parent
+    if (
+        parent is not None
+        and parent.type == "binary_expression"
+        and _text(parent.child_by_field_name("operator")) == "+"
+    ):
+        return parent
+    return None
+
+
+def _folded_string(folded: Fold, node: ts.Node, content: bytes) -> FoldedString:
+    cut = folded.value[:MAX_FOLDED_CHARS]
+    return FoldedString(
+        value=cut,
+        line=node.start_point.row + 1,
+        snippet=_snippet(content, node),
+        verbatim=tuple(
+            (start, min(end, len(cut))) for start, end in folded.verbatim if start < len(cut)
+        ),
+    )
 
 
 def _whole_env(node: ts.Node) -> bool:

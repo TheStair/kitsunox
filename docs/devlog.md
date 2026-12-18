@@ -2,6 +2,85 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-18: step 4 W5: string folding, `const` aliases and `code.folded-indicator`
+
+**Stage(s):** Stage 3 (`lang/fold.py` new, `lang/javascript.py`: `EXTRACTOR_VERSION` 9 → 10,
+`stages/ast.py`: `Profile.folded_strings`, `rules/folded.py`: `code.folded-indicator`), the
+ledger's `stage3` fingerprint (`evaluation/ledger.py`), and two Stage 2 readers of
+`fold_string` (`static.silent-native-load` v2, `static.file-demotion` v3).
+**Context:** The step-4 bypass analysis wrote `require("child_process")` fourteen ways;
+Stage 3 saw three. Worse, `fold_string` dropped escape sequences, so `"\x63hild_process"`
+read as `"hild_process"`: not a miss by design but a wrong reading. W5 reads strings as
+JavaScript does, folds what code builds from constants, follows `const` aliases of
+`process`, `require`, `module` and the global object, and reports a Stage 2 indicator that
+exists only after folding. See
+[stages/ast.md](stages/ast.md#folded-strings-codefolded-indicator-extractor-v10-step-4-w5).
+
+### Decisions
+- **One folder, lexical.** `const` names resolve block by block from the use, stopping at a
+  parameter, `let`, `var`, `catch` or loop variable of the same name. Minified code reuses
+  short names in every scope; resolving by name across the file (as v5's constructor check
+  learnt) would read unrelated bindings. Only `const`: a `let` or `var` may change.
+- **Folds are bounded** (64 KiB and 8 nested steps each; per file 256 values, 64 KiB, 20,000
+  roots) and only literal: no arithmetic beyond integer literals in `fromCharCode`, no loops.
+- **"Folded-only" is per match, not per string.** Each folded value keeps the spans written
+  verbatim in one literal; an indicator counts only when its match crosses out of them. A
+  bundle that concatenates `"https://discord.com/api/webhooks/" + id` builds a string that
+  matches, but the match is in one literal, where Stage 2 already sees it.
+- **The file-context lowerings of `exfil-endpoint` don't apply.** v8 lowers a Telegram or
+  webhook.site URL in a file that collects nothing to send. The first build applied it, so
+  `atob("<webhook.site URL>")` in such a file gave nothing. A service named in pieces is not
+  a notifier written plainly, so those notes don't lower a folded match.
+- **The extractor joins the `stage3` fingerprint** (`ast.extractor`, version =
+  `EXTRACTOR_VERSION`): capability changes move `code.capability-gained` and the install
+  rules without any rule version changing.
+- **Escape decoding reaches Stage 2 too**, since `fold_string` is shared: `local_paths`
+  (`static.file-demotion` v3) and `static.silent-native-load` (v2; its byte prefilter
+  skipped a file whose `.node` was written with escapes). Both are reading fixes the brief's
+  item (1) implies; versioned so the ledger sees them.
+
+### Challenges
+- **Cost.** Separate tree-sitter queries for aliases and folds added ~0.24 s per 4 MB bundle
+  (one tree walk is most of a query's cost). Merged into the main query: a 4 MB minified
+  bundle went 1.87 s → 1.99 s (+6%); the brief's 1,454-tarball sample 160.1 s → 181.6 s
+  (+13%) for the whole extraction.
+- **`String.raw` read as a plain template.** The first dev-slice pass fired on 9 tarballs
+  (7.7 per 10k: a miss). Six were security tools' regular expressions written as
+  `String.raw` templates (`\.aws\/credentials`, `\.git-credentials\b`): the fold decoded
+  their escapes, so `\.aws\/credentials` became `.aws/credentials`, "folded-only". A tagged
+  template is the tag's: `String.raw` is the text as written, any other tag isn't folded.
+  This is a reading fix (v9 got it wrong too, for the strings it folded), not a threshold;
+  the rule and its patterns did not change. Second pass: 3.
+- **The const-array `join`** (`const a = [...]; a.join("")`) and two-identifier
+  concatenations (`require(a + b)`) were missed by the first build; the twin tests caught
+  both.
+
+### Evaluation snapshot
+- Offline replay of the four step-3 runs against `ws-w4` (4.03 feed-hours): **M1 98 → 98,
+  M2 70 → 70, 0 added, 0 removed**; `code.folded-indicator` **0 fires** (≤ 3 items a day:
+  met). Three LOW `code.capability-gained` findings moved, each now matching its plain twin
+  (`const proc = process; proc.getBuiltinModule(name)` in a base,
+  `const specifier = "..."; import(specifier)` a package load,
+  `globalThis.process?.getBuiltinModule?.("node:fs")` = `filesystem`); none reported.
+  Stage 3 ran cold (new cache scope): 9.4 min per feed-hour against 1.35 warm.
+- Development slices (`sha256(url) % 16` in {3, 11}; 11,677 tarballs as new packages, an
+  upper bound): **3 tarballs, 2.6 per 10k** (≤ 3: met): a Telegram bot client building
+  `api.telegram.org/bot` from a `const` base, a QQ-bot CLI that writes `node:child_process`
+  as an 11-piece `join` (what the rule is for), and a scanner's signature list. First build:
+  9 (see Challenges). So `code.folded-indicator` ships **MEDIUM**, with a thin margin.
+- Capabilities on the 1,454 sample: 33 files in 20 tarballs change, each as its plain twin
+  (20 computed imports now a `const` package specifier, 8 `network` via `globalThis[...]`,
+  4 `filesystem`/2 `dynamic-require` via `getBuiltinModule` or an alias, 3 `env-all` via
+  an alias).
+- DataDog not measured (checkpoint 1).
+
+### Open questions / next steps
+- Destructuring (`const {env} = process`), `let`/`var` strings, object properties and
+  string tables (javascript-obfuscator's array) are not folded; the last is
+  `static.obfuscated`'s.
+- A file can pad its first 256 folded values (or 64 KiB) to hide later ones from the rule.
+- Stage 2's `unnamed_load` (W4) still doesn't follow `require` aliases; Stage 3 does now.
+
 ## 2026-12-18: step 4 W4: code named like documentation is code, and unnamed loads keep docs' findings
 
 **Stage(s):** Stage 2 (`stages/static.py`: `non_executing`, `_demoted`, `LoadedFiles`,

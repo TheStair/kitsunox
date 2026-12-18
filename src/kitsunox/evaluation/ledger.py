@@ -66,6 +66,7 @@ from kitsunox.core.run import (
 from kitsunox.ecosystems.npm.packument import is_registry_placeholder
 from kitsunox.ecosystems.npm.rules.correlate import INTEL_RULES
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
+from kitsunox.lang.javascript import EXTRACTOR
 from kitsunox.rules.static import RULES as STATIC_RULES
 from kitsunox.stages.code import CODE_RULES
 from kitsunox.stages.correlate import STAGE_VERSION
@@ -317,7 +318,8 @@ def pipeline_fingerprints() -> dict[str, str]:
         "stage2": rules_fingerprint(
             [*STATIC_RULES, *ARTIFACT_RULES_BY_ECOSYSTEM["npm"], TEXT_READING, FILE_DEMOTION]
         ),
-        "stage3": rules_fingerprint(CODE_RULES),
+        # Stage 3's rules and its extractor (step 4 W5).
+        "stage3": rules_fingerprint([*CODE_RULES, EXTRACTOR]),
         "stage4": rules_fingerprint(CORRELATION_RULES),
         "stage4_version": str(STAGE_VERSION),
     }
