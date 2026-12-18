@@ -2,6 +2,204 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-18: step 3: the funnel, measured first and then built in shadow mode; the LOW fix; "unwanted" removed
+
+**Stage(s):** Stages 1-4: gates between the stages, the intel rules moved into Stage 1, and
+Stage 4 scoring. Also the evaluation, the live ledger and reporting. No rule id, version,
+severity, weight or text changed. Stage 4's `STAGE_VERSION` went from 28 to 31: 29 is the
+LOW fix, 30 moves the intel rules out, and 31 adds the gate fields.
+**Context:** Step 1's baseline showed that nothing narrows after Stage 1. Stage 4 ran every
+rule on every triaged version, and about 1,355 versions a feed-hour asked for a comparison
+with their GitHub archives. Step 3 restructures the pipeline into a real funnel with the rules
+unchanged. Every drop is logged with its reason, and a keyed-hash audit sample re-checks some
+drops in full. The owner's calls are in `/srv/kitsunox/notes/plan.md` (step 3, "Funnel") and
+the step 3 brief (VM notes). The defaults they approved on 2026-12-17:
+- gate 2 passes every release with install code (option B);
+- `GATE_SCORE = 4`;
+- a per-deployment audit salt;
+- audit catches are queued, tagged `audit`, and left out of the headline;
+- `--funnel shadow` is the default.
+The work is in ten commits (W1-W10, `57c9503` to `94b177a`), followed by review fixes
+(`3b20c71`, the entry below). The measurement notes are in `/srv/kitsunox/notes/step3/` on
+the VM.
+
+### Step 1's baseline, corrected
+The step 2 entry's table calls `pipeline` "Stages 1-3". That is wrong. Its predictor never
+set `include_stage3` (`evaluation/static_eval.py:135` at `a9d80db`), so it was **Stages 1-2**.
+The corrected step-1 numbers on `baseline-1217` (3,444 DataDog samples):
+
+| Cell | Stage 1 rules | Stages 1-2 (`pipeline`) | End to end (`pipeline+4`) |
+|---|---|---|---|
+| A, first malicious release (965) | 80.1% | 93.2% | 99.0% |
+| A, follow-on (481) | 2.7% | 85.7% | 97.5% |
+| B, first release (905) | 58.2% | 67.7% | 74.6% |
+| B, follow-on (1,093) | 21.6% | 51.6% | 69.9% |
+| All (3,444) | 45.0% | 72.2% | **83.1%** |
+
+So the 375 samples caught only end to end are not all Stage 4's:
+- 263 come from Stage 3 alone;
+- 52 from Stages 3 and 4;
+- 43 from Stage 4 alone: 18 `known-malware.self`, 12 `fresh-foreign`, and 13 `revived`
+  with or without `fresh-foreign`.
+`funnel@3` (below) is the honest Stages 1-3 column.
+
+### What was measured before building (13 live runs, 05:18Z-16:21Z: 12.05 feed-hours, 68,943 versions, 389 reports)
+- **Nothing narrowed after Stage 1:**
+  - Stage 1 routed 36,130 versions. Stage 2 read 36,762 (those plus 632 batch siblings), and
+    Stage 3 read the same 36,762.
+  - Stage 4 ran on all 68,943. Only 393 (0.57%) carried a Stage 1-3 flag.
+  - No report came from a version Stage 1 had not routed.
+- **Stage 4 decided 29 of the 389 reports on its own:**
+  - 13 `correlate.follow-on`;
+  - 12 `npm.dependency.missing`, all from one `@graphql-hive` burst of `npm:` aliases;
+  - 4 others.
+  All but the follow-on and `undeclared` ones come from metadata or intel rules that can run
+  in Stage 1.
+- **Repository comparison** was the big cost:
+  - 16,338 versions wanted one, 15,945 of them watched-package updates;
+  - 6,170 versions compared and 1,571 GitHub archives (31.6 GB) fetched per 12 h;
+  - no report rested on a repository rule alone.
+- **Gate 2 halves Stage 3's input but saves little CPU.** On a 1/10 sample of one run, the
+  52% of versions with no changed code and no install code took 4% of Stage 3's CPU. Versions
+  with install code took 61%.
+- **Tick cost:** about 34 min per feed-hour uncontended (S0 3.7, S2 12.8, S3 13.6, S4 3.8).
+  Under contention it took 52 min, with a 6.9 GB peak.
+
+### Decisions
+- **Atomic stage outputs (W1).** Every `.jsonl` and stage `.json` writer now writes a
+  temporary file, fsyncs it and renames it. Stage 4's `correlate.jsonl` streams to a `.tmp`
+  file and is renamed at the end. A tick killed mid-write used to leave a truncated file that
+  `_resume_from` took as finished. Now that the gate logs are measurements, a truncated file
+  would be a wrong measurement.
+- **The LOW fix (W2, decision [0028](decisions/0028-generic-low-cap.md)).** The cap of 3
+  points on LOW findings now covers only the 7 generic Stage 2 regexes. Before, LOW findings
+  alone could never reach the report bar of 6. A read-only replay of the 13 runs gave 389 → 408
+  reports, with 0 removed. All 19 new ones are updates; 8 of them come from one `@mastra`
+  burst. The variants were rejected:
+  - no cap: +86 reports, mostly regex noise;
+  - a cap of 2 or 1: loses 93 `vm-day1` samples.
+- **Intel rules run in Stage 1 (W4, decision [0029](decisions/0029-intel-in-stage-1.md)).**
+  Seven rules moved unchanged, with their dependency lookups and caps:
+  `githead-dropped`, `dependency.known-malware`, `known-malware.self`,
+  `revived-with-new-dependency`, `fresh-foreign`, `dependency.missing` and
+  `name-embeds-popular`. Stage 1 is therefore no longer a pure function of `changes.jsonl` and
+  `as_of`. That contract change is listed in the note.
+  - Gate 1 can then pass on them. A lookup that still fails after retries is never
+    "missing": it passes gate 1 as `intel-incomplete`.
+  - Acceptance: 16 copied runs (86,119 versions) gave identical intel findings, version by
+    version, with no network.
+- **Gates and the audit sample (W3, W5, W9, decision
+  [0030](decisions/0030-funnel-gates-and-audit-sample.md)).** One pure module,
+  `stages/funnel.py`, is used by both the live stages and the evaluation. Every gate uses one
+  bar, `signal`: any MEDIUM+ finding, or a score of at least `GATE_SCORE` (4).
+  - **Gate 2** passes on a signal, install code (changed or not: option B), no base, a
+    changed manifest entry point, or changed runnable files. The `binding.gyp` files and the
+    hook commands count as install code (the review fix in the entry below).
+  - Every version gets one code (`g2:drop:no-code-change:low`, `g4:report:severe`, ...).
+  - An HMAC draw with a per-deployment salt picks about 1% of drops for full analysis in
+    enforce mode.
+  - In **shadow** mode (the deployed default) every gate is computed and logged, but nothing
+    is dropped. The loss of each gate is therefore exact: reports with `via=audit`.
+  - **Enforce** mode is built and tested, but it is the owner's switch to make after shadow
+    data. In enforce mode:
+    - Stage 4 reads only the versions that enter it, and writes every other line through as
+      text, so `correlate.jsonl` keeps one line per triaged version;
+    - it compares repositories only for gate-3 survivors with a signal.
+  - On a copied run, enforce gave the same 36 reports as shadow, with a work set of 1.4% of
+    triaged versions (2.4% with audits).
+- **The ledger and the live evaluation measure each gate (W6).** The ledger gains `exit`,
+  `entered`, `via` and `compare`. The live evaluation gains miss causes: `gate-caused`,
+  `rule-caused`, `operational` and `unknown`. It gives an exact per-gate loss in shadow mode,
+  and a Horvitz-Thompson estimate in enforce mode.
+- **The evaluation calls the same gates (W7).** The copied routing is gone. A `full`
+  collector writes one dump row per sample, and the `funnel`, `funnel@1`, `funnel@2` and
+  `funnel@3` predictors re-decide from it in seconds (about 3 s on `baseline-1217`).
+- **"unwanted" removed (W8, decision [0031](decisions/0031-unwanted-removed.md)).** Only
+  malicious counts as flag-worthy, and strict truth is the headline. Old records read as
+  benign.
+- **Capture and replay (W10).** The tick now also captures the diff base of each captured
+  small update, so a labelled gate-1 miss can be replayed offline (`kitsunox funnel replay`).
+  Measured on two runs: +85% bytes fetched and +61% new storage. The brief had expected
+  about double.
+
+### Challenges
+- **The step-1 table mislabelled `pipeline`** (above). It was found while measuring for the step 3
+  brief. Without the correction, the `pipeline` → `pipeline+4` gap would read as
+  Stage 4's alone.
+- **Gate 2 dropped shell-only hooks** until the review: a hook like `curl ... | sh` has no
+  install source file. See the entry below.
+- **DataDog barely tests gate 2.** Of the 922 malicious follow-ons that reached gate 2, 848
+  had no base in the eval store, and gate 2 passes a version without a base. So its DataDog
+  loss of 0 says little. Of the 910 malicious samples gate 2 decided with a base, it dropped
+  12, and full analysis misses all 12 too.
+  - **Resolution:** the live shadow data measures gate 2's loss exactly. W10's base capture
+    lets a labelled live miss be replayed with its base.
+  - **Why it works:** this is still unproven until the shadow data exist.
+
+### Evaluation snapshot
+DataDog `baseline-1217` (3,444 malware samples, the rules frozen, an upper bound because the
+rules were tuned on it). The `full` collector ran in a scratch data dir: 1 h 38 min with a
+3.9 GB peak, sharing the CPU with one tick. Step 1's `pipeline+4` took 76.5 min with a
+4.7 GB peak. The tables are in `/srv/kitsunox/notes/step3/README.md` on the VM.
+
+| Cell | Stage 1 rules | Stages 1-2 (`pipeline`) | Stages 1-3 (`funnel@3`) | `pipeline+4` (step 1) | `full` | `funnel` (lower / upper) |
+|---|---|---|---|---|---|---|
+| A (965) | 80.1% | 93.2% | 99.0% | 99.0% | 99.0% | 99.0% / 99.0% |
+| A, follow-on (481) | 2.7% | 85.7% | 97.5% | 97.5% | 97.5% | 97.5% / 98.1% |
+| B (905) | 58.2% | 67.7% | 74.6% | 74.6% | 74.6% | 74.6% / 74.6% |
+| B, follow-on (1,093) | 21.6% | 51.6% | 69.7% | 69.9% | 69.9% | 69.9% / 69.9% |
+| All (3,444) | 45.0% | 72.2% | 83.1% (2,861) | 83.1% (2,863) | 83.1% (2,863) | **83.1%** (2,863) / 83.2% |
+
+- **Recall is unchanged.** `full`, `funnel` and step 1's `pipeline+4` report the same 2,863
+  samples. The LOW fix adds none on this dataset, and moving the intel rules into Stage 1
+  loses none.
+- **No gate loses a sample.** The gate loss is 0 at g1, g2 and g3, and "funnel reports, full
+  doesn't" is 0.
+  - The 581 misses are all rule losses: 173 leave at g1, 12 at g2, 21 at Stage 2's size cap,
+    363 at g3, and 12 enter Stage 4 and are not reported.
+  - Gate 1 drops 2 samples that still report, through a git dependency
+    (`trex-proxy-browser-extension-sdk`). They are the whole gap between `funnel@3` and
+    `funnel`.
+- **Self-known only:** 17 reports rest on `npm.known-malware.self` alone. Without them,
+  recall is 82.6%.
+- **Benign pass-through is unchanged:** 0.48% re-weighted (A 0.51%, B 0%). That is the same
+  4 provisional cell-A releases as in step 1, and 0 of the 349 settled ones.
+- **Acceptance, DataDog:**
+  - (1) `funnel` ≥ 82.6%: 83.1%, met;
+  - (2) every cell within 1.0 pt of step 1: 0.0 pt, met;
+  - (3) `full` ≥ 83.1%: met;
+  - (4) funnel-not-full = 0: met;
+  - (5) gate losses listed: none;
+  - (6) benign ≤ 1.0%: 0.48%, met.
+- **Live shadow: pending.** Nothing is deployed yet, so the live acceptance table is not
+  judged.
+
+### Deferred
+- **Option A** (drop unchanged install code at gate 2). It is about 480 reports a day instead
+  of about 800, but it costs about 9 DataDog `esoftplay` follow-on catches, and it amounts to
+  a rule change. Shadow mode records it as `g2 install-code:unchanged`, so its exact live cost
+  will be known.
+- **g0 deduplication** of the 15-minute window overlap: 5.6% of versions and about 20
+  duplicate reports a day. It is a change across runs and Stage 0.
+- **Stage 3 reachable-only scope.** It was measured at 33% of the whole-tree parse cost. It
+  changes what 4 Stage 3 rules see, so it waits for step 4 with the flow rules.
+
+### Open questions / next steps
+- **The live shadow evaluation is pending.** The coordinator deploys W1-W10 with
+  `--funnel shadow`. After at least 48 h, `kitsunox live eval --live-dir ...` gives:
+  - the exact per-gate loss table and every `via=audit` report with its cause;
+  - the would-be enforce costs (work set, comparisons, archive bytes, Stage 3 inputs);
+  - tick minutes per feed-hour;
+  - the option-A number.
+  The brief's live acceptance table is judged then.
+- **Switch to enforce** after 48-72 h of shadow data and a review of the loss table (the
+  owner's call).
+- **Option A after the shadow numbers, or in step 4's rule work?** 58% of reports are
+  `npm.install-download` on its own. The 100-a-day target belongs to step 4.
+- **Unchecked: can a shadow comparison clear a report that enforce would make?** This is the
+  reverse of the comparison case (the entry below).
+- **No `GITHUB_TOKEN` is deployed,** so the REST API facts (decisions 0017, 0018) never run.
+
 ## 2026-12-17: step 3 review fixes: gate 2 counts shell-only hooks, `via` and miss causes made exact
 
 **Stage(s):** the funnel (gate 2, Stage 4's `via`), `collect`'s resume, retention, live
