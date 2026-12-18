@@ -44,6 +44,24 @@ def url(name: str, version: str = "1.0.1") -> str:
     return f"{REGISTRY_URL}/{name}/-/{name}-{version}.tgz"
 
 
+def snapshot(
+    name: str,
+    version: str,
+    *,
+    size: int | None = 1000,
+    artifact: bool = True,
+    integrity: str | None = "sha512-AAAA",
+) -> VersionSnapshot:
+    return VersionSnapshot(
+        ref=PackageVersionRef(ecosystem="npm", name=name, version=version),
+        publish=PublishInfo(published_at=AS_OF - timedelta(minutes=30)),
+        manifest={},
+        artifact=ArtifactRef(url=url(name, version), integrity=integrity, unpacked_size=size)
+        if artifact
+        else None,
+    )
+
+
 def candidate(
     name: str,
     version: str = "1.0.1",
@@ -52,19 +70,13 @@ def candidate(
     forwarded: bool = False,
     artifact: bool = True,
     integrity: str | None = "sha512-AAAA",
+    previous: VersionSnapshot | None = None,
 ) -> Candidate:
-    snapshot = VersionSnapshot(
-        ref=PackageVersionRef(ecosystem="npm", name=name, version=version),
-        publish=PublishInfo(published_at=AS_OF - timedelta(minutes=30)),
-        manifest={},
-        artifact=ArtifactRef(url=url(name, version), integrity=integrity, unpacked_size=size)
-        if artifact
-        else None,
-    )
+    new = snapshot(name, version, size=size, artifact=artifact, integrity=integrity)
     decision = StageDecision(
         stage="triage", forwarded=forwarded, reason="new package" if forwarded else "no signal"
     )
-    return Candidate(change=Change(new=snapshot), history=(decision,))
+    return Candidate(change=Change(new=new, previous=previous), history=(decision,))
 
 
 def target(name: str, body: bytes | None = None, *, integrity: str | None = None) -> CaptureTarget:
@@ -98,6 +110,43 @@ def test_targets_are_the_small_versions_of_packages_stage1_dropped() -> None:
     ]
     assert targets[0].artifact.url == url("quiet")
     assert capture_targets(candidates, max_unpacked=999) == ()
+
+
+def test_targets_add_the_diff_bases_of_captured_updates() -> None:
+    """W10: each captured update's `change.previous`, at most 1 MiB declared too, after the
+    versions; a tarball URL once (a base that is itself a captured version is that target)."""
+    candidates = [
+        candidate("upd", previous=snapshot("upd", "1.0.0")),
+        candidate("chain", "1.0.0", previous=snapshot("chain", "0.9.0")),
+        candidate("chain", "1.0.1", previous=snapshot("chain", "1.0.0")),  # base is a target
+        candidate(
+            "big-base", previous=snapshot("big-base", "1.0.0", size=CAPTURE_MAX_UNPACKED + 1)
+        ),
+        candidate("unsized-base", previous=snapshot("unsized-base", "1.0.0", size=None)),
+        candidate(
+            "no-base-artifact", previous=snapshot("no-base-artifact", "1.0.0", artifact=False)
+        ),
+        candidate("big", size=CAPTURE_MAX_UNPACKED + 1, previous=snapshot("big", "1.0.0")),
+        candidate("read", forwarded=True),
+        candidate("read", "1.0.2", previous=snapshot("read", "1.0.1")),  # Stage 2 reads it
+        candidate("twice", previous=snapshot("upd", "1.0.0")),  # a base already listed
+    ]
+    targets = capture_targets(candidates)
+    assert [(t.ref, t.base_of) for t in targets] == [
+        ("upd@1.0.1", None),
+        ("chain@1.0.0", None),
+        ("chain@1.0.1", None),
+        ("big-base@1.0.1", None),
+        ("unsized-base@1.0.1", None),
+        ("no-base-artifact@1.0.1", None),
+        ("twice@1.0.1", None),
+        ("upd@1.0.0", "upd@1.0.1"),
+        ("chain@0.9.0", "chain@1.0.0"),
+    ]
+    assert targets[-1].artifact.url == url("chain", "0.9.0")
+    assert [t.ref for t in capture_targets(candidates, bases=False)] == [
+        t.ref for t in targets if t.base_of is None
+    ]
 
 
 def test_targets_can_be_read_back_from_stage1_output(tmp_path: Path) -> None:
@@ -140,6 +189,8 @@ def test_a_tarball_is_fetched_verified_and_recorded(tmp_path: Path, router: Rout
     assert line.startswith("capture: 1 of 4 tarballs of small versions Stage 1 dropped"), line
     assert "3 not captured (0 on the network after a retry; capture.json)" in line
     assert CAPTURE_SNAPSHOT in STAGE_SNAPSHOTS  # retention keeps its blobs by class
+
+    assert (result.bases, result.bases_captured, result.bases_bytes) == (0, 0, 0)
 
     # A later run reuses the stored tarball through the immutable index: no request.
     router.requests.clear()
@@ -227,3 +278,31 @@ def test_a_seed_is_served_and_kept(tmp_path: Path, router: Router) -> None:
     result = capture_run(data, RUN, [target("kept", body)], client=router.client(), seed=seed)
     assert result.captured == 1 and router.requests == []
     assert Snapshot.load(data.run_dir(RUN) / CAPTURE_SNAPSHOT) == seed
+
+
+def test_bases_are_fetched_recorded_and_counted_apart(tmp_path: Path, router: Router) -> None:
+    data = DataDir(tmp_path)
+    data.run_dir(RUN).mkdir(parents=True)
+    new, old = tarball("module.exports = 2\n"), tarball("module.exports = 1\n")
+    router.add_bytes(url("upd"), new)
+    router.add_bytes(url("upd", "1.0.0"), old)
+    previous = snapshot("upd", "1.0.0", integrity=sri_sha512(old))
+    update = candidate("upd", integrity=sri_sha512(new), previous=previous)
+    gone = candidate("gone", previous=snapshot("gone", "1.0.0", integrity=sri_sha512(b"x")))
+    targets = capture_targets([update, gone])
+    assert [t.base_of for t in targets] == [None, None, "upd@1.0.1", "gone@1.0.1"]
+
+    result = capture_run(data, RUN, targets, client=router.client())
+
+    assert (result.targets, result.captured, result.captured_bytes) == (4, 2, len(new) + len(old))
+    assert (result.bases, result.bases_captured, result.bases_bytes) == (2, 1, len(old))
+    entries = Snapshot.load(data.run_dir(RUN) / CAPTURE_SNAPSHOT).entries
+    assert data.blobs.get(entries[request_key(url("upd", "1.0.0"), None)].sha256) == old
+    line = result.describe()
+    assert line.startswith(
+        "capture: 2 of 4 tarballs of small versions Stage 1 dropped and their diff bases "
+        "(1 of 2 bases, 0.0 MB) ("
+    ), line
+    # A `capture.json` written before the bases were counted still reads.
+    old_info = result.model_dump(exclude={"bases", "bases_captured", "bases_bytes"})
+    assert CaptureResult.model_validate(old_info).bases == 0

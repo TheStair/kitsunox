@@ -15,6 +15,7 @@ Every string from a package is untrusted; `reporting/markdown.py` escapes it for
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
@@ -23,9 +24,18 @@ from urllib.parse import quote
 
 from pydantic import Field, model_validator
 
-from kitsunox.core.models import Candidate, Finding, Persisted, Record, Severity
+from kitsunox.core.models import (
+    Candidate,
+    Finding,
+    Persisted,
+    Record,
+    Severity,
+    StageDecision,
+    Via,
+)
 from kitsunox.core.run import RunManifest
-from kitsunox.stages.correlate import CORRELATE_INFO, LOW_CAP, CandidateFile, score
+from kitsunox.core.scoring import GENERIC_LOW, GENERIC_LOW_CAP, combine, score
+from kitsunox.stages.correlate import CORRELATE_INFO, CandidateFile
 from kitsunox.stages.correlate import STAGE_ID as CORRELATE_STAGE
 from kitsunox.stages.repo import ReleaseSource
 from kitsunox.util.files import atomic_write
@@ -52,13 +62,15 @@ STAGE_OF_RULE: Final = {
     "npm.install-persistence": "Stage 3: capabilities",
     "npm.install-explained": "Stage 3: capabilities",
     "npm.install-build-tool": "Stage 3: capabilities",
-    "npm.provenance.": "Stage 4: correlation",
-    "npm.dependency.known-malware": "Stage 4: correlation",
-    "npm.dependency.fresh-foreign": "Stage 4: correlation",
-    "npm.dependency.missing": "Stage 4: correlation",
-    "npm.dependency.name-embeds-popular": "Stage 4: correlation",
+    # Stage 1's intel since step 3 W4 (decision 0029; Stage 4 ran them before).
+    "npm.provenance.": "Stage 1: intel",
+    "npm.dependency.known-malware": "Stage 1: intel",
+    "npm.known-malware.self": "Stage 1: intel",
+    "npm.dependency.fresh-foreign": "Stage 1: intel",
+    "npm.dependency.missing": "Stage 1: intel",
+    "npm.dependency.name-embeds-popular": "Stage 1: intel",
+    "npm.combination.": "Stage 1: intel",
     "npm.undeclared.missing": "Stage 4: correlation",
-    "npm.combination.": "Stage 4: correlation",
     "npm.obfuscation-only": "Stage 4: correlation",
     "npm.repo.": "Stage 4: repository",
 }
@@ -107,6 +119,13 @@ class ReportEntry(Record):
     findings: tuple[Finding, ...]
     stages: tuple[str, ...] = Field(description="Stage of each finding, same order.")
     links: Links
+    via: Via | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How enforce mode would reach this report (`StageDecision.via`, decision "
+        "0030): through the funnel, the follow-on pass, or only an audit draw. None: Stage 4 "
+        "ran before the funnel.",
+    )
 
 
 class Report(Persisted):
@@ -141,14 +160,23 @@ class Report(Persisted):
         return _still_failing(network)
 
     def dependency_network_failures(self) -> tuple[int, bool]:
-        """Dependency names whose registry record Stage 4 could not fetch because of the
-        network, even after its retries (the versions adding them were not checked for
-        dependency age and accounts), and whether it skipped the retries as an outage. Reports
-        from before Stage 4 retried them (`stage_version` < 5) give (0, False)."""
-        lookups = self.correlation.get("dependency_lookups")
-        if not isinstance(lookups, dict):
-            return 0, False
-        return _still_failing(lookups)
+        """Dependency names whose registry record could not be fetched because of the network,
+        even after the retries (the versions adding them were not checked for dependency age
+        and accounts), and whether the retries were skipped as an outage. Stage 4's own
+        lookups (`dependency_lookups`) plus Stage 1's since decision 0029 (`intel`, copied from
+        `triage.json`). Reports from before Stage 4 retried them (`stage_version` < 5) give
+        (0, False)."""
+        intel = self.correlation.get("intel")
+        blocks = [
+            self.correlation.get("dependency_lookups"),
+            intel.get("dependency_lookups") if isinstance(intel, dict) else None,
+        ]
+        failing, outage = 0, False
+        for lookups in blocks:
+            if isinstance(lookups, dict):
+                count, skipped = _still_failing(lookups)
+                failing, outage = failing + count, outage or skipped
+        return failing, outage
 
 
 def _still_failing(network: dict[object, object]) -> tuple[int, bool]:
@@ -197,12 +225,20 @@ def write_report(run_dir: Path, report: Report) -> Path:
 
 
 def score_rule(entry: ReportEntry) -> str:
-    """How `entry.score` adds up, in words: the LOW cap is named when it applied (a report
-    written before the cap has the plain sum)."""
+    """How `entry.score` adds up, in words: the cap on LOW findings is named when it applied.
+    A report written before the cap (Stage 4 version 7) has the plain sum; one written from
+    version 7 to 28 capped every rule with only LOW findings, not just the generic ones."""
     plain = "Each rule counts once, at its largest weight"
-    if sum(t.weight for t in entry.score_terms) > entry.score:
-        return f"{plain}; rules with only LOW findings together count at most {LOW_CAP:g}."
-    return f"{plain}."
+    if sum(t.weight for t in entry.score_terms) <= entry.score:
+        return f"{plain}."
+    terms = ((t.rule_id, t.severity == Severity.LOW, t.weight) for t in entry.score_terms)
+    if math.isclose(combine(terms), entry.score):
+        generic = ", ".join(sorted(GENERIC_LOW))
+        return (
+            f"{plain}; the generic Stage 2 rules ({generic}) with only LOW findings together "
+            f"count at most {GENERIC_LOW_CAP:g}."
+        )
+    return f"{plain}; rules with only LOW findings together count at most {GENERIC_LOW_CAP:g}."
 
 
 def _score(candidate: Candidate) -> float:
@@ -210,8 +246,8 @@ def _score(candidate: Candidate) -> float:
 
 
 def score_terms(findings: Iterable[Finding]) -> tuple[ScoreTerm, ...]:
-    """How the score adds up: each rule once, at its largest weight (as `stages.correlate`,
-    which also caps the LOW rules' total at `LOW_CAP`)."""
+    """How the score adds up: each rule once, at its largest weight (as `core.scoring.score`,
+    which also caps the generic LOW-only rules' total at `GENERIC_LOW_CAP`)."""
     terms: dict[str, ScoreTerm] = {}
     for f in findings:
         if f.severity == Severity.INFO:
@@ -260,14 +296,20 @@ def _entry(rank: int, candidate: Candidate) -> ReportEntry:
         findings=findings,
         stages=tuple(stage_of(f.rule_id) for f in findings),
         links=_links(candidate),
+        via=_stage4(candidate).via,
     )
 
 
-def _stage4_reason(candidate: Candidate) -> str:
-    """Why Stage 4 reported it (its last decision; reports from before decision 0022 may hold
-    a Stage 5 decision after Stage 4's)."""
+def _stage4(candidate: Candidate) -> StageDecision:
+    """Stage 4's decision (its last; reports from before decision 0022 may hold a Stage 5
+    decision after Stage 4's)."""
     decisions = [d for d in candidate.history if d.stage == CORRELATE_STAGE]
-    return (decisions or list(candidate.history))[-1].reason
+    return (decisions or list(candidate.history))[-1]
+
+
+def _stage4_reason(candidate: Candidate) -> str:
+    """Why Stage 4 reported it."""
+    return _stage4(candidate).reason
 
 
 def _links(candidate: Candidate) -> Links:

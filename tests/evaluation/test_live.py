@@ -173,7 +173,8 @@ def build(data: Path) -> tuple[E.LiveReport, Path]:
 def test_matrices_follow_the_definitions(data: Path) -> None:
     report, _ = build(data)
     a = report.windows["A"]
-    headline = a.matrices["behaviour"]
+    headline = a.matrices[E.HEADLINE]
+    assert E.HEADLINE == "strict"  # decision 0031
     assert (headline.tp, headline.fp, headline.fn, headline.tn) == (2, 2, 1, 4)
     assert headline.fp_unreviewed == 1
     assert headline.excluded == {
@@ -182,31 +183,41 @@ def test_matrices_follow_the_definitions(data: Path) -> None:
         "provisional": 1,
         "unverified": 1,
     }
-    best, worst = a.matrices["behaviour/best"], a.matrices["behaviour/worst"]
+    best, worst = a.matrices["strict/best"], a.matrices["strict/worst"]
     assert (best.tp, best.fp) == (3, 2) and (worst.tp, worst.fp) == (2, 3)  # unsure, reported
     assert "unverified" not in best.excluded and "unverified" not in worst.excluded
-    assert a.matrices["strict"] == headline  # no unwanted verdict here
-    assert a.verdicts == {"malicious": 1, "unwanted": 0, "benign": 1, "unverified": 1}
+    assert a.matrices["behaviour"] == headline  # no legacy unwanted verdict here
+    assert a.matrices["behaviour/best"] == best and a.matrices["behaviour/worst"] == worst
+    assert a.verdicts == {"malicious": 1, "benign": 1, "unverified": 1}
     assert a.unverified_reasons == {"none": 1}
     osv = a.matrices["osv"]
     assert (osv.tp, osv.fp, osv.fn) == (3, 2, 1)  # unsure: no verdict, no OSV record, benign
     only = a.matrices["osv-only"]
     assert (only.tp, only.fp, only.fn, only.tn) == (2, 3, 1, 4)  # verd-mal, unsure: benign
-    weak = a.matrices["behaviour+takedowns"]
+    weak = a.matrices["strict+takedowns"]
     assert (weak.fn, weak.tn) == (2, 3)
-    assert a.matrices["behaviour/D3"].tn == 4
-    assert a.matrices["behaviour/D14"].excluded["provisional"] == 1
+    assert a.matrices["strict/D3"].tn == 4
+    assert a.matrices["strict/D14"].excluded["provisional"] == 1
+    assert "behaviour+takedowns" not in a.matrices and "behaviour/D3" not in a.matrices
     assert a.versions == 13
-    assert report.windows[E.CATCH_UP].matrices["behaviour"].fn == 1
+    assert report.windows[E.CATCH_UP].matrices[E.HEADLINE].fn == 1
     assert report.malicious == ("evil-a@1.0.1", "evil-b@1.0.1", "verd-mal@1.0.1")
     assert [m.name for m in report.misses] == ["evil-b"]
-    assert report.misses[0].cause == "not read by Stage 2"
+    assert report.misses[0].cause == "unknown"  # Stage 2 never read it, nothing replayed
     assert (report.unfinished_runs, report.pending_runs) == (1, 0)
     assert a.recall_by_record.k == 1 and a.recall_by_record.n == 2
     assert a.late_labels == {"D3": 1, "D7": 0, "D14": 0}
-    assert a.miss_causes == {"not read by Stage 2": {"new": 1}}
-    assert a.funnel_malicious["all"]["entered"] == 3
-    assert a.funnel_malicious["B"]["s1 forwarded"] == 1
+    assert a.miss_causes == {"unknown": {"new": 1}}
+    # A ledger from before the funnel: every version entered Stage 4, no gate stopped one.
+    steps = a.funnel_malicious["all"]
+    assert (steps["triaged"], steps["g3 passed"], steps["entered"], steps["reported"]) == (
+        3,
+        3,
+        3,
+        2,
+    )
+    assert a.gate_loss == {} and a.positives_by_exit["passed"].positives == 3
+    assert a.reports_via == {"legacy": 5} and report.costs == {}
     assert a.rules_tp_fp["static.network"] == [2, 2]
     assert a.verdicts_after_confirmation == 1  # probe: reviewed after MAL-3 was public
     sets = a.rule_sets
@@ -234,7 +245,7 @@ def test_dataset_records_inputs_and_is_reproducible(data: Path) -> None:
     assert path.read_bytes() == first
     log = E.read_log(data.parent / "live" / "log.jsonl")
     assert len(log) == 1  # the same dataset is logged once
-    assert log[0].malicious == 3 and log[0].newly_labeled == 3
+    assert log[0].malicious == 3 and log[0].newly_labeled == 3 and log[0].headline == "strict"
     assert (log[0].strict_malicious, log[0].strict_reported, log[0].unverified) == (3, 2, 1)
 
 
@@ -249,9 +260,11 @@ def test_newly_labeled_counts_against_the_previous_build(data: Path) -> None:
 def test_markdown_escapes_and_covers_the_tables(data: Path) -> None:
     report, _ = build(data)
     md = E.render_live_markdown(report)
-    assert "Flag-worthy, behaviour truth (verdict wins; headline)" in md
-    assert "Strict, malicious only (unwanted is a negative)" in md
-    assert "Verdicts: 1 malicious, 0 unwanted, 1 benign, 1 unverified (unverified: none 1)." in md
+    assert "Malicious, strict truth (verdict wins; headline)" in md
+    assert "Behaviour truth, legacy unwanted a positive (window B continuity)" in md
+    assert "Strict truth, D = 3" in md and "Strict truth + takedowns" in md
+    assert "Verdicts: 1 malicious, 1 benign, 1 unverified (unverified: none 1)." in md
+    assert "Unwanted" not in md
     assert "| Why missed | New | Update |" in md
     assert "static.network" in md and "Single rule version: no" in md
     assert "capture -> OSV published" in md
@@ -289,7 +302,7 @@ def test_missing_label_set_and_takedowns(data: Path) -> None:
     (data / "runs" / "junk").mkdir()
     (data / "runs" / "junk" / "manifest.json").write_text("{}")
     report, _ = build(data)
-    assert report.windows["A"].matrices["behaviour+takedowns"].fn == 1
+    assert report.windows["A"].matrices["strict+takedowns"].fn == 1
 
 
 def test_wilson_and_zero_bound() -> None:
@@ -349,9 +362,10 @@ def _seen(verdict: str | None, *, osv: bool = False, rank: int | None = 1) -> E.
 @pytest.mark.parametrize(
     ("verdict", "osv", "cells"),
     [
-        # verdict, OSV record -> behaviour (flag-worthy), strict, OSV truth, OSV only
+        # verdict, OSV record -> behaviour, strict (the headline), OSV truth, OSV only
         ("malicious", False, ("M", "M", "M", "B")),
-        ("unwanted", False, ("M", "B", "M", "B")),
+        # A legacy unwanted verdict (decision 0031): a positive only under behaviour truth.
+        ("unwanted", False, ("M", "B", "B", "B")),
         ("unwanted", True, ("M", "B", "M", "M")),  # OSV doesn't override a reviewer's unwanted
         ("benign", True, ("B", "B", "M", "M")),
         ("unverified", False, ("unverified", "unverified", "B", "B")),
@@ -378,9 +392,10 @@ def test_unverified_bounds_put_the_pipeline_right_or_wrong() -> None:
     assert E.truth(_seen("unverified"), "osv", settle_by=LABELS_AT, bound="worst") == "B"
 
 
-def test_flag_worthy_strict_and_bounds_add_up() -> None:
-    """One version of each kind through `evaluate_live`: the headline counts unwanted as a
-    positive, strict as a negative, and the bounds bracket every rate."""
+def test_strict_headline_behaviour_and_bounds_add_up() -> None:
+    """One version of each kind through `evaluate_live`: the strict headline counts a legacy
+    unwanted verdict as a negative, behaviour truth (kept for window B) as a positive, and the
+    bounds bracket every rate."""
     run = E.RunInfo(
         as_of=REPORT_AS_OF, window_hours=1, stage4_version=8, stage4_rules="r", pipeline=None
     )
@@ -432,12 +447,14 @@ def test_flag_worthy_strict_and_bounds_add_up() -> None:
             low = getattr(m[f"{key}/worst"], rate).value
             high = getattr(m[f"{key}/best"], rate).value
             assert low <= getattr(m[key], rate).value <= high
-    assert m["osv"].excluded == {} and cells("osv") == (2, 2, 0, 2)  # unverified: no OSV, benign
-    assert window.verdicts == {"malicious": 1, "unwanted": 1, "benign": 1, "unverified": 2}
+    # OSV truth falls back to a verdict as strict truth does: unwanted is not malware.
+    assert m["osv"].excluded == {} and cells("osv") == (1, 3, 0, 2)  # unverified: no OSV, benign
+    assert window.verdicts == {"malicious": 1, "benign": 2, "unverified": 2}
     assert window.unverified_reasons == {"gone": 1, "binary": 1}
-    assert report.malicious == ("m@1", "u@1")
+    assert report.malicious == ("m@1",)  # the headline's positives
+    assert [x.name for x in report.misses] == []
     md = E.render_live_markdown(report)
-    assert "(unverified: gone 1, binary 1)" in md and "Flag-worthy, worst case" in md
+    assert "(unverified: gone 1, binary 1)" in md and "Malicious, worst case" in md
 
 
 SELF = "npm.known-malware.self@1:high"
@@ -508,10 +525,11 @@ def test_self_known_reports_count_only_where_a_verdict_decides() -> None:
     def cells(key: str) -> tuple[int, int, int, int]:
         return (m[key].tp, m[key].fp, m[key].fn, m[key].tn)
 
-    # behaviour: osv-only FN (OSV decides), mal TP, ben FP, unv left out, both TP
-    assert cells("behaviour") == (2, 1, 1, 0) and m["behaviour"].excluded == {"unverified": 1}
+    # strict: osv-only FN (OSV decides), mal TP, ben FP, unv left out, both TP
+    assert cells("strict") == (2, 1, 1, 0) and m["strict"].excluded == {"unverified": 1}
+    assert cells("behaviour") == cells("strict")  # no legacy unwanted verdict here
     # the bounds put `unv` back by what the pipeline decided (flagged)
-    assert cells("behaviour/best") == (3, 1, 1, 0) and cells("behaviour/worst") == (2, 2, 1, 0)
+    assert cells("strict/best") == (3, 1, 1, 0) and cells("strict/worst") == (2, 2, 1, 0)
     # OSV truth: every version is labelled, and only `both` counts as flagged
     assert cells("osv") == (1, 0, 4, 0) and cells("osv-only") == (1, 0, 4, 0)
     assert report.windows[E.ALL].by_shape["A"].tp == 2
@@ -521,3 +539,351 @@ def test_self_known_reports_count_only_where_a_verdict_decides() -> None:
     )
     # Misses stay "not reported": these were in the queue for review.
     assert not report.misses
+
+
+SHADOW = "20261029T210500Z-npm"
+
+
+def shadow_versions() -> list[LiveVersion]:
+    """A shadow run (decision 0030): each version with the gates' codes Stages 1-4 recorded."""
+    read = {"static": "no signal", "ast": "no signal"}
+    return [
+        LiveVersion(
+            "passed",
+            g1="g1:pass:new",
+            static="rules: static.network",
+            g2="g2:pass:signal",
+            ast="rules: code.x",
+            g3="g3:pass:signal",
+            entered="gates",
+            reported=True,
+            via="funnel",
+            score=9,
+            rules=(("static.network", Severity.MEDIUM),),
+        ),
+        # Reported, but enforce mode drops it at gate 2: a gate-caused miss.
+        LiveVersion(
+            "g2drop",
+            g1="g1:pass:small",
+            g2="g2:drop:no-code-change:low",
+            g3="g3:drop:below-gate:low",
+            reported=True,
+            via="audit",
+            score=6,
+            **read,  # type: ignore[arg-type]
+        ),
+        LiveVersion("dropped", g1="g1:drop:no-signal:clean"),  # never read: unknown
+        LiveVersion(
+            "nofiles",
+            g1="g1:pass:grown",
+            static="files unavailable: x",
+            g2="g2:exit:no-files:fetch-failed",
+            ast="files unavailable: x",
+            g3="g3:drop:no-finding",
+        ),
+        LiveVersion(
+            "readclean",
+            g1="g1:pass:small",
+            g2="g2:pass:code-changed",
+            g3="g3:drop:no-finding",
+            **read,  # type: ignore[arg-type]
+        ),
+        LiveVersion(
+            "follow",
+            g1="g1:drop:no-signal:clean",
+            entered="follow-on",
+            reported=True,
+            via="follow-on",
+            score=6,
+        ),
+        LiveVersion(
+            "audited",
+            g1="g1:drop:no-signal:low",
+            audited=("triage",),
+            g2="g2:pass:code-changed",
+            g3="g3:pass:signal",
+            entered="audit",
+            reported=True,
+            via="audit",
+            score=7,
+            **read,  # type: ignore[arg-type]
+        ),
+    ]
+
+
+def test_shadow_run_measures_each_gate_exactly(tmp_path: Path) -> None:
+    """In shadow mode every drop is still carried on, so each gate's loss is exact: the
+    reports enforce mode would reach only via an audit (`via` audit). The headline counts the
+    funnel's and follow-on's reports, `operated` every report."""
+    root = tmp_path / "data"
+    write_live_run(root / "runs", SHADOW, shadow_versions(), funnel="shadow")
+    positives = ("passed", "g2drop", "dropped", "nofiles", "readclean")
+    save_labels(root, LABELS_AT, {n: (label(f"MAL-{n}", versions=("1.0.1",)),) for n in positives})
+    live = tmp_path / "live"
+    backfill(root / "runs", live)
+    report, _, _ = E.run_live_eval(E.LiveSources(root, live), built_at=LABELS_AT, windows=())
+    assert set(report.windows) == {E.FUNNEL_WINDOW, E.ALL, E.CATCH_UP}
+    window = report.windows[E.FUNNEL_WINDOW]
+    assert window.start == REPORT_AS_OF and window.versions == 7
+    m = window.matrices
+    assert (m[E.HEADLINE].tp, m[E.HEADLINE].fn, m[E.HEADLINE].fp) == (1, 4, 1)  # follow
+    assert (m["operated"].tp, m["operated"].fn, m["operated"].fp) == (2, 3, 2)  # + audits
+    assert window.miss_causes == {
+        "gate-caused": {"update": 1},
+        "rule-caused": {"update": 1},
+        "operational": {"update": 1},
+        "unknown": {"update": 1},
+    }
+    causes = {miss.name: (miss.cause, miss.exit) for miss in report.misses}
+    assert causes == {
+        "g2drop": ("gate-caused", "g2"),
+        "readclean": ("rule-caused", "g3"),
+        "nofiles": ("operational", "no-files"),
+        "dropped": ("unknown", "g1"),
+    }
+    loss = window.gate_loss
+    assert list(loss) == ["g1", "g2", "g3", "no-files"]
+    g1, g2 = loss["g1"], loss["g2"]
+    assert (g1.dropped, g1.reports, g1.drawn, g1.exact, g1.estimate, g1.upper) == (
+        3,
+        1,
+        1,
+        1,
+        1.0,
+        1.0,
+    )
+    assert (g2.dropped, g2.reports, g2.drawn, g2.estimate, g2.variance) == (1, 1, 0, 1.0, 0.0)
+    assert loss["g3"].reports == 0 and loss["no-files"].dropped == 1
+    assert not g1.strata and not g2.strata  # nothing sampled: shadow analyses every drop
+    census = {k: (c.positives, c.reported, c.operated) for k, c in window.positives_by_exit.items()}
+    assert census == {
+        "g1": (1, 0, 0),
+        "g2": (1, 0, 1),
+        "g3": (1, 0, 0),
+        "no-files": (1, 0, 0),
+        "passed": (1, 1, 1),
+    }
+    assert window.reports_via == {"audit": 2, "follow-on": 1, "funnel": 1}
+    steps = window.funnel_malicious["all"]
+    assert (steps["g1 passed"], steps["g2 passed"], steps["g3 passed"]) == (4, 2, 1)
+    assert (steps["entered"], steps["reported"], steps["operated"]) == (1, 1, 2)
+    cost = report.costs[SHADOW]
+    assert (cost.triaged, cost.stage2, cost.stage4, cost.audits) == (7, 5, 2, 1)
+    assert report.feed_hours == {SHADOW: 1.0}
+    md = E.render_live_markdown(report)
+    assert "| Gate | Dropped | Reports lost (via audit)" in md
+    assert "| g2 | 1 | 1 | 0 | 1 | 1.0 | 0.0 | 1.0 | 25.00% |" in md
+    assert "Labelled positives by exit" in md and "## What enforce mode would cost" in md
+    assert "| per feed-hour | 1 | 7.0 |" in md
+    assert "Reports by how enforce mode reaches them: audit 2, follow-on 1, funnel 1." in md
+
+
+def _dropped(n: int, stratum: str, **kw: object) -> list[E.LiveSample]:
+    gate, _, rest = stratum.partition(":")
+    code = {"g1": "no-signal", "g2": "no-code-change", "g3": "below-gate"}[gate]
+    return [
+        E.LiveSample.model_validate(
+            {
+                "name": f"{stratum}-{i}",
+                "version": "1",
+                "run_id": R1,
+                "exit": gate,
+                "exit_code": code,
+                "stratum": rest,
+                **kw,
+            }
+        )
+        for i in range(n)
+    ]
+
+
+def _enforce(samples: list[E.LiveSample], funnel: str = "enforce") -> E.WindowReport:
+    return _evaluate(samples, funnel).windows[E.ALL]
+
+
+def _evaluate(samples: list[E.LiveSample], funnel: str = "enforce") -> E.LiveReport:
+    run = E.RunInfo(
+        as_of=REPORT_AS_OF,
+        window_hours=1,
+        stage4_version=31,
+        stage4_rules="r",
+        pipeline=None,
+        funnel=funnel,
+    )
+    inputs = E.LiveInputs(
+        label_set="x",
+        label_set_sha256="0",
+        label_history={},
+        takedowns_sha256=None,
+        takedowns_scanned_through=None,
+        verdicts_sha256="0",
+        verdict_lines=0,
+        verdict_lines_total=0,
+        ledgers={},
+    )
+    header = E.LiveDatasetHeader(
+        name="t",
+        ecosystem="npm",
+        as_of=LABELS_AT,
+        inputs=inputs,
+        runs={R1: run},
+        unfinished={},
+        pending={},
+        samples=len(samples),
+    )
+    return E.evaluate_live(header, samples, dataset_sha256="0", windows=())
+
+
+def test_a_report_resting_on_a_shadow_only_comparison_is_a_loss_in_its_own_row() -> None:
+    """Shadow mode compares versions enforce mode would not (`would_compare` False); a report
+    that rests on such a comparison is `via` audit with no gate exit. The loss table counts
+    it under `compare`, so no loss falls outside the table."""
+    base = {"version": "1", "run_id": R1, "entered": "gates"}
+    rows: list[dict[str, object]] = [
+        {"name": "lost", "compare": "ok", "rank": 1, "via": "audit"},
+        {"name": "quiet", "compare": "ok"},
+        {"name": "kept", "compare": "ok", "would_compare": True, "rank": 2, "via": "funnel"},
+        {"name": "plain"},
+    ]
+    samples = [E.LiveSample.model_validate(base | row) for row in rows]
+    window = _enforce(samples, "shadow")
+    row = window.gate_loss[E.COMPARE_LOSS]
+    assert (row.dropped, row.reports, row.exact, row.estimate) == (2, 1, 1, 1.0)
+    assert list(window.gate_loss) == [E.COMPARE_LOSS]
+
+
+def test_an_enforce_gate3_drop_stage4_never_read_is_not_rule_caused() -> None:
+    """In enforce mode Stage 4 only writes a gate-3 drop through: the ledger shows Stages 2-3
+    read it, but Stage 4's rules never ran, so its miss is `unknown` until a replay settles
+    it. In shadow mode Stage 4 read it, so it is rule-caused."""
+    labelled = {"osv": ("MAL-x",), "published_at": PUBLISHED, "osv_published": PUBLISHED}
+    sample = E.LiveSample.model_validate(
+        {
+            "name": "g3drop",
+            "version": "1",
+            "run_id": R1,
+            "exit": "g3",
+            "exit_code": "below-gate",
+            "stratum": "low",
+            "s2": "clear",
+            "s3": "clear",
+            **labelled,
+        }
+    )
+    causes = {
+        mode: {m.name: m.cause for m in _evaluate([sample], mode).misses}
+        for mode in ("enforce", "shadow")
+    }
+    assert causes == {"enforce": {"g3drop": "unknown"}, "shadow": {"g3drop": "rule-caused"}}
+    replayed = sample.model_copy(update={"replay": "reported"})
+    assert {m.cause for m in _evaluate([replayed]).misses} == {"gate-caused"}
+
+
+def test_a_replay_settles_a_gate1_miss(tmp_path: Path) -> None:
+    """W10: gate 1's drop that no stage read is `unknown` until `kitsunox funnel replay` runs
+    the full analysis on its kept tarball; the recorded replay settles it, and the dataset
+    names the replays file it read."""
+    from kitsunox.evaluation.replay import ReplayRecord, record_replay
+
+    root = tmp_path / "data"
+    write_live_run(root / "runs", SHADOW, shadow_versions(), funnel="shadow")
+    save_labels(root, LABELS_AT, {"dropped": (label("MAL-d", versions=("1.0.1",)),)})
+    live = tmp_path / "live"
+    backfill(root / "runs", live)
+    sources = E.LiveSources(root, live)
+    report, _, _ = E.run_live_eval(sources, built_at=LABELS_AT, windows=())
+    assert {m.name: m.cause for m in report.misses} == {"dropped": "unknown"}
+    replayed = ReplayRecord(
+        run_id="another-run",  # the same release replayed from an overlapping run
+        name="dropped",
+        version="1.0.1",
+        outcome="reported",
+        score=9.0,
+        pipeline={},
+    )
+    record_replay(live, replayed)
+    report, _, _ = E.run_live_eval(sources, built_at=LABELS_AT, windows=())
+    assert {m.name: m.cause for m in report.misses} == {"dropped": "gate-caused"}
+    assert report.windows[E.FUNNEL_WINDOW].miss_causes == {"gate-caused": {"update": 1}}
+    header, samples = E.read_live_dataset(E.build_live_dataset(sources)[1])
+    assert header.inputs.replays_sha256 is not None
+    assert {s.name: s.replay for s in samples if s.replay} == {"dropped": "reported"}
+
+
+def test_enforce_loss_is_a_horvitz_thompson_estimate() -> None:
+    """Enforce mode analyses only the audited drops: each reported one stands for 1/pi
+    versions (variance y (1 - pi) / pi^2), bounded per stratum by Wilson (or the exact zero
+    bound) times the stratum's drops, and summed."""
+    audit = {"entered": "audit", "audit_pi": 0.05, "audit_selected": True}
+    low = [
+        *_dropped(95, "g1:low", audit_pi=0.05),
+        *_dropped(4, "g1:low", **audit),
+        *_dropped(1, "g1:low", rank=1, via="audit", **audit),
+    ]
+    low = [s.model_copy(update={"name": f"low-{i}"}) for i, s in enumerate(low)]
+    clean2 = [
+        *_dropped(18, "g2:clean", audit_pi=0.01),
+        *_dropped(2, "g2:clean", entered="audit", audit_pi=0.01, audit_selected=True),
+    ]
+    clean2 = [s.model_copy(update={"name": f"clean2-{i}"}) for i, s in enumerate(clean2)]
+    other = _dropped(1, "g1:low", entered="git-dependency", rank=2, via="funnel")
+    other = [other[0].model_copy(update={"name": "gitdep"})]
+    window = _enforce([*low, *clean2, *other])
+    g1, g2 = window.gate_loss["g1"], window.gate_loss["g2"]
+    assert (g1.dropped, g1.reports, g1.exact) == (101, 1, 0)
+    assert g1.estimate == pytest.approx(20.0)  # 1 / 0.05
+    assert g1.variance == pytest.approx(0.95 / 0.05**2)  # 380
+    wilson_high = wilson(1, 5).high
+    assert wilson_high is not None
+    assert g1.strata["g1:low"] == E.StratumLoss(
+        population=100, audited=5, reports=1, upper=100 * wilson_high
+    )  # the git dependency entered anyway: not at risk
+    assert g1.upper == pytest.approx(100 * wilson_high)
+    two = zero_bound(2)
+    assert two is not None
+    assert (g2.estimate, g2.variance) == (0.0, 0.0)
+    assert g2.upper == pytest.approx(20 * two)
+    # A stratum with drops and no audit leaves the bound open.
+    unaudited = _enforce([*low, *_dropped(40, "g1:clean", audit_pi=0.005)])
+    assert unaudited.gate_loss["g1"].strata["g1:clean"].upper is None
+    assert unaudited.gate_loss["g1"].upper is None
+    assert unaudited.gate_loss["g1"].estimate == pytest.approx(20.0)
+
+
+def test_funnel_window_and_old_ledgers() -> None:
+    run = E.RunInfo(
+        as_of=datetime(2026, 12, 18, 5, tzinfo=UTC),
+        window_hours=1,
+        stage4_version=31,
+        stage4_rules="r",
+        pipeline=None,
+        funnel="shadow",
+    )
+    old = run.model_copy(update={"as_of": datetime(2026, 12, 17, 5, tzinfo=UTC), "funnel": None})
+    header = E.LiveDatasetHeader.model_validate(
+        {
+            "name": "t",
+            "ecosystem": "npm",
+            "as_of": LABELS_AT,
+            "inputs": {
+                "label_set": "x",
+                "label_set_sha256": "0",
+                "label_history": {},
+                "takedowns_sha256": None,
+                "takedowns_scanned_through": None,
+                "verdicts_sha256": "0",
+                "verdict_lines": 0,
+                "verdict_lines_total": 0,
+                "ledgers": {},
+            },
+            "runs": {"a": old, "b": run},
+            "unfinished": {},
+            "pending": {},
+            "samples": 0,
+        }
+    )
+    window = E.funnel_window(header)
+    assert window is not None and window.name == "funnel"
+    assert (window.start, window.end) == (run.as_of, datetime(2026, 12, 19, tzinfo=UTC))
+    assert not window.contains(old.as_of)
+    assert E.funnel_window(header.model_copy(update={"runs": {"a": old}})) is None

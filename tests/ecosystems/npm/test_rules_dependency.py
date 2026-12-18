@@ -1,4 +1,5 @@
-"""Stage 4 dependency-reputation rules: `npm.dependency.fresh-foreign`,
+"""Dependency-reputation rules (Stage 1's intel since decision 0029; `npm.undeclared.missing`
+Stage 4's): `npm.dependency.fresh-foreign`,
 `npm.dependency.missing` and `npm.dependency.name-embeds-popular`, on hand-made packuments."""
 
 from collections.abc import Mapping, Sequence
@@ -41,8 +42,8 @@ from kitsunox.stages.correlate import (
     decide,
     score,
 )
+from kitsunox.stages.intel import dependency_record
 from kitsunox.stages.repo import NetworkRequests
-from kitsunox.stages.review import dependency_record
 
 PUBLISHED = datetime(2026, 6, 17, 1, 17, tzinfo=UTC)  # the dependent's publish time
 AS_OF = PUBLISHED + timedelta(hours=1)
@@ -361,9 +362,10 @@ def test_stray_time_keys_are_not_versions() -> None:
     assert set(parsed.version_times) == {"1.0.0", "0.9.0"}
 
 
-def test_dependency_rules_are_attributed_to_stage_4() -> None:
-    for rule in (FreshForeignDependency(), NameEmbedsPopular()):
-        assert stage_of(rule.id) == "Stage 4: correlation"
+def test_dependency_rules_are_attributed_to_stage_1_intel() -> None:
+    for rule in (FreshForeignDependency(), NameEmbedsPopular(), MissingDependency()):
+        assert stage_of(rule.id) == "Stage 1: intel"
+    assert stage_of(UndeclaredMissing.id) == "Stage 4: correlation"
     assert stage_of("npm.dependency.added") == "Stage 1: metadata"
 
 
@@ -471,7 +473,7 @@ def test_a_missing_unrelated_dependency_reports_alone() -> None:
         "package.json:dependencies.@utilitycraft/tailwindcss-motion-atelier"
     )
     assert decide([found]).forwarded  # not `WEAK_ALONE`: the wrappers had no other finding
-    assert stage_of(found.rule_id) == "Stage 4: correlation"
+    assert stage_of(found.rule_id) == "Stage 1: intel"
     # An update that adds it fires too; one that already had it doesn't.
     deps = {"@nexlayerlabs/postcss-keyframe-utils": "^1.0.3"}
     assert missing(update(deps, name="tailwindcss-visual-kit"), ctx())

@@ -66,7 +66,7 @@ def test_service_is_isolated_as_the_brief_says(tmp_path: Path) -> None:
     assert exec_start.startswith(
         "ExecStart=/opt/kitsunox/venv/bin/kitsunox collect --data-dir /srv/kitsunox/data "
         "--require-mount /srv/kitsunox --require-mount /mnt/nvme --interval-minutes 60 "
-        "--keep-days "
+        "--funnel shadow --keep-days "
     )
     assert not any(line.startswith(("Condition", "Assert", "Requires")) for line in service)
     timer = unit_lines((tmp_path / "kitsunox-collect.timer").read_text())
@@ -139,7 +139,8 @@ def test_options_set_paths_user_and_interval(tmp_path: Path) -> None:
     assert "ReadWritePaths=-/data/k -/data/reports" in service
     assert "After=network-online.target kitsunox-nvme.service data.mount" in service
     assert any(
-        "--data-dir /data/k --require-mount /data --interval-minutes 30 --keep-days" in line
+        "--data-dir /data/k --require-mount /data --interval-minutes 30 --funnel shadow "
+        "--keep-days" in line
         for line in service
         if line.startswith("ExecStart=")
     )

@@ -121,6 +121,8 @@ uv run kitsunox ingest record --since-seq N --until-seq M --window-hours 2   # s
 uv run kitsunox ingest replay <run_id>             # offline replay; must print "identical"
 uv run kitsunox labels sync                        # OSV malware labels (~220 MB)
 uv run kitsunox collect                            # hourly tick: refresh lists, chained ingest, prune
+                                                   # --funnel shadow (default; decision 0030): gates recorded, nothing dropped;
+                                                   # --funnel enforce (W9; also on `run`, `schedule system`): drops stop except audits; the owner's switch
 uv run kitsunox data prune                         # retention by data class (decision 0023; takes the data-dir lock)
                                                    # --keep-packument-days 3, --keep-small-tarball-days 30 (<= 1 MiB),
                                                    # --keep-tarball-days 7, --keep-repo-days 1 (archives), --keep-days 7 (the rest)
@@ -143,12 +145,13 @@ uv run kitsunox report daily 2026-12-17            # one UTC day's summary to st
 uv run kitsunox takedowns                          # npm takedowns seen in the feed (flags only, decision 0016)
 uv run kitsunox view                               # local web viewer on 127.0.0.1:8000: queue, runs, verdicts (docs/viewer.md)
 uv run kitsunox verdict <run_id> <rank> malicious --note "..." --by claude --expect NAME@VER   # record a verdict (--expect: ranks move when reports are rebuilt); `kitsunox verdicts` lists them
-                                                   # verdicts: malicious|unwanted|benign|unverified (decision 0015)
+                                                   # verdicts: malicious|benign|unverified (decision 0031: "unwanted" removed; old records read as benign)
 uv run kitsunox verdict <run_id> <rank> unverified --reason gone|remote|obfuscated|binary --by claude   # reason required, only here
 uv run kitsunox run --data-dir data-demo --window-hours 1   # whole pipeline once (own data dir: it moves the checkpoint)
 uv run kitsunox live ledger                        # Phase 9: backfill per-version decision ledgers (data/eval/live/ledger/)
 uv run kitsunox live eval                          # live dataset + confusion matrices (--live-dir elsewhere: no writes to data/)
 uv run kitsunox live misses                        # labeled-malicious versions not reported, to adjudicate
+uv run kitsunox funnel replay <run_id> NAME@VER    # full analysis of one version offline (W10): settles a miss as gate-, rule-caused or operational
 uv run kitsunox live sample                        # draw the daily label-blind review sample, list the newest
 uv run kitsunox live verdict <run_id> <name> <version> benign --by claude   # verdict on a sampled/missed version (rank 0; same choices, --reason for unverified)
 ```
@@ -320,8 +323,11 @@ A hooked version over 32 MB is read partially (decision 0021): it is not compare
 Stage 3 is `stages/ast.py` (+ npm wiring in `stages/code.py`), parsing JS/TS with tree-sitter
 in `lang/javascript.py`; see `docs/stages/ast.md`. tree-sitter 0.26.0 crashes; it is pinned below.
 Stage 4 is `stages/correlate.py` (+ npm wiring in `stages/review.py`): it reads every triaged
-version, adds known-malware, combination and tarball-vs-repo findings (`stages/repo.py`,
-`githost/github.py`, `ecosystems/npm/repo.py`), scores, and decides what to report. See
+version (in the funnel's enforce mode, only those that enter it; decision 0030), adds
+tarball-vs-repo, follow-on and undeclared-dependency findings (`stages/repo.py`,
+`githost/github.py`, `ecosystems/npm/repo.py`), scores (`core/scoring.py`, decision 0028), and
+decides what to report. The known-malware, dependency and combination (intel) rules run in
+Stage 1 since decision 0029 (`stages/intel.py`). See
 `docs/stages/correlate.md` and decision 0010. With `GITHUB_TOKEN` it also asks the REST API
 about repositories (0017) and the commits between releases (0018); clearing reports with
 either is built but off (`CLEAR_ESTABLISHED`, `CLEAR_HISTORY`: the owner's call). Eval
@@ -333,7 +339,8 @@ Stage 5 (the OpenSSF package-analysis sandbox, decisions 0012 and 0014) was remo
 (decision 0022): the pipeline ends at Stage 4 and the report.
 Live evaluation (Phase 9, decision 0019; `evaluation/ledger.py`, `live.py`, `sample.py`):
 `collect` writes each finished run's decision ledger, runs `live-eval` daily before the prune
-(confusion matrices, behaviour truth primary, D = 7), and holds reported / sampled tarballs
+(confusion matrices, strict truth primary since decision 0031, behaviour secondary, D = 7;
+per-gate losses since decision 0030), and holds reported / sampled tarballs
 30 days and labeled ones for good (`core/retention.py`; labeled pins have their own 100 GB
 budget, decision 0023). Rule freeze 2026-11-16 to 2026-12-02 00:00Z: window B is the fresh week 2026-11-25 to 12-02
 (a host outage from 11-19 08:12Z to 11-23 16:14Z cut the first week, now window B0; decision
@@ -386,7 +393,8 @@ Key invariants:
   that references it (packuments 3 days, npm tarballs 30 days up to 1 MiB stored and 7 days
   above, GitHub archives 1 day, the rest `--keep-days`, 7), unless pinned (OSV-named) or held.
   Runs older than the packument lifetime are pruned: they can't be replayed and lose their
-  intermediate outputs (`triage`, `batches`, `static`, `ast` `.jsonl`). A run directory with
+  intermediate outputs (`triage`, `batches`, `static`, `ast` `.jsonl`, and any `*.tmp` a killed
+  write left). A run directory with
   no manifest (a crashed tick) never stops the prune; a manifest that is there but can't be
   read stops it before anything is deleted (`ManifestUnreadableError`, logged each tick); a
   file it can't delete is logged and skipped. `kitsunox rescore` keeps what it writes

@@ -45,6 +45,26 @@ samples and writes the live dataset, matrices and a results-log line under `data
 (see [evaluation.md](../evaluation.md#live-evaluation-phase-9)). Best-effort, and skipped when
 the disk is low.
 
+**Capture of dropped versions and their diff bases** ([0024](../decisions/0024-capture-dropped-tarballs.md)
+and its W10 addendum; `stages/capture.py`). Right after Stage 2, the tick fetches, as data
+only, the tarball of every version no Stage 2 batch holds (its package had no version gate 1
+passed) whose declared unpacked size is known and at most 1 MiB, so a late OSV label on a
+dropped version still finds its code. Since step 3 (W10) it also fetches each such update's
+**diff base** (`change.previous`, at most 1 MiB declared too), so the version can be replayed
+offline through the full analysis (`kitsunox funnel replay RUN NAME@VER --data-dir DIR`,
+[evaluation.md](../evaluation.md)), which tells a gate-1 miss apart as gate-caused or
+rule-caused. Each tarball URL is fetched once (a base that is itself a captured version, or
+the base of two, once), integrity-checked against the registry's digest, stored through the
+immutable index and recorded in the run's `capture-snapshot.json`; `capture.json` counts the
+bases apart (`bases`, `bases_captured`, `bases_bytes`), and the tick's stages line says
+`capture: N of M tarballs of small versions Stage 1 dropped and their diff bases (B of C bases,
+X MB) (Y MB)`. The live decision ledger takes `tarball` and `base_tarball` from it, so the
+label hold keeps both for a labelled version. Measured on two copied runs of 2026-12-17
+(`/srv/kitsunox/notes/step3/w10-capture-bases.json`): 85% of the captured versions are updates
+with a small base; the bases add 85% to the capture's fetched bytes (~2.0 GB a day on top of
+~2.4 GB) and ~60% to its new storage (~1.5 GB a day: 22-32% of the bases are already kept,
+captured or read in an earlier run).
+
 **Scheduling.** On the VM, collection runs as an isolated **system** service since step 2
 (decision [0027](../decisions/0027-isolated-deployment-and-storage-tiers.md),
 [tools/deploy/README.md](../../tools/deploy/README.md)): `kitsunox-collect.timer` runs

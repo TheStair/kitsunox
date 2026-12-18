@@ -14,9 +14,15 @@ from kitsunox.core.run import DataDir
 from kitsunox.reporting.queue import build_queue, render_queue
 from kitsunox.reporting.report import write_report
 from kitsunox.reporting.verdicts import (
+    FLAG_WORTHY,
+    KINDS,
     MAX_NOTE_CHARS,
+    SEEN,
+    VERDICTS,
     VerdictRecord,
     append_verdict,
+    check_verdict,
+    counted,
     current,
     probes,
     read_verdicts,
@@ -60,7 +66,7 @@ def test_the_log_keeps_history_and_the_last_record_is_the_verdict(tmp_path: Path
         14,
         ("npm.install-hook",),
     )
-    assert tally(now) == {"malicious": 1, "unwanted": 0, "benign": 0, "unverified": 0}
+    assert tally(now) == {"malicious": 1, "benign": 0, "unverified": 0}
     assert read_verdicts(tmp_path / "absent", "npm") == []
 
 
@@ -111,7 +117,7 @@ def test_the_queue_leaves_reviewed_versions_out(tmp_path: Path) -> None:
     ]
     assert (after.reviewed, after.verdicts) == (
         2,
-        {"malicious": 1, "unwanted": 0, "benign": 1, "unverified": 0},
+        {"malicious": 1, "benign": 1, "unverified": 0},
     )
     assert "2 reported versions already have a verdict" in render_queue(after)
 
@@ -125,11 +131,11 @@ def test_unverified_needs_a_reason_and_nothing_else_takes_one() -> None:
     )
     with pytest.raises(ValueError, match="needs a reason"):
         record(1, "unverified")
-    for kind in ("malicious", "unwanted", "benign", "reopened"):
+    for kind in ("malicious", "benign", "reopened"):
         with pytest.raises(ValueError, match="only an unverified"):
             record(1, kind, reason="remote")
-    probe = record(1, "unwanted", tags=["probe"])
-    assert (probe.verdict, probe.tags, verdict_label(probe)) == ("unwanted", ("probe",), "unwanted")
+    probe = record(1, "benign", tags=["probe"])
+    assert (probe.verdict, probe.tags, verdict_label(probe)) == ("benign", ("probe",), "benign")
     raw = gone.model_dump(mode="json")
     with pytest.raises(ValidationError):  # a stored record can't pair a reason with another verdict
         VerdictRecord.model_validate({**raw, "verdict": "benign"})
@@ -144,12 +150,43 @@ def test_a_legacy_inconclusive_record_loads_as_unverified_without_a_reason(tmp_p
     path = verdicts_path(tmp_path, "npm")
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(legacy) + "\n")
-    append_verdict(tmp_path, record(3, "unwanted", note="marker-only beacon"))
+    append_verdict(tmp_path, record(3, "benign", note="marker-only beacon"))
     log = read_verdicts(tmp_path, "npm")
-    assert [(r.verdict, r.reason) for r in log] == [("unverified", None), ("unwanted", None)]
+    assert [(r.verdict, r.reason) for r in log] == [("unverified", None), ("benign", None)]
     assert verdict_label(log[0]) == "unverified (no reason (was inconclusive))"
     now = current(log)
-    assert tally(now) == {"malicious": 0, "unwanted": 1, "benign": 0, "unverified": 1}
+    assert tally(now) == {"malicious": 0, "benign": 1, "unverified": 1}
     assert reasons(now) == {"none": 1}
     append_verdict(tmp_path, record(1, "unverified", T0 + timedelta(hours=1), reason="binary"))
     assert reasons(current(read_verdicts(tmp_path, "npm"))) == {"binary": 1}  # reclassified
+
+
+def test_unwanted_is_retired_but_a_legacy_record_loads_and_counts_as_benign(
+    tmp_path: Path,
+) -> None:
+    # Decision 0031: no new record can say unwanted, from the CLI, the viewer or a ledger row.
+    assert "unwanted" not in VERDICTS and "unwanted" not in KINDS
+    assert {"malicious"} == FLAG_WORTHY
+    with pytest.raises(ValueError, match="retired"):
+        record(1, "unwanted")
+    with pytest.raises(ValueError, match="retired"):
+        check_verdict("unwanted", by="owner")
+    # A line written before the change still loads, keeps its value (behaviour truth reads it)
+    # and counts as benign everywhere else: the tally, probes, and its label.
+    legacy = record(3, "benign", note="marker-only beacon", tags=["probe"]).model_dump(mode="json")
+    legacy["verdict"] = "unwanted"
+    path = verdicts_path(tmp_path, "npm")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(legacy) + "\n")
+    append_verdict(tmp_path, record(1, "malicious"))
+    log = read_verdicts(tmp_path, "npm")
+    assert [r.verdict for r in log] == ["unwanted", "malicious"]
+    assert "unwanted" in SEEN and counted("unwanted") == "benign"
+    assert counted("malicious") == "malicious"
+    assert verdict_label(log[0]) == "benign (legacy unwanted)"
+    now = current(log)
+    assert tally(now) == {"malicious": 1, "benign": 1, "unverified": 0}
+    assert (probes(now, "benign"), probes(now, "unwanted")) == (1, 0)
+    # A newer record reclassifies it like any other.
+    append_verdict(tmp_path, record(3, "malicious", T0 + timedelta(hours=1)))
+    assert tally(current(read_verdicts(tmp_path, "npm")))["malicious"] == 2

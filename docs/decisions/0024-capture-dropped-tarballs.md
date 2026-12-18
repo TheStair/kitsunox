@@ -82,3 +82,69 @@ versions of a forwarded package are already read by Stage 2, so they are not fet
 - **No rule or score changes:** pipeline fingerprints and reports are unchanged. Hand-run stage
   commands (`kitsunox static RUN`) don't capture; only `collect`, `kitsunox run` and
   `kitsunox rescore` do.
+
+## Addendum (2026-12-17, step 3 W10): capture the diff bases too
+
+**Status:** Accepted (the owner-approved step 3 brief, item W10). **Revises:** "Capture the
+bases too" under *Options considered*, rejected above.
+
+**Context.** Step 3's funnel (decision 0030) drops versions at gate 1 that Stages 2 and 3 never
+read. Live evaluation must tell such a miss apart: did the gates lose it (full analysis would
+have reported it), or would the rules have missed it anyway? Only reading the version as the
+full analysis does answers that, and Stages 2 and 3 judge a release against its previous one:
+without the base every file counts as new, which adds findings the release didn't earn (on
+the smoke replay of 12 dropped versions, 3 scored 1 or 2 without their base and 0 with it;
+`/srv/kitsunox/notes/step3/w10-smoke-replay.json`). The
+reason given above for leaving bases out ("still on the registry when a label arrives") no
+longer holds: fetching later is a different input (the registry can delete or change what it
+serves, a malicious previous release first of all), and the replay must stay offline and
+deterministic.
+
+**Decision.**
+- `capture_targets` adds, after the versions, the diff base (`change.previous`) of each
+  captured update whose declared unpacked size is known and at most `CAPTURE_MAX_UNPACKED`
+  (1 MiB), as a `CaptureTarget` with `base_of` set. Each URL is fetched once: a base that is
+  itself a captured version, or the base of two versions, is one target. Bases are fetched,
+  verified, stored and retried exactly like the versions, into the same `capture-snapshot.json`;
+  `capture.json` counts them apart (`bases`, `bases_captured`, `bases_bytes`; files from
+  before read as 0).
+- The decision ledger therefore has a `base_tarball` for captured updates, so the label hold
+  keeps a labelled version's base with it, for good.
+- The label hold gains the reason `audit` (`core/retention.py`, `live.audit_catch`): an
+  audited version (enforce mode's audit draw carries it into Stage 4: `entered` `audit`, or
+  every drop drawn) that was reported, flagged by a stage, or had a MEDIUM finding, with its
+  base, 30 days past its run. Its priority is between `reported` and `sample`; a labelled one is
+  held as `labeled`, which outranks it.
+- `kitsunox funnel replay RUN NAME@VER --data-dir DIR` (`evaluation/replay.py`) runs the full
+  analysis on the kept tarball and base with the network disabled, records the result in
+  `LIVE/replays.jsonl`, and `live eval` uses it to settle a miss as `gate-caused`,
+  `rule-caused` or `operational` (docs/evaluation.md).
+
+**Measured** (two runs of 2026-12-17 copied to `/srv/kitsunox/scratch-step3/w10`, bases fetched
+into the scratch store; `/srv/kitsunox/notes/step3/w10-capture-bases.json`):
+
+| Run | Versions captured (live) | Bases | Bases fetched | Already in the live store |
+|---|---|---|---|---|
+| `20261217T202225Z-npm` | 1,316, 116.2 MB | 1,116 (2 failed) | 97.7 MB | 249, 24.1 MB |
+| `20261217T212233Z-npm` | 986, 83.4 MB | 835 | 71.5 MB | 271, 22.9 MB |
+
+Per run (about one new feed-hour), the bases add 85% to the capture's fetched bytes and 61% to
+its new storage: ~2.0 GB a day fetched and ~1.5 GB a day stored on top of the ~2.4 GB a day
+these two evening runs captured (the step 2 estimate above was ~3.5 GB a day). The brief
+expected the capture to roughly double; it grows by a little less. At the small-tarball class's
+30 days that is ~45 GB more at steady state.
+
+**Consequences.** More network and disk, as measured; nothing analysed or scored changes
+(pipeline fingerprints and reports are the same). Runs captured before this change have no
+bases: their replays read every file as new and say so (`no_base`).
+
+**Rollback.** Code from before W10 forbids unknown values and fields (`Record`), so after a
+rollback:
+- **`data/eval/live/hold.json` with an `audit` entry is unreadable** to it. `collect.hold_now`
+  then prunes with nothing held, which can delete labelled tarballs held for good. Before a
+  rollback, rewrite the file without its `audit` entries (or with them as `sample`), with the
+  collector stopped.
+- A live dataset this code wrote (`LiveSample.replay`, `LiveInputs.replays_sha256`) can't be
+  read until `live eval` rewrites it. `replays.jsonl` is simply not read.
+- `capture.json`'s new counts are read by nothing but tests. Captured bases stay in
+  `capture-snapshot.json` and are kept by class like any capture.

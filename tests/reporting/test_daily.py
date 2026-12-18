@@ -379,6 +379,15 @@ def test_osv_labelled_misses_new_ones_first(tmp_path: Path) -> None:
     assert "`live-c`" in later and "missing or unreadable" in later
 
 
+def test_a_strict_headline_counts_malicious_versions(tmp_path: Path) -> None:
+    # Decision 0031: a log line written with strict truth as the headline says "malicious".
+    strict = log_line("live-s", T0 + timedelta(hours=2)).model_copy(update={"headline": "strict"})
+    write_live(tmp_path, (strict, live_report("live-s", (), ())))
+    text = render_day(tmp_path, DAY)
+    assert "12 of 40 malicious versions reported (30%)" in text
+    assert "flag-worthy" not in text
+
+
 def test_a_miss_is_kept_only_while_held_and_on_disk(tmp_path: Path) -> None:
     # A ledger capture means the tarball was fetched once: retention may have deleted it before
     # the label came. "kept" needs the label hold to hold it and the blob to be on disk.

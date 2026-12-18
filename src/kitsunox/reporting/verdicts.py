@@ -1,4 +1,4 @@
-"""Reviewer verdicts on reported versions: malicious, unwanted, benign or unverified.
+"""Reviewer verdicts on reported versions: malicious, benign or unverified.
 
 A reviewer (the owner in the viewer, or an analyst with `kitsunox verdict`) reads a version's
 entry and records what it is. The version then leaves the review queue (`reporting.queue`, and
@@ -11,13 +11,17 @@ the viewer at once) and is listed on its verdict's page; `reopened` puts it back
 - **A verdict outlives its run.** Runs are pruned after a week, so each record copies what
   the reviewer saw: score, severity, rules, publisher and publish time, and the run and rank
   it came from (the link works while the run is kept).
-- **Four categories** (decision 0015, addendum 2026-11-08): `malicious` (harmful behaviour
-  shown), `unwanted` (behaviour fully seen: covert or intrusive, not harmful enough to call
-  malicious, like an antivirus "PUA"), `benign` (seen and legitimate) and `unverified` (we
-  couldn't confirm). An `unverified` verdict names why in `reason`: `gone` (the code was
-  unpublished or never captured), `remote` (the payload came from a repository or URL we
-  couldn't see), `obfuscated` (we couldn't decode it) or `binary` (an unexplained native or
-  binary payload); no other verdict takes a reason.
+- **Three categories** (decision 0015; decision 0031): `malicious` (harmful behaviour
+  shown), `benign` (seen and not malware) and `unverified` (we couldn't confirm). An
+  `unverified` verdict names why in `reason`: `gone` (the code was unpublished or never
+  captured), `remote` (the payload came from a repository or URL we couldn't see),
+  `obfuscated` (we couldn't decode it) or `binary` (an unexplained native or binary payload);
+  no other verdict takes a reason. Only `malicious` is flag-worthy.
+- **`unwanted` is retired** (decision 0031, superseding the 0015 addendum of 2026-11-08). The
+  pipeline is judged by false negatives and false positives, so the grey "PUA" category went.
+  A legacy `unwanted` record still loads and keeps its value (live evaluation's `behaviour`
+  matrix reads it, for continuity with window B), but it counts as not malware: `benign` in
+  every tally, page and count (`counted`). `check_verdict` refuses to write a new one.
 - **Legacy records.** Before 2026-11-08 the grey category was `inconclusive`. Such a record
   still loads, as `unverified` with no reason, until a newer record reclassifies the version.
   Only legacy records are `unverified` without a reason: `verdict_record` refuses to write one.
@@ -49,11 +53,15 @@ from kitsunox.core.models import Record
 from kitsunox.reporting.report import Report, ReportEntry
 
 VERDICTS_DIR: Final = "verdicts"
+# `unwanted` stays in the type so legacy records load; no new record can say it (RETIRED).
 Verdict = Literal["malicious", "unwanted", "benign", "unverified", "reopened"]
-KINDS: Final[tuple[Verdict, ...]] = ("malicious", "unwanted", "benign", "unverified")
-FLAG_WORTHY: Final[frozenset[str]] = frozenset({"malicious", "unwanted"})
+KINDS: Final[tuple[Verdict, ...]] = ("malicious", "benign", "unverified")
+FLAG_WORTHY: Final[frozenset[str]] = frozenset({"malicious"})
 SEEN: Final[frozenset[str]] = frozenset({"malicious", "unwanted", "benign"})  # behaviour seen
-VERDICTS: Final[Mapping[str, Verdict]] = {v: v for v in get_args(Verdict)}  # parses a form
+RETIRED: Final[Mapping[str, Verdict]] = {"unwanted": "benign"}  # legacy value -> counted as
+VERDICTS: Final[Mapping[str, Verdict]] = {  # parses a form or a command line
+    v: v for v in get_args(Verdict) if v not in RETIRED
+}
 LEGACY: Final[Mapping[str, Verdict]] = {"inconclusive": "unverified"}  # old name -> now
 Reason = Literal["gone", "remote", "obfuscated", "binary"]
 REASONS: Final[Mapping[str, Reason]] = {r: r for r in get_args(Reason)}  # parses a form
@@ -116,10 +124,14 @@ def check_verdict(
     verdict: Verdict, *, by: str, tags: Iterable[Tag] = (), reason: Reason | None = None
 ) -> tuple[Tag, ...]:
     """Refuse what a new record may not say, and return its tags once each, in `TAGS` order.
-    `by` must match `REVIEWER`; `reopened` takes no tags; `unverified` needs a reason and no
-    other verdict takes one."""
+    `by` must match `REVIEWER`; a retired verdict (`unwanted`) is never written; `reopened`
+    takes no tags; `unverified` needs a reason and no other verdict takes one."""
     if not REVIEWER.fullmatch(by):
         raise ValueError("a reviewer name is 1-32 of a-z, 0-9, _ and -")
+    if verdict in RETIRED:
+        raise ValueError(
+            f"{verdict} is retired (decision 0031): record malicious, benign or unverified"
+        )
     given = set(tags)
     if given and verdict == "reopened":
         raise ValueError("a reopened version has no tags")
@@ -130,8 +142,16 @@ def check_verdict(
     return tuple(t for t in TAGS.values() if t in given)
 
 
+def counted(verdict: str) -> str:
+    """The verdict as every count reads it: a retired `unwanted` is `benign` (decision 0031)."""
+    return RETIRED.get(verdict, verdict)
+
+
 def verdict_label(record: VerdictRecord) -> str:
-    """`unverified (code gone)`, or the verdict itself; plain text."""
+    """`unverified (code gone)`, `benign (legacy unwanted)`, or the verdict itself; plain
+    text."""
+    if record.verdict in RETIRED:
+        return f"{counted(record.verdict)} (legacy {record.verdict})"
     if record.verdict != "unverified":
         return record.verdict
     return f"unverified ({REASON_LABELS[record.reason] if record.reason else NO_REASON})"
@@ -228,8 +248,8 @@ def current(records: Iterable[VerdictRecord]) -> dict[tuple[str, str], VerdictRe
 
 
 def tally(verdicts: Mapping[tuple[str, str], VerdictRecord]) -> dict[str, int]:
-    """Versions per verdict, in `KINDS` order."""
-    return {kind: sum(1 for r in verdicts.values() if r.verdict == kind) for kind in KINDS}
+    """Versions per verdict, in `KINDS` order; a legacy `unwanted` counts as `benign`."""
+    return {kind: sum(1 for r in verdicts.values() if counted(r.verdict) == kind) for kind in KINDS}
 
 
 def reasons(verdicts: Mapping[tuple[str, str], VerdictRecord]) -> dict[str, int]:
@@ -239,5 +259,5 @@ def reasons(verdicts: Mapping[tuple[str, str], VerdictRecord]) -> dict[str, int]
 
 
 def probes(verdicts: Mapping[tuple[str, str], VerdictRecord], kind: str) -> int:
-    """How many of the versions whose verdict is `kind` are tagged `probe`."""
-    return sum(1 for r in verdicts.values() if r.verdict == kind and "probe" in r.tags)
+    """How many of the versions whose verdict is `kind` (as `counted`) are tagged `probe`."""
+    return sum(1 for r in verdicts.values() if counted(r.verdict) == kind and "probe" in r.tags)

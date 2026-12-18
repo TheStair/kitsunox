@@ -10,8 +10,9 @@ A run's `report.json` lists reported *versions*. Across runs that has two proble
   earliest run on a tie): a later run may have known more, and a missed attack costs more than
   a false positive. (Evaluation datasets keep the earliest sighting; that is about labels.)
 
-Versions a reviewer has given a verdict (`reporting.verdicts`: malicious, unwanted, benign or
-unverified) are left out; the counts say how many, and the verdict tally rides along.
+Versions a reviewer has given a verdict (`reporting.verdicts`: malicious, benign or unverified;
+a legacy `unwanted` one counts as benign, decision 0031) are left out; the counts say how many,
+and the verdict tally rides along.
 
 **Like a cleared version:** a queued version whose package has a version reviewed benign with
 the same publisher and the same rules carries that version in `like`. It is a hint to speed the
@@ -48,6 +49,7 @@ from kitsunox.reporting.report import REPORT_DIR, Report, ReportEntry
 from kitsunox.reporting.verdicts import (
     KINDS,
     VerdictRecord,
+    counted,
     current,
     entry_rules,
     read_verdicts,
@@ -238,10 +240,10 @@ def _confirmed_verdicts(
                     confirmed=confirmed,
                 )
             )
-    # A confirmed benign verdict is a missed attack; then unwanted (the reviewer saw it and
-    # called it less than malware); then unverified (settled by someone with more evidence).
-    order = {kind: i for i, kind in enumerate(("benign", "unwanted", "unverified", "malicious"))}
-    return tuple(sorted(found, key=lambda c: (order.get(c.verdict, 3), c.name, c.version)))
+    # A confirmed benign verdict (a legacy unwanted one too: not malware) is a missed attack;
+    # then unverified (settled by someone with more evidence).
+    order = {kind: i for i, kind in enumerate(("benign", "unverified", "malicious"))}
+    return tuple(sorted(found, key=lambda c: (order.get(counted(c.verdict), 2), c.name, c.version)))
 
 
 def write_queue(data: DataDir, queue: Queue) -> Path:
@@ -316,7 +318,7 @@ def _render_confirmed(queue: Queue) -> list[str]:
     if not queue.confirmed:
         return []
     counts = ", ".join(
-        f"{sum(1 for c in queue.confirmed if c.verdict == kind)} {kind}" for kind in KINDS
+        f"{sum(1 for c in queue.confirmed if counted(c.verdict) == kind)} {kind}" for kind in KINDS
     )
     lines = [
         "Verdicts confirmed since by a registry takedown or an OSV record (a check, not part of "
@@ -326,7 +328,7 @@ def _render_confirmed(queue: Queue) -> list[str]:
     for c in queue.confirmed:
         if c.verdict != "malicious":
             lines.append(
-                f"- **{text(c.verdict)}** {text(c.name)}@{text(c.version)}: "
+                f"- **{text(counted(c.verdict))}** {text(c.name)}@{text(c.version)}: "
                 f"{confirmed_text(c.confirmed)}. Review it again."
             )
     return [*lines, ""] if lines[-1] else lines

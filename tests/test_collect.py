@@ -1,7 +1,9 @@
 """`kitsunox collect`: one unattended tick against a mocked registry."""
 
+import hashlib
 import json
 import os
+from collections import Counter
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -11,36 +13,55 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
+import kitsunox.cli
 import kitsunox.collect
+import kitsunox.stages.ast
+import kitsunox.stages.static
+import kitsunox.stages.triage
 from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
 from kitsunox.cli import app
 from kitsunox.collect import (
     GIVEN_UP,
     REPORT_ONLY,
+    _before_funnel,
     _resume_from,
     collect,
     rescore_run,
+    run_funnel,
     run_stages,
 )
 from kitsunox.core.models import Candidate, Finding, PackageBatch, Severity, StageDecision
 from kitsunox.core.retention import INTERMEDIATE_OUTPUTS, RetentionPolicy
 from kitsunox.core.run import (
+    AUDIT_SALT,
+    AUDIT_SALT_BYTES,
     CAPTURE_SNAPSHOT,
+    CORRELATE_SNAPSHOT,
     MAX_RUN_FEED_SPAN,
     RESCORE_INFO,
     RESCORE_ORIGINALS,
+    TRIAGE_SNAPSHOT,
     Checkpoint,
     DataDir,
 )
-from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REGISTRY_URL, REPLICATE_URL
+from kitsunox.ecosystems.npm.registry import (
+    FEED_PAGE_LIMIT,
+    REGISTRY_URL,
+    REPLICATE_URL,
+    packument_key,
+    packument_url,
+)
 from kitsunox.evaluation.labels import LabelSet, label_store
 from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.stages.capture import read_triage
+from kitsunox.stages.funnel import FunnelMode, GateDecision
+from kitsunox.stages.ingest import write_jsonl
+from kitsunox.stages.intel import TRIAGE_INFO
 from kitsunox.stages.static import STAGE_ID as STATIC_STAGE
 from kitsunox.stages.static import WILL_RETRY
 from kitsunox.util import disk
 from kitsunox.util.disk import GIB, DiskSpaceError
-from kitsunox.util.http import Snapshot, request_key
+from kitsunox.util.http import Snapshot, SnapshotEntry, request_key
 
 
 def save_labels(data: DataDir) -> None:
@@ -284,9 +305,36 @@ def test_an_interrupted_rerun_leaves_no_stale_report(
     monkeypatch.setattr(kitsunox.collect, "run_correlate_stage", killed)
     with pytest.raises(KeyboardInterrupt):
         run_stages(data, first.run_id, registry.client, start=1)
-    # The old report would otherwise count as complete for the rewritten Stage 1-3 outputs.
+    # The old report would otherwise count as complete for the rewritten Stage 1-3 outputs,
+    # and the old Stage 4 output too: it is gone, so Stage 4 is redone.
     assert not (run_dir / "report" / "index.md").exists()
-    assert _resume_from(run_dir) == REPORT_ONLY
+    assert not (run_dir / "correlate.jsonl").exists()
+    assert _resume_from(run_dir) == 4
+
+
+def test_a_stage_with_only_a_temp_output_is_redone(tmp_path: Path, registry: Router) -> None:
+    """A tick killed mid-write leaves `<output>.tmp`, never a torn output: the resume ignores
+    the temp file and redoes that stage, and the redo replaces it."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    feed_from(registry, 200)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    assert _resume_from(run_dir) is None
+    finished = {n: (run_dir / n).read_bytes() for n in ("static.jsonl", "ast.jsonl")}
+    finished["correlate.jsonl"] = (run_dir / "correlate.jsonl").read_bytes()
+    for name, stage in (("correlate.jsonl", 4), ("ast.jsonl", 3), ("static.jsonl", 1)):
+        output = run_dir / name
+        output.with_name(f"{name}.tmp").write_bytes(output.read_bytes()[:20])  # torn
+        output.unlink()
+        assert _resume_from(run_dir) == stage
+    run_stages(data, first.run_id, registry.client, start=1)
+    assert _resume_from(run_dir) is None
+    assert {n: (run_dir / n).read_bytes() for n in finished} == finished
+    assert not list(run_dir.glob("*.tmp"))
 
 
 def test_only_a_stage2_decision_to_retry_resumes_from_stage1(
@@ -396,6 +444,92 @@ def test_a_rescore_redoes_the_stages_and_keeps_the_ticks_outputs(
     assert not (run_dir / f"{RESCORE_ORIGINALS}.partial").exists()
 
 
+def test_stage1_records_its_intel_and_stage4_copies_it(tmp_path: Path, registry: Router) -> None:
+    """Decision 0029: Stage 1 writes `triage.json` and `triage-snapshot.json` with
+    `triage.jsonl`, and Stage 4 copies `triage.json` into `correlate.json` (`intel`), with its
+    label set as `known_bad`."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    intel = json.loads((run_dir / TRIAGE_INFO).read_bytes())
+    assert intel["known_bad"] == label_store(data).latest_id("npm")
+    assert intel["watchlist"] == first.watchlist_id
+    assert intel["dependency_lookups"]["still_failing"] == 0
+    assert Snapshot.load(run_dir / TRIAGE_SNAPSHOT).entries == {}  # nothing to look up
+    correlation = json.loads((run_dir / "correlate.json").read_bytes())
+    assert correlation["intel"] == intel and correlation["known_bad"] == intel["known_bad"]
+
+
+def test_a_run_from_before_stage1_intel_resumes_from_stage1(
+    tmp_path: Path, registry: Router
+) -> None:
+    """A pending run whose Stage 1 had no intel (no `triage.json`) restarts from Stage 1
+    rather than at Stage 3 or 4: Stage 4 no longer runs the intel rules. A run whose Stage 4
+    already ran is left as it is."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    info = (run_dir / TRIAGE_INFO).read_bytes()
+    (run_dir / TRIAGE_INFO).unlink()
+    assert _resume_from(run_dir) is None  # finished: its Stage 4 ran the intel rules
+    correlated = (run_dir / "correlate.jsonl").read_bytes()
+    (run_dir / "correlate.jsonl").unlink()
+    assert _resume_from(run_dir) == 1
+    (run_dir / "ast.jsonl").unlink()
+    assert _resume_from(run_dir) == 1
+    (run_dir / TRIAGE_INFO).write_bytes(info)
+    assert _resume_from(run_dir) == 3
+    (run_dir / "correlate.jsonl").write_bytes(correlated)
+    run_stages(data, first.run_id, registry.client, start=3)
+    assert _resume_from(run_dir) is None
+
+
+def test_a_rescore_seeds_stage1_from_a_legacy_runs_stage4_snapshot(
+    tmp_path: Path, registry: Router
+) -> None:
+    """A run from before decision 0029 recorded its dependency lookups in
+    `correlate-snapshot.json`: a re-score's Stage 1 is seeded with those registry records
+    (not the repository archives), so they are served as recorded, not asked again."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    (run_dir / TRIAGE_INFO).unlink()
+    (run_dir / TRIAGE_SNAPSHOT).unlink()
+    legacy = Snapshot.load(run_dir / CORRELATE_SNAPSHOT)
+    body = b'{"name": "dep"}'
+    packument = SnapshotEntry(
+        url=packument_url("dep"),
+        status=200,
+        content_type="application/json",
+        sha256=data.blobs.put(body),
+        size=len(body),
+        fetched_at=AS_OF,
+    )
+    archive = packument.model_copy(update={"url": "https://codeload.github.com/o/r/tar.gz/a"})
+    legacy.entries[packument_key("dep")] = packument
+    legacy.entries[f"GET {archive.url}"] = archive
+    legacy.save(run_dir / CORRELATE_SNAPSHOT)
+    rescore_run(data, first.run_id, registry.client, AS_OF + timedelta(days=1))
+    seeded = Snapshot.load(run_dir / TRIAGE_SNAPSHOT).entries
+    assert seeded == {packument_key("dep"): packument}
+    assert (run_dir / TRIAGE_INFO).exists()
+    # The second re-score seeds Stage 1 with its own snapshot.
+    rescore_run(data, first.run_id, registry.client, AS_OF + timedelta(days=2))
+    assert Snapshot.load(run_dir / TRIAGE_SNAPSHOT).entries == seeded
+
+
 def test_the_rescore_command_writes_group_writable_files_under_any_umask(
     tmp_path: Path, registry: Router
 ) -> None:
@@ -495,11 +629,13 @@ def test_a_catch_up_stopped_by_the_blob_floor_is_given_up(
         run_id: str,
         client: Callable[[], httpx.Client | None],
         start: int = 1,
+        *,
+        funnel: FunnelMode = "shadow",
     ) -> tuple[str, Report]:
         too_big[:] = too_big or [run_id]  # the first run's tarballs don't fit (250k changes)
         if run_id == too_big[0]:
             raise disk.DiskSpaceError("blob store: 10.0 GB free, below the 10.0 GB floor")
-        return real(data, run_id, client, start)
+        return real(data, run_id, client, start, funnel=funnel)
 
     monkeypatch.setattr(kitsunox.collect, "run_stages", floor_for_the_first_run)
     log: list[str] = []
@@ -592,7 +728,8 @@ QUIET_SIZE = 100_000  # declared unpacked: over Stage 1's small-update route, un
 
 def quiet_package(registry: Router) -> tuple[str, bytes]:
     """Feed (0, 150] also lists `kx-quiet`, an unwatched update with no signal that Stage 1
-    drops. Returns its new version's tarball URL and bytes, which the registry serves."""
+    drops. Returns its new version's tarball URL and bytes, which the registry serves (its
+    diff base's, the same bytes, too)."""
     body = make_tar_gz([TarEntry("package/index.js", b"module.exports = 1\n")])
     versions = {}
     for version in ("1.0.0", "1.0.1"):
@@ -624,14 +761,15 @@ def quiet_package(registry: Router) -> tuple[str, bytes]:
     feed_from(registry, 150)
     url = f"{REGISTRY_URL}/kx-quiet/-/kx-quiet-1.0.1.tgz"
     registry.add_bytes(url, body)
+    registry.add_bytes(f"{REGISTRY_URL}/kx-quiet/-/kx-quiet-1.0.0.tgz", body)
     return url, body
 
 
 def test_a_tick_captures_the_tarballs_of_small_versions_stage1_dropped(
     tmp_path: Path, registry: Router
 ) -> None:
-    """Decision 0024: fetched after Stage 2, recorded in `capture-snapshot.json`, logged, and
-    in the version's ledger row."""
+    """Decision 0024: fetched after Stage 2, with its diff base (the W10 addendum), recorded in
+    `capture-snapshot.json`, logged, and in the version's ledger row."""
     from kitsunox.evaluation.ledger import LIVE_DIR, ledgers
 
     data = DataDir(tmp_path)
@@ -645,13 +783,34 @@ def test_a_tick_captures_the_tarballs_of_small_versions_stage1_dropped(
     triaged = {c.change.new.ref.name: c.history[0] for c in read_triage(run_dir) if c.history}
     assert triaged["kx-quiet"].reason == "no signal"  # dropped by Stage 1
     stages = next(line for line in log if line.startswith("stages: "))
-    assert "; capture: 1 of 1 tarballs of small versions Stage 1 dropped (0.0 MB)" in stages
+    assert (
+        "; capture: 2 of 2 tarballs of small versions Stage 1 dropped and their diff bases "
+        "(1 of 1 bases, 0.0 MB) (0.0 MB)"
+    ) in stages
     assert stages.index("read by Stage 2") < stages.index("capture: ") < stages.index("Stage 3")
-    entry = Snapshot.load(run_dir / CAPTURE_SNAPSHOT).entries[request_key(url, None)]
+    captured = Snapshot.load(run_dir / CAPTURE_SNAPSHOT).entries
+    entry = captured[request_key(url, None)]
     assert data.blobs.get(entry.sha256) == body
+    base = captured[request_key(url.replace("1.0.1", "1.0.0"), None)]
     (ledger,) = ledgers(tmp_path / LIVE_DIR)
     quiet = next(row for row in ledger.rows() if row.name == "kx-quiet")
     assert (quiet.s2, quiet.tarball, quiet.tarball_size) == ("unread", entry.sha256, len(body))
+    assert (quiet.base_tarball, quiet.base_tarball_size) == (base.sha256, len(body))
+    # The funnel (W6): gate 1 drops it, and the header has the gates and enforce's cost.
+    assert (quiet.exit, quiet.exit_code, quiet.stratum, quiet.entered) == (
+        "g1",
+        "no-signal",
+        "clean",
+        None,
+    )
+    assert (quiet.audit_pi, quiet.score_pre) == (0.005, 0.0)
+    header = ledger.header
+    assert (header.mode, header.population) == ("shadow", "triaged")
+    cost = header.funnel_cost
+    assert cost is not None and cost.triaged == header.versions
+    rows = list(ledger.rows())
+    assert cost.stage4 == sum(r.entered not in (None, "audit") for r in rows)
+    assert all(r.exit is not None or r.entered == "gates" for r in rows)
 
 
 def test_a_run_resumed_after_stage2_captures_if_it_has_not(
@@ -671,7 +830,7 @@ def test_a_run_resumed_after_stage2_captures_if_it_has_not(
     log: list[str] = []
     collect(data, now=AS_OF + timedelta(hours=1), log=log.append, clients=registry.client)
     (line,) = [line for line in log if "catch-up" in line]
-    assert "from Stage 3" in line and "capture: 1 of 1" in line, line
+    assert "from Stage 3" in line and "capture: 2 of 2" in line, line
     assert (run_dir / CAPTURE_SNAPSHOT).exists()
     assert url not in registry.requests  # stored already: the immutable index serves it
 
@@ -711,3 +870,261 @@ def test_a_failed_capture_leaves_the_stages_running_but_a_full_disk_stops_them(
     with pytest.raises(DiskSpaceError):
         run_stages(data, first.run_id, registry.client, start=1)
     assert not (run_dir / "ast.jsonl").exists()  # Stage 3 didn't start: resumed later
+
+
+FUNNEL_FIELDS = ("code", "score", "audit", "entered", "via", "compare", "would_compare")
+
+
+def correlated_lines(run_dir: Path) -> list[Candidate]:
+    return [
+        Candidate.model_validate_json(line)
+        for line in (run_dir / "correlate.jsonl").read_bytes().splitlines()
+    ]
+
+
+def test_a_shadow_tick_records_every_gate_and_one_entry_or_exit_per_version(
+    tmp_path: Path, registry: Router
+) -> None:
+    """Decision 0030: Stages 1-3 record their gates, Stage 4 records how enforce mode would
+    let each version in or where it would stop, and `correlate.json` counts them."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    triaged = list(read_triage(run_dir))
+    assert all((c.history[-1].code or "").startswith("g1:") for c in triaged)
+    versions = correlated_lines(run_dir)
+    assert len(versions) == len(triaged)
+    entered: Counter[str] = Counter()
+    exits: Counter[str] = Counter()
+    for version in versions:
+        stages = [d.stage for d in version.history]
+        decision = version.history[-1]
+        gates = [d.code for d in version.history[:-1]]
+        if stages[1:2] == ["static"]:  # read by Stages 2 and 3: a gate each
+            assert [g and g[:2] for g in gates] == ["g1", "g2", "g3"]
+        assert decision.code is not None and decision.score is not None
+        gate = GateDecision.parse(decision.code)
+        # Exactly one of an entry and an exit.
+        if decision.entered is not None:
+            assert gate.encode() == f"g4:pass:{decision.entered}"
+            entered[decision.entered] += 1
+        else:
+            assert not gate.passed and gate.gate in ("g1", "g2", "g3")
+            exits[gate.encode()] += 1
+        assert (decision.via is not None) == decision.forwarded
+        assert decision.would_compare is not None
+    info = json.loads((run_dir / "correlate.json").read_bytes())["funnel"]
+    assert info["mode"] == "shadow"
+    assert sum(info["entered"].values()) + sum(
+        n for codes in info["exits"].values() for n in codes.values()
+    ) == len(versions)
+    assert info["entered"] == {e: entered[e] for e in info["entered"]}
+    assert set(info["timings"]) == {"triage", "static", "capture", "ast", "correlate"}
+    salt = (tmp_path / "state" / AUDIT_SALT).read_bytes()
+    assert info["gates"]["salt_sha256"] == hashlib.sha256(salt).hexdigest()
+    report = Report.model_validate_json((run_dir / REPORT_DIR / "report.json").read_bytes())
+    assert report.reported and all(e.via is not None for e in report.entries)
+    # The salt is made once, by the first tick: the next one keeps it.
+    mode = (tmp_path / "state" / AUDIT_SALT).stat().st_mode & 0o777
+    assert len(salt) == AUDIT_SALT_BYTES and mode == 0o640
+    feed_from(registry, 200)
+    collect(data, now=AS_OF + timedelta(hours=1), log=lambda _: None, clients=registry.client)
+    assert (tmp_path / "state" / AUDIT_SALT).read_bytes() == salt
+
+
+def test_shadow_mode_only_adds_fields_to_the_findings_and_the_report(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The funnel in shadow mode changes no finding, no Stage 4 decision and no report entry
+    (apart from `via`): the same tick with every gate's recording turned off gives the same."""
+
+    def tick(directory: Path) -> Path:
+        data = DataDir(directory)
+        save_watchlist(data, AS_OF - timedelta(hours=1))
+        save_labels(data)
+        feed_from(registry, 0)
+        manifest = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+        assert manifest is not None
+        return data.run_dir(manifest.run_id)
+
+    shadow = tick(tmp_path / "shadow")
+    with monkeypatch.context() as patch:  # the stages as they were before the funnel (W4)
+        patch.setattr(kitsunox.stages.triage, "gated", lambda candidates, salt: tuple(candidates))
+        patch.setattr(kitsunox.stages.static, "recorded", lambda decision, *_: decision)
+        patch.setattr(kitsunox.stages.ast, "recorded", lambda decision, *_: decision)
+        before = tick(tmp_path / "before")
+
+    def stage4(candidate: Candidate) -> StageDecision:
+        return candidate.history[-1].model_copy(update=dict.fromkeys(FUNNEL_FIELDS))
+
+    new, old = correlated_lines(shadow), correlated_lines(before)
+    assert [c.findings for c in new] == [c.findings for c in old]
+    assert [stage4(c) for c in new] == [stage4(c) for c in old]
+
+    def report(run_dir: Path) -> dict[str, object]:
+        data = json.loads((run_dir / REPORT_DIR / "report.json").read_bytes())
+        for entry in data["entries"]:
+            entry.pop("via", None)
+        data["correlation"].pop("funnel")
+        return dict(data)
+
+    assert report(shadow) == report(before)
+
+
+def test_an_enforce_tick_keeps_one_line_per_version_and_a_rescore_keeps_the_mode(
+    tmp_path: Path, registry: Router
+) -> None:
+    """W9: `collect --funnel enforce` runs the stages in enforce mode (decision 0030): Stage 4
+    works only on the versions that enter it, and every other line is written through with the
+    gate that stopped it. The tick reports what shadow mode reports when no drop's full
+    analysis reports, and a re-score keeps the run's mode."""
+
+    def tick(directory: Path, funnel: FunnelMode) -> Path:
+        data = DataDir(directory)
+        save_watchlist(data, AS_OF - timedelta(hours=1))
+        save_labels(data)
+        (directory / "state").mkdir(parents=True, exist_ok=True)
+        (directory / "state" / AUDIT_SALT).write_bytes(b"s" * AUDIT_SALT_BYTES)  # same draws
+        feed_from(registry, 0)
+        manifest = collect(
+            data, now=AS_OF, log=lambda _: None, clients=registry.client, funnel=funnel
+        ).manifest
+        assert manifest is not None
+        return data.run_dir(manifest.run_id)
+
+    shadow, enforce = tick(tmp_path / "shadow", "shadow"), tick(tmp_path / "enforce", "enforce")
+    triaged = list(read_triage(enforce))
+    versions = correlated_lines(enforce)
+    assert len(versions) == len(triaged)
+    for version in versions:
+        decision = version.history[-1]
+        assert decision.stage == "correlate" and decision.code is not None
+        if decision.entered is None:  # written through: the gate that stopped it
+            assert not decision.forwarded and "at g" in decision.reason
+    info = json.loads((enforce / "correlate.json").read_bytes())["funnel"]
+    assert info["mode"] == info["gates"]["mode"] == "enforce"
+    reports = [
+        Report.model_validate_json((run / REPORT_DIR / "report.json").read_bytes())
+        for run in (shadow, enforce)
+    ]
+    assert [(e.name, e.version) for e in reports[1].entries] == [
+        (e.name, e.version) for e in reports[0].entries if e.via != "audit"
+    ]
+    assert run_funnel(enforce) == "enforce" and run_funnel(shadow) == "shadow"
+    rescore_run(DataDir(tmp_path / "enforce"), enforce.name, registry.client, AS_OF)
+    assert json.loads((enforce / "correlate.json").read_bytes())["funnel"]["mode"] == "enforce"
+
+
+def test_the_cli_passes_enforce_to_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+
+    def stop(*_: object, funnel: str, **__: object) -> NoReturn:
+        seen.append(funnel)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(kitsunox.cli, "collect", stop)
+    args = ["collect", "--data-dir", str(tmp_path), "--no-notify", "--funnel"]
+    CliRunner().invoke(app, [*args, "enforce"])
+    assert seen == ["enforce"]
+    assert CliRunner().invoke(app, [*args, "nonsense"]).exit_code == 2
+
+
+def test_a_pending_run_from_before_the_funnel_resumes_from_stage1(
+    tmp_path: Path, registry: Router
+) -> None:
+    """W9: a pending run whose Stage 1 decisions have no gate code was written before the
+    funnel; it is redone from Stage 1, so a run never continues under mixed semantics. A run
+    whose Stage 4 ran is left as it is."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    coded = (run_dir / "triage.jsonl").read_bytes()
+    legacy = [
+        c.model_copy(
+            update={"history": tuple(d.model_copy(update={"code": None}) for d in c.history)}
+        )
+        for c in read_triage(run_dir)
+    ]
+    write_jsonl(run_dir / "triage.jsonl", legacy)
+    assert _resume_from(run_dir) is None  # finished
+    (run_dir / "correlate.jsonl").unlink()
+    assert _resume_from(run_dir) == 1
+    (run_dir / "triage.jsonl").write_bytes(coded)
+    assert _resume_from(run_dir) == 4
+    (run_dir / "triage.jsonl").write_bytes(b"")  # no versions: nothing to mix
+    assert _resume_from(run_dir) == 4
+
+
+@pytest.mark.parametrize("killed_in", ["run_code_stage", "run_correlate_stage"])
+def test_an_interrupted_redo_of_a_legacy_run_never_resumes_on_its_old_outputs(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch, killed_in: str
+) -> None:
+    """A pending run from before the funnel is redone from Stage 1. Once Stage 1 has rewritten
+    `triage.jsonl` with gate codes, nothing tells the old `static.jsonl` and `ast.jsonl` from
+    new ones, so a tick killed later in the redo would resume at Stage 3 or 4 on them (no
+    Stage 1 intel findings, no gate codes). Redoing Stage 1 deletes them first."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    (run_dir / "correlate.jsonl").unlink()
+    stale = b"stale\n"
+    for name in ("batches.jsonl", "static.jsonl", "ast.jsonl"):
+        (run_dir / name).write_bytes(stale)
+    (run_dir / TRIAGE_INFO).unlink()  # from before Stage 1's intel and the funnel
+    assert _resume_from(run_dir) == 1
+
+    def killed(*_: object, **__: object) -> NoReturn:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(kitsunox.collect, killed_in, killed)
+    with pytest.raises(KeyboardInterrupt):
+        run_stages(data, first.run_id, registry.client, start=1)
+    assert (run_dir / TRIAGE_INFO).exists() and not _before_funnel(run_dir)
+    assert (run_dir / "static.jsonl").read_bytes() != stale  # Stage 2's own, from the redo
+    if killed_in == "run_code_stage":
+        assert not (run_dir / "ast.jsonl").exists()
+        assert _resume_from(run_dir) == 3
+    else:
+        assert (run_dir / "ast.jsonl").read_bytes() != stale
+        assert _resume_from(run_dir) == 4
+    monkeypatch.undo()
+    resume = _resume_from(run_dir)
+    assert resume is not None
+    run_stages(data, first.run_id, registry.client, start=resume)
+    assert _resume_from(run_dir) is None
+
+
+def test_an_interrupted_rescore_keeps_the_runs_stage4_output(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A re-score redoes Stage 1 too, so it deletes the stale Stage 2-3 outputs, but it keeps
+    `correlate.jsonl` until its own replaces it: `rescore_run` refuses a run without one."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+
+    def killed(*_: object, **__: object) -> NoReturn:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(kitsunox.collect, "run_code_stage", killed)
+    with pytest.raises(KeyboardInterrupt):
+        run_stages(data, first.run_id, registry.client, start=1, seeded=True)
+    assert (run_dir / "correlate.jsonl").exists() and not (run_dir / "ast.jsonl").exists()

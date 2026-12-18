@@ -40,6 +40,29 @@ def atomic_write(path: Path, data: bytes) -> None:
     raise OSError(f"{path}: written bytes did not read back intact")
 
 
+@contextmanager
+def atomic_output(path: Path) -> Iterator[Path]:
+    """`atomic_write` for an output written as a stream, too large to hold in memory: yields
+    `<name>.tmp` next to `path` for the caller to write, then syncs it and renames it to
+    `path`. A reader, and `collect`'s resume (which takes a stage output that exists as
+    finished), never sees a partial file: an error or a kill before the end leaves `path` as
+    it was, missing or the previous output. The temp file is removed on an error; one left by
+    a kill is overwritten by the next attempt. Unlike `atomic_write`'s, its name is fixed: one
+    writer at a time writes a run's outputs (under `DataDir.lock()`), and the retry's file
+    then replaces the killed one's instead of leaving it behind. One left in a run that is
+    never resumed is deleted when the run is pruned (`core.retention`, `TEMP_SUFFIX`). The
+    file is not read back."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp")
+    try:
+        yield tmp
+        sync_file(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def sync_file(path: Path) -> None:
     """Flush a written file's data to disk (`fsync`), for writers that rename a temp file into
     place themselves (see `atomic_write`)."""

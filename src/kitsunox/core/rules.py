@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import ClassVar, Protocol
+from typing import ClassVar, Final, Protocol
 
 from kitsunox.core.models import (
     Change,
@@ -26,6 +26,12 @@ from kitsunox.core.models import (
     VersionSnapshot,
 )
 from kitsunox.util.hashing import sha256_hex
+
+# Explanation prefix of an INFO finding saying a rule could not be evaluated for part of a
+# version (e.g. a dependency whose registry record failed to load), so that "not checked" is
+# never mistaken for "checked and clean". `correlate.json` counts the versions that have one,
+# and Stage 1's gate passes a version with one (`stages/funnel.gate1`, `intel-incomplete`).
+NOT_EVALUATED: Final = "Not evaluated: "
 
 
 class RuleContext(Record):

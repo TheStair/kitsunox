@@ -123,13 +123,15 @@ class Stage(Protocol):  # proposed: stages/ (Stage 1 is a function, stages/triag
 - **Forward vs. clear** is decided per stage by a documented policy: forward if any rule at or
   above a severity fired, or the cumulative score is past the stage threshold. Thresholds come
   from evaluation, not guesswork.
-- **Scoring** (Stage 4) is the sum of `weight` over the rules that fired, each rule counted
-  once at its largest weight (Stage 2 reports one finding per file), plus named *combination
-  rules*. Every term in the score appears in the report. Stage 4 reports any version with a
-  MEDIUM+ finding, or whose LOW findings add up to the report score, and orders the queue by
-  score. It reads every triaged version, not only those routed to Stages 2-3, so weak Stage 1
-  signals on unrouted versions can still combine. See
-  [decision 0010](decisions/0010-stage4-correlation-and-repo-comparison.md).
+- **Scoring** (`core/scoring.py`, used by Stage 4) is the sum of `weight` over the rules that
+  fired, each rule counted once at its largest weight (Stage 2 reports one finding per file),
+  plus named *combination rules*; Stage 2's seven generic regexes, when only LOW, together add
+  at most 3. Every term in the score appears in the report. Stage 4 reports any version with a
+  MEDIUM+ finding, or whose score reaches the report score, and orders the queue by score. It
+  reads every triaged version, not only those routed to Stages 2-3, so weak Stage 1 signals on
+  unrouted versions can still combine. See
+  [decision 0010](decisions/0010-stage4-correlation-and-repo-comparison.md) and
+  [0028](decisions/0028-generic-low-cap.md).
 - **LLM extension point:** a future stage implementing `Stage` (or rules implementing `Rule`) in
   `modules/`. It must take candidates and evidence as data and emit findings like any other
   rule. No other part of the pipeline changes.
@@ -139,11 +141,97 @@ class Stage(Protocol):  # proposed: stages/ (Stage 1 is a function, stages/triag
 | Stage | Input | Fetches | Output / forward criteria |
 |---|---|---|---|
 | 0 Ingest | change window | `_changes` page(s), packuments, popularity | One `Change` per new version in the window, with the previous version resolved |
-| 1 Metadata | `Change` | nothing (uses snapshot) | Manifest and publish-info rules. Forward on MEDIUM+ or watched package; emit `PackageBatch` per package per run ([stages/triage.md](stages/triage.md)) |
+| 1 Metadata + intel | `Change` | OSV labels, the run's watchlist, packuments of added dependencies (since [0029](decisions/0029-intel-in-stage-1.md); `triage-snapshot.json`) | Manifest and publish-info rules, then the intel rules (known malware, provenance, dependency reputation, revived-with-new-dependency). Gate 1 ([0030](decisions/0030-funnel-gates-and-audit-sample.md)): forward on a signal (MEDIUM+ or score ≥ 4, intel included) or Stage 1's routes; emit `PackageBatch` per package per run ([stages/triage.md](stages/triage.md)) |
 | 2 Static | `PackageBatch` (all versions of one package in a run + base) | tarballs (every version + base) | Each distinct file content not in the base is analysed once (cached by content hash + rule versions across runs); findings are attributed to the first version containing them. Entropy, blob, URL/IP and keyword rules |
 | 3 AST | `Candidate` | nothing new | tree-sitter parse of changed JS/TS; per-file capability sets; **capability delta** findings |
-| 4 Correlate | every triaged `Candidate` (Stages 2-3's version where they ran) | repo refs + archive at `gitHead`/tag; with `GITHUB_TOKEN`, repository facts for clean comparisons and the previous release's commit against the release's (REST API); OSV labels | Tarball-vs-repo diff, known-malware dependencies, combination rules, score; report on MEDIUM+ or score ≥ `REPORT_SCORE` ([stages/correlate.md](stages/correlate.md)) |
+| 4 Correlate | every triaged `Candidate` (Stages 2-3's version where they ran) | repo refs + archive at `gitHead`/tag; with `GITHUB_TOKEN`, repository facts for clean comparisons and the previous release's commit against the release's (REST API); packuments of packages loaded without being declared | Tarball-vs-repo diff, undeclared-and-missing, follow-ons, git dependencies, score; report on MEDIUM+ or score ≥ `REPORT_SCORE` ([stages/correlate.md](stages/correlate.md)) |
 | Report | final candidates + ledger | n/a | `report.json` (canonical) → per-candidate Markdown + `index.md`; a daily summary per UTC day, pushed to a private reports repository ([0026](decisions/0026-daily-summaries-in-a-private-reports-repository.md)) |
+
+### Decision records
+
+Every stage appends one `StageDecision` to each version's `history`, so per-stage metrics
+(the ledger, `docs/evaluation.md`) can be computed from the outputs. Step 3 gives it the
+fields the funnel needs (`stages/funnel.py`, below). They are optional and left out on disk
+when unset, so a decision written before them reads and writes byte for byte as before.
+
+| Field | Meaning |
+|---|---|
+| `stage` | `triage`, `static`, `ast` or `correlate` |
+| `forwarded` | Passed this stage's gate (decision 0030). Stage 1: gate 1 (its routes, decision 0008, plus a signal from the intel or the score, an incomplete lookup, or a batch sibling). Stages 2 and 3: gates 2 and 3 (before step 3's shadow funnel: the same as `flagged`). Stage 4: reported. In shadow mode a version whose gate dropped it is still carried on. |
+| `reason` | Why, for people (`rules: ...`, the route, `score X; ...`) |
+| `flagged` | The stage's own findings reached MEDIUM (Stage 1: its metadata rules'; its routes and its intel's findings are not flags). Stage 4: reported, like `forwarded`. None on decisions written before the field. |
+| `code` | The funnel's code, `<gate>:<pass\|drop\|exit>:<code>[:<stratum>]`, e.g. `g1:pass:watched`, `g2:drop:no-code-change:low`, `g2:exit:no-files:size-cap`. Only `stages/funnel.py` writes and parses it. |
+| `score` | The score of the findings so far: on a gate's decision (Stages 1-3) the score the gate saw, on Stage 4's its score |
+| `audit` | On a drop: the audit rate (π) enforce mode would use, set only when the version's draw is below it (enforce would carry the drop on). Undrawn drops leave it out; their π is the run's `AUDIT_RATES` (`correlate.json`, `funnel.gates`) |
+| `entered` | Stage 4 only: how enforce mode would let the version in (`gates`, `git-dependency`, `follow-on`, `audit`); None when a gate would stop it, and then `code` is that gate's |
+| `via` | Stage 4 only, on a reported version: how enforce mode would reach the report (`funnel`, `follow-on`, `audit`: only an audit draw, if any, would) |
+| `compare` | Stage 4 only: the repository comparison's outcome for a version it wanted compared (`ok`, `none:<reason>`, `over-budget`, `network`) |
+| `would_compare` | Stage 4 only: enforce mode would compare it (entered through the gates with a signal, or one of the run's first `MAX_AUDIT_COMPARISONS` audits) |
+
+Readers that mean "this stage flagged it" (Stage 4's repository choice `wants_repo`, the
+ledger's `s1`/`s2`/`s3`, the stage counts `collect` and the CLI print) call
+`StageDecision.is_flagged()`: `flagged`, or for an older decision what `forwarded` meant then.
+Readers that mean the gate or the report (Stage 1's route, the capture targets, the Stage 1
+predictors, the report's list of reported versions) keep reading `forwarded`. The ledger's
+`s1` is `rules` when Stage 1 flagged the version, else the route its reason names, else read
+from gate 1's code; the gate's codes themselves go to the ledger's funnel fields (`exit`,
+`entered`, `via`, ...; `docs/evaluation.md`, W6).
+
+The code that runs before this change (`3d9999a` and earlier) cannot read these fields
+(`Record` forbids unknown fields): a rollback past this change must first finish or give up
+the pending runs the new code wrote, and rebuilds of their reports fail on the old code.
+
+**The funnel** (`stages/funnel.py`) holds the gates as pure functions, with no I/O, so the
+live stages and the evaluation's predictors make the same decision: `signal(findings)` (any
+MEDIUM+ finding, `WEAK_ALONE` included, or a score of at least `GATE_SCORE` = 4), `gate1`
+(the bar, Stage 1's routes, an incomplete intel lookup, a batch sibling), `gate2` (the bar,
+install code, no usable base, a changed manifest entry point (`entry_manifest`), a changed
+runnable file (`runnable_index`: JS/TS sources, gyp files and what installing runs); a version
+without files exits), `gate3` (the bar over Stages 1-3's raw findings, or a name Stage 4 must
+look up), `stage4_entry` and `stage4_exit`, the keyed audit draw `audit_draw(salt, ref)` and
+the enforce-mode rates `AUDIT_RATES`. Since step 3 W5 the stages call them in **shadow mode**
+(decision 0030): Stage 1 records gate 1 (`triage.gated`), Stage 2 gate 2 per version against
+its `change.previous` (`funnel.code_facts` once per tree, a small `CodeDiff` per version),
+Stage 3 gate 3, and Stage 4 each version's entry or exit with `via`, `compare` and
+`would_compare`, counted in `correlate.json`'s `funnel` block. Nothing is dropped: Stage 2
+reads gate 1's survivors (today's routes plus the few the intel's signal adds), Stage 3 and
+Stage 4 read what they read before, and no finding or Stage 4 decision changes. The audit
+salt is `data/state/audit-salt` (`DataDir.audit_salt`). `collect`, `run` and `schedule system`
+take `--funnel shadow` (the default) or `--funnel enforce` (W9, built and tested, not deployed
+until the owner switches): Stage 2 also reads the audited gate-1 drops, Stage 3 analyses only
+what gate 2 or an audit let through, and Stage 4 works only on the versions that enter it,
+writing every other line through with one decision that names the gate that stopped it, so
+`correlate.jsonl` still has one line per triaged version
+([correlate.md](stages/correlate.md#the-funnel-in-enforce-mode-w9)). A pending run whose Stage 1
+has no gate codes is redone from Stage 1. Redoing Stage 1 (`run_stages` from Stage 1 or 2)
+first deletes the outputs it makes stale, `batches`, `static`, `ast` and `correlate` `.jsonl`
+(a re-score keeps `correlate.jsonl` until its own replaces it), so a tick killed during the
+redo resumes on the redo's own outputs, never on a mix of old and new ones.
+
+### Stage outputs are atomic
+
+A run's stage outputs are whole or absent, never torn. `collect` resumes a pending run from the
+first stage whose output is missing (`_resume_from`), so a truncated `static.jsonl` would count
+as a finished Stage 2, and the later stages would fail on it every tick for the 48 hours a run
+stays pending (`STAGES_CATCH_UP`).
+
+- **JSONL outputs** (`changes`, `skipped`, `triage`, `batches`, `static`, `ast`, `correlate`)
+  go through `write_jsonl`: streamed to `<name>.tmp` next to the target, synced to disk, then
+  renamed into place (`util/files.atomic_output`). An error removes the temp file and leaves
+  the target as it was; a temp file left by a killed tick is not an output (the resume ignores
+  it) and the next attempt overwrites it. One left in a run that is never resumed (and
+  `atomic_write`'s `.<name>.<pid>.<thread>.tmp`, such as the follow-on rewrite's) is deleted
+  when the run is pruned, with its intermediate outputs (`core/retention.py`, `TEMP_SUFFIX`).
+- **`correlate.jsonl`** stays streamed (never held in memory): it is written to
+  `correlate.jsonl.tmp`, the follow-on pass rewrites lines there, and it is renamed last, after
+  `correlate.json`, the follow-on index and `correlate-snapshot.json`. A run that has it has
+  all of Stage 4's outputs.
+- **JSON files** (`manifest.json`, the stage snapshots, `correlate.json`, `capture.json`,
+  `rescore.json`, `stages-given-up.json`, the report) are written whole with `atomic_write`.
+  The file that marks a step as done is written last: `triage.jsonl` after `triage.json` and
+  `triage-snapshot.json` (Stage 1's intel, decision 0029), `static.jsonl` after Stage 2's
+  snapshot, `capture-snapshot.json` (which `collect` takes as "captured") after
+  `capture.json`, and `correlate.jsonl` after Stage 4's snapshot.
 
 Ingest volume, measured once on 2026-10-27: about 6,000 distinct packages changed in roughly
 80 minutes of `_changes` sequence. That's on the order of 100k package changes per day, so

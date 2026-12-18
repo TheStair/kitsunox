@@ -5,26 +5,38 @@ that arrived later and writes a versioned dataset; `evaluate_live` folds it into
 Definitions are in `docs/evaluation.md` ("Live evaluation"); the owner's decisions behind them
 in decision 0019. In short:
 
-- **Population:** each version that entered Stage 4 in a finished run, counted once, in the
-  first run that recorded it. Excluded and counted: registry placeholders, OSV matches that
-  are only "projected" (decision 0005), `unverified` verdicts (behaviour truth), and benign
-  versions younger than D days at the label set's `fetched_at` (provisional). Versions
+- **Population:** each triaged version of a finished run (the ledger's rows; before the
+  funnel every one entered Stage 4), counted once, in the first run that recorded it.
+  Excluded and counted: registry placeholders, OSV matches that are only "projected"
+  (decision 0005), `unverified` verdicts (strict and behaviour truth), and benign versions
+  younger than D days at the label set's `fetched_at` (provisional). Versions
   captured more than `CATCH_UP_SPAN` after their release (catch-up runs read them after npm
   may have removed the malware, so their recall is survivor-biased) are reported apart, not in
   a window.
 - **Flagged:** in the run's report as the tick wrote it (a re-score is a secondary, recall-only
-  figure). A version reported only because its package's own OSV record covers it
-  (`npm.known-malware.self`, `self_known_only`) is flagged only where a reviewer verdict
-  decides its truth: never in the OSV matrices, and not where behaviour or strict truth falls
-  back to the OSV record (or its absence). Otherwise OSV labels would grade themselves.
-- **Truth:** *behaviour* (primary, "flag-worthy"): a reviewer verdict wins (`malicious` and
-  `unwanted` are positives, `benign` negative, `unverified` left out), then an OSV record;
-  *strict*: the same with `unwanted` a negative (malware only); each has a best and a worst
-  case that puts the `unverified` versions back (the pipeline right about every one of them,
-  or wrong about every one). *OSV* (alongside): an OSV record wins, then a seen verdict (an
-  `unverified` one counts as none); *OSV only*: verdicts ignored. npm takedowns without an
-  OSV record count only in a sensitivity row. Everything else is benign once settled.
-  Legacy `inconclusive` verdicts are `unverified` (decision 0015, addendum 2026-11-08).
+  figure), reached the way enforce mode would reach it (`via` `funnel` or `follow-on`, decision
+  0030): a report only an audit draw would make is left out of the headline and counted in
+  the `operated` matrix, which has every report. A version reported only because its
+  package's own OSV record covers it (`npm.known-malware.self`, `self_known_only`) is
+  flagged only where a reviewer verdict decides its truth: never in the OSV matrices, and not
+  where strict or behaviour truth falls back to the OSV record (or its absence). Otherwise OSV
+  labels would grade themselves.
+- **Truth:** *strict* (the headline, decision 0031): a reviewer verdict wins (`malicious` is
+  the positive, `benign` and a legacy `unwanted` negative, `unverified` left out), then an OSV
+  record; *behaviour* (secondary, kept only for continuity with window B): the same with a
+  legacy `unwanted` verdict a positive; each has a best and a worst case that puts the
+  `unverified` versions back (the pipeline right about every one of them, or wrong about
+  every one). *OSV* (alongside): an OSV record wins, then a seen verdict (an `unverified` one
+  counts as none, an `unwanted` one as not malware); *OSV only*: verdicts ignored. npm
+  takedowns without an OSV record count only in a sensitivity row. Everything else is benign
+  once settled. Legacy `inconclusive` verdicts are `unverified` (decision 0015, addendum
+  2026-11-08); new verdicts can't be `unwanted` (decision 0031).
+
+**The funnel** (step 3, W6): each gate's loss of reports (exact in shadow mode, which carries
+every drop on as the pipeline did before the gates; a Horvitz-Thompson estimate from the audit
+rows in enforce mode), the
+labelled positives by where the funnel stops them, why each miss happened (`MISS_CAUSES`), and
+what enforce mode would cost each run (`FunnelCost`).
 
 Inputs are files with recorded digests: the ledgers, the label set and the label sets before it
 (for when a version was first labeled), the takedown log, and the verdict log cut at the label
@@ -47,21 +59,37 @@ from typing import Final, Literal
 
 from pydantic import Field
 
-from kitsunox.core.models import Persisted, Record, Severity
+from kitsunox.core.models import Entered, Persisted, Record, Severity, Via
 from kitsunox.core.retention import HOLD_DAYS, HeldBlob, HoldReason
 from kitsunox.core.run import RunManifest
 from kitsunox.ecosystems.npm.rules.correlate import KnownMalwareSelf
 from kitsunox.evaluation.confirmations import TAKEDOWNS_DIR
-from kitsunox.evaluation.intervals import Rate, percent, wilson
+from kitsunox.evaluation.intervals import Rate, percent, wilson, zero_bound
 from kitsunox.evaluation.labels import MalwareLabel
-from kitsunox.evaluation.ledger import UNFINISHED_AFTER, Ledger, LedgerRow, ledgers
+from kitsunox.evaluation.ledger import (
+    UNFINISHED_AFTER,
+    Exit,
+    FunnelCost,
+    Ledger,
+    LedgerRow,
+    ledgers,
+)
+from kitsunox.evaluation.replay import (
+    ReplayOutcome,
+    miss_class,
+    read_replays,
+    replay_for,
+    replays_path,
+)
 from kitsunox.evaluation.sample import read_samples, sample_bound
 from kitsunox.reporting.markdown import text
 from kitsunox.reporting.verdicts import (
     KINDS,
     LEGACY,
     REASONS,
+    SEEN,
     VerdictRecord,
+    counted,
     current,
     read_verdicts,
 )
@@ -78,6 +106,7 @@ SELF_KNOWN_WEIGHT: Final = KnownMalwareSelf.weight
 _SEVERE: Final = frozenset({Severity.MEDIUM.value, Severity.HIGH.value, Severity.CRITICAL.value})
 
 Truth = Literal["behaviour", "strict", "osv", "osv-only"]
+HEADLINE: Final = "strict"  # the headline matrix (decision 0031; `behaviour` before it)
 Cell = Literal["M", "B"]
 Bound = Literal["best", "worst"]  # where `unverified` versions go (`truth`)
 
@@ -108,6 +137,9 @@ DEFAULT_WINDOWS: Final = (
 )
 ALL: Final = "all"
 CATCH_UP: Final = "catch-up"
+# The window of the funnel's runs (decision 0030): from the first run whose ledger records the
+# gates (`funnel_window`), added to every evaluation.
+FUNNEL_WINDOW: Final = "funnel"
 
 
 def parse_window(text: str) -> LiveWindow:
@@ -130,6 +162,12 @@ class RunInfo(Record):
     stage4_rules: str | None
     pipeline: str | None = Field(description="The ledger's `pipeline`, as sorted JSON.")
     rescored: bool = False
+    funnel: str | None = Field(
+        default=None, description="The funnel's mode (`shadow`, `enforce`); None: before it."
+    )
+    cost: FunnelCost | None = Field(
+        default=None, description="What enforce mode would have cost the run (the ledger's)."
+    )
 
 
 class LiveInputs(Record):
@@ -142,6 +180,9 @@ class LiveInputs(Record):
     verdict_lines: int = Field(description="Verdict lines recorded by `as_of` (used).")
     verdict_lines_total: int
     ledgers: dict[str, str] = Field(description="Ledger file name -> SHA-256.")
+    replays_sha256: str | None = Field(
+        default=None, description="SHA-256 of `replays.jsonl` (W10), if there was one."
+    )
 
 
 class LiveDatasetHeader(Persisted):
@@ -198,10 +239,47 @@ class LiveSample(Record):
     verdict_at: datetime | None = None
     verdict_tags: tuple[str, ...] = ()
     verdict_reason: str | None = Field(default=None, description="An unverified verdict's.")
+    # The funnel (`LedgerRow`; decision 0030). All at their defaults before it.
+    exit: Exit | None = None
+    exit_code: str | None = None
+    stratum: str | None = None
+    entered: Entered | None = None
+    batch_sibling: bool = False
+    install_unchanged: bool = False
+    audit_pi: float | None = None
+    audit_selected: bool = False
+    via: Via | None = None
+    compare: str | None = None
+    would_compare: bool = False
+    score_pre: float | None = None
+    replay: ReplayOutcome | None = Field(
+        default=None,
+        description="What full analysis said offline (`kitsunox funnel replay`), if replayed.",
+    )
 
     @property
     def key(self) -> tuple[str, str]:
         return (self.name, self.version)
+
+    @property
+    def headline_reported(self) -> bool:
+        """Reported the way enforce mode would report it: by the funnel or the follow-on pass,
+        not only through an audit draw (`via` `audit`). Every report before the funnel."""
+        return self.reported and self.via != "audit"
+
+    @property
+    def lost(self) -> bool:
+        """Reported, but enforce mode would reach the report only through an audit draw: a
+        gate's loss (exact in shadow mode, an audit catch in enforce mode)."""
+        return self.reported and self.via == "audit"
+
+    @property
+    def enforce_entered(self) -> bool:
+        """Enforce mode's Stage 4 work set: entered by the gates, a git dependency or the
+        follow-on pass (not an audit). Before the funnel every version entered."""
+        if self.entered is None:
+            return self.exit is None
+        return self.entered != "audit"
 
     @property
     def kind(self) -> str | None:
@@ -330,8 +408,11 @@ def build_live_dataset(
     takedowns, takedown_sha, scanned = _takedowns(sources, as_of)
     verdicts, verdict_digest, used, total = _verdicts(sources, as_of)
     current_reported = {
-        run_id: {row.key for row in lg.rows() if row.reported} for run_id, lg in rescored.items()
+        run_id: {row.key for row in lg.rows() if row.reported and row.via != "audit"}
+        for run_id, lg in rescored.items()
     }
+    replays = read_replays(sources.live)
+    replays_file = replays_path(sources.live)
 
     runs = {
         lg.header.run_id: RunInfo(
@@ -343,6 +424,8 @@ def build_live_dataset(
             stage4_rules=lg.header.stage4_rules,
             pipeline=json.dumps(lg.header.pipeline, sort_keys=True) if lg.header.pipeline else None,
             rescored=lg.header.run_id in rescored,
+            funnel=lg.header.mode,
+            cost=lg.header.funnel_cost,
         )
         for lg in tick
     }
@@ -359,6 +442,9 @@ def build_live_dataset(
                 continue
             seen.add(row.key)
             sample = _sample(row, lg, labels, first_set, takedowns, verdicts, reported_now)
+            replayed = replay_for(replays, lg.header.run_id, row.name, row.version)
+            if replayed is not None:
+                sample = sample.model_copy(update={"replay": replayed.outcome})
             count += 1
             body += compressor.compress(sample.model_dump_json(exclude_defaults=True).encode())
             body += compressor.compress(b"\n")
@@ -376,6 +462,9 @@ def build_live_dataset(
             verdict_lines=used,
             verdict_lines_total=total,
             ledgers={lg.path.name: lg.sha256 for lg in [*tick, *rescored.values()]},
+            replays_sha256=(
+                sha256_hex(replays_file.read_bytes()) if replays_file.exists() else None
+            ),
         ),
         runs=runs,
         unfinished=unfinished,
@@ -442,6 +531,18 @@ def _sample(
         verdict_at=verdict.at if verdict else None,
         verdict_tags=tuple(verdict.tags) if verdict else (),
         verdict_reason=verdict.reason if verdict else None,
+        exit=row.exit,
+        exit_code=row.exit_code,
+        stratum=row.stratum,
+        entered=row.entered,
+        batch_sibling=row.batch_sibling,
+        install_unchanged=row.install_unchanged,
+        audit_pi=row.audit_pi,
+        audit_selected=row.audit_selected,
+        via=row.via,
+        compare=row.compare,
+        would_compare=row.would_compare,
+        score_pre=row.score_pre,
     )
 
 
@@ -598,10 +699,11 @@ def truth(
 ) -> Cell | str:
     """`M`, `B`, or the reason the version is left out (see the module docstring).
 
-    Behaviour and strict truth: a verdict wins over an OSV record (a reviewer's `unwanted` or
-    `benign` stands), and an `unverified` one leaves the version out, unless `bound` puts it
-    back: `best` as what the pipeline decided (`flagged` -> M, else B), `worst` as the
-    opposite. OSV truth reads an `unverified` verdict as none."""
+    Strict and behaviour truth: a verdict wins over an OSV record (a reviewer's `benign`, or a
+    legacy `unwanted`, stands), and an `unverified` one leaves the version out, unless `bound`
+    puts it back: `best` as what the pipeline decided (`flagged` -> M, else B), `worst` as the
+    opposite. OSV truth reads an `unverified` verdict as none, and a verdict it falls back to
+    as strict truth does (a legacy `unwanted` is not malware)."""
     if sample.placeholder:
         return "placeholder"
     verdict = None if mode == "osv-only" else sample.kind
@@ -616,7 +718,7 @@ def truth(
     if sample.osv:
         return "M"
     if verdict is not None:
-        return _verdict_cell(verdict, strict=False)
+        return _verdict_cell(verdict, strict=True)
     if sample.projected:
         return "projected"
     if weak_takedowns and sample.takedown is not None:
@@ -626,7 +728,8 @@ def truth(
 
 
 def _verdict_cell(verdict: str, *, strict: bool) -> Cell | str:
-    """A seen verdict's cell: `unwanted` is a positive unless `strict` (malware only)."""
+    """A seen verdict's cell: a legacy `unwanted` is a positive only under behaviour truth
+    (`strict` False); every other view counts malware only (decision 0031)."""
     if verdict == "malicious" or (verdict == "unwanted" and not strict):
         return "M"
     return "B" if verdict in ("benign", "unwanted") else verdict
@@ -640,11 +743,12 @@ class _Config:
     weak: bool = False
     current: bool = False  # flagged = reported after a re-score
     bound: Bound | None = None
+    operated: bool = False  # flagged = any report, an audit's too (not the headline's)
 
     def flagged(self, sample: LiveSample) -> bool:
         if self.current and sample.reported_current is not None:
             return sample.reported_current
-        return sample.reported
+        return sample.reported if self.operated else sample.headline_reported
 
     def counted(self, sample: LiveSample) -> bool:
         """Flagged as this matrix counts it: a `self_known_only` report only where a reviewer
@@ -658,71 +762,104 @@ class _Config:
         if self.mode in ("osv", "osv-only"):
             return False
         kind = sample.kind
-        return kind in ("malicious", "unwanted", "benign") or (
-            kind == "unverified" and self.bound is not None
-        )
+        return kind in SEEN or (kind == "unverified" and self.bound is not None)
 
 
 def configs_for(d: int) -> tuple[_Config, ...]:
     """The matrices of a report whose headline benign delay is `d` days."""
     return (
-        _Config("behaviour", "behaviour", d),
-        _Config("behaviour/best", "behaviour", d, bound="best"),
-        _Config("behaviour/worst", "behaviour", d, bound="worst"),
         _Config("strict", "strict", d),
         _Config("strict/best", "strict", d, bound="best"),
         _Config("strict/worst", "strict", d, bound="worst"),
+        _Config("behaviour", "behaviour", d),
+        _Config("behaviour/best", "behaviour", d, bound="best"),
+        _Config("behaviour/worst", "behaviour", d, bound="worst"),
         _Config("osv", "osv", d),
         _Config("osv-only", "osv-only", d),
-        _Config("behaviour+takedowns", "behaviour", d, weak=True),
-        _Config("behaviour/rescored", "behaviour", d, current=True),
-        *(_Config(f"behaviour/D{x}", "behaviour", x) for x in D_SENSITIVITY if x != d),
+        _Config("strict+takedowns", "strict", d, weak=True),
+        _Config("strict/rescored", "strict", d, current=True),
+        _Config("operated", "strict", d, operated=True),
+        *(_Config(f"strict/D{x}", "strict", x) for x in D_SENSITIVITY if x != d),
     )
 
 
-FUNNEL: Final = (
-    "entered",
-    "s1 rule",
-    "s1 forwarded",
-    "s2 read",
+# The gate steps: how far the funnel takes a version (decision 0030), next to what each stage
+# flagged. A step passed counts the versions the gates didn't stop there (an audit carrying a
+# drop on doesn't count); before the funnel nothing was stopped.
+GATE_STEPS: Final = (
+    "triaged",
+    "s1 flagged",
+    "g1 passed",
     "s2 files",
     "s2 flagged",
+    "g2 passed",
     "s3 flagged",
+    "g3 passed",
+    "entered",
     "reported",
+    "operated",
 )
-MISS_CAUSES: Final = (
-    "not read by Stage 2",
-    "Stage 2 had no files",
-    "read, no finding",
-    "read, findings below the report bar",
-)
+# Why a labelled positive was not reported (by the headline): full analysis reports it, so the
+# gates lost it (it was reported only via an audit draw, or in shadow mode where every drop
+# Stage 2 read is analysed, or an offline replay says so: `kitsunox funnel replay`, W10);
+# every stage read it, or a replay did, and no rule reported it; its files were never read
+# (an operational loss, also a replay that found no files); or a stage never read it and
+# nothing shows what full analysis would have said.
+MISS_CAUSES: Final = ("gate-caused", "rule-caused", "operational", "unknown")
+EXITS: Final = ("g1", "g2", "g3", "no-files")
+# The loss table's row for versions no gate stopped that shadow mode compared with their
+# repository and enforce mode would not (`would_compare` False): a report resting on that
+# comparison is one enforce loses (`via` audit) without any gate dropping the version.
+COMPARE_LOSS: Final = "compare"
+LOSS_ROWS: Final = (*EXITS, COMPARE_LOSS)
+PASSED: Final = "passed"  # `positives_by_exit` of a version no gate stopped
 
 
 def funnel_steps(sample: LiveSample) -> tuple[str, ...]:
-    steps = ["entered"]
+    """The gate steps (`GATE_STEPS`) a version reached."""
+    steps = ["triaged"]
     if sample.s1 == "rules":
-        steps.append("s1 rule")
-    if sample.s1_forwarded:
-        steps.append("s1 forwarded")
-    if sample.s2 != "unread":
-        steps.append("s2 read")
+        steps.append("s1 flagged")
+    if sample.exit != "g1":
+        steps.append("g1 passed")
     if sample.s2 in ("clear", "flagged"):
         steps.append("s2 files")
     if sample.s2 == "flagged":
         steps.append("s2 flagged")
+    if sample.exit not in ("g1", "g2", "no-files"):
+        steps.append("g2 passed")
     if sample.s3 == "flagged":
         steps.append("s3 flagged")
-    if sample.reported:
+    if sample.exit is None:
+        steps.append("g3 passed")
+    if sample.enforce_entered:
+        steps.append("entered")
+    if sample.headline_reported:
         steps.append("reported")
+    if sample.reported:
+        steps.append("operated")
     return tuple(steps)
 
 
-def miss_cause(sample: LiveSample) -> str:
-    if sample.s2 == "unread":
-        return MISS_CAUSES[0]
-    if sample.s2 == "no-files":
-        return MISS_CAUSES[1]
-    return MISS_CAUSES[3] if sample.score > 0 else MISS_CAUSES[2]
+def miss_cause(sample: LiveSample, *, enforce: bool = False) -> str:
+    """Why the headline missed a version (`MISS_CAUSES`). `enforce`: its run was in enforce
+    mode, where Stage 4 ran its rules (the repository comparison, the follow-on, the
+    undeclared lookups) only on the versions that entered it (`entered`); a drop it only
+    wrote through was not read by every stage, so the ledger can't call it rule-caused, and
+    only a replay settles it. Before the funnel and in shadow mode Stage 4 read every
+    version."""
+    if sample.reported:
+        return "gate-caused"
+    if sample.exit == "no-files" or sample.s2 == "no-files":
+        return "operational"
+    legacy = sample.exit is None and sample.entered is None  # Stage 3 read what Stage 2 did
+    stage4 = not enforce or sample.entered is not None
+    read = sample.s2 in ("clear", "flagged") and (sample.s3 in ("clear", "flagged") or legacy)
+    if stage4 and read:
+        return "rule-caused"
+    if sample.replay is not None:  # a stage never read it live; the replay read what was kept
+        return miss_class(sample.replay)
+    return "unknown"
 
 
 class Missed(Record):
@@ -737,6 +874,8 @@ class Missed(Record):
     verdict: str | None
     tarball: bool
     score: float
+    exit: str | None = None
+    via: str | None = None
 
 
 class Timing(Record):
@@ -755,6 +894,49 @@ class RuleSets(Record):
         description="Rules that fired with more than one version."
     )
     single_version: bool
+
+
+class StratumLoss(Record):
+    """One audit stratum of a gate in enforce mode: its dropped versions, how many an audit
+    carried into Stage 4, how many of those were reported, and a 95% upper bound on the reports
+    the stratum lost (population x the Wilson upper bound, or `zero_bound` when none was)."""
+
+    population: int
+    audited: int
+    reports: int
+    upper: float | None
+
+
+class GateLoss(Record):
+    """The reports one gate (or `no-files`, or `compare`: a repository comparison only shadow
+    mode makes, `COMPARE_LOSS`) loses. Shadow mode analyses every drop, so its
+    loss is exact (`reports` of shadow runs); enforce mode analyses only the audited drops, so
+    the loss is a Horvitz-Thompson estimate over them (`sum(y / pi)`, variance
+    `sum(y (1 - pi) / pi^2)`), bounded per stratum and summed (`strata`, as `sample_bound`)."""
+
+    dropped: int = Field(
+        description="Versions the gate stopped (`exit`); for `compare`, the versions no gate "
+        "stopped that shadow mode compared and enforce mode would not."
+    )
+    reports: int = Field(description="Of those, reported only via an audit draw (`via` audit).")
+    drawn: int = Field(description="Of those, how many enforce mode's audit draw selects.")
+    exact: int = Field(description="Losses counted exactly (shadow runs).")
+    estimate: float = Field(description="`exact` plus the estimate from enforce runs.")
+    variance: float = Field(description="The estimate's variance (enforce runs only).")
+    upper: float | None = Field(
+        description="`exact` plus every enforce stratum's upper bound; None while a stratum "
+        "with drops has no audit."
+    )
+    strata: dict[str, StratumLoss] = Field(default_factory=dict)
+
+
+class Census(Record):
+    """Labelled positives (headline, strict truth) stopped at one exit, and how many were
+    reported."""
+
+    positives: int = 0
+    reported: int = Field(default=0, description="By the headline (`via` funnel or follow-on).")
+    operated: int = Field(default=0, description="Any report, an audit's too.")
 
 
 class WindowReport(Record):
@@ -781,12 +963,26 @@ class WindowReport(Record):
         description="Versions reported only by `npm.known-malware.self` (`self_known_only`).",
     )
     verdicts: dict[str, int] = Field(
-        default_factory=dict, description="Versions per verdict (malicious ... unverified)."
+        default_factory=dict,
+        description="Versions per verdict (malicious, benign, unverified; a legacy unwanted "
+        "counts as benign).",
     )
     unverified_reasons: dict[str, int] = Field(
         default_factory=dict, description="Unverified versions per reason (`none`: legacy)."
     )
     rule_sets: RuleSets
+    gate_loss: dict[str, GateLoss] = Field(
+        default_factory=dict,
+        description="Per gate (and `no-files`, `compare`): the reports it loses.",
+    )
+    positives_by_exit: dict[str, Census] = Field(
+        default_factory=dict,
+        description="Labelled positives by where the funnel stops them (`passed`: nowhere).",
+    )
+    reports_via: dict[str, int] = Field(
+        default_factory=dict,
+        description="Every report by how enforce mode reaches it (`legacy`: before the funnel).",
+    )
 
 
 class LiveReport(Persisted):
@@ -801,10 +997,74 @@ class LiveReport(Persisted):
     pending_runs: int
     misses: tuple[Missed, ...]
     malicious: tuple[str, ...] = Field(
-        description="`name@version` of every version labeled flag-worthy (headline truth: "
-        "malicious or unwanted)."
+        description="`name@version` of every version labeled malicious (headline, strict "
+        "truth; behaviour truth before decision 0031)."
     )
     sample_bound: dict[str, object] = Field(default_factory=dict)
+    costs: dict[str, FunnelCost] = Field(
+        default_factory=dict,
+        description="Per funnel run: what enforce mode would have cost it (`FunnelCost`).",
+    )
+    feed_hours: dict[str, float] = Field(
+        default_factory=dict, description="Per funnel run: the feed hours its window covers."
+    )
+
+
+@dataclass
+class _Loss:
+    dropped: int = 0
+    reports: int = 0
+    drawn: int = 0
+    exact: int = 0
+    ht: float = 0.0
+    variance: float = 0.0
+    strata: dict[str, list[int]] = field(default_factory=dict)  # population, audited, reports
+
+    def add(self, sample: LiveSample, enforce: bool) -> None:
+        self.dropped += 1
+        lost = sample.lost
+        self.reports += lost
+        self.drawn += lost and sample.audit_selected
+        sampled = enforce and sample.exit != "no-files" and sample.entered not in ENTERED_OTHERWISE
+        if not sampled:
+            self.exact += lost  # observed whatever the draw (shadow: every drop is analysed)
+            return
+        key = f"{sample.exit}:{sample.stratum or sample.exit_code}"
+        counts = self.strata.setdefault(key, [0, 0, 0])
+        counts[0] += 1
+        if sample.entered == "audit":
+            counts[1] += 1
+            if lost and sample.audit_pi:
+                pi = sample.audit_pi
+                counts[2] += 1
+                self.ht += 1 / pi
+                self.variance += (1 - pi) / (pi * pi)
+
+    def freeze(self) -> GateLoss:
+        strata = {}
+        for key, (population, audited, reports) in sorted(self.strata.items()):
+            share = wilson(reports, audited).high if reports else zero_bound(audited)
+            strata[key] = StratumLoss(
+                population=population,
+                audited=audited,
+                reports=reports,
+                upper=None if share is None else population * share,
+            )
+        bounds = [s.upper for s in strata.values()]
+        return GateLoss(
+            dropped=self.dropped,
+            reports=self.reports,
+            drawn=self.drawn,
+            exact=self.exact,
+            estimate=self.exact + self.ht,
+            variance=self.variance,
+            upper=None if None in bounds else self.exact + sum(b or 0.0 for b in bounds),
+            strata=strata,
+        )
+
+
+# Versions that enter Stage 4 whatever the audit draw: their reports are observed, not sampled.
+ENTERED_OTHERWISE: Final = ("git-dependency", "follow-on")
 
 
 @dataclass
@@ -829,6 +1089,9 @@ class _Window:
     reasons: Counter[str] = field(default_factory=Counter)
     run_ids: set[str] = field(default_factory=set)
     rule_versions: dict[str, set[int]] = field(default_factory=dict)
+    loss: dict[str, _Loss] = field(default_factory=dict)
+    census: dict[str, Census] = field(default_factory=dict)
+    via: Counter[str] = field(default_factory=Counter)
 
 
 def evaluate_live(
@@ -870,23 +1133,25 @@ def evaluate_live(
             )
             for c in configs
         }
-        headline = cells["behaviour"]
+        headline = cells[HEADLINE]
         for acc in targets:
             _add(acc, sample, run, configs, cells, d)
         if headline == "M" and not late:
             malicious.append(f"{sample.name}@{sample.version}")
-        if headline == "M" and not late and not sample.reported:
+        if headline == "M" and not late and not sample.headline_reported:
             misses.append(
                 Missed(
                     name=sample.name,
                     version=sample.version,
                     run_id=sample.run_id,
                     shape=sample.shape,
-                    cause=miss_cause(sample),
+                    cause=miss_cause(sample, enforce=run.funnel == "enforce"),
                     osv=sample.osv,
                     verdict=sample.kind,
                     tarball=sample.tarball,
                     score=sample.score,
+                    exit=sample.exit,
+                    via=sample.via,
                 )
             )
         if sample.osv and not sample.placeholder:
@@ -904,6 +1169,10 @@ def evaluate_live(
         pending_runs=len(header.pending),
         misses=tuple(sorted(misses, key=lambda m: (m.run_id, m.name, m.version))),
         malicious=tuple(sorted(malicious)),
+        costs={r: run.cost for r, run in sorted(header.runs.items()) if run.cost is not None},
+        feed_hours={
+            r: run.window_hours for r, run in sorted(header.runs.items()) if run.cost is not None
+        },
     )
 
 
@@ -921,15 +1190,22 @@ def _add(
     reviewed = sample.verdict is not None
     kind = sample.kind
     if kind is not None:
-        acc.verdicts[kind] += 1
+        acc.verdicts[counted(kind)] += 1
         if kind == "unverified":
             acc.reasons[sample.verdict_reason or "none"] += 1
     for c in configs:
         acc.matrices.setdefault(c.name, _Matrix()).add(cells[c.name], c.counted(sample), reviewed)
-    headline = cells["behaviour"]
-    behaviour = next((c for c in configs if c.name == "behaviour"), None)
-    counted = behaviour.counted(sample) if behaviour else sample.reported
-    acc.shapes.setdefault(sample.shape, _Matrix()).add(headline, counted, reviewed)
+    headline = cells[HEADLINE]
+    first = next((c for c in configs if c.name == HEADLINE), None)
+    hit = first.counted(sample) if first else sample.headline_reported
+    acc.shapes.setdefault(sample.shape, _Matrix()).add(headline, hit, reviewed)
+    if sample.reported:
+        acc.via[sample.via or "legacy"] += 1
+    if sample.exit is not None:
+        acc.loss.setdefault(sample.exit, _Loss()).add(sample, run.funnel == "enforce")
+    elif sample.compare is not None and not sample.would_compare:
+        # Only shadow mode compares beyond `would_compare`: exact, never drawn.
+        acc.loss.setdefault(COMPARE_LOSS, _Loss()).add(sample, enforce=False)
     for rule in sample.rules:
         rule_id, _, rest = rule.partition("@")
         version = rest.split(":", 1)[0]
@@ -940,26 +1216,34 @@ def _add(
     funnel = acc.funnel_m if headline == "M" else acc.funnel_b
     for shape in (sample.shape, ALL):
         funnel.setdefault(shape, Counter()).update(funnel_steps(sample))
-    if kind in ("malicious", "unwanted", "benign") and sample.confirmation_seen:
+    if kind in SEEN and sample.confirmation_seen:
         acc.confirmed += 1
-    if sample.reported:
+    if sample.headline_reported:
         column = 0 if headline == "M" else 1
         for rule_id in dict.fromkeys(r.split("@", 1)[0] for r in sample.rules):
             acc.rules.setdefault(rule_id, [0, 0])[column] += 1
     if headline != "M":
         return
+    census = acc.census.get(sample.exit or PASSED, Census())
+    acc.census[sample.exit or PASSED] = Census(
+        positives=census.positives + 1,
+        reported=census.reported + sample.headline_reported,
+        operated=census.operated + sample.reported,
+    )
+    flagged = sample.headline_reported
     for record in sample.osv:
-        acc.records[record] = acc.records.get(record, False) or sample.reported
+        acc.records[record] = acc.records.get(record, False) or flagged
     account = sample.publisher or "(unknown)"
-    acc.accounts[account] = acc.accounts.get(account, False) or sample.reported
+    acc.accounts[account] = acc.accounts.get(account, False) or flagged
     if sample.osv and sample.published_at is not None and sample.osv_published is not None:
         lag = sample.osv_published - sample.published_at
         for days in D_SENSITIVITY:
             if lag > timedelta(days=days):
                 acc.late[f"D{days}"] += 1
-    if not sample.reported:
+    if not flagged:
         kind = "new" if sample.new else "update"
-        acc.causes.setdefault(miss_cause(sample), Counter())[kind] += 1
+        cause = miss_cause(sample, enforce=run.funnel == "enforce")
+        acc.causes.setdefault(cause, Counter())[kind] += 1
         acc.misses_watched += sample.watched
 
 
@@ -978,8 +1262,10 @@ def _freeze(acc: _Window, header: LiveDatasetHeader) -> WindowReport:
         late_labels={f"D{d}": acc.late[f"D{d}"] for d in D_SENSITIVITY},
         recall_by_record=wilson(sum(acc.records.values()), len(acc.records)),
         recall_by_account=wilson(sum(acc.accounts.values()), len(acc.accounts)),
-        funnel_malicious={k: {s: v[s] for s in FUNNEL} for k, v in sorted(acc.funnel_m.items())},
-        funnel_benign={k: {s: v[s] for s in FUNNEL} for k, v in sorted(acc.funnel_b.items())},
+        funnel_malicious={
+            k: {s: v[s] for s in GATE_STEPS} for k, v in sorted(acc.funnel_m.items())
+        },
+        funnel_benign={k: {s: v[s] for s in GATE_STEPS} for k, v in sorted(acc.funnel_b.items())},
         miss_causes={
             c: dict(sorted(acc.causes[c].items())) for c in MISS_CAUSES if c in acc.causes
         },
@@ -997,6 +1283,9 @@ def _freeze(acc: _Window, header: LiveDatasetHeader) -> WindowReport:
             conflicting_rules=conflicts,
             single_version=len(stage4) <= 1 and len(pipeline) <= 1 and not conflicts,
         ),
+        gate_loss={g: acc.loss[g].freeze() for g in LOSS_ROWS if g in acc.loss},
+        positives_by_exit={g: acc.census[g] for g in (*EXITS, PASSED) if g in acc.census},
+        reports_via=dict(sorted(acc.via.items())),
     )
 
 
@@ -1070,24 +1359,38 @@ def _stats(values: Sequence[float]) -> Timing:
 
 
 MATRIX_TITLES: Final = {
-    "behaviour": "Flag-worthy, behaviour truth (verdict wins; headline)",
-    "behaviour/best": "Flag-worthy, best case (unverified as the pipeline decided)",
-    "behaviour/worst": "Flag-worthy, worst case (unverified the opposite)",
-    "strict": "Strict, malicious only (unwanted is a negative)",
-    "strict/best": "Strict, best case",
-    "strict/worst": "Strict, worst case",
+    "strict": "Malicious, strict truth (verdict wins; headline)",
+    "strict/best": "Malicious, best case (unverified as the pipeline decided)",
+    "strict/worst": "Malicious, worst case (unverified the opposite)",
+    "behaviour": "Behaviour truth, legacy unwanted a positive (window B continuity)",
+    "behaviour/best": "Behaviour truth, best case",
+    "behaviour/worst": "Behaviour truth, worst case",
     "osv": "OSV truth (OSV wins; verdict-only malicious kept)",
     "osv-only": "OSV only (verdicts ignored)",
+    "strict+takedowns": "Strict truth + takedowns as weak positives (sensitivity)",
+    "strict/rescored": "Strict truth, flagged = current report after re-scores (recall)",
+    "operated": "Strict truth, flagged = any report, audit catches included (operated)",
+}
+# The rows of reports written before decision 0031, when behaviour truth was the headline.
+LEGACY_TITLES: Final = {
     "behaviour+takedowns": "Behaviour truth + takedowns as weak positives (sensitivity)",
     "behaviour/rescored": "Behaviour truth, flagged = current report after re-scores (recall)",
 }
-HEADLINE: Final = "behaviour"  # the headline matrix
+SECONDARY: Final = "behaviour"  # kept beside the headline, for continuity with window B
 CONSERVATIVE: Final = "osv"  # the view no reviewer verdict can clear
 
 
 def matrix_title(key: str) -> str:
     """A matrix's row title (`MATRIX_TITLES`; the D sensitivity rows by their D)."""
-    return MATRIX_TITLES.get(key, key.replace("behaviour/D", "Behaviour truth, D = "))
+    if key in MATRIX_TITLES or key in LEGACY_TITLES:
+        return MATRIX_TITLES.get(key) or LEGACY_TITLES[key]
+    for prefix, title in (
+        ("strict/D", "Strict truth, D = "),
+        ("behaviour/D", "Behaviour truth, D = "),
+    ):
+        if key.startswith(prefix):
+            return title + key.removeprefix(prefix)
+    return key
 
 
 def render_live_markdown(report: LiveReport) -> str:
@@ -1134,7 +1437,7 @@ def render_live_markdown(report: LiveReport) -> str:
             )
         out += [
             "",
-            f"Recall by unit: version {percent(window.matrices['behaviour'].recall)}, "
+            f"Recall by unit: version {percent(window.matrices[HEADLINE].recall)}, "
             f"OSV record {percent(window.recall_by_record)}, "
             f"publisher account {percent(window.recall_by_account)}.",
             "Labels later than D days after the release: "
@@ -1153,8 +1456,8 @@ def render_live_markdown(report: LiveReport) -> str:
             )
             + ".",
             "",
-            "| Funnel | " + " | ".join(FUNNEL) + " |",
-            "|---|" + "---|" * len(FUNNEL),
+            "| Gate steps | " + " | ".join(GATE_STEPS) + " |",
+            "|---|" + "---|" * len(GATE_STEPS),
         ]
         for label, funnel in (
             ("malicious", window.funnel_malicious),
@@ -1162,13 +1465,16 @@ def render_live_markdown(report: LiveReport) -> str:
         ):
             for shape, steps in funnel.items():
                 out.append(
-                    f"| {label} {shape} | " + " | ".join(f"{steps[s]:,}" for s in FUNNEL) + " |"
+                    f"| {label} {shape} | "
+                    + " | ".join(f"{steps.get(s, 0):,}" for s in GATE_STEPS)
+                    + " |"
                 )
         if window.miss_causes:
             out += ["", "| Why missed | New | Update |", "|---|---|---|"]
             for cause, kinds in window.miss_causes.items():
                 out.append(f"| {cause} | {kinds.get('new', 0)} | {kinds.get('update', 0)} |")
             out.append(f"\n{window.misses_watched} of the misses are watched packages.")
+        out += _gate_lines(window)
         sets = window.rule_sets
         out += [
             "",
@@ -1194,6 +1500,7 @@ def render_live_markdown(report: LiveReport) -> str:
         out.append(f"| {label} | {t.n} | {t.median_h} | {t.p75_h} | {t.max_h} |")
     if any(isinstance(g, dict) and g.get("days") for g in report.sample_bound.values()):
         out += _sample_lines(report.sample_bound)
+    out += _cost_lines(report)
     out += [
         "",
         f"{len(report.misses)} labeled-malicious versions were not reported "
@@ -1202,15 +1509,111 @@ def render_live_markdown(report: LiveReport) -> str:
     return "\n".join(out) + "\n"
 
 
+def _gate_lines(window: WindowReport) -> list[str]:
+    """The window's funnel tables: reports by `via`, each gate's loss, labelled positives by
+    exit."""
+    if (
+        not window.gate_loss
+        and not window.positives_by_exit
+        and set(window.reports_via) <= {"legacy"}
+    ):
+        return []
+    reports = sum(window.reports_via.values())
+    out = [
+        "",
+        "Reports by how enforce mode reaches them: "
+        + (", ".join(f"{k} {v:,}" for k, v in window.reports_via.items()) or "none")
+        + ".",
+    ]
+    if window.gate_loss:
+        out += [
+            "",
+            "| Gate | Dropped | Reports lost (via audit) | Of them drawn | Exact | Estimate "
+            "| SD | 95% upper | Share of reports |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+        for gate, loss in window.gate_loss.items():
+            upper = "n/a" if loss.upper is None else f"{loss.upper:.1f}"
+            share = f"{loss.estimate / reports:.2%}" if reports else "n/a"
+            out.append(
+                f"| {gate} | {loss.dropped:,} | {loss.reports:,} | {loss.drawn:,} "
+                f"| {loss.exact:,} | {loss.estimate:.1f} | {math.sqrt(loss.variance):.1f} "
+                f"| {upper} | {share} |"
+            )
+        strata = [(g, k, s) for g, loss in window.gate_loss.items() for k, s in loss.strata.items()]
+        if strata:
+            out += [
+                "",
+                "| Enforce stratum | Dropped | Audited | Reported | 95% upper |",
+                "|---|---|---|---|---|",
+            ]
+            for _, key, stratum in strata:
+                upper = "n/a" if stratum.upper is None else f"{stratum.upper:.1f}"
+                out.append(
+                    f"| {key} | {stratum.population:,} | {stratum.audited:,} "
+                    f"| {stratum.reports:,} | {upper} |"
+                )
+    if window.positives_by_exit:
+        out += [
+            "",
+            "| Labelled positives by exit | Positives | Reported (headline) | Reported (any) |",
+            "|---|---|---|---|",
+        ]
+        for exit_, census in window.positives_by_exit.items():
+            out.append(
+                f"| {exit_} | {census.positives:,} | {census.reported:,} | {census.operated:,} |"
+            )
+    return out
+
+
+COST_COLUMNS: Final = (
+    ("triaged", "Triaged"),
+    ("read2", "Stage 2 read"),
+    ("stage2", "Stage 2 (enforce)"),
+    ("read3", "Stage 3 read"),
+    ("stage3", "Stage 3 (enforce)"),
+    ("stage4", "Stage 4 work (enforce)"),
+    ("audits", "Audits (enforce)"),
+    ("compared", "Compared"),
+    ("would_compare", "Would compare (enforce)"),
+)
+
+
+def _cost_lines(report: LiveReport) -> list[str]:
+    """What enforce mode would cost, per funnel run and per feed-hour over all of them."""
+    if not report.costs:
+        return []
+    hours = sum(report.feed_hours.values())
+    totals: Counter[str] = Counter()
+    rows = []
+    for run_id, cost in report.costs.items():
+        values = cost.model_dump()
+        totals.update(values)
+        rows.append(
+            f"| {run_id} | {report.feed_hours.get(run_id, 0):g} | "
+            + " | ".join(f"{values[k]:,}" for k, _ in COST_COLUMNS)
+            + " |"
+        )
+    per_hour = " | ".join(f"{totals[k] / hours:,.1f}" if hours else "n/a" for k, _ in COST_COLUMNS)
+    return [
+        "",
+        "## What enforce mode would cost (funnel runs)",
+        "",
+        "| Run | Feed hours | " + " | ".join(t for _, t in COST_COLUMNS) + " |",
+        "|---|---|" + "---|" * len(COST_COLUMNS),
+        f"| per feed-hour | {hours:g} | {per_hour} |",
+        *rows,
+    ]
+
+
 def _sample_lines(bound: Mapping[str, object]) -> list[str]:
     """The review sample's upper bounds on unlabeled malware (`sample.sample_bound`)."""
     out = [
         "",
-        "## Review sample: flag-worthy versions nobody labeled (95% upper bounds)",
+        "## Review sample: malicious versions nobody labeled (95% upper bounds)",
         "",
-        "| Group | Stratum | Population | Sampled | Reviewed | Malicious | Unwanted "
-        "| Upper bound |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Group | Stratum | Population | Sampled | Reviewed | Malicious | Upper bound |",
+        "|---|---|---|---|---|---|---|",
     ]
     for group, raw in bound.items():
         if not isinstance(raw, dict) or not raw.get("days"):
@@ -1220,13 +1623,13 @@ def _sample_lines(bound: Mapping[str, object]) -> list[str]:
             upper = b.get("upper")
             out.append(
                 f"| {group} | {name} | {b.get('population', 0):,} | {b.get('sampled', 0)} "
-                f"| {b.get('reviewed', 0)} | {b.get('malicious', 0)} | {b.get('unwanted', 0)} "
+                f"| {b.get('reviewed', 0)} | {b.get('malicious', 0)} "
                 f"| {'n/a' if upper is None else f'{upper:.2%}'} |"
             )
         share = raw.get("upper_share")
         if isinstance(share, float):
             out.append(
-                f"| {group} | weighted | | | | | | {share:.2%} (≤ {raw.get('upper_versions')} "
+                f"| {group} | weighted | | | | | {share:.2%} (≤ {raw.get('upper_versions')} "
                 "versions) |"
             )
     return out
@@ -1240,7 +1643,12 @@ class LogLine(Record):
     dataset_sha256: str
     label_set: str
     versions: int
-    malicious: int = Field(description="Flag-worthy versions (headline: malicious or unwanted).")
+    headline: Truth = Field(
+        default="behaviour",
+        description="The truth `malicious`, `recall` and `precision` use: `strict` since "
+        "decision 0031, `behaviour` (malicious or unwanted) in older lines.",
+    )
+    malicious: int = Field(description="Positive versions under the headline truth.")
     reported_malicious: int = Field(description="Of those, reported.")
     recall: float | None
     precision: float | None
@@ -1251,7 +1659,7 @@ class LogLine(Record):
     unverified: int | None = Field(
         default=None, description="Versions left out of both matrices: an unverified verdict."
     )
-    newly_labeled: int = Field(description="Flag-worthy versions not in the previous build.")
+    newly_labeled: int = Field(description="Headline positives not in the previous build.")
     newly_reported: int = Field(default=0, description="Of those, how many were reported.")
     sample_unreviewed: int = Field(
         default=0, description="Sampled versions with no verdict yet (any time)."
@@ -1274,7 +1682,7 @@ def write_live_report(
     the same dataset was logged last)."""
     json_path, md_path = live_paths(live, report.dataset)
     atomic_write(md_path, markdown.encode())
-    headline = report.windows[ALL].matrices["behaviour"]
+    headline = report.windows[ALL].matrices[HEADLINE]
     strict = report.windows[ALL].matrices["strict"]
     malicious = headline.tp + headline.fn
     log_path = live / "log.jsonl"
@@ -1289,6 +1697,7 @@ def write_live_report(
         dataset_sha256=report.dataset_sha256,
         label_set=report.dataset.removeprefix("live-"),
         versions=report.windows[ALL].versions,
+        headline=HEADLINE,
         malicious=malicious,
         reported_malicious=headline.tp,
         recall=headline.recall.value,
@@ -1308,7 +1717,7 @@ def write_live_report(
 
 
 def _malicious_keys(live: Path, dataset: str) -> set[str]:
-    """Versions labeled flag-worthy (headline truth) in a dataset's report."""
+    """Versions labeled malicious (headline truth) in a dataset's report."""
     path = live_paths(live, dataset)[0]
     try:
         return set(LiveReport.load_json(path.read_bytes()).malicious)
@@ -1328,6 +1737,17 @@ def read_log(path: Path) -> list[LogLine]:
     return lines
 
 
+def funnel_window(header: LiveDatasetHeader) -> LiveWindow | None:
+    """The funnel's window (`FUNNEL_WINDOW`): from the first run whose ledger records the gates
+    to the end of the day of the newest run; None before any."""
+    funnel = [run.as_of for run in header.runs.values() if run.funnel is not None]
+    if not funnel:
+        return None
+    last = max(run.as_of for run in header.runs.values()).astimezone(UTC)
+    end = datetime(last.year, last.month, last.day, tzinfo=UTC) + timedelta(days=1)
+    return LiveWindow(name=FUNNEL_WINDOW, start=min(funnel), end=end)
+
+
 def run_live_eval(
     sources: LiveSources,
     *,
@@ -1339,6 +1759,9 @@ def run_live_eval(
     """Build the dataset, evaluate it, write the report, its Markdown and a log line.
     `built_at` only goes into the log."""
     header, path, sha = build_live_dataset(sources, label_set_id=label_set_id)
+    funnel = funnel_window(header)
+    if funnel is not None and all(w.name != funnel.name for w in windows):
+        windows = (*windows, funnel)
     _, samples = read_live_dataset(path)
     report = evaluate_live(header, samples, dataset_sha256=sha, windows=windows, d=d)
     bound = sample_bound(
@@ -1361,12 +1784,26 @@ def run_live_eval(
     return report, line, path
 
 
+def audit_catch(row: LedgerRow) -> bool:
+    """An audited version (enforce mode's audit draw carries it into Stage 4: `entered`
+    `audit`, or every drop drawn) that was flagged: reported, a stage flagged it (Stage 1's
+    rules, Stage 2 or 3), or a finding reached MEDIUM. Its tarball and base are what an
+    audit's measure of a gate's loss rests on, so the hold keeps them (`audit`)."""
+    if not (row.audit_selected or row.entered == "audit"):
+        return False
+    if row.reported or row.forwarded or row.s1 == "rules" or "flagged" in (row.s2, row.s3):
+        return True
+    return any(rule.rpartition(":")[2] in _SEVERE for rule in row.rules)
+
+
 def hold_requests(data_root: Path, live: Path) -> list[tuple[str, HeldBlob]]:
     """What live evaluation asks the label hold (`core.retention`) to keep: the tarballs (and
-    diff bases) of reported versions in runs not pruned yet, of the review samples, and, for
-    good, of every version the newest live report labels malicious and of every version whose
-    current reviewer verdict is malicious (2026-11-12: the report lags the verdict by days, so
-    a malicious version could otherwise leave the 30-day hold before it was labeled)."""
+    diff bases) of reported versions in runs not pruned yet, of audited versions there that
+    were flagged (`audit`, `audit_catch`), of the review samples, and, for good, of every
+    version the newest live report labels malicious and of every version whose current
+    reviewer verdict is malicious (2026-11-12: the report lags the verdict by days, so a
+    malicious version could otherwise leave the 30-day hold before it was labeled). A labelled
+    audited version is held as `labeled`, which outranks `audit`."""
     runs = data_root / "runs"
     labeled: set[str] = set()
     entries = read_log(live / "log.jsonl")
@@ -1412,7 +1849,13 @@ def hold_requests(data_root: Path, live: Path) -> list[tuple[str, HeldBlob]]:
         for row in lg.rows():
             ref = f"{row.name}@{row.version}"
             why: HoldReason | None = (
-                "labeled" if ref in forever else "reported" if recent and row.reported else None
+                "labeled"
+                if ref in forever
+                else "reported"
+                if recent and row.reported
+                else "audit"
+                if recent and audit_catch(row)
+                else None
             )
             if why is None:
                 continue

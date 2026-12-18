@@ -263,15 +263,17 @@ def test_versions_confirmed_since_are_flagged_on_every_page(library: Library) ->
     assert entry is not None and "not part of the score" in entry.html
 
 
-def test_unwanted_and_unverified_verdicts_with_their_reason(library: Library) -> None:
+def test_unverified_verdicts_with_their_reason_and_no_unwanted(library: Library) -> None:
     entry = pages.entry_page(library, RUN, 1, TOKEN)
     assert entry is not None
-    for value in ("malicious", "unwanted", "benign", *(f"unverified:{r}" for r in REASONS)):
+    for value in ("malicious", "benign", *(f"unverified:{r}" for r in REASONS)):
         assert f'name="verdict" value="{value}"' in entry.html
     assert 'value="unverified"' not in entry.html and "<script" not in entry.html
+    assert 'value="unwanted"' not in entry.html  # retired (decision 0031)
     assert 'href="/verdicts"' in entry.html  # the header; the index links every category
     index = pages.verdicts_index(library).html
-    assert 'href="/verdicts/unwanted"' in index and 'href="/verdicts/unverified"' in index
+    assert 'href="/verdicts/benign"' in index and 'href="/verdicts/unverified"' in index
+    assert "/verdicts/unwanted" not in index and "Unwanted" not in index
     back = f"/runs/{RUN}/entries/1"
     status, location = post(
         library, {"run": RUN, "rank": "1", "verdict": "unverified:remote", "back": back}
@@ -285,11 +287,27 @@ def test_unwanted_and_unverified_verdicts_with_their_reason(library: Library) ->
     assert listed is not None and "Unverified (1)" in listed.html
     assert "Unverified</a>: 1 (remote payload 1)" in listed.html
     status, _ = post(library, {"run": RUN, "rank": "2", "verdict": "unwanted", "note": CRAFTED})
-    assert status == 303
-    unwanted = pages.verdicts_page(library, "unwanted", TOKEN)
-    assert unwanted is not None and "Unwanted (1)" in unwanted.html
-    assert "<script>" not in unwanted.html and "&lt;script&gt;" in unwanted.html
+    assert status == 400  # a form can't record the retired verdict
+    assert len(read_verdicts(library.root, "npm")) == 1
     assert pages.verdicts_page(library, "inconclusive") is None
+    assert pages.verdicts_page(library, "unwanted") is None
+
+
+def test_a_legacy_unwanted_verdict_is_listed_and_counted_as_benign(library: Library) -> None:
+    post(library, {"run": RUN, "rank": "2", "verdict": "benign", "note": CRAFTED})
+    path = verdicts_path(library.root, "npm")
+    path.write_text(path.read_text().replace('"benign"', '"unwanted"'))
+    (legacy,) = read_verdicts(library.root, "npm")
+    assert legacy.verdict == "unwanted"
+    listed = pages.verdicts_page(library, "benign", TOKEN)
+    assert listed is not None and "Benign (1)" in listed.html
+    assert '<span class="tag">was unwanted (legacy)</span>' in listed.html
+    assert "<script>" not in listed.html and "&lt;script&gt;" in listed.html
+    assert "Benign</a>: 1" in listed.html and "Unwanted" not in listed.html
+    entry = pages.entry_page(library, RUN, 2, TOKEN)
+    assert entry is not None
+    assert '<p class="verdict-now v-benign"><strong>Benign</strong>' in entry.html
+    assert "was unwanted (legacy)" in entry.html
 
 
 def test_a_legacy_inconclusive_verdict_shows_as_unverified_without_a_reason(

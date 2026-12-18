@@ -51,7 +51,7 @@ Every blob belongs to a **data class**, and each class has a lifetime measured f
   replayed: it gets `retention.json` (the pinned entries; its `keep_days` field now records
   the packument lifetime it was pruned at), `changes.jsonl` is compressed, and its
   intermediate outputs (`triage.jsonl`, `batches.jsonl`, `static.jsonl`, `ast.jsonl`) are
-  deleted. A pruned run's stage snapshots still count, so its small tarballs outlive its
+  deleted, with any temp file a killed write left behind (step 3 review). A pruned run's stage snapshots still count, so its small tarballs outlive its
   packuments; its `snapshot.json` doesn't.
 - **`--keep-days` keeps its meaning where it can**: it sets the `other` lifetime and, as
   before, the review queue's horizon (at least `QUEUE_DAYS`, 7). It no longer decides when a

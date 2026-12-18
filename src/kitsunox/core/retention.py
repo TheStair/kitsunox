@@ -47,14 +47,15 @@ what a late OSV label most often needs to read: npm deletes malicious tarballs w
 **The label hold** (decision 0019). Pins are decided once, from the label set of prune time, so
 a version labeled after its run was pruned had lost its tarball (51 of 139 in window A). The
 hold, `data/eval/live/hold.json`, keeps blobs `HOLD_DAYS` past their run whatever the class
-lifetime says: what live evaluation asks for (reported versions and their diff bases, the
-review sample). A version that is later labeled, or whose reviewer verdict is malicious
+lifetime says: what live evaluation asks for (reported versions and their diff bases, audited
+versions that were flagged and their bases (`audit`, since step 3), the review sample). A
+version that is later labeled, or whose reviewer verdict is malicious
 (`evaluation.live.hold_requests`), is held for good (`until` None). Labeled pins have their own
 budget, `HOLD_LABELED_CAP_BYTES`: past it the hold report warns, but a labeled pin is never
 dropped. The others are capped at `HOLD_CAP_BYTES`, counting only themselves: past it, the
-lower priority and older go first (`sample`, then `reported`). Until 2026-12-17 labeled pins
-counted against the one cap, so once they filled it every other pin was dropped (devlog
-2026-12-07). Blobs no longer on disk leave the hold. The old `small` reason (tarballs of at
+lower priority and older go first (`sample`, then `audit`, then `reported`). Until 2026-12-17
+labeled pins counted against the one cap, so once they filled it every other pin was dropped
+(devlog 2026-12-07). Blobs no longer on disk leave the hold. The old `small` reason (tarballs of at
 most 64 KB, 30 days) is covered by the `small-tarball` class; such entries are dropped when an
 old hold file is read.
 
@@ -93,6 +94,9 @@ MIB: Final = 1 << 20
 # them from the changes); its `correlate.jsonl`, report, stage snapshots and follow-on index
 # stay, since the ledger, the queue, the viewer and later runs' follow-on pass read those.
 INTERMEDIATE_OUTPUTS: Final = ("triage.jsonl", "batches.jsonl", "static.jsonl", "ast.jsonl")
+# What the atomic writers (`util/files`) name their temp files with; a pruned run loses any a
+# killed write left behind.
+TEMP_SUFFIX: Final = ".tmp"
 HOLD_FILE: Final = Path("eval") / "live" / "hold.json"  # under the data directory
 HOLD_DAYS: Final = 30
 # Reported and sampled pins. The owner approved ~10 GB for the hold (decision 0019).
@@ -104,8 +108,10 @@ HOLD_LABELED_CAP_BYTES: Final = 100 * 10**9
 # of one file per entry, `cache/<name>/`. Nothing else there is touched.
 CACHES: Final = ("static", "ast")
 CACHE_KEEP_DAYS: Final = 2
-HoldReason = Literal["labeled", "reported", "sample"]
-HOLD_PRIORITY: Final[tuple[HoldReason, ...]] = ("labeled", "reported", "sample")
+# `audit` (step 3, W10): an audited version that was flagged, with its diff base: the funnel's
+# audit draws are what measure each gate's losses (decision 0030), so a catch must stay readable.
+HoldReason = Literal["labeled", "reported", "audit", "sample"]
+HOLD_PRIORITY: Final[tuple[HoldReason, ...]] = ("labeled", "reported", "audit", "sample")
 DataClass = Literal["packument", "small-tarball", "tarball", "archive", "other"]
 DATA_CLASSES: Final[tuple[DataClass, ...]] = (
     "packument",
@@ -605,18 +611,34 @@ def _prune_run(
     return len(retained)
 
 
+def _temp_files(directory: Path) -> list[Path]:
+    """The temp files a killed write left in `directory` (`TEMP_SUFFIX`): `atomic_output`'s
+    `<name>.tmp` and `atomic_write`'s `.<name>.<pid>.<thread>.tmp`. Only a pruned run's are
+    taken, so nothing is still writing them (and writers hold `DataDir.lock()`, as the prune
+    does)."""
+    try:
+        return sorted(
+            p for p in directory.iterdir() if p.name.endswith(TEMP_SUFFIX) and p.is_file()
+        )
+    except FileNotFoundError:
+        return []
+
+
 def _drop_intermediates(run_dir: Path, failed: Callable[[Path, OSError], None]) -> tuple[int, int]:
     """Delete a pruned run's `INTERMEDIATE_OUTPUTS`, and the copies a re-score kept of them
     under `RESCORE_ORIGINALS` (nothing reads those either; the ledger reads only that
-    directory's `correlate.jsonl`, report and snapshots): files deleted, bytes freed. A file
+    directory's `correlate.jsonl`, report and snapshots), and any temp file a killed write left
+    behind in either (`_temp_files`: a tick OOM-killed while streaming `correlate.jsonl.tmp`
+    leaves gigabytes, and a run never resumed never overwrites it): files deleted, bytes
+    freed. A file
     that can't be deleted (a directory the reviewer's `kitsunox rescore` made without group
     write access, before it set the mode itself) is passed to `failed` and skipped: garbage
     collection, which frees far more, must still run."""
     files = size = 0
+    directories = (run_dir, run_dir / RESCORE_ORIGINALS)
     for path in (
-        directory / name
-        for directory in (run_dir, run_dir / RESCORE_ORIGINALS)
-        for name in INTERMEDIATE_OUTPUTS
+        *(directory / name for directory in directories for name in INTERMEDIATE_OUTPUTS),
+        *(left for directory in directories for left in _temp_files(directory)),
     ):
         try:
             found = path.stat().st_size

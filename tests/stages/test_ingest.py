@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -111,6 +111,26 @@ def test_jsonl_round_trip(tmp_path: Path) -> None:
     changes = [change("a", "1.0.0"), change("b", "1.0.0")]
     write_jsonl(tmp_path / "c.jsonl", changes)
     assert list(read_changes(tmp_path / "c.jsonl")) == changes
+
+
+def test_an_interrupted_jsonl_write_leaves_no_file_or_the_old_one(tmp_path: Path) -> None:
+    """A tick killed mid-write used to leave a truncated stage output that the next tick's
+    resume took as finished."""
+    path = tmp_path / "c.jsonl"
+
+    def interrupted() -> Iterator[Change]:
+        yield change("a", "1.0.0")
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        write_jsonl(path, interrupted())
+    assert list(tmp_path.iterdir()) == []
+    old = [change("b", "1.0.0")]
+    write_jsonl(path, old)
+    with pytest.raises(KeyboardInterrupt):
+        write_jsonl(path, interrupted())
+    assert list(read_changes(path)) == old
+    assert [p.name for p in tmp_path.iterdir()] == ["c.jsonl"]
 
 
 def popular_fixture() -> FakeEcosystem:
