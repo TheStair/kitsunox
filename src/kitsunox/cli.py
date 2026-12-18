@@ -17,11 +17,9 @@ from kitsunox import __version__
 from kitsunox.collect import (
     DEFAULT_KEEP_DAYS,
     RESCORE_INFO,
-    SANDBOX_RESULTS_ENV,
     collect,
     hold_now,
     rescore_run,
-    run_sandbox,
     run_stages,
     where,
 )
@@ -104,8 +102,6 @@ from kitsunox.reporting.verdicts import (
     verdict_label,
     verdict_record,
 )
-from kitsunox.sandbox.results import prune_sandbox
-from kitsunox.sandbox.select import DEFAULT_CAP
 from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.review import run_correlate_stage
 from kitsunox.stages.static import record_static
@@ -458,64 +454,6 @@ def report_cmd(run_id: str, data_dir: DataDirOption = DEFAULT_DATA_DIR) -> None:
     typer.echo(f"saved to {run_dir}/report/index.md")
 
 
-ResultsOption = Annotated[
-    Path | None,
-    typer.Option(
-        "--results",
-        help="Stage 5's results root: where you put package-analysis's results/ contents "
-        f"(default: {SANDBOX_RESULTS_ENV} from the environment or .env). Without one, nothing "
-        "is exported or imported.",
-    ),
-]
-
-
-def _sandbox_results(results: Path | None) -> Path | None:
-    if results is not None:
-        return results
-    try:
-        configured = env_value(SANDBOX_RESULTS_ENV)
-    except (OSError, UnicodeError) as exc:
-        typer.echo(f"{SANDBOX_RESULTS_ENV}: .env unreadable ({type(exc).__name__})", err=True)
-        return None
-    return Path(configured) if configured else None
-
-
-@app.command("sandbox")
-def sandbox_cmd(
-    run_id: str,
-    data_dir: DataDirOption = DEFAULT_DATA_DIR,
-    results: ResultsOption = None,
-    cap: Annotated[int, typer.Option(min=0, help="Versions exported per run.")] = DEFAULT_CAP,
-    replay: Annotated[
-        bool, typer.Option(help="Reproduce the run's recorded Stage 5 output; no import, export.")
-    ] = False,
-) -> None:
-    """Stage 5 on a run Stage 4 has processed: import package-analysis results from the results
-    root, then export the reported versions with install hooks for the airgapped analysis VM
-    (see docs/stages/sandbox.md); write sandbox.jsonl into the run directory."""
-    data = DataDir(data_dir)
-    run_dir = data.run_dir(run_id)
-    if not (run_dir / "correlate.jsonl").exists():
-        typer.echo(
-            f"no correlate.jsonl in {run_dir}: run `kitsunox correlate {run_id}` first", err=True
-        )
-        raise typer.Exit(code=2)
-    root = None if replay else _sandbox_results(results)
-    if root is not None and not root.is_dir():
-        typer.echo(f"results root {root} is not a directory", err=True)
-        raise typer.Exit(code=2)
-    try:
-        with data.lock():
-            summary = run_sandbox(data, run_id, root, None, cap=cap, replay=replay)
-    except DataDirBusyError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=2) from exc
-    typer.echo(summary)
-    if root is None and not replay:
-        typer.echo(f"no results root ({SANDBOX_RESULTS_ENV} or --results): nothing exported")
-    typer.echo(f"saved to {run_dir}/sandbox.jsonl")
-
-
 @app.command("queue")
 def queue_cmd(
     data_dir: DataDirOption = DEFAULT_DATA_DIR,
@@ -648,7 +586,7 @@ def verdict_cmd(
         str | None,
         typer.Option(
             help="NAME@VERSION the entry must be; refuses otherwise (a run's report is "
-            "rebuilt, and its ranks can move, when Stage 5 results or a rescore arrive)."
+            "rebuilt, and its ranks can move, when a rescore arrives)."
         ),
     ] = None,
     data_dir: DataDirOption = DEFAULT_DATA_DIR,
@@ -861,7 +799,6 @@ def collect_cmd(
             webhook = env_value(WEBHOOK_ENV)
         except (OSError, UnicodeError) as exc:  # a broken .env must not stop collection
             log(f"notify: off, .env unreadable ({type(exc).__name__})")
-    sandbox_results = _sandbox_results(None)
     data = DataDir(data_dir)
     try:
         with data.lock():
@@ -874,7 +811,6 @@ def collect_cmd(
                     keep_days=keep_days,
                     keep_repo_days=keep_repo_days,
                     log=log,
-                    sandbox_results=sandbox_results,
                 )
             except Exception as exc:
                 elapsed = datetime.now(UTC) - started
@@ -1188,7 +1124,6 @@ def data_prune(
                 is_archive=is_archive_url,
                 held=held,
             )
-            exports, results = prune_sandbox(data, labels.labels.keys())
             caches = prune_caches(data, now=now)
     except DataDirBusyError as exc:
         typer.echo(str(exc), err=True)
@@ -1196,7 +1131,7 @@ def data_prune(
     typer.echo(
         f"{len(report.runs_pruned)} runs pruned, {report.blobs_pinned} blobs pinned, "
         f"{report.blobs_deleted} blobs deleted ({report.bytes_freed / 1e9:.2f} GB freed); "
-        f"Stage 5: {exports} exports, {results} results removed; caches: "
+        f"caches: "
         f"{caches.files_deleted} entries unused for {CACHE_KEEP_DAYS} days deleted "
         f"({caches.bytes_freed / 1e9:.2f} GB); {hold}"
     )

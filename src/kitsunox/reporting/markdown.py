@@ -127,7 +127,6 @@ def render_index(report: Report) -> str:
             "adding those dependencies were not checked for their age and accounts.",
             "",
         ]
-    lines += _stage5_line(report)
     if not report.entries:
         return "\n".join([*lines, "Nothing to review in this run.", ""])
     lines += [
@@ -142,26 +141,6 @@ def render_index(report: Report) -> str:
             f"| {'yes' if entry.watched else ''} |"
         )
     return "\n".join([*lines, ""])
-
-
-def _stage5_line(report: Report) -> list[str]:
-    """What Stage 5 did with the run's reported versions; `sandbox.json` is our own output, but
-    its counts are read defensively (a non-integer shows as 0)."""
-    counts = report.sandbox.get("counts")
-    if not isinstance(counts, dict):
-        return []
-
-    def n(key: str) -> int:
-        value = counts.get(key)
-        return value if isinstance(value, int) and not isinstance(value, bool) else 0
-
-    hooks = n("selected") + n("deferred")
-    return [
-        f"Stage 5 (package-analysis, airgapped): {hooks:,} of {n('reported'):,} reported "
-        f"versions have install hooks; {n('analysed'):,} analysed, {n('pending'):,} awaiting "
-        f"analysis, {n('deferred'):,} over the cap.",
-        "",
-    ]
 
 
 def render_entry(entry: ReportEntry) -> str:

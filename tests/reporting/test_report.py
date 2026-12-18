@@ -32,7 +32,7 @@ from kitsunox.reporting.markdown import (
     text,
 )
 from kitsunox.reporting.publish import publish_report
-from kitsunox.reporting.report import build_report, stage_of
+from kitsunox.reporting.report import Report, build_report, stage_of
 from kitsunox.stages.correlate import LOW_CAP
 from kitsunox.stages.ingest import write_jsonl
 
@@ -122,37 +122,26 @@ def test_publish_is_byte_stable_and_replaces_old_pages(tmp_path: Path) -> None:
     assert (directory / "report" / "index.md").read_text().count("[a@1.0.1]") == 1
 
 
-def test_stage5_findings_join_the_report_once_stage5_has_run(tmp_path: Path) -> None:
+def test_stage5_output_is_ignored_and_old_reports_still_load(tmp_path: Path) -> None:
+    # Stage 5 was removed (decision 0022): a leftover sandbox.jsonl no longer changes the
+    # report, and a report.json written with the old `sandbox` block still loads.
     a = candidate("a", True, finding("npm.install-hook", Severity.MEDIUM, 3.0))
     b = candidate("b", True, finding("npm.install-hook", Severity.MEDIUM, 4.0))
     directory = run_dir(tmp_path, [a, b])
-    assert [e.name for e in build_report(directory).entries] == ["b", "a"]
     analysed = a.model_copy(
-        update={
-            "findings": (*a.findings, finding("sandbox.bait-exfil", Severity.CRITICAL, 10.0)),
-            "history": (
-                *a.history,
-                StageDecision(stage="sandbox", forwarded=True, reason="analysed (completed)"),
-            ),
-        }
+        update={"findings": (*a.findings, finding("sandbox.bait-exfil", Severity.CRITICAL, 10.0))}
     )
     write_jsonl(directory / "sandbox.jsonl", [analysed, b])
-    counts = {"reported": 2, "selected": 1, "deferred": 0, "analysed": 1, "pending": 0}
-    (directory / "sandbox.json").write_text(
-        json.dumps({"network": "airgapped", "counts": counts, "keys": {}})
-    )
+    (directory / "sandbox.json").write_text(json.dumps({"network": "airgapped", "counts": {}}))
     report = build_report(directory)
-    assert [e.name for e in report.entries] == ["a", "b"]
-    top = report.entries[0]
-    assert top.score == 13.0 and top.severity == Severity.CRITICAL
-    assert top.reason == "r"  # Stage 4's reason, not Stage 5's decision
-    assert top.stages[top.findings.index(analysed.findings[-1])] == "Stage 5: sandbox"
-    assert report.sandbox == {"network": "airgapped", "counts": counts}
-    index = render_index(report)
-    assert "Stage 5 (package-analysis, airgapped): 1 of 2 reported versions" in index
-    assert "1 analysed, 0 awaiting analysis, 0 over the cap" in index
-    (directory / "sandbox.json").write_text("[]")  # unreadable record: Stage 5 left out
-    assert build_report(directory).sandbox == {}
+    assert [e.name for e in report.entries] == ["b", "a"]
+    assert "sandbox" not in report.model_dump()
+    assert "Stage 5" not in render_index(report)
+    old = json.loads(report.model_dump_json())
+    old["sandbox"] = {"network": "airgapped", "counts": {"reported": 2}}
+    assert Report.load_json(json.dumps(old)) == report
+    assert Report.model_validate(old) == report
+    assert stage_of("sandbox.bait-exfil") == "other"
 
 
 def test_stage_of_rules() -> None:

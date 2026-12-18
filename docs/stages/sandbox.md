@@ -1,5 +1,9 @@
 # Stage 5: Dynamic analysis with OpenSSF package-analysis
 
+> **Superseded by [0022](../decisions/0022-stage5-removed.md) (2026-12-17): Stage 5 was removed.**
+> The code is deleted; the `v0.2.0-capstone` tag keeps it. This page stays as the record of
+> what was built and why; it no longer describes the pipeline.
+
 > **Status:** pipeline side built (export, import, rules, offline dependency bundles) and
 > wired into the CLI (`kitsunox sandbox`) and `collect` (only when a results root is
 > configured); reports include Stage 5's findings. The dynamic analysis itself is done by

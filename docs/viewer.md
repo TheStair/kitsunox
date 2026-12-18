@@ -52,8 +52,8 @@ malicious|unwanted|benign|reopened [--note TEXT] [--by NAME] [--probe]`, or `...
 own name, so the owner can tell its verdicts from theirs and override them), and `kitsunox
 verdicts [KIND]` lists them with the tally. `--reason` is required for `unverified` and refused
 for anything else. `--expect NAME@VERSION` refuses the call unless entry RANK is that version
-and says where it is now: a run's report is rebuilt, and its ranks can move, when Stage 5
-results or a rescore arrive later, so a rank copied earlier can point at another package
+and says where it is now: a run's report is rebuilt, and its ranks can move, when a rescore
+arrives later (or, before decision 0022 removed Stage 5, its results), so a rank copied earlier can point at another package
 (three re-review records hit the wrong version on 2026-11-10 and were restored). Records written before 2026-11-08 as `inconclusive` still load, shown as
 unverified with "no reason (was inconclusive)" until a newer record reclassifies them.
 
@@ -77,7 +77,7 @@ publish dependency-confusion and bug-bounty probes, often in bulk, and many carr
   with evidence that the follow spreads malware, benign when the follow is opt-in).
 - **Unverified** when we couldn't confirm what it does, with the reason: `gone` (unpublished or
   never captured), `remote` (the payload comes from a repository or URL we couldn't see),
-  `obfuscated` (we couldn't decode it; it waits for the sandbox) or `binary` (an unexplained
+  `obfuscated` (we couldn't decode it; there is no sandbox to run it since decision 0022) or `binary` (an unexplained
   native or binary payload). Code that is staged but not yet armed (it collects data but only
   sends it to 127.0.0.1) was "inconclusive" before; it fits none of the four definitions
   cleanly and is left to the owner case by case (flagged in the 2026-11-08 reclassification).

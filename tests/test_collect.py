@@ -256,34 +256,25 @@ def test_only_a_stage2_decision_to_retry_resumes_from_stage1(
     assert _resume_from(run_dir) == 1
 
 
-def test_stage5_runs_only_with_a_results_root(tmp_path: Path, registry: Router) -> None:
+def test_a_tick_runs_no_sandbox_stage(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Stage 5 was removed (decision 0022): its old setting is ignored, and nothing is exported.
+    results = tmp_path / "pa-results"
+    results.mkdir()
+    monkeypatch.setenv("KITSUNOX_SANDBOX_RESULTS", str(results))
     data = DataDir(tmp_path / "data")
     save_watchlist(data, AS_OF - timedelta(hours=1))
     save_labels(data)
     feed_from(registry, 0)
     log: list[str] = []
     tick = collect(data, now=AS_OF, log=log.append, clients=registry.client)
-    assert tick.manifest is not None
-    assert not any(line.startswith("sandbox") for line in log)
-    assert not (data.run_dir(tick.manifest.run_id) / "sandbox.jsonl").exists()
-
-    results = tmp_path / "pa-results"
-    results.mkdir()
-    feed_from(registry, 200)
-    log.clear()
-    later = collect(
-        data,
-        now=AS_OF + timedelta(hours=1),
-        log=log.append,
-        clients=registry.client,
-        sandbox_results=results,
-    )
-    assert later.manifest is not None and later.failed == ()
-    (line,) = [line for line in log if line.startswith("sandbox")]
-    # The mock serves no tarballs: the reported version can't be inspected, nothing exported.
-    assert line.startswith(f"sandbox {later.manifest.run_id}: 0 of "), line
-    assert "export: 0 jobs in " in line
-    assert (data.run_dir(later.manifest.run_id) / "sandbox.jsonl").exists()
+    assert tick.manifest is not None and tick.failed == ()
+    assert not any("sandbox" in line or "Stage 5" in line for line in log)
+    run_dir = data.run_dir(tick.manifest.run_id)
+    assert not [p.name for p in run_dir.iterdir() if p.name.startswith("sandbox")]
+    assert not (data.root / "sandbox").exists()
+    assert not any(results.iterdir())
 
 
 def test_a_rescore_redoes_the_stages_and_keeps_the_ticks_outputs(

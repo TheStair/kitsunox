@@ -1,8 +1,9 @@
 """npm semver ranges: a port of node-semver 7.7.4 plus npm-pick-manifest 11.0.3's version pick.
 
-Stage 5's offline dependency bundle has to choose the dependency versions npm 11.12.1 would
-choose inside the sandbox image, so this module follows the exact code npm ships rather than a
-reading of the semver spec. Sources (npm/cli tag `v11.12.1`, which commits its `node_modules`;
+Written for Stage 5's offline dependency bundle (removed, decision 0022); Stage 4 now uses it
+to resolve a git dependency's `semver:` range against the repository's tags as npm 11.12.1
+would (`gitdep.py`), so this module follows the exact code npm ships rather than a reading of
+the semver spec. Sources (npm/cli tag `v11.12.1`, which commits its `node_modules`;
 `NPM` = `https://github.com/npm/cli/blob/v11.12.1/`):
 
 - `NPM/node_modules/semver/internal/re.js`: the token regexes, including the "safe"
@@ -60,7 +61,7 @@ __all__ = [
     "valid_range",
 ]
 
-# The sandbox image (package-analysis rel-38) ships these; see the offline-dependency-bundle note.
+# The node and npm versions whose behaviour this module follows (package-analysis rel-38's image).
 NODE_VERSION: Final = "24.15.0"
 NPM_VERSION: Final = "11.12.1"
 

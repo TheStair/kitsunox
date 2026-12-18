@@ -6,11 +6,9 @@ by stage, and how the score adds up), and where to look (registry, file browser,
 repository at the compared commit). Manifests are left out: they are large and the findings
 already quote the parts that matter.
 
-The report is a pure function of `correlate.jsonl` and `correlate.json`, and, once Stage 5
-has rendered the run, `sandbox.jsonl` and `sandbox.json`: a reported version is then taken from
-`sandbox.jsonl` (Stage 4's candidate plus Stage 5's findings, which count in its score). No
-clock, sorted output, so the same inputs always give the same bytes. Stage 5 rewrites its
-output when results arrive, and the report is rebuilt after it (`collect.run_sandbox`).
+The report is a pure function of `correlate.jsonl` and `correlate.json`. No clock, sorted
+output, so the same inputs always give the same bytes. (Reports written while Stage 5 existed
+carry a `sandbox` block; it is dropped on load: decision 0022.)
 Every string from a package is untrusted; `reporting/markdown.py` escapes it for display.
 """
 
@@ -20,18 +18,16 @@ import json
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 from urllib.parse import quote
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from kitsunox.core.models import Candidate, Finding, Persisted, Record, Severity
 from kitsunox.core.run import RunManifest
-from kitsunox.sandbox.results import SANDBOX_INFO
 from kitsunox.stages.correlate import CORRELATE_INFO, LOW_CAP, CandidateFile, score
 from kitsunox.stages.correlate import STAGE_ID as CORRELATE_STAGE
 from kitsunox.stages.repo import ReleaseSource
-from kitsunox.stages.sandbox import SANDBOX_JSONL
 from kitsunox.util.files import atomic_write
 
 REPORT_DIR: Final = "report"
@@ -42,7 +38,6 @@ STAGE_NAMES: Final = {
     "agent.": "Stage 3: capabilities",
     "repo.": "Stage 4: repository",
     "correlate.": "Stage 4: correlation",
-    "sandbox.": "Stage 5: sandbox",
 }
 STAGE_OF_RULE: Final = {
     # Rules whose id prefix doesn't say which stage produced them.
@@ -124,11 +119,17 @@ class Report(Persisted):
     reported: int
     by_severity: dict[str, int]
     correlation: dict[str, object] = Field(description="`correlate.json`: label set, rules.")
-    sandbox: dict[str, object] = Field(
-        default_factory=dict,
-        description="From `sandbox.json`, if Stage 5 rendered the run: network and counts.",
-    )
     entries: tuple[ReportEntry, ...]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_stage5(cls, data: Any) -> Any:
+        """Reports written while Stage 5 existed (decision 0022 removed it) carry a `sandbox`
+        block, `{}` unless Stage 5 ran; it is dropped, so the queue, the viewer and a rescore
+        still read them."""
+        if isinstance(data, dict) and "sandbox" in data:
+            return {key: value for key, value in data.items() if key != "sandbox"}
+        return data
 
     def network_uncompared(self) -> tuple[int, bool]:
         """Versions Stage 4 could not compare with their repository because of the network,
@@ -166,9 +167,8 @@ def build_report(run_dir: Path) -> Report:
         count = len(versions)
     finally:
         versions.close()
-    stage5, sandbox = _stage5(run_dir)
     reported = sorted(
-        (stage5.get(str(c.change.new.ref), c) for c in forwarded),
+        forwarded,
         key=lambda c: (-_score(c), str(c.change.new.ref)),
     )
     entries = tuple(_entry(rank, c) for rank, c in enumerate(reported, start=1))
@@ -186,26 +186,7 @@ def build_report(run_dir: Path) -> Report:
         reported=len(entries),
         by_severity=dict(sorted(by_severity.items())),
         correlation=json.loads(info.read_bytes()) if info.exists() else {},
-        sandbox=sandbox,
         entries=entries,
-    )
-
-
-def _stage5(run_dir: Path) -> tuple[dict[str, Candidate], dict[str, object]]:
-    """Stage 5's view of the reported versions (by ref) and what the report shows of
-    `sandbox.json`; empty when Stage 5 hasn't rendered the run, or its record is unreadable
-    (`sandbox.jsonl` is written before `sandbox.json`)."""
-    try:
-        info = json.loads((run_dir / SANDBOX_INFO).read_bytes())
-        lines = (run_dir / SANDBOX_JSONL).read_bytes().splitlines()
-    except OSError, ValueError:
-        return {}, {}
-    if not isinstance(info, dict):
-        return {}, {}
-    candidates = (Candidate.model_validate_json(line) for line in lines if line.strip())
-    return (
-        {str(c.change.new.ref): c for c in candidates},
-        {"network": info.get("network"), "counts": info.get("counts")},
     )
 
 
@@ -283,7 +264,8 @@ def _entry(rank: int, candidate: Candidate) -> ReportEntry:
 
 
 def _stage4_reason(candidate: Candidate) -> str:
-    """Why Stage 4 reported it (Stage 5 adds a decision after Stage 4's)."""
+    """Why Stage 4 reported it (its last decision; reports from before decision 0022 may hold
+    a Stage 5 decision after Stage 4's)."""
     decisions = [d for d in candidate.history if d.stage == CORRELATE_STAGE]
     return (decisions or list(candidate.history))[-1].reason
 

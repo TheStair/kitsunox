@@ -1,5 +1,9 @@
 # 0014: Stage 5 uses OpenSSF package-analysis instead of our own runner
 
+> **Superseded by [0022](0022-stage5-removed.md) (2026-12-17): Stage 5 was removed.**
+> The code is deleted; the `v0.2.0-capstone` tag keeps it. This page stays as the record of
+> what was built and why; it no longer describes the pipeline.
+
 **Date:** 2026-10-30
 **Status:** Accepted (the project owner, 2026-10-30). Amended 2026-10-30: package-analysis
 runs airgapped, with no online mode ([Network decision](#network-decision)).

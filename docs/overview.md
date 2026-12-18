@@ -6,8 +6,9 @@ the npm ecosystem.
 
 Each stage is cheaper and more over-inclusive than the one after it: metadata triage, static diff
 heuristics, AST capability analysis, correlation (including published-tarball vs. git-repo
-diffing), and later an optional Docker sandbox. Every flagged change gets a report showing which
-named, weighted rules fired and the evidence behind them.
+diffing). Every flagged change gets a report showing which named, weighted rules fired and the
+evidence behind them. There is no dynamic analysis: Stage 5, the Docker sandbox, was removed in
+step 2 ([decision 0022](decisions/0022-stage5-removed.md)).
 
 > **Status:** Stage 0 (ingest) works for npm. No detection stages yet. See
 > [`devlog.md`](devlog.md) for current progress.

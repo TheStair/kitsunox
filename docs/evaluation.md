@@ -315,8 +315,8 @@ Target sizes for the first iteration: ~500 known-bad (with as many shape A as we
 - Decryption and extraction go through the same `ArtifactTree` safe-extractor the pipeline uses:
   no execution, path-traversal and bomb guards. Extraction targets a temp directory that is
   deleted after the run, or happens in memory.
-- No `npm`, `node`, or `npx` on the host, ever. Dynamic analysis of samples happens only in the
-  Stage 5 sandbox once it's designed and reviewed.
+- No `npm`, `node`, or `npx` on the host, ever. There is no dynamic analysis of samples: the
+  Stage 5 sandbox was removed in step 2 ([0022](decisions/0022-stage5-removed.md)).
 - `tests/fixtures/` holds **only hand-written, inert snippets** that mimic patterns (e.g. a
   `package.json` with a `postinstall` pointing at a file, a string that is a long base64 blob).
   Never real malware.

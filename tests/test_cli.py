@@ -12,7 +12,6 @@ from typer.testing import CliRunner
 from conftest import AS_OF, Router
 from kitsunox import __version__, cli
 from kitsunox.cli import app
-from kitsunox.collect import SANDBOX_RESULTS_ENV
 from kitsunox.core.run import DataDir, IngestRequest, PopularityMode, record_ingest
 from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REPLICATE_URL, NpmEcosystem
 from kitsunox.notify import Message, Tick, TickRecord, append_tick, read_ticks
@@ -166,32 +165,12 @@ def test_ast_needs_static_first(tmp_path: Path, router: Router) -> None:
     assert result.stdout.startswith("0 versions, 0 to review")
 
 
-def test_sandbox_needs_stage4_and_a_results_directory(
-    tmp_path: Path, router: Router, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv(SANDBOX_RESULTS_ENV, raising=False)
-    monkeypatch.chdir(tmp_path)  # no .env
-    data = tmp_path / "data"
-    run_id = recorded_run(data, router)
-    args = ["sandbox", run_id, "--data-dir", str(data)]
-    assert runner.invoke(app, args).exit_code == 2  # no correlate.jsonl
-    (data / "runs" / run_id / "correlate.jsonl").write_text("")
-    result = runner.invoke(app, args)
-    assert result.exit_code == 0, result.output
-    assert result.stdout.startswith("0 of 0 reported versions have install hooks")
-    assert "nothing exported" in result.stdout
-    missing = runner.invoke(app, [*args, "--results", str(tmp_path / "absent")])
-    assert missing.exit_code == 2 and "not a directory" in missing.output
-    results = tmp_path / "results"
-    results.mkdir()
-    monkeypatch.setenv(SANDBOX_RESULTS_ENV, str(results))
-    result = runner.invoke(app, args)
-    assert result.exit_code == 0, result.output
-    assert "export: 0 jobs in " in result.stdout
-    replayed = runner.invoke(app, [*args, "--replay"])
-    assert replayed.exit_code == 0 and "export:" not in replayed.stdout
-    with DataDir(data).lock():
-        assert runner.invoke(app, args).exit_code == 2
+def test_there_is_no_sandbox_command(tmp_path: Path, router: Router) -> None:
+    # Stage 5 was removed (decision 0022).
+    run_id = recorded_run(tmp_path, router)
+    result = runner.invoke(app, ["sandbox", run_id, "--data-dir", str(tmp_path)])
+    assert result.exit_code == 2
+    assert "sandbox" not in runner.invoke(app, ["--help"]).stdout
 
 
 def test_collect_posts_a_daily_summary_and_a_crash_once_a_day(

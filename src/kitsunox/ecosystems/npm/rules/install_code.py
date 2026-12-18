@@ -719,14 +719,14 @@ ROTATION_PROLOGUE: Final = re.compile(
 class InstallScriptObfuscated(BaseRule):
     """A file `npm install` runs is obfuscated (javascript-obfuscator's `_0x` identifiers, the
     `static.obfuscated` test, on the first 256 KiB kept of each install file). The code runs
-    with the user's privileges at install and reading it says nothing about what it does, so
-    only a sandbox run (Stage 5) can; HIGH puts it in front of Stage 5's per-run cap and of the
-    queue. For an update, only an obfuscated file that is new to the install code or changed
-    counts: the same bytes ran before.
+    with the user's privileges at install and reading it says nothing about what it does
+    (Stage 5's sandbox, which could have shown it, was removed: decision 0022); HIGH puts it in
+    front of the queue. For an update, only an obfuscated file that is new to the install code
+    or changed counts: the same bytes ran before.
 
     Added 2026-10-31 at the owner's request ("flag it"): five packages reviewed as inconclusive
     run obfuscated code at install (`sppurt`, `motionchart-cli`, `sino-bc-cli`, `whybug`,
-    `calculatorscool346`), scored 3-11, some outside Stage 5's cap of 30.
+    `calculatorscool346`), scored 3-11, some outside Stage 5's cap of 30 at the time.
 
     v2 (2026-11-01): also javascript-obfuscator output whose identifiers were renamed (no
     `_0x`), by its string-array rotation prologue, `while(!![]){try{const x=parseInt(`, which
