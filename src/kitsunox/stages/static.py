@@ -42,6 +42,7 @@ from kitsunox.core.rules import ArtifactRule, FileMatch, FileRule, rules_fingerp
 from kitsunox.core.run import STATIC_SNAPSHOT, DataDir, EcosystemFactory
 from kitsunox.ecosystems.npm.rules.artifact import RULES as NPM_ARTIFACT_RULES
 from kitsunox.ecosystems.npm.rules.metadata import has_install_hook
+from kitsunox.lang.effects import IMPORTABLE, UnnamedLoad, unnamed_load
 from kitsunox.rules.disguised import CLAIMS
 from kitsunox.rules.partial import omitted_files, partial_summary
 from kitsunox.rules.signatures import KnownSignature
@@ -201,18 +202,52 @@ class ContentCache:
             self.store.close()
 
 
-# Files npm ships that never run: documentation, type declarations, source maps, tests.
+# Files npm ships that never run: documentation, type declarations, source maps, tests, by
+# their extension or directory (`non_executing`).
 NON_EXECUTING: Final = re.compile(
-    r"(?:^|/)(?:readme|changelog|license|contributing|history|security)[^/]*$"
-    r"|\.(?:md|markdown|mdx|txt|rst|d\.ts|d\.mts|d\.cts|map)$"
+    r"\.(?:md|markdown|mdx|txt|rst|d\.ts|d\.mts|d\.cts|map)$"
     r"|(?:^|/)(?:docs?|examples?|test|tests|__tests__|fixtures?)/",
     re.IGNORECASE,
 )
+# Documentation by its name (`README`, `CHANGELOG.md`, `LICENSE`, `HISTORY`, `SECURITY.md`).
+# Step 4 W4: a name counts only for a file that isn't code (`CODE_EXTENSIONS`). Until then
+# `lib/history.js` or `security.js` was documentation, so an exfiltration URL in it was LOW.
+DOC_NAMES: Final = re.compile(
+    r"(?:^|/)(?:readme|changelog|license|contributing|history|security)[^/]*$",
+    re.IGNORECASE,
+)
+# Extensions of code that runs: the source and script extensions but JSON, which is data.
+CODE_EXTENSIONS: Final = SOURCE_EXTENSIONS - {"json", "json5"}
+
+
+def non_executing(path: str) -> bool:
+    """Whether `path` is a file npm ships that never runs: a documentation, type declaration
+    or source-map extension, a documentation, example or test directory (`NON_EXECUTING`), or
+    a documentation name on a file that isn't code (`DOC_NAMES`, `CODE_EXTENSIONS`)."""
+    if NON_EXECUTING.search(path):
+        return True
+    return DOC_NAMES.search(path) is not None and file_extension(path) not in CODE_EXTENSIONS
+
+
+class FileDemotion:
+    """How Stage 2 lowers a match in a file that doesn't run (`_demoted`), versioned like a
+    rule so that a change shows in the ledger's `stage2` fingerprint. Not in `ContentCache`'s:
+    the cache holds matches before they are lowered.
+    2 (step 4 W4): a documentation name counts only for a file that isn't code
+    (`non_executing`), and nothing is lowered as documentation, a test or data when the
+    package loads code it doesn't name (`LoadedFiles.unnamed`)."""
+
+    id: Final = "static.file-demotion"
+    version: Final = 2
+
+
+FILE_DEMOTION: Final = FileDemotion()
 # Round 5 (L): files named as tests, stories or mocks, which a test runner or Storybook loads,
 # never `npm install` or `require`: `chatPorts.test.ts`, `MultiHostDesign.stories.tsx`,
 # `alb_api_proxy.test.js`, `__mocks__/`, `test_x.py`, `x_test.go`. A test directory is in
 # `NON_EXECUTING` already. Either way a file the package's install hooks or entry points load
-# (`LoadedFiles`) is never taken for one: attackers put payloads in `test/` and run them.
+# (`LoadedFiles`) is never taken for one: attackers put payloads in `test/` and run them. Nor
+# is any file when the package loads code it doesn't name (step 4 W4, `LoadedFiles.unnamed`).
 TEST_FILES: Final = re.compile(
     r"(?:^|/)[^/]+[._-](?:test|spec)\.[cm]?[jt]sx?$"
     r"|(?:^|/)[^/]+\.(?:stories|story)\.[cm]?[jt]sx?$"
@@ -227,6 +262,10 @@ DOCS_NOTE: Final = " Only in a file that doesn't run (documentation, types, a so
 TEST_NOTE: Final = (
     " Only in a test file (`*.test.js`, `*.spec.ts`, a story, a mock), which neither the"
     " install hooks nor the entry points load."
+)
+UNNAMED_NOTE: Final = (
+    " Not lowered as documentation, a test or data: the package loads code it doesn't name"
+    " ({where}), so this file may run."
 )
 # `static.hardcoded-ip` v3 (F4b): files that hold data, not code that runs: markup and tables,
 # lockfiles, notices, tests named `*.test.js` / `*.spec.ts` (NON_EXECUTING has `.txt` and test
@@ -316,15 +355,19 @@ def _demoted(
     loaded: Container[str] = frozenset(),
 ) -> FileMatch:
     """`match` made LOW with a note when it is not new or is in a file that doesn't run.
-    `loaded`: the files the version's install hooks and entry points load (`LoadedFiles`),
-    which never count as documentation or tests."""
+    `loaded`: the files that may run (`LoadedFiles`: what the version's install hooks and entry
+    points load, and every file when the package loads code it doesn't name), which never
+    count as documentation, tests or data. A match kept only for the latter says so."""
     if match.severity in (Severity.INFO, Severity.LOW):
         return match
+    doc = non_executing(path)
+    ip_data = match.rule_id == HardcodedIp.id and IP_DATA_FILES.search(path) is not None
+    test = TEST_FILES.search(path) is not None
     if _key(match) in before and not always_new(match):
         note = previous_note
-    elif NON_EXECUTING.search(path) and path not in loaded:
+    elif doc and path not in loaded:
         note = DOCS_NOTE
-    elif match.rule_id == HardcodedIp.id and IP_DATA_FILES.search(path):
+    elif ip_data and path not in loaded:
         note = IP_DATA_NOTE
     elif (
         match.rule_id == HardcodedIp.id
@@ -332,9 +375,18 @@ def _demoted(
         and _metadata_url(content, match.line)
     ):
         note = IP_METADATA_NOTE
-    elif TEST_FILES.search(path) and path not in loaded:
+    elif test and path not in loaded:
         note = TEST_NOTE
     else:
+        if (
+            (doc or ip_data or test)
+            and isinstance(loaded, LoadedFiles)
+            and not loaded.named(path)
+            and (where := loaded.unnamed(path)) is not None
+        ):
+            return match.model_copy(
+                update={"explanation": match.explanation + UNNAMED_NOTE.format(where=where)}
+            )
         return match
     return match.model_copy(
         update={
@@ -422,7 +474,7 @@ class BaseFiles:
             self._anywhere = frozenset(
                 _key(m)
                 for path, content in sorted(self.tree.items())
-                if not NON_EXECUTING.search(path)
+                if not non_executing(path)
                 for m in _path_matches(cache, path, content)
             )
         return self._anywhere
@@ -466,12 +518,12 @@ def content_matches(
     return [_demoted(m, item.path, before, note, manifest, loaded) for m in matches]
 
 
-def _npm_loaded(tree: Tree, install: Mapping[str, bytes] | None) -> frozenset[str]:
+def _npm_loaded(tree: Tree, install: Mapping[str, bytes] | None) -> Mapping[str, bytes]:
     from kitsunox.ecosystems.npm.entry import load_sources
     from kitsunox.ecosystems.npm.install import install_sources
 
     sources = install_sources(tree) if install is None else install
-    return frozenset(sources) | frozenset(load_sources(tree))
+    return {**sources, **load_sources(tree)}
 
 
 def _npm_install(tree: Tree) -> Mapping[str, bytes]:
@@ -480,9 +532,41 @@ def _npm_install(tree: Tree) -> Mapping[str, bytes]:
     return install_sources(tree)
 
 
+def _npm_unnamed(tree: Tree, loaded: Mapping[str, bytes]) -> UnnamedLoad | None:
+    """Where the package's JavaScript or TypeScript loads or builds code it doesn't name
+    (`lang.effects.unnamed_load`), its `where` as `` `path` line N: code ``, or None: the
+    first (by path) that may run any file, else the first computed `import(...)`. Read: what
+    the install hooks and entry points load (with a hook's inline code), and every other code
+    file that isn't itself documentation or a test (`bin` scripts, modules nothing names): a
+    file that never runs loads nothing."""
+    from kitsunox.lang.javascript import language_for
+
+    files = dict(loaded)
+    for path in tree:
+        if path not in files and not non_executing(path) and not TEST_FILES.search(path):
+            files[path] = tree[path]
+    imported = None
+    for path in sorted(files):
+        language = language_for(path)
+        found = unnamed_load(files[path], language) if language is not None else None
+        if found is None:
+            continue
+        found = found._replace(where=f"`{path}` {found.where}")
+        if found.any_file:
+            return found
+        imported = imported or found
+    return imported
+
+
 LOADED_BY_ECOSYSTEM: Final[
-    dict[str, Callable[[Tree, Mapping[str, bytes] | None], frozenset[str]]]
+    dict[str, Callable[[Tree, Mapping[str, bytes] | None], Mapping[str, bytes]]]
 ] = {"npm": _npm_loaded}
+# Where a version's code loads code it doesn't name (step 4 W4, `LoadedFiles.unnamed`), given
+# its tree and what its install hooks and entry points load. An ecosystem without an entry
+# here is never taken to.
+UNNAMED_BY_ECOSYSTEM: Final[
+    dict[str, Callable[[Tree, Mapping[str, bytes]], UnnamedLoad | None]]
+] = {"npm": _npm_unnamed}
 # What a tree's install runs (npm: `install_sources`), worked out once per version for gate 2
 # (`funnel.code_facts`) and `LoadedFiles`. Gate 2 is npm's: a version of an ecosystem without
 # an entry here gets no gate-2 code.
@@ -492,9 +576,12 @@ INSTALL_BY_ECOSYSTEM: Final[dict[str, Callable[[Tree], Mapping[str, bytes]]]] = 
 
 
 class LoadedFiles(Container[str]):
-    """The files a version's install hooks and entry points load, in its ecosystem's terms
-    (npm: `install_sources` and `load_sources`), worked out on the first question: only a
-    MEDIUM or higher match in a documentation or test path asks. An ecosystem with no such
+    """The files of a version that may run, in its ecosystem's terms: what its install hooks
+    and entry points load (npm: `install_sources` and `load_sources`; `named`), and, when its
+    code loads code it doesn't name (`unnamed`; step 4 W4), every file (a computed `require`,
+    or a file read handed to `eval`) or every module Node's ESM loader runs (a computed
+    `import(...)`: `lang.effects.IMPORTABLE`). Worked out on the first question: only a MEDIUM
+    or higher match in a documentation, test or data path asks. An ecosystem with no such
     function loads nothing Stage 2 knows of. `install`: what the tree's install runs, when the
     caller has worked it out already (gate 2 does, for every version)."""
 
@@ -504,13 +591,34 @@ class LoadedFiles(Container[str]):
         self.ecosystem = ecosystem
         self.tree = tree
         self.install = install
-        self._paths: frozenset[str] | None = None
+        self._sources: Mapping[str, bytes] | None = None
+        self._unnamed: tuple[UnnamedLoad | None] | None = None
+
+    def _loaded(self) -> Mapping[str, bytes]:
+        if self._sources is None:
+            loaded = LOADED_BY_ECOSYSTEM.get(self.ecosystem)
+            self._sources = loaded(self.tree, self.install) if loaded is not None else {}
+        return self._sources
+
+    def named(self, path: object) -> bool:
+        """`path` is loaded by name by the install hooks or entry points."""
+        return path in self._loaded()
+
+    def unnamed(self, path: str) -> str | None:
+        """Where the version's code loads code it doesn't name that may be `path` (`` `path`
+        line N: code ``), or None."""
+        if self._unnamed is None:
+            find = UNNAMED_BY_ECOSYSTEM.get(self.ecosystem)
+            self._unnamed = (find(self.tree, self._loaded()) if find is not None else None,)
+        found = self._unnamed[0]
+        if found is None or not (found.any_file or file_extension(path) in IMPORTABLE):
+            return None
+        return found.where
 
     def __contains__(self, path: object) -> bool:
-        if self._paths is None:
-            loaded = LOADED_BY_ECOSYSTEM.get(self.ecosystem)
-            self._paths = loaded(self.tree, self.install) if loaded is not None else frozenset()
-        return path in self._paths
+        if self.named(path):
+            return True
+        return isinstance(path, str) and self.unnamed(path) is not None
 
 
 def _all_ips_shown(content: bytes, matches: Sequence[FileMatch]) -> bool:
@@ -723,7 +831,7 @@ def _keep_rank(path: str, head: bytes) -> int:
     extension = file_extension(path)
     if path == "package.json" or name == "binding.gyp" or extension in CLAIMS:
         return 0
-    if NON_EXECUTING.search(path) or TEST_FILES.search(path):
+    if non_executing(path) or TEST_FILES.search(path):
         return 3
     if extension not in SOURCE_EXTENSIONS:
         return 3
@@ -733,8 +841,10 @@ def _keep_rank(path: str, head: bytes) -> int:
 
 
 # Version 2 (step 4 W3): a file is binary by `util.binary.looks_binary`, not by one NUL byte.
+# Version 3 (step 4 W4): code named like documentation (`lib/history.js`) is the package's
+# own code (rank 1), not documentation (rank 3; `non_executing`).
 PARTIAL_POLICY: Final = KeepPolicy(
-    version=2,
+    version=3,
     max_file_bytes=PARTIAL_FILE_BYTES,
     max_kept_bytes=PARTIAL_KEPT_BYTES,
     text=source_file,

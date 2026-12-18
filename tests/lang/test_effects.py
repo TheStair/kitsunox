@@ -1,14 +1,21 @@
 """`lang.effects`: chmod modes, `createRequire` uses, named environment reads, install guards
 (small, inert JavaScript; nothing here runs)."""
 
+import itertools
+
 import pytest
 
 from kitsunox.lang.effects import (
+    IMPORTABLE,
+    MAX_TAINT_DEPTH,
+    MAX_TAINT_ROUNDS,
+    UnnamedLoad,
     chmod_modes,
     env_read_by_name,
     guard_only,
     requires_only_json,
     requires_only_resolve,
+    unnamed_load,
 )
 
 
@@ -163,3 +170,87 @@ def test_env_read_by_name(code: str, ok: bool) -> None:
 )
 def test_guard_only(code: str, ok: bool) -> None:
     assert guard_only(js(code), "javascript") is ok
+
+
+@pytest.mark.parametrize(
+    ("code", "where"),
+    [
+        ("const m = require(name);", "line 1: require(name)"),
+        # A computed `import` first: what can run any file wins.
+        ("import(a);\nrequire(b)", "line 2: require(b)"),
+        ("import(a);\neval(readFileSync(b))", "line 2: eval(readFileSync(b))"),
+        (
+            'eval(fs.readFileSync("CHANGELOG.md", "utf8"))',
+            'line 1: eval(fs.readFileSync("CHANGELOG.md", "utf8"))',
+        ),
+        (
+            "const t = fs.readFileSync(p).toString();\nconst u = t.trim();\nnew Function(u)();",
+            "line 3: new Function(u)",
+        ),
+        (
+            "vm.runInThisContext(String(require('fs').readFileSync(f)))",
+            "line 1: vm.runInThisContext(String(require('fs').readFileSync(f)))",
+        ),
+        (
+            "const s = readFileSync(x);\nmodule._compile(`${s}`, f)",
+            "line 2: module._compile(`${s}`, f)",
+        ),
+        ("let t;\nt = await readFileSync(p) + '';\nFunction('a', t)", "line 3: Function('a', t)"),
+        # `require.extensions` can make any file run, `.json` or not.
+        (
+            'require.extensions[".md"] = f; require(path.join(d, "x.json"))',
+            'line 1: require(path.join(d, "x.json"))',
+        ),
+        # A parse error doesn't hide it.
+        ("let q = 1 +;\nrequire(z)", "line 2: require(z)"),
+    ],
+)
+def test_unnamed_load(code: str, where: str) -> None:
+    assert unnamed_load(js(code), "javascript") == UnnamedLoad(where, any_file=True)
+
+
+def test_a_computed_import_runs_only_modules() -> None:
+    """Node's ESM loader refuses `import("./README.md")`: only `IMPORTABLE` files can run."""
+    code = js("await import(`./locale/${lang}.js`);\nimport(a)")
+    found = UnnamedLoad("line 1: import(`./locale/${lang}.js`)", any_file=False)
+    assert unnamed_load(code, "javascript") == found
+    assert {"js", "mjs", "cjs"} == IMPORTABLE  # not `.ts` under `node_modules`, nor `.md`
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'const x = require("./a"); import("./b"); require(`./c.js`); require("./d" + "e");',
+        'const p = path.join(__dirname, "package.json"); require(p);',
+        'require(path.join(dir, "package.json"))',
+        "__webpack_require__(12); module.require(x); require.resolve(x); require()",
+        'const t = fs.readFileSync(p, "utf8"); console.log(eval("1+1"));',
+        "const t = readFileSync(p); log(t); eval(other);",
+        "fs.readFile(p, (e, t) => eval(t))",  # only `readFileSync` is followed
+    ],
+)
+def test_not_an_unnamed_load(code: str) -> None:
+    assert unnamed_load(js(code), "javascript") is None
+
+
+def test_unnamed_load_limits() -> None:
+    found = unnamed_load(js("const a: string = require(name as string);"), "typescript")
+    assert found is not None and found.where == "line 1: require(name as string)"
+    found = unnamed_load(js("require(" + "a" * 100 + ")"), "javascript")
+    assert found is not None and found.where == f"line 1: require({'a' * 72}..."
+    assert unnamed_load(b" " * (16 * 1024 * 1024 + 1) + b"require(x)", "javascript") is None
+
+
+def test_unnamed_load_bounds() -> None:
+    """A member of a read's value carries it; past `MAX_TAINT_ROUNDS` names in a chain or
+    `MAX_TAINT_DEPTH` nested expressions, the value is no longer followed."""
+    found = unnamed_load(js("eval(readFileSync(p).body)"), "javascript")
+    assert found is not None and found.any_file
+    names = [f"a{i}" for i in range(MAX_TAINT_ROUNDS + 2)]
+    chain = "\n".join(f"const {b} = {a};" for a, b in itertools.pairwise(names))
+    short = js(f"const a0 = readFileSync(p);\n{chain}\neval(a{MAX_TAINT_ROUNDS - 1});")
+    assert unnamed_load(short, "javascript") is not None
+    long = js(f"const a0 = readFileSync(p);\n{chain}\neval(a{MAX_TAINT_ROUNDS + 1});")
+    assert unnamed_load(long, "javascript") is None
+    deep = "(" * (MAX_TAINT_DEPTH + 1) + "readFileSync(p)" + ")" * (MAX_TAINT_DEPTH + 1)
+    assert unnamed_load(js(f"eval({deep})"), "javascript") is None

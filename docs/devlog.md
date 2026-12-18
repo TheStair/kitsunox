@@ -2,6 +2,64 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-18: step 4 W4: code named like documentation is code, and unnamed loads keep docs' findings
+
+**Stage(s):** Stage 2 (`stages/static.py`: `non_executing`, `_demoted`, `LoadedFiles`,
+`PARTIAL_POLICY` 3), a parse-tree helper (`lang/effects.py`: `unnamed_load`), the ledger's
+`stage2` fingerprint (`evaluation/ledger.py`).
+**Context:** Stage 2 lowers a MEDIUM+ match in a file that never runs. The bypass analysis
+showed two holes: any file *named* like documentation counted, whatever its extension
+(`lib/history.js` and `security.ts` were documentation), and a documentation, test or data
+file the package runs without naming it (a computed `require`, `eval(fs.readFileSync(...))`)
+was lowered because nothing named it. See
+[static.md](stages/static.md#documentation-like-names-step-4-w4-2026-12-18).
+
+### Decisions
+- **A documentation name counts only on a file that isn't code**: the code extensions are
+  W3's `SOURCE_EXTENSIONS` without JSON. `HISTORY`, `LICENSE`, `CHANGELOG.md` stay
+  documentation; `lib/history.js`, `security.ts`, `README.js` are code. Directories and
+  documentation extensions are unchanged.
+- **Unnamed loads**: a computed `require` (not of a `.json` path) or a `readFileSync` result
+  reaching `eval`/`Function`/`vm`/`_compile` anywhere in code that may run means every file
+  may run, so nothing is lowered as documentation, a test or data, and the match says where
+  the load is. Code that never runs (tests, docs) is not read for it.
+- **A computed `import()` only makes JavaScript modules may-run.** The first build treated it
+  like `require`; on the 27 copied live runs that kept 2 benign releases MEDIUM that step 3
+  lowered (`@hublo/sentinel` source maps, `kage-baileys` README), both behind an `import(...)`.
+  Node's ESM loader can't run a `.md` or `.map` file, nor strip types from `.ts` under
+  `node_modules`, so the case was narrowed to `.js`/`.mjs`/`.cjs`. This is a design fix from
+  the live replay, not a threshold.
+- **Versioned as `static.file-demotion` v2** in the ledger's `stage2` fingerprint (with W3's
+  `TEXT_READING`, which W3's docstring said was there but wasn't), not in the content cache's
+  fingerprint: the cache holds matches before they are lowered, so no slow tick.
+  `PARTIAL_POLICY` 3: the keep order now ranks `lib/history.js` as the package's own code.
+
+### Challenges
+- **What "the package has a computed `require`" means.** Package-wide would let any test
+  helper's `require(file)` keep every README's matches. Read instead: what the hooks and
+  entry points load plus every code file outside documentation and test paths (so `bin`
+  scripts and unnamed modules count).
+- **Data files.** `static.hardcoded-ip`'s data-file demotion (`.html`, `.txt`, ...) ignored
+  `LoadedFiles`; left so, `eval(readFileSync("notes.txt"))` would still be lowered. It now
+  takes the same guard.
+
+### Evaluation snapshot
+- 27 copied runs: 27 MEDIUM+ matches lowered as documentation (none as tests or data), **0 in
+  code files with documentation names**; 3 kept now, on 3 versions all reported in the replay
+  baseline. Offline replay of the four step-3 runs against `ws-w3`: **M1 98 → 98, M2 70 → 70,
+  0 added, 0 removed** (acceptance "0 extra items a day": met). Development slices:
+  11,677 tarballs as new packages, 0 code files with documentation names among the lowered
+  MEDIUM+ matches; 17 matches in 9 tarballs kept for an unnamed load (agent skill pages,
+  test modules), an upper bound since most live versions have a base. DataDog not measured
+  (checkpoint 1).
+
+### Open questions / next steps
+- `module.require(x)`, `createRequire(...)(x)` and aliases of `require` are not followed (W5
+  adds aliases in Stage 3); `fs.readFile` callbacks and `fs.promises.readFile` are not
+  followed to `eval`.
+- `npm.artifact.install-stub` keeps its own text-file list by name (`readme*`, `license*`); a
+  stub whose hook fails the install runs nothing else, so it was left.
+
 ## 2026-12-18: step 4 W3: one NUL byte no longer makes a file binary
 
 **Stage(s):** Stage 2 (`util/binary.py`, `stages/static.py`, `rules/static.py`,

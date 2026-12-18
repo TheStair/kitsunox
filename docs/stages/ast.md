@@ -1430,6 +1430,11 @@ a complete description of what the install code does, read from the parse tree
   shape: `tttt-ts@3.0.0` and `lockpicks@0.8.0-go.11` compare their platform package's version
   (S1). `import(...)` of a computed path, and any file naming `require.extensions`, keep it.
 
+`lang/effects.py` also holds `unnamed_load` (step 4 W4), which Stage 2 uses, not Stage 3: a
+computed `require` or `import`, or a `readFileSync` result handed to `eval` or `Function`,
+means a file named like documentation or a test may run, so Stage 2 doesn't lower its
+matches ([static.md](static.md#documentation-like-names-step-4-w4-2026-12-18)).
+
 S7 and S8 join the shapes an update whose hook is new may have (`ADDED_HOOK_SHAPES`). Measured
 with the replay harness on the live verdicts and on `vm-day1` (numbers in the proposal): 21
 benign versions explained (S7 9, S8 7, the two refinements 5), no positive or unverified

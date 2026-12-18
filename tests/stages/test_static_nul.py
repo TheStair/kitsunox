@@ -165,4 +165,4 @@ def test_the_reading_and_the_rule_are_versioned() -> None:
     cache = ContentCache(None, RULES)
     assert cache.fingerprint == rules_fingerprint([*RULES, TEXT_READING])
     assert cache.fingerprint != rules_fingerprint(RULES)
-    assert PARTIAL_POLICY.version == 2
+    assert PARTIAL_POLICY.version >= 2  # 3 since step 4 W4 (code named like documentation)

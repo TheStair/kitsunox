@@ -61,11 +61,15 @@ uv run kitsunox eval run <dataset> --predictor pipeline   # end to end: what the
   On `vm-day1` this cost one malicious sample (`esoftplay@0.0.248`, which moved its Telegram
   code into new files; 8 other releases of the family are still reported); in the live queue
   about 27 of 46 exfil-endpoint reports with a base had the literal in another base file. A match
-  only in a file that never runs (`NON_EXECUTING`: README and other docs, `.md`, `.d.ts`,
-  source maps, `docs/`, `examples/`, `test/`; since round 5 also test-named files,
+  only in a file that never runs (`non_executing`: README and other docs, `.md`, `.d.ts`,
+  source maps, `docs/`, `examples/`, `test/`; a documentation name such as `HISTORY` or
+  `SECURITY` only on a file that isn't code since step 4 W4,
+  [below](#documentation-like-names-step-4-w4-2026-12-18); since round 5 also test-named files,
   `TEST_FILES`: `*.test.js`, `*.spec.ts`, `*.stories.tsx`, `__mocks__/`, `test_*.py`,
   `*_test.go`) is LOW as well, unless the version's install hooks or entry points load it
-  (`LoadedFiles`: npm's `install_sources` and `load_sources`), since round 5; at first only for
+  (`LoadedFiles`: npm's `install_sources` and `load_sources`), since round 5, or the package
+  loads code it doesn't name (a computed `require`, a file read handed to `eval`; step 4 W4);
+  at first only for
   `exfil-endpoint`, for every rule since the second pass (no malicious `vm-day1` sample lost;
   `@atairo/qixi` was MEDIUM for an IP in a bundled dependency's README). Findings
   are kept, so a reviewer still sees them and they still add to the score. On `vm-day1` it
@@ -159,7 +163,7 @@ or `None` (not read).
   the whole stream (`util.hashing.IntegrityCheck`): a mismatch is the same `IntegrityError` as
   a whole read's. A connection cut mid-stream restarts the download (retried, then
   `TransientFetchError`, decision 0009).
-- **What is kept** (`PARTIAL_POLICY`, version 2 since step 4 W3): every text file up to 16
+- **What is kept** (`PARTIAL_POLICY`, version 2 since step 4 W3, 3 since W4): every text file up to 16
   MB, 64 MB in all. A file is binary when its first 8 KiB look binary
   (`util.binary.looks_binary`: a binary format's magic number, or under 70% printable; until
   version 2, one NUL byte), what `analyse` skips anyway, unless its extension is a source one
@@ -169,11 +173,13 @@ or `None` (not read).
   largest first (`_keep_rank`, `partial_policy`): `package.json`, `binding.gyp`, the paths the
   version's install hooks name in its metadata and text under a binary format's name first,
   then the package's own code, then `node_modules/` code and JSON, then the rest
-  (documentation, types, source maps, tests, data).
+  (documentation, types, source maps, tests, data; `non_executing`, so since version 3 a code
+  file named like documentation, `lib/history.js`, is the package's own code).
 - **What is stored**: a deterministic tar.gz re-pack of the kept files plus a manifest
   (`util/partial.py`), recorded in `static-snapshot.json` and the immutable index under
-  `GET <tarball url> partial=2` (the policy's version; `partial=1` before step 4 W3, which a
-  version 2 read never serves) with the tarball's URL and the content type
+  `GET <tarball url> partial=3` (the policy's version; `partial=1` before step 4 W3 and
+  `partial=2` before W4, which a later read never serves) with the tarball's URL and the
+  content type
   `application/vnd.kitsunox.partial+gzip`. A re-score serves it from the run's snapshot; Stages
   3 and 4 read it through the immutable index; retention, pins and the hold treat it as the
   version's captured artifact. Stage 4 does not
@@ -304,6 +310,96 @@ bytes never makes printable text binary), and twins in `test_disguised.py`,
   `static.nul-in-source` (LOW) and nothing else; under version 2 at most 455 omitted
   "binary" files would be kept (their 512-byte heads read as text; mostly PDF.js cmaps) and
   71 kept ones omitted (cmaps, signatures, legacy-encoded test text).
+
+### Documentation-like names (step 4 W4, 2026-12-18)
+
+A MEDIUM or higher match in a file that never runs is lowered to LOW with a note (`_demoted`,
+"Not new, or never run" [above](#input-and-output)). Until step 4 "never runs" included any
+file named like documentation, whatever its extension:
+`(readme|changelog|license|contributing|history|security)*`. So `lib/history.js` or
+`security.ts` holding an exfiltration URL was LOW unless the install hooks or entry points
+loaded it by a constant path; run from a `bin` script or through a computed `require`, it went
+unseen. And a payload in `CHANGELOG.md` or `docs/`, run by `eval(fs.readFileSync(...))` or a
+computed `require`, was LOW because nothing named it.
+
+Now (`FileDemotion` version 2, in the ledger's `stage2` fingerprint; Stage 2's content cache
+is unchanged, as it holds matches before they are lowered):
+
+- **A documentation name counts only on a file that isn't code** (`non_executing`):
+  `DOC_NAMES` applies when the extension is not in `CODE_EXTENSIONS` (the source and script
+  extensions of `util.binary.SOURCE_EXTENSIONS` but `.json` and `.json5`, which are data).
+  `HISTORY`, `LICENSE`, `CHANGELOG.md`, `SECURITY.txt`, `CHANGELOG.json` are still
+  documentation; `lib/history.js`, `src/HISTORY.cjs`, `security.ts`, `README.js` and
+  `scripts/changelog.sh` are code. Documentation extensions (`.md`, `.txt`, `.d.ts`, source
+  maps) and directories (`docs/`, `examples/`, `test/`, `fixtures/`) are unchanged.
+- **Nothing is lowered as documentation, a test or data when the package loads code it
+  doesn't name** (`LoadedFiles.unnamed`, `lang.effects.unnamed_load`). Read: what the install
+  hooks and entry points load (with a hook's inline `node -e` code), and every other
+  JavaScript or TypeScript file that isn't itself documentation or a test (`bin` scripts,
+  modules nothing names); a file that never runs loads nothing. Counted:
+  - a `require(...)` whose specifier isn't a constant string, unless it is a `.json` path
+    (as `requires_only_json`; never when the file mentions `extensions`, since
+    `require.extensions[".md"] = ...` makes any file run). CommonJS runs a file of any other
+    extension as JavaScript, so then **every** file may run;
+  - a `readFileSync(...)` result that reaches `eval`, `Function`, `vm`'s runners or
+    `Module._compile` (as the argument, through `.toString()`-like calls, `String(...)`,
+    `+`, templates, `await`, ternaries and names bound to such a value): **every** file;
+  - an `import(...)` whose specifier isn't a constant string: only a **JavaScript module**
+    may run (`lang.effects.IMPORTABLE`: `.js`, `.mjs`, `.cjs`). Node's ESM loader refuses
+    `import("./README.md")` (an unknown file extension) and refuses to strip types from a
+    `.ts` file under `node_modules`, where every installed package is. So `docs/plugin.mjs`
+    or a test-named `.js` keeps its finding, a README or a source map doesn't.
+
+  The match keeps its severity and says why: "Not lowered as documentation, a test or data:
+  the package loads code it doesn't name (`` `lib/load.js` line 3: require(name) ``), so this
+  file may run." The same applies to `static.hardcoded-ip`'s data files (`IP_DATA_FILES`),
+  which, like documentation and tests, are no longer lowered for a file the install hooks or
+  entry points load.
+- `BaseFiles.anywhere` ("also in another of the previous version's files") and the partial
+  read's keep order (`PARTIAL_POLICY` version 3) use the same `non_executing`.
+
+The computed-`import` case first counted like a computed `require` (every file). On the 27
+copied live runs that kept 2 benign releases' findings MEDIUM that the step-3 code lowered:
+`@hublo/sentinel@1.7.4-alpha.0` (`static.padded-code` in three `.js.map` source maps, with
+`import(pathToFileURL(path2).href)` in a bundled chunk) and `kage-baileys@26.12.85` (a
+`static.channel-follow` example in its README). Neither file can be run by `import()`, so
+the case was narrowed to JavaScript modules. `kage-baileys` still keeps its README match, now
+for a real reason (`src/Voip/worker-bootstrap.js`: `const code = fs.readFileSync(url,
+"utf8"); eval(code)`), and it is reported in both replays anyway.
+
+Known limits: names are not scoped (a shared name can only add); `module.require(x)`,
+`createRequire(...)(x)` and an alias of `require` are not followed (step 4 W5 tracks
+aliases in Stage 3); a file over 16 MB is not read for it; a computed `require` in a test or
+documentation file doesn't count (a test runner, not `npm install` or `require`, runs it).
+
+Tests: `tests/stages/test_static_docnames.py` (`lib/history.js` with an exfiltration URL keeps
+HIGH, `docs/history.md` stays LOW, `eval(readFileSync("CHANGELOG.md"))` keeps the finding
+with its note, a computed `require` in a `bin` script, a computed `import` keeps only
+JavaScript modules, what doesn't count, the data-file case, the partial keep order, the
+ledger fingerprint) and `tests/lang/test_effects.py` (`unnamed_load`).
+
+**Measured** (2026-12-18; `notes/step4/w4.md`):
+
+- **The 27 copied live runs** (`20261217T051806Z` to `20261218T062650Z`, which include the
+  brief's 24): 27 MEDIUM+ matches on 16 versions were lowered as documentation, 0 as tests or
+  data. **0 of them are code files with documentation names** (the brief's acceptance: 0).
+  3 matches on 3 versions are no longer lowered, each for a computed `require` or a
+  `readFileSync` handed to `eval`: `supunfernando-vip-baileys@0.0.8` and
+  `konoha-mcp@2.2.37` were reported anyway; `kage-baileys@26.12.85` was not reported by its
+  tick (the step-2 code) but is in both replays of that run.
+- **Development slices** (`sha256(url) % 16` in {3, 11}; 11,677 of 11,856 tarballs mapped
+  to a blob; each tarball taken as a new package, with no base, so an upper bound): 1,227 code
+  files in 426 tarballs have documentation names, **none with a MEDIUM+ match** the old rule
+  lowered. 17 matches in 9 tarballs are no longer lowered, all for an unnamed load: 7
+  `exfil-endpoint` HIGH (4 tarballs), 8 `webhook-placeholder` MEDIUM (5), 1
+  `channel-tagging`, 1 `padded-code`; mostly agent `SKILL.md` and reference pages in packages
+  whose code has `require(path.join(__dirname, relative))`-style loads, and test modules
+  behind a computed `import`. The brief's 1,454-tarball sub-sample: 0 matches changed.
+- **Offline replay** of the four step-3 runs (4.03 feed-hours, `ws-w4` against W3's `ws-w3`,
+  the same partial-read gap on both sides): **M1 98 → 98, M2 70 → 70 (417.3 items a day both);
+  0 releases added, 0 removed**. One version's findings changed: `kage-baileys@26.12.85`'s
+  README `static.channel-follow` is MEDIUM again (a `readFileSync` handed to `eval`), and the
+  release was reported in both.
 
 ### Known-family signatures (`static.known-signature`, `rules/signatures.py`, 2026-11-01)
 

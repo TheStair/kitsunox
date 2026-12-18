@@ -19,20 +19,24 @@ say *how*, so a shape can rest on it:
   `env["NO_COLOR"]`): what `env-all` means (harvesting the environment) can't happen.
 - `guard_only`: inline install code that is only a Node-version, platform or environment check
   (S8).
+- `unnamed_load` (step 4 W4, for Stage 2): where a file loads or builds code it doesn't name
+  (a computed `require` or `import`, a `readFileSync` result handed to `eval` or `Function`),
+  so any file of the package (or, for `import`, any JavaScript module) may run.
 
 Each returns the conservative answer (None, False) on a parse error or anything it doesn't
-recognise.
+recognise; `unnamed_load`, whose conservative answer is a load, reads tree-sitter's partial
+tree instead.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from typing import Final
+from typing import Final, NamedTuple
 
 import tree_sitter as ts
 
-from kitsunox.lang.javascript import MAX_SOURCE_BYTES, _parser, _text
+from kitsunox.lang.javascript import MAX_SOURCE_BYTES, _parser, _text, fold_string
 
 CHMOD_CALLS: Final = frozenset({"chmod", "chmodSync", "lchmod", "lchmodSync"})
 _FUNCTION_VALUES: Final = frozenset({"arrow_function", "function_expression", "function"})
@@ -185,6 +189,35 @@ def requires_only_json(content: bytes, language: str) -> bool:
     root = _root(content, language)
     if root is None or b"extensions" in content or b"getBuiltinModule" in content:
         return False  # `require.extensions[".json"] = ...` makes a `.json` file run as code
+    declared = _assigned_values(root)
+    for node in _nodes(root):
+        loader = _loader(node)
+        if loader is None:
+            continue
+        arguments = _arguments(node)
+        if arguments and arguments[0].type == "string":
+            continue  # a constant: the profile reads it
+        if loader == "import" or not arguments:
+            return False
+        if not _json_argument(arguments[0], declared):
+            return False
+    return True
+
+
+def _loader(node: ts.Node) -> str | None:
+    """ "require" or "import" when `node` is a `require(...)` or `import(...)` call."""
+    if node.type != "call_expression":
+        return None
+    function = node.child_by_field_name("function")
+    if function is None or function.type not in ("identifier", "import"):
+        return None
+    loader = "import" if function.type == "import" else _text(function)
+    return loader if loader in ("require", "import") else None
+
+
+def _assigned_values(root: ts.Node) -> dict[str, list[ts.Node]]:
+    """Each plain name's values in the file: declared (`const p = v`), assigned (`p = v`), or
+    the assignment itself for `p += v` (not one value). Names are not scoped."""
     declared: dict[str, list[ts.Node]] = {}
     for node in _nodes(root):
         if node.type == "variable_declarator":
@@ -199,29 +232,18 @@ def requires_only_json(content: bytes, language: str) -> bool:
                 if node.type == "augmented_assignment_expression":
                     right = node  # `p += x`: not one value
                 declared.setdefault(_text(left), []).append(right)
-    for node in _nodes(root):
-        if node.type != "call_expression":
-            continue
-        function = node.child_by_field_name("function")
-        if function is None or function.type not in ("identifier", "import"):
-            continue
-        loader = "import" if function.type == "import" else _text(function)
-        if loader not in ("require", "import"):
-            continue
-        arguments = _arguments(node)
-        if arguments and arguments[0].type == "string":
-            continue  # a constant: the profile reads it
-        if loader == "import" or not arguments:
+    return declared
+
+
+def _json_argument(argument: ts.Node, declared: dict[str, list[ts.Node]]) -> bool:
+    """A `require` argument that is a `.json` path (`_json_path`), or a name given exactly one
+    value that is one."""
+    if argument.type == "identifier":
+        values = declared.get(_text(argument), [])
+        if len(values) != 1:
             return False
-        argument = arguments[0]
-        if argument.type == "identifier":
-            values = declared.get(_text(argument), [])
-            if len(values) != 1:
-                return False
-            argument = values[0]
-        if not _json_path(argument):
-            return False
-    return True
+        argument = values[0]
+    return _json_path(argument)
 
 
 def _json_path(node: ts.Node) -> bool:
@@ -251,6 +273,161 @@ def _json_path(node: ts.Node) -> bool:
             return _json_path(arguments[0])
         return callee.rsplit(".", 1)[-1] in ("join", "resolve") and _json_path(arguments[-1])
     return False
+
+
+# `unnamed_load` (step 4 W4): what runs a string as code, by the last part of its callee's
+# name (`eval`, `Function`, `vm.runInThisContext`, `new vm.Script`, `module._compile`).
+CODE_BUILDERS: Final = frozenset(
+    {
+        "eval", "Function", "runInThisContext", "runInNewContext", "runInContext",
+        "compileFunction", "Script", "_compile",
+    }
+)  # fmt: skip
+FILE_READS: Final = frozenset({"readFileSync"})
+# Calls whose result carries their argument's text (`String(buf)`, `Buffer.from(text)`).
+_CARRYING_CALLS: Final = frozenset(
+    {"String", "Buffer.from", "atob", "decodeURIComponent", "unescape"}
+)
+# Expressions whose value carries any of their parts' text.
+_CARRYING_EXPRESSIONS: Final = frozenset(
+    {
+        "parenthesized_expression", "await_expression", "template_string",
+        "template_substitution", "binary_expression", "ternary_expression",
+        "sequence_expression", "as_expression", "non_null_expression",
+    }
+)  # fmt: skip
+MAX_TAINT_ROUNDS: Final = 8  # rounds of names bound to a read's value (`a = read; b = a`)
+MAX_TAINT_DEPTH: Final = 32  # nesting followed inside one expression
+# Cheap tests before parsing: a `require(` or `import(` whose argument isn't one quoted string,
+# and a file read beside something that builds code. Both only over-approximate.
+_LOAD_HINT: Final = re.compile(rb"\b(?:require|import)\s*\(\s*(?![\"'][^\"'\\\r\n]*[\"']\s*\))")
+_BUILD_HINT: Final = re.compile(
+    rb"\b(?:eval|Function|runIn\w*Context|compileFunction|Script|_compile)\b"
+)
+UNNAMED_SNIPPET_CHARS: Final = 80
+
+
+class UnnamedLoad(NamedTuple):
+    """Where code loads or builds code that reading it can't name (`unnamed_load`): `where`
+    is `line N: <code>`; `any_file` is False for a computed `import(...)`, which runs only a
+    module Node's ESM loader knows (`IMPORTABLE`: an `import("./README.md")` fails with an
+    unknown file extension), and True for a computed `require` (CommonJS runs a file of any
+    other extension as JavaScript) or a file read handed to `eval`."""
+
+    where: str
+    any_file: bool
+
+
+# The extensions Node's ESM loader runs as code from an installed package: JavaScript. Not
+# TypeScript: Node strips types (22.18 and 23.6 on) but refuses a `.ts` file under
+# `node_modules` (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`), where every installed
+# package is. JSON, WebAssembly and native addons are not source text.
+IMPORTABLE: Final = frozenset({"js", "mjs", "cjs"})
+
+
+def unnamed_load(content: bytes, language: str) -> UnnamedLoad | None:
+    """Where the file loads or builds code that reading it can't name, or None (step 4 W4,
+    for Stage 2's documentation demotion). The first of, in this order:
+
+    - a `require(...)` whose specifier isn't a constant string, unless it is a `.json` path
+      (`_json_argument`, as `requires_only_json`; never when the file mentions `extensions`,
+      as `require.extensions[".md"] = ...` makes any file run);
+    - a `readFileSync(...)` result that reaches `eval`, `Function`, `vm`'s runners or
+      `_compile` (`CODE_BUILDERS`): as the argument, through calls on it (`.toString()`,
+      `.replace(...)`), `String(...)`-like calls, `+`, templates, `await`, ternaries, and
+      names bound to such a value (in any scope: a name shared by unrelated code can only
+      add);
+    - an `import(...)` whose specifier isn't a constant string (`any_file` False).
+
+    A parse error doesn't stop it: tree-sitter's partial tree is read. A file over
+    `MAX_SOURCE_BYTES` gives None (Stage 2 doesn't read it either)."""
+    if len(content) > MAX_SOURCE_BYTES:
+        return None
+    loads = _LOAD_HINT.search(content) is not None
+    builds = any(r.encode() in content for r in FILE_READS) and bool(_BUILD_HINT.search(content))
+    if not loads and not builds:
+        return None
+    parser, _ = _parser(language)
+    root = parser.parse(content).root_node
+    declared = _assigned_values(root)
+    imported: UnnamedLoad | None = None
+    if loads:
+        extensions = b"extensions" in content
+        for node in _nodes(root):
+            loader = _loader(node)
+            arguments = _arguments(node) if loader is not None else []
+            if not arguments or fold_string(arguments[0]) is not None:
+                continue
+            if loader == "import":
+                imported = imported or UnnamedLoad(_where(content, node), any_file=False)
+            elif extensions or not _json_argument(arguments[0], declared):
+                return UnnamedLoad(_where(content, node), any_file=True)
+    if builds and (built := _read_to_builder(content, root, declared)) is not None:
+        return UnnamedLoad(built, any_file=True)
+    return imported
+
+
+def _read_to_builder(
+    content: bytes, root: ts.Node, declared: dict[str, list[ts.Node]]
+) -> str | None:
+    """Where a `readFileSync(...)` result reaches a `CODE_BUILDERS` call (`unnamed_load`)."""
+    tainted: set[str] = set()
+    for _ in range(MAX_TAINT_ROUNDS):
+        added = {
+            name
+            for name, values in declared.items()
+            if name not in tainted and any(_from_read(v, tainted) for v in values)
+        }
+        if not added:
+            break
+        tainted |= added
+    for node in _nodes(root):
+        if node.type == "call_expression":
+            callee = node.child_by_field_name("function")
+        elif node.type == "new_expression":
+            callee = node.child_by_field_name("constructor")
+        else:
+            continue
+        if _text(callee).rsplit(".", 1)[-1] not in CODE_BUILDERS:
+            continue
+        if any(_from_read(a, tainted) for a in _arguments(node)):
+            return _where(content, node)
+    return None
+
+
+def _from_read(node: ts.Node | None, tainted: set[str], depth: int = 0) -> bool:
+    """`node`'s value carries the text of a file read (`unnamed_load`)."""
+    if node is None or depth > MAX_TAINT_DEPTH:
+        return False
+    if node.type == "identifier":
+        return _text(node) in tainted
+    if node.type == "call_expression":
+        function = node.child_by_field_name("function")
+        name = _text(function)
+        if name.rsplit(".", 1)[-1] in FILE_READS:
+            return True
+        if (  # `text.toString()`, `text.replace(...)`
+            function is not None
+            and function.type == "member_expression"
+            and _from_read(function.child_by_field_name("object"), tainted, depth + 1)
+        ):
+            return True
+        if name in _CARRYING_CALLS:
+            return any(_from_read(a, tainted, depth + 1) for a in _arguments(node))
+        return False
+    if node.type == "member_expression":
+        return _from_read(node.child_by_field_name("object"), tainted, depth + 1)
+    if node.type in _CARRYING_EXPRESSIONS:
+        return any(_from_read(c, tainted, depth + 1) for c in node.named_children)
+    return False
+
+
+def _where(content: bytes, node: ts.Node) -> str:
+    """`line N: <code>` for `node`, the code on one line and cut at `UNNAMED_SNIPPET_CHARS`."""
+    text = " ".join(content[node.start_byte : node.end_byte].decode("utf-8", "replace").split())
+    if len(text) > UNNAMED_SNIPPET_CHARS:
+        text = text[:UNNAMED_SNIPPET_CHARS] + "..."
+    return f"line {node.start_point[0] + 1}: {text}"
 
 
 # The other ways to take the environment the capability profile counts (`Reflect.get(process,

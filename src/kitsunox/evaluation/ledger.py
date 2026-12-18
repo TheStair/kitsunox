@@ -77,7 +77,7 @@ from kitsunox.stages.funnel import (
     stage4_exit,
 )
 from kitsunox.stages.review import CORRELATION_RULES
-from kitsunox.stages.static import ARTIFACT_RULES_BY_ECOSYSTEM
+from kitsunox.stages.static import ARTIFACT_RULES_BY_ECOSYSTEM, FILE_DEMOTION, TEXT_READING
 from kitsunox.stages.triage import RULES_BY_ECOSYSTEM
 from kitsunox.util.files import atomic_write
 from kitsunox.util.hashing import sha256_hex
@@ -312,7 +312,11 @@ def pipeline_fingerprints() -> dict[str, str]:
         "tool": __version__,
         # Stage 1's metadata rules and, since decision 0029, its intel rules.
         "stage1": rules_fingerprint([*RULES_BY_ECOSYSTEM["npm"], *INTEL_RULES]),
-        "stage2": rules_fingerprint([*STATIC_RULES, *ARTIFACT_RULES_BY_ECOSYSTEM["npm"]]),
+        # Stage 2's rules, how it reads text (step 4 W3) and how it lowers a match in a file
+        # that doesn't run (W4).
+        "stage2": rules_fingerprint(
+            [*STATIC_RULES, *ARTIFACT_RULES_BY_ECOSYSTEM["npm"], TEXT_READING, FILE_DEMOTION]
+        ),
         "stage3": rules_fingerprint(CODE_RULES),
         "stage4": rules_fingerprint(CORRELATION_RULES),
         "stage4_version": str(STAGE_VERSION),
