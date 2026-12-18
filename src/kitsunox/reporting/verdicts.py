@@ -192,7 +192,9 @@ def append_verdict(root: Path, record: VerdictRecord) -> None:
     path = verdicts_path(root, record.ecosystem)
     path.parent.mkdir(parents=True, exist_ok=True)
     line = record.model_dump_json().encode() + b"\n"
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    # 0666 less the umask, like any file, so the log stays group-writable where the data
+    # directory is shared through the kitsunox group (decision 0027).
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         os.write(fd, line)

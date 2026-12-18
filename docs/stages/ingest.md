@@ -45,7 +45,19 @@ samples and writes the live dataset, matrices and a results-log line under `data
 (see [evaluation.md](../evaluation.md#live-evaluation-phase-9)). Best-effort, and skipped when
 the disk is low.
 
-**Scheduling.** Collection runs on a Linux VM since 2026-10-29, as a systemd user timer:
+**Scheduling.** On the VM, collection runs as an isolated **system** service since step 2
+(decision [0027](../decisions/0027-isolated-deployment-and-storage-tiers.md),
+[tools/deploy/README.md](../../tools/deploy/README.md)): `kitsunox-collect.timer` runs
+`/opt/kitsunox/venv/bin/kitsunox collect --data-dir /srv/kitsunox/data` hourly as the
+`kitsunox` system user, from read-only code, able to write only the data directory, the reports
+clone and the NVMe cache (`ProtectSystem=strict`, `ProtectHome=yes`, `UMask=0002`, capped at
+`MemoryMax=13G`), with every `--keep-*` option written into the unit. `sudo
+tools/deploy/install.sh ...` sets it up (and disables the user timer below with
+`--uninstall-user-timer`); `kitsunox schedule system` writes its units; `sudo
+/opt/kitsunox/app/tools/deploy/update.sh REF` deploys new code between ticks. Check it with
+`systemctl list-timers kitsunox-collect.timer` and `systemctl status kitsunox-collect`.
+
+From 2026-10-29 until then, and still for a plain checkout, it was a systemd user timer:
 
 ```sh
 uv run kitsunox schedule systemd --keep-days 1 --keep-repo-days 1   # writes ~/.config/systemd/user/kitsunox-collect.{service,timer}
@@ -66,7 +78,9 @@ On macOS (the laptop, until 2026-10-29), the same job is a launchd agent:
 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.kitsunox.collect.plist`. Remove
 it with `launchctl bootout gui/$(id -u)/local.kitsunox.collect`.
 
-Either way, the log is `data/logs/collect.log`. Design:
+Either way, the log is `data/logs/collect.log`. The isolated system service on the VM
+(`tools/deploy/`, decision 0027) logs to the journal instead (`journalctl -u kitsunox-collect`):
+it must never log to a file it can write, since systemd opens that file as root. Design:
 [0006](../decisions/0006-scheduled-collection-and-retention.md).
 
 **Run updates.** If `KITSUNOX_DISCORD_WEBHOOK` is set (in `.env` or the environment), the first

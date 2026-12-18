@@ -10,9 +10,10 @@
 
 ## Context
 
-Until now a run older than `--keep-days` (1 day on the VM timer since 2026-11-13) lost every
-blob except the packuments and tarballs of packages named in OSV labels, plus what the 30-day
-label hold kept. Two things went wrong with that:
+Until now a run older than `--keep-days` lost every blob except the packuments and tarballs of packages named in OSV labels, plus what the 30-day
+label hold kept. `--keep-days` was 1 day on the earlier VM's timer from 2026-11-13 (0006
+addendum); on this VM the user timer runs `--keep-days 7 --keep-repo-days 1`. Two things went
+wrong with that:
 
 - **Late labels found nothing to read.** On 2026-12-07, 37 of the 39 versions OSV labeled late
   in window B could no longer be read anywhere (devlog 2026-12-07).
@@ -24,7 +25,8 @@ Measured on the new VM (2026-12-17, the first ~8.5 hours of live runs), in compr
 tarballs 16.5 GB (34,688 files; those of at most 1 MiB are 88% of the files but 20% of the
 bytes, those of at most 4 MiB 60% of the bytes; the largest ~21 MB), packuments 5.3 GB, GitHub
 archives 21.5 GB. A run directory is ~220 MB an hour (`changes`, `triage` and `correlate`
-`.jsonl` ~50 MB each). Data is on a 1 TB SSD.
+`.jsonl` ~50 MB each). Data is on a 1 TB SSD. These figures predate the capture of dropped
+releases (decision 0024).
 
 ## Decision
 
@@ -55,8 +57,11 @@ Every blob belongs to a **data class**, and each class has a lifetime measured f
   before, the review queue's horizon (at least `QUEUE_DAYS`, 7). It no longer decides when a
   run is pruned (the packument lifetime does), and `--keep-repo-days` now defaults to 1 day
   instead of to `--keep-days`. `schedule systemd` and `schedule plist` write only the options
-  given, so an unchanged timer (`--keep-days 1 --keep-repo-days 1`) gets the new defaults for
-  the other classes.
+  given, so an unchanged timer (this VM's user timer: `--keep-days 7 --keep-repo-days 1`) gets
+  the new defaults for the other classes. That *shortens* some lifetimes there: packuments and
+  replay go from 7 days to 3, and runs 3 to 7 days old are pruned at the first prune of the new
+  code (their packuments go, `replay_ingest` refuses them, their intermediate outputs are
+  deleted). Pass `--keep-packument-days 7` to keep the old replay window.
 - **The prune report** (`PruneReport`, logged by `collect` and printed by `data prune`) gives
   the blobs and bytes freed and kept per class, plus `pinned`, `held` and `unreferenced`.
 
@@ -67,7 +72,10 @@ viewer read `report/report.json`; live evaluation and the review sample read the
 its own `follow-on-history.jsonl`; `collect` never resumes the stages of a pruned run. A
 re-score (`kitsunox rescore`) rebuilds all four from the run's changes, and the next prune
 deletes them again. Only the hand-run stage commands (`kitsunox static RUN`, `ast RUN`,
-`correlate RUN`) need them, and on a pruned run they now say which stage to run first.
+`correlate RUN`) need them, and on a pruned run they now say which stage to run first. The
+copies of them a re-score keeps in `before-rescore/` go too (the ledger reads only that
+directory's `correlate` outputs, report and snapshots); before the step 2 review they were
+never deleted, ~160 MB a re-scored run.
 
 **The hold fix.** Labeled pins (OSV-labeled versions and versions with a malicious verdict,
 held for good) get their own budget, `HOLD_LABELED_CAP_BYTES` (100 GB). The 15 GB
@@ -91,19 +99,54 @@ still read it.
 ## Consequences
 
 - **Disk.** At the measured rates (per day: ~15 GB of packuments, ~9 GB of small and ~37 GB of
-  large tarballs, ~61 GB of archives), the steady state is roughly 45 GB of packuments,
-  280 GB of small and 260 GB of large tarballs, and 60-110 GB of archives (a prune runs every
-  ~20 hours, so an archive lives up to ~1.8 days), plus run directories and the hold: about
-  650-700 GB of the 1 TB SSD. Those rates come from the first 8.5 hours on this VM; busier
-  days will need watching, and `--keep-tarball-days` is the first lever if they run high.
+  large tarballs, ~61 GB of archives), the blob classes alone come to roughly 45 GB of
+  packuments, 280 GB of small and 260 GB of large tarballs, and 60-110 GB of archives (a prune
+  runs every ~20 hours, so an archive lives up to ~1.8 days): **645-695 GB**. On top of that
+  (corrected in the step 2 review; the first estimate counted these as included):
+  - **the capture of dropped releases** (decision 0024): 4.86 GB unpacked per 8.5 hours; a
+    small tarball is ~25% of its declared unpacked size (measured on run
+    `20261217T144433Z-npm`: 2,716 small tarballs Stage 2 read, 412 MB unpacked, 104 MB
+    stored), so ~3.5 GB a day, kept 30 days: **~105 GB**;
+  - **the hold**: up to 15 GB of reported and sampled pins and up to 100 GB of labeled ones
+    (some of it overlaps blobs the classes keep anyway): **0-115 GB**;
+  - **run directories**: the 3 days not yet pruned, ~270 MB an hour: **~20 GB**; and pruned
+    runs, which keep `correlate.jsonl` (~59 MB an hour), the compressed changes, the snapshots
+    and the report **for good**: ~1.5-2 GB a day, ~50 GB after a month and growing.
+
+  So about **820-870 GB** of the 1 TB SSD after 30 days without labeled pins, close to the
+  whole disk if the hold filled both budgets, and 1.5-2 GB more each day after that; `collect` stops the stages below the blob floor (10 GiB
+  free). Those rates come from the first 8.5 hours on this VM; busier days will need
+  watching. The levers, first to last: `--keep-tarball-days` (large tarballs, ~37 GB a day of
+  lifetime), `--keep-small-tarball-days`, and a retention for old run directories (not built).
 - **Late labels.** A version labeled up to 30 days after its run still has its tarball if it
   is at most 1 MiB, and up to 7 days if larger; reported, sampled and labeled ones are held as
   before.
-- **Replay** of Stage 0 works for 3 days (it was 1 on the VM timer).
+- **Replay** of Stage 0 works for 3 days. On this VM that is shorter than before: the user
+  timer ran `--keep-days 7`, so runs were replayable for 7 days (1 day on the earlier VM's
+  timer from 2026-11-13).
 - **Garbage collection reads more.** It now reads the stage snapshots of every run of the last
   30 days (plus 2 days, `ATTRIBUTION_SLACK`, so what expired between two prunes is counted
   under its class), and keeps one digest set for all live blobs (millions of small tarballs at
   steady state). A damaged stage snapshot of a run in that window stops the prune before
   anything is deleted, as before for unpruned runs; a damaged `snapshot.json` of a pruned run
-  is skipped (it can keep nothing alive).
+  is skipped (it can keep nothing alive). A run directory without a `manifest.json` (a tick
+  killed inside `_persist`, which writes it last, now atomically) no longer stops every prune:
+  nothing reads such a run, so it is never pruned itself, its readable snapshots keep their
+  blobs by class from the time in its run id, damaged ones are skipped, and the prune log line
+  names it for removal by hand. Only a *missing* manifest means that (ultrareview of PR #1): a
+  manifest that is there but can't be read (another schema, damage) stops the prune before
+  anything is deleted (`ManifestUnreadableError`), as before step 2. Treating it as a crashed
+  tick would have left its run unpruned for good and skipped its damaged snapshots, so their
+  blobs could be collected. `collect` logs `prune: FAILED (ManifestUnreadableError: ...)` and
+  counts the step as failed every tick until the directory is fixed (the daily summaries list
+  it), and the stage catch-up skips that run instead of crashing the tick. The Stage 2/3 cache
+  prune (decision 0025) is a step of its own that runs first (`cache-prune:` in the log), so
+  an unreadable manifest never stops it: the caches on the NVMe grow ~15 GB a day and would
+  fill it within a week while the run prune is stopped.
+- **A file that can't be deleted never stops the prune** (ultrareview of PR #1). Deleting a
+  pruned run's intermediates (also those in `before-rescore/`), a blob or an index entry
+  treats an `OSError` on one file as logged and skipped (`not_deleted`, in the log line; a blob
+  whose index entry stayed stays with it), never as the end of the prune: a `before-rescore/` the reviewer's `kitsunox rescore` made under umask 0022 was not
+  writable by the service, and the `PermissionError` stopped every prune before garbage
+  collection. The re-score now makes that directory group-writable itself (decision 0027).
 - No rule or score changes: pipeline fingerprints are unchanged.

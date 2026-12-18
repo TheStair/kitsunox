@@ -64,6 +64,13 @@ def test_the_log_keeps_history_and_the_last_record_is_the_verdict(tmp_path: Path
     assert read_verdicts(tmp_path / "absent", "npm") == []
 
 
+@pytest.mark.usefixtures("service_umask")
+def test_the_log_follows_the_umask(tmp_path: Path) -> None:
+    # The service and the reviewer share the data directory through the kitsunox group.
+    append_verdict(tmp_path, record(1, "benign"))
+    assert verdicts_path(tmp_path, "npm").stat().st_mode & 0o777 == 0o664
+
+
 def test_reviewer_names_and_notes_are_bounded() -> None:
     with pytest.raises(ValueError, match="reviewer name"):
         verdict_record(REPORT, REPORT.entries[0], "benign", by="Evil Name<script>", at=T0)

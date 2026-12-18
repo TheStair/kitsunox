@@ -28,6 +28,7 @@ from kitsunox.notify import (
     embed_chars,
     escape,
     is_webhook,
+    missed_ticks,
     post_update,
     read_ticks,
     render_crash,
@@ -80,7 +81,7 @@ def test_tick_update_is_brief_and_groups_versions_by_package() -> None:
         r"Top packages: 🔴 **lightdash\-cli** · score 11, HIGH, 2 versions",
         "Caught up: `20261029T200500Z-npm`: 1 to review",
         "⚠️ Failed: prune",
-        "-- Details: data/logs/collect.log",
+        "-- Details: data/logs/collect.log, or journalctl -u kitsunox-collect",
     ]
     assert message[0]["color"] != GREEN  # a failed step
 
@@ -280,8 +281,8 @@ def ticks_of_a_day() -> list[TickRecord]:
         TickRecord(started=at + timedelta(hours=2), minutes=1, crashed="ValueError at x.py:1"),
         TickRecord(started=at + timedelta(hours=3), minutes=0),  # offline
         TickRecord(
-            started=at - timedelta(hours=2), minutes=9, run_id="z", versions=7
-        ),  # day before
+            started=at - timedelta(minutes=90), minutes=9, run_id="z", versions=7
+        ),  # day before (and no tick missed in between)
     ]
 
 
@@ -324,7 +325,7 @@ def test_the_daily_summary_counts_a_version_two_runs_reported_once() -> None:
         "⚠️ Offline: 1 tick: registry offline or an outage, nothing written (the next tick "
         "catches up).",
         "⚠️ Network skips: 3 packages skipped on the network (retried the next tick).",
-        "-- Details: data/logs/collect.log",
+        "-- Details: data/logs/collect.log, or journalctl -u kitsunox-collect",
     ]
     quiet = render_daily(DAY, ticks_of_a_day()[:1], [])
     assert len(quiet) == 1 and quiet[0]["color"] == GREEN
@@ -335,6 +336,64 @@ def test_the_daily_summary_counts_a_version_two_runs_reported_once() -> None:
         "Runs: 1",
         "Versions checked: 20,000",
     ]
+
+
+def test_the_interval_is_written_only_when_it_is_not_the_default(tmp_path: Path) -> None:
+    # An hourly tick log stays readable by code from before the field (`update.sh` rolls a bad
+    # build back; its strict records would skip every line with an unknown field).
+    at = datetime(2026, 10, 29, 1, tzinfo=UTC)
+    append_tick(tmp_path, TickRecord(started=at, minutes=1))
+    append_tick(tmp_path, TickRecord(started=at, minutes=1, interval_minutes=120))
+    hourly, longer = (tmp_path / notify.TICKS_FILE).read_text().splitlines()
+    assert "interval_minutes" not in hourly and '"interval_minutes":120' in longer
+    assert [t.interval_minutes for t in read_ticks(tmp_path)] == [60, 120]
+
+
+def test_missed_ticks_are_gaps_in_the_tick_log() -> None:
+    # A tick that never recorded anything (the unit failed before collect ran, the machine was
+    # down, a tick killed at MemoryMax) is noticed by the gap it leaves, webhook or not.
+    at = datetime(2026, 10, 29, 1, tzinfo=UTC)
+    ticks = [
+        TickRecord(started=at - timedelta(hours=3), minutes=10),  # 22:00 the day before
+        TickRecord(started=at, minutes=20),
+        TickRecord(started=at + timedelta(hours=1), minutes=20),
+        TickRecord(started=at + timedelta(hours=5), minutes=20),  # 02:20 to 06:00: missed
+    ]
+    midnight = datetime(2026, 10, 29, tzinfo=UTC)
+    day = (midnight, midnight + timedelta(days=1))
+    assert missed_ticks(ticks, *day) == [
+        (midnight, at),  # 22:10 to 01:00, cut to the day
+        (at + timedelta(hours=1, minutes=20), at + timedelta(hours=5)),
+    ]
+    later = at + timedelta(hours=9)
+    assert missed_ticks(ticks, *day, until=later)[-1] == (
+        at + timedelta(hours=5, minutes=20),
+        later,
+    )
+    assert missed_ticks(ticks[1:3], *day) == []  # an hourly rhythm misses nothing
+    # A longer schedule (`--interval-minutes 120`, recorded with each tick): gaps of up to
+    # its interval are its rhythm, not missed ticks; judged by the tick before the gap.
+    two_hourly = [
+        TickRecord(started=at + timedelta(hours=h), minutes=20, interval_minutes=120)
+        for h in (0, 2, 4, 9)
+    ]
+    assert missed_ticks(two_hourly[:3], *day) == []
+    assert missed_ticks(
+        [t.model_copy(update={"interval_minutes": 60}) for t in two_hourly[:3]], *day
+    )
+    assert missed_ticks(two_hourly, *day) == [
+        (at + timedelta(hours=4, minutes=20), at + timedelta(hours=9))
+    ]
+    assert missed_ticks(two_hourly[:3], *day, until=at + timedelta(hours=6, minutes=50)) == []
+    message = render_daily(DAY, ticks, [])
+    assert message[0]["color"] == RED
+    assert any(
+        line.startswith(
+            "🛑 Missed ticks: **No tick for 4.7 hours** (gaps: 00:00-01:00, 02:20-06:00 UTC): "
+            "the machine was down"
+        )
+        for line in lines(message)
+    )
 
 
 def test_the_tick_log_keeps_the_last_two_weeks_and_skips_damage(tmp_path: Path) -> None:

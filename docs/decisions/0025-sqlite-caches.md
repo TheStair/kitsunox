@@ -48,7 +48,9 @@ Each cache is **one SQLite database** under `data/cache/` (`DataDir.cache_db`):
   mid-run (at most `MAX_RESETS` times per cache object, then the cache is off for that object's
   life). A database that can't be opened (a dangling symlink after the NVMe is wiped, no space,
   no permission) or a lock that doesn't clear in time is a miss, and the value is computed.
-- **Pruning.** `prune_caches` (each `collect` prune and `kitsunox data prune`) deletes rows last
+- **Pruning.** `prune_caches` (each `collect` prune, as its own `cache-prune` step before the
+  run prune, and `kitsunox data prune`, also first; so nothing that stops the run prune, such
+  as an unreadable manifest, stops it) deletes rows last
   used before day `today - CACHE_KEEP_DAYS`: unused for more than 2 whole days, so 2 to 3 days
   after the last use. It deletes in batches of `PRUNE_BATCH` rows, one transaction each, so it
   never holds the write lock for long, then truncates the WAL. A database still busy past the

@@ -64,6 +64,18 @@ def test_put_get_and_scopes(db: Path, cache: SqliteCache) -> None:
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
 
 
+@pytest.mark.usefixtures("service_umask")
+def test_database_and_its_wal_files_follow_the_umask(db: Path) -> None:
+    # SQLite alone creates 0644 files; the reviewer's group shares the cache (decision 0027).
+    cache = SqliteCache(db, "s")
+    cache.put("k", b"v")
+    try:
+        for suffix in ("", "-wal", "-shm"):
+            assert db.with_name(db.name + suffix).stat().st_mode & 0o777 == 0o664, suffix
+    finally:
+        cache.close()
+
+
 def test_last_used_day_is_written_at_most_once_a_day(db: Path) -> None:
     clock = Clock()
     cache = SqliteCache(db, "s", clock=clock)

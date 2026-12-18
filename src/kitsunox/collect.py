@@ -18,9 +18,10 @@ Each tick, in order:
    pruned ~22 GB an hour and kept every later run's stages waiting (the last slice of the
    4-day catch-up, 2026-11-24).
 5. Prune by data class (`RetentionPolicy`, decision 0023: packuments 3 days, tarballs 30 days
-   up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), with the cache
-   rows unused for `CACHE_KEEP_DAYS` (`prune_caches`, SQLite, decision 0025), if the last
-   prune is older than `PRUNE_EVERY` or free disk space is below `PRUNE_BELOW`.
+   up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), after the cache
+   rows unused for `CACHE_KEEP_DAYS` (`prune_caches`, SQLite, decision 0025; a step of its
+   own, which no unreadable manifest stops), if the last prune is older than `PRUNE_EVERY`
+   or free disk space is below `PRUNE_BELOW`.
 5b. Live evaluation (decision 0019), before the prune: each run whose stages ran this tick
    gets its decision ledger (`evaluation/ledger.py`) with this process's rule versions; once
    every `LIVE_EVAL_EVERY`, missing ledgers are backfilled, the due review samples drawn, and
@@ -33,7 +34,10 @@ Each tick, in order:
    `--keep-days` horizon), at least `QUEUE_DAYS`, of reports.
 
 The tick returns a `Tick` (manifest, reports written, failed steps); `kitsunox collect` posts it
-as a brief Discord update when a webhook is configured (`notify.py`, decision 0011).
+as a brief Discord update when a webhook is configured (`notify.py`, decision 0011). After
+recording the tick, the command also writes the daily summaries into the private reports
+repository and pushes them, when `KITSUNOX_REPORTS_REPO` names a clone
+(`reporting/reports_repo.py`, decision 0026; best-effort, retried the next tick).
 
 Steps 1, 2 and 4-7 are best-effort: a failure is logged, and the tick carries on with the
 previous watchlist or label set, because a missed ingest is lost data while a stale list is not.
@@ -81,6 +85,8 @@ from kitsunox.core.rules import RuleContext
 from kitsunox.core.run import (
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
+    RESCORE_INFO,
+    RESCORE_ORIGINALS,
     STATIC_SNAPSHOT,
     DataDir,
     IngestDegradedError,
@@ -123,7 +129,7 @@ from kitsunox.stages.static import WILL_RETRY, needs_retry, record_static
 from kitsunox.stages.triage import triage_run
 from kitsunox.util.disk import GIB, DiskSpaceError, free_bytes, gib
 from kitsunox.util.env import env_value
-from kitsunox.util.files import atomic_write
+from kitsunox.util.files import atomic_write, share_with_group
 from kitsunox.util.http import FetchError, Snapshot
 
 WATCHLIST_MAX_AGE = timedelta(days=7)
@@ -196,6 +202,10 @@ def collect(
     def prune_now(why: str) -> None:
         nonlocal pruned
         pruned = True
+        # The caches first, as a step of their own: they depend on no run, label set or
+        # manifest, so nothing that stops the run prune (`ManifestUnreadableError`) leaves
+        # them to fill the NVMe (~15 GB/day).
+        best_effort(f"cache-prune{why}", lambda: prune_caches(data, now=now).describe())
         best_effort(f"prune{why}", lambda: _prune(data, now, policy))
 
     def finish(manifest: RunManifest | None) -> Tick:
@@ -267,7 +277,7 @@ def collect(
 
         return give_up_on_the_floor
 
-    for run_id, start in _stages_pending(data, now, exclude=manifest.run_id):
+    for run_id, start in _stages_pending(data, now, exclude=manifest.run_id, log=log):
         if not room(f"stages of {run_id}"):
             break
         resume = f"Stage {start}" if start < REPORT_ONLY else "the report"
@@ -432,8 +442,6 @@ RESCORED_OUTPUTS: Final = (
     CORRELATE_SNAPSHOT,
     REPORT_DIR,
 )
-RESCORE_ORIGINALS: Final = "before-rescore"
-RESCORE_INFO: Final = "rescore.json"
 
 
 def rescore_run(
@@ -459,6 +467,9 @@ def rescore_run(
                 shutil.copytree(source, staging / name)
             elif source.exists():
                 shutil.copy2(source, staging / name)
+        # The reviewer runs re-scores, maybe under umask 0022; the service must still be able
+        # to delete what retention deletes in here (decision 0023).
+        share_with_group(staging)
         staging.rename(originals)
     before = Report.model_validate_json((originals / REPORT_DIR / "report.json").read_bytes())
     summary, report = run_stages(data, run_id, client, seeded=True)
@@ -531,8 +542,12 @@ def _queue(data: DataDir, days: int) -> str:
     )
 
 
-def _stages_pending(data: DataDir, now: datetime, *, exclude: str) -> list[tuple[str, int]]:
-    """Recent runs with unfinished stages, oldest first, with the stage to resume from."""
+def _stages_pending(
+    data: DataDir, now: datetime, *, exclude: str, log: Log | None = None
+) -> list[tuple[str, int]]:
+    """Recent runs with unfinished stages, oldest first, with the stage to resume from. A run
+    whose manifest can't be read is skipped (and logged): it must not stop every tick. The
+    prune refuses to run past it, and says so (`ManifestUnreadableError`)."""
     runs = data.root / "runs"
     pending = []
     for run_dir in sorted(runs.iterdir()) if runs.exists() else ():
@@ -541,7 +556,15 @@ def _stages_pending(data: DataDir, now: datetime, *, exclude: str) -> list[tuple
             continue
         if (run_dir / "retention.json").exists() or (run_dir / GIVEN_UP).exists():
             continue
-        manifest = RunManifest.load_json(manifest_path.read_bytes())
+        try:
+            manifest = RunManifest.load_json(manifest_path.read_bytes())
+        except (OSError, ValueError) as exc:
+            if log is not None:
+                log(
+                    f"stages: {run_dir.name} skipped, its manifest can't be read "
+                    f"({type(exc).__name__})"
+                )
+            continue
         if now - manifest.as_of > STAGES_CATCH_UP:
             continue
         start = _resume_from(run_dir)
@@ -578,11 +601,10 @@ def _prune(data: DataDir, now: datetime, policy: RetentionPolicy) -> str:
         is_archive=is_archive_url,
         held=held,
     )
-    caches = prune_caches(data, now=now)
     path = data.root / "state" / "prune.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"last": now.isoformat()}) + "\n")
-    return f"{report.describe()}; {caches.describe()}; {hold}"
+    return f"{report.describe()}; {hold}"
 
 
 def is_npm_tarball(url: str) -> bool:

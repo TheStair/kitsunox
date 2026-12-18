@@ -1,0 +1,35 @@
+#!/bin/bash
+# Mount the VM's ephemeral local NVMe at /mnt/nvme. Azure returns it blank after a deallocation,
+# so a filesystem is created when, and only when, the disk carries no signature at all.
+# Installed to /usr/local/sbin by tools/deploy/install.sh; run at boot by kitsunox-nvme.service.
+set -euo pipefail
+shopt -s nullglob
+if ! mountpoint -q /mnt/nvme; then
+  links=(/dev/disk/azure/local/by-index/*)
+  [ ${#links[@]} -eq 1 ] || { echo "expected one local NVMe disk, found ${#links[@]}" >&2; exit 1; }
+  dev=$(readlink -f "${links[0]}")
+  if [ -z "$(wipefs -n "$dev")" ]; then
+    [ "$(lsblk -nro NAME "$dev" | wc -l)" -eq 1 ] || { echo "$dev has partitions" >&2; exit 1; }
+    mkfs.ext4 -q -L kitsunox-nvme -m 0 "$dev"
+  fi
+  [ "$(blkid -p -s LABEL -o value "$dev")" = kitsunox-nvme ] || { echo "$dev: not our filesystem" >&2; exit 1; }
+  mkdir -p /mnt/nvme
+  mount -o relatime "$dev" /mnt/nvme
+fi
+# The collector's cache directory (data/cache links here): owned by the kitsunox system user,
+# group-writable and setgid so the reviewer, a member of the kitsunox group, shares it
+# (decision 0027). Run on every start, so a re-run also repairs the two directories.
+# /mnt/nvme is root's, so nothing can stand in for /mnt/nvme/kitsunox. The cache directory is
+# inside the kitsunox user's directory, so it may be a link the service planted: root never
+# follows it (`install -d` would chown and chmod the link's target, say a home directory). A link
+# is refused; the directory is created and its mode set as kitsunox, who can change only its own
+# files, and its owner set with chown -h, which changes a link itself, never what it points at.
+base=/mnt/nvme/kitsunox
+cache=$base/cache
+refuse_link() { [ ! -L "$1" ] || { echo "$1 is a symbolic link: refusing" >&2; exit 1; }; }
+refuse_link "$base"
+install -d -o kitsunox -g kitsunox -m 2775 "$base"
+refuse_link "$cache"
+[ -d "$cache" ] || runuser -u kitsunox -- mkdir -- "$cache"
+chown -h kitsunox:kitsunox -- "$cache"
+runuser -u kitsunox -- chmod 2775 -- "$cache"

@@ -23,9 +23,18 @@ what a late OSV label most often needs to read: npm deletes malicious tarballs w
    pinned snapshot entries (`replay_ingest` then refuses the run with a clear message;
    `snapshot.json` stays as a record of what was fetched); **compress** `changes.jsonl` to
    `changes.jsonl.zst` (about 10x smaller); and delete the intermediate stage outputs
-   (`INTERMEDIATE_OUTPUTS`), which nothing reads once a run is pruned: a re-score rebuilds
-   them from the changes, and everything else reads `correlate.jsonl`, the report, the stage
-   snapshots and `FOLLOW_ON_INDEX`, which stay.
+   (`INTERMEDIATE_OUTPUTS`, also the copies a re-score kept in `before-rescore/`), which
+   nothing reads once a run is pruned: a re-score rebuilds them from the changes, and
+   everything else reads `correlate.jsonl`, the report, the stage snapshots and
+   `FOLLOW_ON_INDEX`, which stay. A file that can't be deleted (a permission error: an
+   intermediate output, a blob, an index entry) is logged and skipped; it never stops the
+   prune. A run directory
+   without a manifest (a tick killed inside `_persist`, which writes it last and atomically)
+   is never pruned and never stops the prune: its readable snapshots keep their blobs by
+   class, aged from the time in its run id, and the log line names it. A manifest that is
+   there but can't be read (another schema, damage) stops the prune before anything is
+   deleted (`ManifestUnreadableError`): such a run can't be dated, so nothing it might still
+   need can be told apart. `collect` logs the failed prune every tick until it is fixed.
 2. **Collect garbage** (`_collect_garbage`): a blob stays while any run that references it is
    at most its class's lifetime old, or it is pinned by a pruned run, or held (below);
    everything else goes, with the immutable-index entries that point at it. A pruned run's
@@ -72,7 +81,7 @@ from typing import Any, Final, Literal
 from pydantic import Field, model_validator
 
 from kitsunox.core.models import Persisted, Record
-from kitsunox.core.run import STAGE_SNAPSHOTS, DataDir, RunManifest
+from kitsunox.core.run import RESCORE_ORIGINALS, STAGE_SNAPSHOTS, DataDir, RunManifest
 from kitsunox.stages.ingest import changes_file, iter_changes
 from kitsunox.util import sqlite_cache
 from kitsunox.util.files import atomic_write, sync_file
@@ -163,6 +172,10 @@ class RetentionMarker(Persisted):
     retained: dict[str, SnapshotEntry]
 
 
+class ManifestUnreadableError(Exception):
+    """A run's `manifest.json` is there but can't be read: `prune` deletes nothing."""
+
+
 class ClassBytes(Record):
     blobs: int = 0
     bytes: int = 0
@@ -170,12 +183,20 @@ class ClassBytes(Record):
 
 class PruneReport(Record):
     runs_pruned: tuple[str, ...]
+    runs_incomplete: tuple[str, ...] = Field(
+        default=(), description="Run directories without a manifest (a crashed tick)."
+    )
     blobs_pinned: int
     blobs_deleted: int
     bytes_freed: int
     blobs_held: int = 0
     intermediates_deleted: int = Field(0, description="Stage outputs of pruned runs (files).")
     intermediate_bytes: int = 0
+    not_deleted: tuple[str, ...] = Field(
+        default=(),
+        description="Files that could not be deleted (a permission error): skipped, retried "
+        "by the next prune.",
+    )
     freed: dict[str, ClassBytes] = Field(
         default_factory=dict, description="By data class, `unreferenced` (blobs)."
     )
@@ -197,6 +218,21 @@ class PruneReport(Record):
             f"outputs deleted, {_gb(self.intermediate_bytes)}), {self.blobs_pinned} blobs "
             f"pinned, {self.blobs_deleted} blobs deleted ({_gb(self.bytes_freed)}); freed: "
             f"{per(self.freed)}; kept: {per(self.kept)}"
+            + (
+                f"; {len(self.not_deleted)} files could not be deleted (skipped, retried "
+                f"next prune): {', '.join(self.not_deleted[:3])}"
+                + (", ..." if len(self.not_deleted) > 3 else "")
+                if self.not_deleted
+                else ""
+            )
+            + (
+                f"; {len(self.runs_incomplete)} run directories without a manifest "
+                f"(a crashed tick; nothing reads them, remove by hand): "
+                f"{', '.join(self.runs_incomplete[:3])}"
+                + (", ..." if len(self.runs_incomplete) > 3 else "")
+                if self.runs_incomplete
+                else ""
+            )
         )
 
 
@@ -393,29 +429,65 @@ def prune(
     is_tarball: Callable[[str], bool],
     is_archive: Callable[[str], bool],
     held: Collection[str] = (),
+    log: Callable[[str], None] | None = None,
 ) -> PruneReport:
     """Prune runs older than the packument lifetime, then delete the blobs no class lifetime,
     pin or hold keeps (module docstring). `metadata_url` maps a package name to the URL its
     metadata was fetched from; `is_tarball` and `is_archive` pick package tarballs and
     repository archives by URL (all ecosystem-specific). `held` digests (the label hold) are
-    never deleted."""
+    never deleted. Raises `ManifestUnreadableError`, before anything is changed, if a run's
+    manifest is there but can't be read. A file that can't be deleted (an intermediate output,
+    a blob, an index entry) is named in `not_deleted` (and passed to `log`, if given) and left
+    for the next prune: one never stops the rest."""
     cutoff = now - policy.lifetime("packument")
     runs_root = data.root / "runs"
     run_dirs = sorted(p for p in runs_root.iterdir() if p.is_dir()) if runs_root.exists() else []
     runs: list[tuple[Path, datetime]] = []
     pruned: list[str] = []
+    incomplete: list[str] = []
     pinned = dropped = dropped_bytes = 0
-    for run_dir in run_dirs:
-        manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
+    undeletable: list[str] = []
+
+    def log_undeletable(path: Path, exc: OSError) -> None:
+        undeletable.append(str(path))
+        if log is not None:
+            log(f"prune: can't delete {path} ({type(exc).__name__}: {exc.strerror}); skipped")
+
+    manifests: list[tuple[Path, RunManifest]] = []
+    for run_dir in run_dirs:  # every manifest is read before anything is changed or deleted
+        try:
+            manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
+        except FileNotFoundError:
+            # A tick killed inside `_persist` (out of memory, a full disk) leaves a directory
+            # without its manifest, which is written last (atomically: a manifest that is
+            # there is whole). No reader uses such a run. Its snapshots still keep their
+            # blobs by class, aged from the time in its id, so one crashed tick never stops
+            # every prune.
+            incomplete.append(run_dir.name)
+            started = _as_of_from_id(run_dir.name)
+            if started is not None:
+                runs.append((run_dir, started))
+            continue
+        except (OSError, ValueError) as exc:
+            # There but unreadable (another schema, a damaged disk): its run can't be dated or
+            # told apart from a live one, so nothing is deleted at all.
+            raise ManifestUnreadableError(
+                f"{run_dir / 'manifest.json'} can't be read ({type(exc).__name__}: "
+                f"{_first_line(exc)}): nothing pruned. Fix or move that run directory; until "
+                "then no prune runs and the disk fills"
+            ) from exc
+        manifests.append((run_dir, manifest))
+    for run_dir, manifest in manifests:
         runs.append((run_dir, manifest.as_of))
         marker = run_dir / "retention.json"
         if manifest.as_of < cutoff and not marker.exists():
             pinned += _prune_run(run_dir, now, policy.packument_days, pinned_names, metadata_url)
             pruned.append(manifest.run_id)
         if marker.exists():  # also a run pruned earlier, or by a crash before this step
-            files, size = _drop_intermediates(run_dir)
+            files, size = _drop_intermediates(run_dir, log_undeletable)
             dropped += files
             dropped_bytes += size
+    runs.sort(key=lambda r: r[0])
     kept, freed = _collect_garbage(
         data,
         runs,
@@ -424,15 +496,19 @@ def prune(
         is_tarball=is_tarball,
         is_archive=is_archive,
         held=frozenset(held),
+        incomplete=frozenset(incomplete),
+        failed=log_undeletable,
     )
     return PruneReport(
         runs_pruned=tuple(pruned),
+        runs_incomplete=tuple(incomplete),
         blobs_pinned=pinned,
         blobs_deleted=sum(b.blobs for b in freed.values()),
         bytes_freed=sum(b.bytes for b in freed.values()),
         blobs_held=len(held),
         intermediates_deleted=dropped,
         intermediate_bytes=dropped_bytes,
+        not_deleted=tuple(undeletable),
         freed=freed,
         kept=kept,
     )
@@ -529,18 +605,43 @@ def _prune_run(
     return len(retained)
 
 
-def _drop_intermediates(run_dir: Path) -> tuple[int, int]:
-    """Delete a pruned run's `INTERMEDIATE_OUTPUTS`: files deleted, bytes freed."""
+def _drop_intermediates(run_dir: Path, failed: Callable[[Path, OSError], None]) -> tuple[int, int]:
+    """Delete a pruned run's `INTERMEDIATE_OUTPUTS`, and the copies a re-score kept of them
+    under `RESCORE_ORIGINALS` (nothing reads those either; the ledger reads only that
+    directory's `correlate.jsonl`, report and snapshots): files deleted, bytes freed. A file
+    that can't be deleted (a directory the reviewer's `kitsunox rescore` made without group
+    write access, before it set the mode itself) is passed to `failed` and skipped: garbage
+    collection, which frees far more, must still run."""
     files = size = 0
-    for name in INTERMEDIATE_OUTPUTS:
-        path = run_dir / name
+    for path in (
+        directory / name
+        for directory in (run_dir, run_dir / RESCORE_ORIGINALS)
+        for name in INTERMEDIATE_OUTPUTS
+    ):
         try:
-            size += path.stat().st_size
+            found = path.stat().st_size
+            path.unlink()
         except FileNotFoundError:
             continue
-        path.unlink()
+        except OSError as exc:
+            failed(path, exc)
+            continue
+        size += found
         files += 1
     return files, size
+
+
+def _first_line(exc: BaseException) -> str:
+    text = str(exc).strip().splitlines()
+    return text[0][:200] if text else ""
+
+
+def _as_of_from_id(run_id: str) -> datetime | None:
+    """The `as_of` a run id names (`core.run`: `%Y%m%dT%H%M%SZ-<ecosystem>`), if it is one."""
+    try:
+        return datetime.strptime(run_id.split("-", 1)[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 def _compress(source: Path, target: Path) -> None:
@@ -573,11 +674,15 @@ def _collect_garbage(
     is_tarball: Callable[[str], bool],
     is_archive: Callable[[str], bool],
     held: Collection[str],
+    incomplete: Collection[str] = frozenset(),
+    failed: Callable[[Path, OSError], None] = lambda path, exc: None,
 ) -> tuple[dict[str, ClassBytes], dict[str, ClassBytes]]:
     """Delete what nothing keeps; returns (kept, freed) by bucket. A run's snapshots are read
     while it is at most `policy.longest` old, plus `ATTRIBUTION_SLACK` so that what expires
     between two prunes is still counted under its class (an older run can keep nothing alive);
-    a pruned run's `snapshot.json` never counts again."""
+    a pruned run's `snapshot.json` never counts again. The `incomplete` runs (no manifest)
+    count what of their snapshots can be read. A file that can't be deleted is passed to
+    `failed` and skipped; a blob whose index entry couldn't be deleted is kept with it."""
     pinned: set[str] = set()
     # Per digest: the latest deadline of its size-independent references, packed with its
     # class (`_pack`); and, for tarballs, the newest run that references it, since a tarball's
@@ -593,7 +698,9 @@ def _collect_garbage(
         if now - as_of > policy.longest + ATTRIBUTION_SLACK:
             continue
         for name in ("snapshot.json", *STAGE_SNAPSHOTS):
-            snapshot = _read_snapshot(run_dir, name, as_of, now, policy, is_pruned)
+            snapshot = _read_snapshot(
+                run_dir, name, as_of, now, policy, is_pruned, run_dir.name in incomplete
+            )
             for entry in snapshot.entries.values() if snapshot else ():
                 sha = entry.sha256
                 data_class: DataClass
@@ -641,6 +748,7 @@ def _collect_garbage(
         counts[0] += 1
         counts[1] += size
 
+    stuck: set[str] = set()
     if data.immutable_index.exists():
         # Index entries go first: a crash then leaves an orphan blob (collected next time),
         # never an index entry pointing at a deleted blob. An entry whose blob is already
@@ -651,11 +759,26 @@ def _collect_garbage(
             except ValueError:
                 indexed = None  # damaged: fetching treats it as a miss, so it can go
             if indexed not in alive:
-                path.unlink()
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    failed(path, exc)
+                    if indexed is not None:
+                        stuck.add(indexed)
 
     freed: dict[str, list[int]] = {}
     for path, size, bucket in doomed:
-        path.unlink()
+        if path.name.removesuffix(".zst") in stuck:
+            continue  # its index entry is still there: deleted next time, with it
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            failed(path, exc)
+            continue
         counts = freed.setdefault(bucket, [0, 0])
         counts[0] += 1
         counts[1] += size
@@ -669,12 +792,20 @@ def _read_snapshot(
     now: datetime,
     policy: RetentionPolicy,
     is_pruned: bool,
+    incomplete: bool = False,
 ) -> Snapshot | None:
     """A run's snapshot for garbage collection, or None when it can't matter. Stage snapshots
     are optional; Stage 0's is required while the run is unpruned. Once pruned, Stage 0's is
     read only for the report, within `ATTRIBUTION_SLACK` of the prune, and a damaged one is
-    skipped. Any other snapshot that fails to load raises, before anything is deleted."""
+    skipped. Any other snapshot that fails to load raises, before anything is deleted, except
+    in an `incomplete` run (no manifest: a tick killed while writing it), which nothing reads:
+    there a missing or damaged one is skipped."""
     path = run_dir / name
+    if incomplete:
+        try:
+            return Snapshot.load(path) if path.exists() else None
+        except OSError, ValueError:
+            return None
     if name != "snapshot.json":
         return Snapshot.load(path) if path.exists() else None
     if not is_pruned:

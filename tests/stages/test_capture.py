@@ -23,6 +23,7 @@ from kitsunox.core.run import CAPTURE_SNAPSHOT, STAGE_SNAPSHOTS, DataDir
 from kitsunox.ecosystems.npm.registry import REGISTRY_URL
 from kitsunox.stages.capture import (
     CAPTURE_INFO,
+    CAPTURE_MAX_BYTES,
     CAPTURE_MAX_UNPACKED,
     NO_DIGEST,
     CaptureResult,
@@ -145,6 +146,28 @@ def test_a_tarball_is_fetched_verified_and_recorded(tmp_path: Path, router: Rout
     data.run_dir("later").mkdir()
     again = capture_run(data, "later", [target("good", good)], client=router.client())
     assert again.captured == 1 and router.requests == []
+
+
+def test_a_body_over_the_size_limit_is_refused_unstored(tmp_path: Path, router: Router) -> None:
+    # The declared unpacked size is the publisher's word: a tarball much larger than it says
+    # is not fetched whole or stored, even when its (also publisher-given) digest matches.
+    data = DataDir(tmp_path)
+    data.run_dir(RUN).mkdir(parents=True)
+    small, big = b"s" * 4096, b"b" * 4097
+    router.add_bytes(url("small"), small)
+    router.add_bytes(url("big"), big)
+    targets = [target("small", small), target("big", big)]
+
+    result = capture_run(data, RUN, targets, client=router.client(), max_bytes=4096)
+
+    assert (result.captured, result.captured_bytes) == (1, len(small))
+    (failure,) = result.failed
+    assert failure.ref == "big@1.0.1" and "exceeds 4096 bytes" in failure.reason
+    assert not failure.transient and result.retried == 0
+    snapshot = Snapshot.load(data.run_dir(RUN) / CAPTURE_SNAPSHOT)
+    assert request_key(url("big"), None) not in snapshot.entries
+    assert not data.blobs.exists(hashlib.sha256(big).hexdigest())
+    assert CAPTURE_MAX_UNPACKED < CAPTURE_MAX_BYTES <= 8 * CAPTURE_MAX_UNPACKED
 
 
 def test_network_failures_are_retried_once_then_recorded(tmp_path: Path, router: Router) -> None:

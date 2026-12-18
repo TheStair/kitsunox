@@ -24,6 +24,7 @@ nothing were cached. Being pure, the cache can lose anything without changing a 
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 import time
@@ -73,6 +74,10 @@ def connect(path: Path, *, timeout: float = BUSY_TIMEOUT) -> sqlite3.Connection:
     """Open (creating it and its directory if needed) a cache database in WAL mode, in autocommit
     mode, usable from any thread (callers serialise use). Raises `sqlite3.Error` or `OSError`."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    # SQLite would create the file 0644, and its -wal and -shm files with the same mode. Created
+    # here first, it is 0666 less the umask like any other file, so under the system service
+    # (UMask=0002) the reviewer's group can share the cache (decision 0027).
+    os.close(os.open(path, os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o666))
     conn = sqlite3.connect(path, timeout=timeout, isolation_level=None, check_same_thread=False)
     try:
         conn.execute("PRAGMA journal_mode=WAL")

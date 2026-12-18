@@ -84,9 +84,16 @@ def link(url: str | None, label: str) -> str:
     flag = f" {hidden_flag(removed)}" if removed else ""
     if not flat:
         return f"(empty URL, not linked){flag}"
+    return f"{code_span(flat)} (not linked){flag}"
+
+
+def code_span(flat: str) -> str:
+    """`flat` (one line, hidden characters already removed, not empty) as an inline code span
+    it cannot close: the fence is longer than any backtick run inside, and a space pads a
+    backtick at either end. Renderers never link or format inside one."""
     fence = "`" * (max((len(run) for run in re.findall(r"`+", flat)), default=0) + 1)
     pad = " " if flat[0] == "`" or flat[-1] == "`" else ""
-    return f"{fence}{pad}{flat}{pad}{fence} (not linked){flag}"
+    return f"{fence}{pad}{flat}{pad}{fence}"
 
 
 def _when(moment: datetime | None) -> str:

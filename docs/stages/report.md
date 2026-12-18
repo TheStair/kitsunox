@@ -17,6 +17,7 @@ score, and for each version what changed, why it was reported, the evidence, and
 ```sh
 uv run kitsunox report <run_id>     # after `correlate`; writes data/runs/<run_id>/report/
 uv run kitsunox queue [--days 7]    # every report of the last DAYS, by package: data/queue/
+uv run kitsunox report daily DAY    # one UTC day's summary (YYYY-MM-DD) to stdout; reads only
 ```
 
 ## Output (`data/runs/<run_id>/report/`)
@@ -119,6 +120,39 @@ of the newest one and writes:
   `index.md` (written last) is missing, or `report.json` doesn't load
   (`test_a_missing_report_alone_is_redone`). Version links are checked to resolve to the pages
   the run wrote (`test_every_version_link_resolves`).
+
+## Daily summary (step 2, [0026](../decisions/0026-daily-summaries-in-a-private-reports-repository.md))
+
+`reporting/daily.py` renders one small Markdown file per UTC day from the tick records
+(`data/state/ticks.jsonl`), the `report.json` of the runs recorded that day and the newest
+live evaluation built by the end of it:
+
+- **Collection:** ticks (crashed, with failed steps, offline), runs and how many have a
+  report, runs not chained, releases seen, versions reported, disk free (last tick, lowest).
+- **Reported versions:** each version once, at its highest score, highest first: score,
+  severity, run and rank, up to five rule ids, and one evidence line (the top rule's finding
+  title, path and line, and the first line of its evidence). At most 50, then how many more.
+- **OSV-labelled releases not reported:** the live evaluation's headline and its misses with
+  an OSV id, those labelled since the build before first ("new"). At most 30.
+
+Package text is cut short, has hidden characters removed and flagged, and is **defanged**
+(`util.text.defang`: `hxxps://example[.]com`, `198.51.100[.]7`, `a[@]b[.]example`), then
+Markdown-escaped or put in an inline code span it can't close, so nothing in a summary is a
+link even where GitHub links plain text. A complete day renders the same bytes from the same
+files.
+
+When `KITSUNOX_REPORTS_REPO` (environment or `.env`) names a clone of the private reports
+repository, `collect` ends each tick by writing `daily/YYYY-MM-DD.md` for each complete day of
+the last 7 not written yet and `latest.md` (today so far), then commits with a fixed message
+and pushes (`reporting/reports_repo.py`). A failed push is logged and retried on the next
+tick; a push refused because the remote moved on is rebuilt on the remote with this clone's
+`latest.md` and `daily/` (the tool owns them), never merged, so a remote edit can't wedge it
+(decision 0026). A summary names gaps between ticks longer than the schedule's interval plus
+30 minutes (`collect --interval-minutes`, recorded per tick) as missed ticks (`kitsunox report
+daily` for today leaves out the time since the last tick while a tick may be running), and a
+day older than the tick log (14 days) says its tick data is no longer kept. Git runs without a shell, hooks, prompts or
+package text on its command line, and the code repository is refused as a target. Log lines
+start with `reports repo:`.
 
 ## Re-scoring (`kitsunox rescore`, 2026-10-30)
 

@@ -2,6 +2,7 @@ import json
 import plistlib
 import shutil
 import subprocess
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -12,11 +13,12 @@ from typer.testing import CliRunner
 from conftest import AS_OF, Router
 from kitsunox import __version__, cli
 from kitsunox.cli import app
+from kitsunox.core import run as run_module
 from kitsunox.core.retention import DEFAULT_RETENTION, RetentionPolicy
 from kitsunox.core.run import DataDir, IngestRequest, PopularityMode, record_ingest
 from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REPLICATE_URL, NpmEcosystem
 from kitsunox.notify import Message, Tick, TickRecord, append_tick, read_ticks
-from kitsunox.util.disk import GIB
+from kitsunox.util.disk import GIB, DiskSpaceError
 
 runner = CliRunner()
 
@@ -64,8 +66,20 @@ def test_schedule_plist_runs_collect(tmp_path: Path) -> None:
     result = runner.invoke(app, ["schedule", "plist", "--data-dir", str(tmp_path)])
     assert result.exit_code == 0, result.output
     agent = plistlib.loads(result.stdout_bytes)
-    assert agent["ProgramArguments"][-3:] == ["collect", "--data-dir", str(tmp_path.resolve())]
+    assert agent["ProgramArguments"][-5:] == [
+        "collect",
+        "--data-dir",
+        str(tmp_path.resolve()),
+        "--interval-minutes",
+        "60",
+    ]
     assert agent["StartInterval"] == 3600
+    result = runner.invoke(
+        app, ["schedule", "plist", "--data-dir", str(tmp_path), "--interval-minutes", "120"]
+    )
+    agent = plistlib.loads(result.stdout_bytes)
+    assert agent["StartInterval"] == 7200
+    assert agent["ProgramArguments"][-2:] == ["--interval-minutes", "120"]
 
 
 def test_schedule_refuses_paths_that_break_unit_files(tmp_path: Path) -> None:
@@ -100,7 +114,9 @@ def test_schedule_systemd_runs_collect(tmp_path: Path, monkeypatch: pytest.Monke
     exec_start = next(line for line in service.splitlines() if line.startswith("ExecStart="))
     # Quoted for systemd: the space would split the argument, `%` would be a specifier.
     escaped = str(data.resolve()).replace("%", "%%")
-    assert exec_start.endswith(f'collect --data-dir "{escaped}" --keep-days 2 --keep-repo-days 2')
+    assert exec_start.endswith(
+        f'collect --data-dir "{escaped}" --interval-minutes 60 --keep-days 2 --keep-repo-days 2'
+    )
     assert "Type=oneshot" in service
     assert f"WorkingDirectory={project.resolve()}\n" in service  # literal, no quotes
     assert f"StandardOutput=append:{escaped}/logs/collect.log\n" in service
@@ -235,6 +251,154 @@ def test_ast_needs_static_first(tmp_path: Path, router: Router) -> None:
     result = runner.invoke(app, ["report", run_id, "--data-dir", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert result.stdout.startswith("0 versions, 0 to review")
+
+
+def test_report_daily_prints_one_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A fixed clock: the wall clock could cross midnight UTC between the test and the command.
+    now = datetime(2026, 12, 17, 23, 59, 59, tzinfo=UTC)
+    monkeypatch.setattr(cli, "_utc_now", lambda: now)
+    yesterday = (now - timedelta(days=1)).date()
+    append_tick(
+        tmp_path / "state",
+        TickRecord(started=now - timedelta(days=1), minutes=3, run_id="r"),
+    )
+    args = ["--data-dir", str(tmp_path)]
+    result = runner.invoke(app, ["report", "daily", yesterday.isoformat(), *args])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.startswith(f"# Kitsunox daily summary: {yesterday} (UTC)\n")
+    assert "- Ticks: 1" in result.stdout
+    today = now.date()
+    result = runner.invoke(app, ["report", "daily", today.isoformat(), *args])
+    assert result.stdout.startswith(f"# Kitsunox today so far: {today} (UTC), as of 23:59 UTC")
+    # A day before the tick log's first record: no tick counts, which read as an outage.
+    older = (yesterday - timedelta(days=20)).isoformat()
+    result = runner.invoke(app, ["report", "daily", older, *args])
+    assert result.exit_code == 0, result.output
+    assert "- No tick is recorded for this day (the tick log starts" in result.stdout
+    assert "Ticks: 0" not in result.stdout and "collection was down" not in result.stdout
+    assert not (tmp_path / "runs").exists()  # it only reads
+    # Today, two hours after the last tick ended: missed ticks, unless a tick may be running
+    # (the data directory's lock is held), which records itself only when it ends.
+    append_tick(tmp_path / "state", TickRecord(started=now - timedelta(hours=2), minutes=3))
+    result = runner.invoke(app, ["report", "daily", today.isoformat(), *args])
+    assert "(00:02-21:59, 22:02-23:59 UTC)" in result.stdout
+    if Path(run_module.PROC_LOCKS).exists():
+        with DataDir(tmp_path).lock():
+            result = runner.invoke(app, ["report", "daily", today.isoformat(), *args])
+        assert result.exit_code == 0, result.output
+        assert "(00:02-21:59 UTC)" in result.stdout  # the gap before the last tick stays
+        assert "a kitsunox process holds the data directory now" in result.stdout
+    tomorrow = (today + timedelta(days=1)).isoformat()
+    for bad in (["daily"], ["daily", "17-12-2026"], ["daily", tomorrow], ["r1", "2026-12-17"]):
+        result = runner.invoke(app, ["report", *bad, *args])
+        assert result.exit_code == 2, bad
+
+
+def test_collect_publishes_daily_summaries_best_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[Path, Path]] = []
+
+    def publish(data_root: Path, repo: Path, *, now: datetime) -> str:
+        calls.append((data_root, repo))
+        if len(calls) == 2:
+            raise OSError("disk full")
+        return "wrote latest.md, committed; pushed"
+
+    monkeypatch.setattr(cli, "collect", lambda data, **_: Tick(manifest=None))
+    monkeypatch.setattr(cli, "publish_daily", publish)
+    args = ["collect", "--no-notify", "--data-dir", str(tmp_path)]
+    result = runner.invoke(app, args)  # no reports repository set: nothing published
+    assert result.exit_code == 0 and calls == [] and "reports repo" not in result.output
+    monkeypatch.setattr(cli, "reports_repo_setting", lambda: tmp_path / "reports")
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert calls == [(tmp_path, tmp_path / "reports")]
+    assert "reports repo: wrote latest.md, committed; pushed" in result.output
+    assert len(read_ticks(tmp_path / "state")) == 2  # the tick was recorded first
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output  # a failure never fails the tick
+    assert "reports repo: FAILED (OSError: disk full); retried next tick" in result.output
+
+    def unreadable() -> Path:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+
+    monkeypatch.setattr(cli, "reports_repo_setting", unreadable)
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "reports repo: off, .env unreadable (UnicodeDecodeError)" in result.output
+
+    # A `~user` that doesn't exist: pathlib's RuntimeError escaped and failed every tick.
+    monkeypatch.undo()
+    monkeypatch.setattr(cli, "collect", lambda data, **_: Tick(manifest=None))
+    monkeypatch.setenv("KITSUNOX_REPORTS_REPO", "~no-such-user-kx/reports")
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "reports repo: off, KITSUNOX_REPORTS_REPO can't be expanded" in result.output
+
+    # Anything the publish step raises is logged; only a full disk propagates.
+    def failing(error: Exception) -> Callable[..., str]:
+        def publish(data_root: Path, repo: Path, *, now: datetime) -> str:
+            raise error
+
+        return publish
+
+    monkeypatch.setattr(cli, "reports_repo_setting", lambda: tmp_path / "reports")
+    monkeypatch.setattr(cli, "publish_daily", failing(RuntimeError("odd")))
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "reports repo: FAILED (RuntimeError: odd); retried next tick" in result.output
+    monkeypatch.setattr(cli, "publish_daily", failing(DiskSpaceError("full")))
+    result = runner.invoke(app, args)
+    assert isinstance(result.exception, DiskSpaceError)
+
+
+def test_collect_refuses_to_run_without_its_disks_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A missing disk was a silent skip (ConditionPathIsMountPoint=). Now the tick does nothing
+    # but fails: recorded as crashed, alerted like a crash, exit 1 (the unit is `failed`).
+    posted: list[tuple[str | None, str]] = []
+
+    def post(url: str | None, message: Message, log: object) -> bool:
+        posted.append((url, str(message)))
+        return url is not None
+
+    ran: list[DataDir] = []
+
+    def fake_collect(data: DataDir, **_: object) -> Tick:
+        ran.append(data)
+        return Tick(manifest=None)
+
+    monkeypatch.setattr(cli, "post_update", post)
+    monkeypatch.setattr(cli, "collect", fake_collect)
+    monkeypatch.setenv("KITSUNOX_DISCORD_WEBHOOK", "https://discord.com/api/webhooks/1/x")
+    nvme = tmp_path / "nvme"  # a directory, not a mount point
+    nvme.mkdir()
+    data = tmp_path / "data"
+    args = ["collect", "--data-dir", str(data), "--require-mount", "/"]
+    result = runner.invoke(app, [*args, "--require-mount", str(nvme)])
+    assert result.exit_code == 1
+    assert f"collect: FAILED, not mounted: {nvme}; nothing done" in result.output
+    assert ran == []
+    (record,) = read_ticks(data / "state")
+    assert record.crashed == f"not mounted: {nvme}" and record.run_id is None
+    ((_, content),) = posted
+    assert "Not mounted" in content and "tick failed" in content
+    result = runner.invoke(app, [*args, "--require-mount", str(nvme), "--interval-minutes", "120"])
+    assert result.exit_code == 1 and len(posted) == 1  # alerted like a crash: once a day
+    # Recorded with the schedule's interval, which judges missed ticks after it.
+    assert [t.interval_minutes for t in read_ticks(data / "state")] == [60, 120]
+
+    # The data directory on the missing disk: nothing is written there (it would land on the
+    # disk below the mount point); the alert goes out every tick.
+    under = nvme / "data"
+    result = runner.invoke(app, ["collect", "--data-dir", str(under), "--require-mount", str(nvme)])
+    assert result.exit_code == 1 and not under.exists() and len(posted) == 2
+
+    result = runner.invoke(app, args)  # every disk mounted: the tick runs
+    assert result.exit_code == 0, result.output
+    assert len(ran) == 1
 
 
 def test_there_is_no_sandbox_command(tmp_path: Path, router: Router) -> None:

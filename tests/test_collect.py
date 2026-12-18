@@ -1,6 +1,7 @@
 """`kitsunox collect`: one unattended tick against a mocked registry."""
 
 import json
+import os
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -8,14 +9,14 @@ from typing import NoReturn
 
 import httpx
 import pytest
+from typer.testing import CliRunner
 
 import kitsunox.collect
 from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
+from kitsunox.cli import app
 from kitsunox.collect import (
     GIVEN_UP,
     REPORT_ONLY,
-    RESCORE_INFO,
-    RESCORE_ORIGINALS,
     _resume_from,
     collect,
     rescore_run,
@@ -23,10 +24,17 @@ from kitsunox.collect import (
 )
 from kitsunox.core.models import Candidate, Finding, PackageBatch, Severity, StageDecision
 from kitsunox.core.retention import INTERMEDIATE_OUTPUTS, RetentionPolicy
-from kitsunox.core.run import CAPTURE_SNAPSHOT, MAX_RUN_FEED_SPAN, Checkpoint, DataDir
+from kitsunox.core.run import (
+    CAPTURE_SNAPSHOT,
+    MAX_RUN_FEED_SPAN,
+    RESCORE_INFO,
+    RESCORE_ORIGINALS,
+    Checkpoint,
+    DataDir,
+)
 from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REGISTRY_URL, REPLICATE_URL
 from kitsunox.evaluation.labels import LabelSet, label_store
-from kitsunox.reporting.report import Report
+from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.stages.capture import read_triage
 from kitsunox.stages.static import STAGE_ID as STATIC_STAGE
 from kitsunox.stages.static import WILL_RETRY
@@ -71,7 +79,13 @@ def test_ticks_chain_and_prune_once_a_day(tmp_path: Path, registry: Router) -> N
     assert not any(line.startswith(("watchlist", "labels")) for line in log)  # both fresh
     prune_line = next(line for line in log if line.startswith("prune: "))
     assert prune_line.startswith("prune: 0 runs pruned"), prune_line
-    assert "; caches: 0 entries unused for 2 days deleted (databases 0.00 GB); " in prune_line
+    # The caches are a step of their own, before the runs (nothing there stops them).
+    caches = next(i for i, line in enumerate(log) if line.startswith("cache-prune: "))
+    assert (
+        log[caches]
+        == "cache-prune: caches: 0 entries unused for 2 days deleted (databases 0.00 GB)"
+    )
+    assert log[caches + 1] == prune_line
     # Stages 1 and 2 ran on the new run; the mock serves no tarballs, so Stage 2 has no files.
     stages = next(line for line in log if line.startswith("stages: "))
     assert stages.startswith("stages: 4 triaged"), stages
@@ -114,6 +128,38 @@ def test_a_tick_prunes_by_data_class(tmp_path: Path, registry: Router) -> None:
     assert not any((run_dir / name).exists() for name in INTERMEDIATE_OUTPUTS)
     assert (run_dir / "correlate.jsonl").exists() and (run_dir / "report/report.json").exists()
     assert any(line.startswith("queue: ") for line in log)
+
+
+def test_an_unreadable_manifest_fails_the_prune_loudly_every_tick(
+    tmp_path: Path, registry: Router
+) -> None:
+    # A manifest of another schema no longer reads as a crashed tick's directory (never
+    # pruned, its damaged snapshots skipped so their blobs went): the prune stops before
+    # deleting anything, and says so in every tick until the directory is fixed.
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    feed_from(registry, 200)
+    ignored: list[str] = []
+    first = collect(data, now=AS_OF, log=ignored.append, clients=registry.client).manifest
+    assert first is not None
+    manifest = data.run_dir(first.run_id) / "manifest.json"
+    manifest.write_text(manifest.read_text().replace('"run_id"', '"surprise": 1, "run_id"'))
+    for hours in (21, 22):
+        log: list[str] = []
+        later = AS_OF + timedelta(hours=hours)
+        tick = collect(data, now=later, log=log.append, clients=registry.client)
+        assert "prune" in tick.failed
+        line = next(line for line in log if line.startswith("prune: FAILED"))
+        assert "ManifestUnreadableError" in line and "nothing pruned" in line, line
+        # The caches don't depend on manifests: they are still pruned, every tick (the NVMe
+        # grows ~15 GB a day without it).
+        assert "cache-prune" not in tick.failed
+        assert any(line.startswith("cache-prune: caches: ") for line in log), log
+        # The stage catch-up, which reads recent manifests too, skips it rather than crash.
+        assert f"stages: {first.run_id} skipped, its manifest can't be read" in "\n".join(log)
+        assert tick.manifest is not None and "stages" not in tick.failed
 
 
 def test_a_catch_up_slice_is_logged(tmp_path: Path, registry: Router) -> None:
@@ -319,11 +365,21 @@ def test_a_rescore_redoes_the_stages_and_keeps_the_ticks_outputs(
     run_dir = data.run_dir(first.run_id)
     tick_output = (run_dir / "correlate.jsonl").read_bytes()
 
-    summary = rescore_run(data, first.run_id, registry.client, AS_OF + timedelta(days=1))
+    # The reviewer may re-score under umask 0022: what retention later deletes as the service
+    # user (`before-rescore/`'s intermediates) must still be group-writable.
+    previous = os.umask(0o022)
+    try:
+        summary = rescore_run(data, first.run_id, registry.client, AS_OF + timedelta(days=1))
+    finally:
+        os.umask(previous)
     assert "triaged" in summary and summary.endswith(
         "1 to review (report/index.md); was 1 to review"
     )
     originals = run_dir / RESCORE_ORIGINALS
+    made = [originals, *originals.rglob("*")]
+    assert len(made) > 5
+    assert all(p.stat().st_mode & 0o060 == 0o060 for p in made)
+    assert all(p.stat().st_mode & 0o070 == 0o070 for p in made if p.is_dir())
     assert (originals / "correlate.jsonl").read_bytes() == tick_output
     assert (originals / "report" / "index.md").exists()
     # The same rules on the same recorded inputs: the same Stage 4 output.
@@ -338,6 +394,42 @@ def test_a_rescore_redoes_the_stages_and_keeps_the_ticks_outputs(
     rescore_run(data, first.run_id, registry.client, AS_OF + timedelta(days=2))
     assert (originals / "correlate.jsonl").read_bytes() == tick_output
     assert not (run_dir / f"{RESCORE_ORIGINALS}.partial").exists()
+
+
+def test_the_rescore_command_writes_group_writable_files_under_any_umask(
+    tmp_path: Path, registry: Router
+) -> None:
+    # The service ticks under UMask=0002; the reviewer may run `kitsunox rescore` in the same
+    # data directory under umask 0022. What the re-score writes (stage outputs, report/) must
+    # stay replaceable by the service user.
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    previous = os.umask(0o002)
+    try:
+        ignored: list[str] = []
+        first = collect(data, now=AS_OF, log=ignored.append, clients=registry.client).manifest
+        assert first is not None
+        run_dir = data.run_dir(first.run_id)
+        inodes = {p: p.stat().st_ino for p in run_dir.rglob("*")}
+        os.umask(0o022)
+        result = CliRunner().invoke(app, ["rescore", first.run_id, "--data-dir", str(tmp_path)])
+    finally:
+        os.umask(previous)
+    assert result.exit_code == 0, result.output
+    # Files the re-score made anew (rewritten in place, a file keeps the tick's mode); the
+    # tick's originals are `share_with_group`'s (test above).
+    made = [
+        p
+        for p in run_dir.rglob("*")
+        if p.stat().st_ino != inodes.get(p) and RESCORE_ORIGINALS not in p.parts
+    ]
+    assert {run_dir / RESCORE_INFO, run_dir / REPORT_DIR / "index.md"} <= set(made)
+    assert all(p.stat().st_mode & 0o060 == 0o060 for p in made), [
+        (p.name, oct(p.stat().st_mode)) for p in made if p.stat().st_mode & 0o060 != 0o060
+    ]
+    assert all(p.stat().st_mode & 0o070 == 0o070 for p in made if p.is_dir())
 
 
 def test_low_disk_prunes_first_and_writes_nothing(

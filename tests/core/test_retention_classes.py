@@ -3,6 +3,7 @@ references a blob; pruned runs lose their intermediate outputs; pins and the hol
 every class."""
 
 import hashlib
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -17,12 +18,19 @@ from kitsunox.core.retention import (
     MIB,
     ClassBytes,
     DataClass,
+    ManifestUnreadableError,
     PruneReport,
     RetentionMarker,
     RetentionPolicy,
     prune,
 )
-from kitsunox.core.run import CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT, STATIC_SNAPSHOT, DataDir
+from kitsunox.core.run import (
+    CAPTURE_SNAPSHOT,
+    CORRELATE_SNAPSHOT,
+    RESCORE_ORIGINALS,
+    STATIC_SNAPSHOT,
+    DataDir,
+)
 from kitsunox.ecosystems.npm.registry import REGISTRY_URL, packument_url
 from kitsunox.githost.github import is_archive_url
 from kitsunox.stages.correlate import FOLLOW_ON_INDEX
@@ -279,6 +287,149 @@ def test_pruning_deletes_intermediate_outputs_only(tmp_path: Path) -> None:
     assert again.runs_pruned == () and again.intermediates_deleted == 1
     assert not (run_dir / "ast.jsonl").exists()
     assert "0 runs pruned (1 intermediate outputs deleted" in again.describe()
+
+
+def test_pruning_deletes_the_intermediates_a_rescore_kept(tmp_path: Path) -> None:
+    # A re-score copies the tick's outputs to `before-rescore/`; the ledger reads only its
+    # correlate output, report and snapshots there, so the intermediate copies go too.
+    data = DataDir(tmp_path)
+    run_dir = make_run(data, "r1", AS_OF, {})
+    originals = run_dir / RESCORE_ORIGINALS
+    kept = ["correlate.jsonl", "correlate.json", STATIC_SNAPSHOT, "report/report.json"]
+    for name in (*INTERMEDIATE_OUTPUTS, *kept):
+        (originals / name).parent.mkdir(parents=True, exist_ok=True)
+        (originals / name).write_text("{}\n")
+    (run_dir / "triage.jsonl").write_text("{}\n")
+
+    report = prune_at(data, AS_OF + timedelta(days=4))
+    assert (report.intermediates_deleted, report.intermediate_bytes) == (5, 15)
+    assert not any((originals / name).exists() for name in INTERMEDIATE_OUTPUTS)
+    assert all((originals / name).exists() for name in kept)
+    assert not (run_dir / "triage.jsonl").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may delete anything")
+def test_an_intermediate_that_cant_be_deleted_never_stops_the_prune(tmp_path: Path) -> None:
+    # A `before-rescore/` the reviewer's re-score made without group write (umask 0022, before
+    # it set the modes itself): the service can't unlink in it. That is logged and skipped;
+    # garbage collection still runs.
+    data = DataDir(tmp_path)
+    run_dir = make_run(data, "r1", AS_OF, {})
+    originals = run_dir / RESCORE_ORIGINALS
+    originals.mkdir()
+    (originals / "triage.jsonl").write_text("{}\n")
+    (run_dir / "ast.jsonl").write_text("{}\n")
+    path = blob(data, sha("https://x/unreferenced"), 10)
+    logged: list[str] = []
+    originals.chmod(0o555)
+    try:
+        report = prune(
+            data,
+            now=AS_OF + timedelta(days=4),
+            pinned_names=frozenset(),
+            metadata_url=packument_url,
+            is_tarball=is_npm_tarball,
+            is_archive=is_archive_url,
+            log=logged.append,
+        )
+    finally:
+        originals.chmod(0o755)
+    assert report.runs_pruned == ("r1",) and not path.exists()
+    assert report.intermediates_deleted == 1 and not (run_dir / "ast.jsonl").exists()
+    assert report.not_deleted == (str(originals / "triage.jsonl"),)
+    assert "1 files could not be deleted (skipped, retried next prune)" in report.describe()
+    assert len(logged) == 1 and "PermissionError" in logged[0]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may delete anything")
+def test_a_blob_that_cant_be_deleted_never_stops_the_prune(tmp_path: Path) -> None:
+    # A blob directory a reviewer's command made under umask 0022: the blobs in it stay (and
+    # are named); every other expired blob still goes.
+    data = DataDir(tmp_path)
+    make_run(data, "r1", AS_OF, {})
+    stuck = blob(data, "00" + "a" * 62, 10)
+    free = blob(data, "ff" + "b" * 62, 10)
+    stuck.parent.chmod(0o555)
+    try:
+        report = prune_at(data, AS_OF + timedelta(days=1))
+    finally:
+        stuck.parent.chmod(0o755)
+    assert stuck.exists() and not free.exists()
+    assert report.not_deleted == (str(stuck),) and report.blobs_deleted == 1
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may delete anything")
+def test_an_index_entry_that_cant_be_deleted_keeps_its_blob(tmp_path: Path) -> None:
+    # An `http-immutable/xx/` directory a reviewer's command made under umask 0022: its entries
+    # can't be deleted, so neither are their blobs (an entry must never point at a deleted
+    # blob); both are retried next prune. Everything else still goes.
+    data = DataDir(tmp_path)
+    make_run(data, "r1", AS_OF, {})
+    stuck_sha, free_sha = "00" + "a" * 62, "ff" + "b" * 62
+    stuck_blob, free_blob = blob(data, stuck_sha, 10), blob(data, free_sha, 10)
+    indexed = []
+    for digest in (stuck_sha, free_sha):
+        path = data.immutable_index / digest[:2] / f"{digest}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(entry(f"https://x/{digest}", digest).model_dump_json())
+        indexed.append(path)
+    stuck_entry, free_entry = indexed
+    stuck_entry.parent.chmod(0o555)
+    try:
+        report = prune_at(data, AS_OF + timedelta(days=1))
+    finally:
+        stuck_entry.parent.chmod(0o755)
+    assert stuck_entry.exists() and stuck_blob.exists()
+    assert not free_entry.exists() and not free_blob.exists()
+    assert report.not_deleted == (str(stuck_entry),) and report.blobs_deleted == 1
+    report = prune_at(data, AS_OF + timedelta(days=1))  # writable again: both go
+    assert not stuck_entry.exists() and not stuck_blob.exists() and report.not_deleted == ()
+
+
+def test_a_manifest_that_is_there_but_unreadable_stops_the_prune(tmp_path: Path) -> None:
+    # A manifest is written last and atomically: one that is there is whole. If it can't be
+    # read (another schema, damage), its run can't be dated, so nothing is deleted at all.
+    data = DataDir(tmp_path)
+    old = make_run(data, "r-old", AS_OF - timedelta(days=40), {})
+    other = make_run(data, "r-new", AS_OF, {STATIC_SNAPSHOT: [entry(TARBALL)]})
+    manifest = other / "manifest.json"
+    manifest.write_text(manifest.read_text().replace('"run_id"', '"surprise":1,"run_id"'))
+    path = blob(data, sha("https://x/unreferenced"), 10)
+    with pytest.raises(ManifestUnreadableError, match=r"r-new/manifest\.json can't be read"):
+        prune_at(data, AS_OF + timedelta(days=29))
+    assert path.exists() and not (old / "retention.json").exists()
+    (other / "manifest.json").write_text("{torn")
+    with pytest.raises(ManifestUnreadableError, match="nothing pruned"):
+        prune_at(data, AS_OF + timedelta(days=29))
+    assert path.exists() and (old / "changes.jsonl").exists()
+
+
+def test_a_run_directory_without_a_manifest_never_stops_the_prune(tmp_path: Path) -> None:
+    # A tick killed inside `_persist` (OOM at MemoryMax, a full disk) leaves `snapshot.json`
+    # and no `manifest.json`. Pruning goes on: such a run's readable snapshots keep their blobs
+    # by class, aged from the time in its id; it is never pruned itself, and the log names it.
+    data = DataDir(tmp_path)
+    crashed = f"{AS_OF:%Y%m%dT%H%M%SZ}-npm"
+    run_dir = make_run(data, crashed, AS_OF, {CAPTURE_SNAPSHOT: [entry(TARBALL)]})
+    (run_dir / "manifest.json").unlink()
+    (run_dir / STATIC_SNAPSHOT).write_text("{torn")  # damaged too: skipped, not fatal
+    data.run_dir("20261101T000000Z-npm").mkdir()  # nothing written yet
+    data.run_dir("not-a-run-id").mkdir()
+    old = make_run(data, "r-old", AS_OF - timedelta(days=40), {})
+    blob(data, sha(TARBALL), 10)
+    blob(data, sha("https://x/unreferenced"), 10)
+
+    report = prune_at(data, AS_OF + timedelta(days=29))
+    assert report.runs_incomplete == (crashed, "20261101T000000Z-npm", "not-a-run-id")
+    assert report.runs_pruned == ("r-old",) and (old / "retention.json").exists()
+    assert (data.root / "blobs" / sha(TARBALL)[:2] / f"{sha(TARBALL)}.zst").exists()
+    assert report.blobs_deleted == 1  # the unreferenced one: deletion goes on
+    assert not (run_dir / "retention.json").exists()
+    assert "3 run directories without a manifest" in report.describe()
+    assert f"remove by hand): {crashed}, 20261101T000000Z-npm, not-a-run-id" in report.describe()
+
+    later = prune_at(data, AS_OF + timedelta(days=31))  # past the small-tarball lifetime
+    assert later.blobs_deleted == 1 and not any((data.root / "blobs").rglob("*.zst"))
 
 
 def test_policy_defaults_and_validation() -> None:

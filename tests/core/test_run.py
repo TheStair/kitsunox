@@ -233,6 +233,33 @@ def test_data_dir_lock_is_exclusive(tmp_path: Path) -> None:
         pass
 
 
+@pytest.mark.skipif(not Path(run_module.PROC_LOCKS).exists(), reason="needs /proc/locks")
+def test_data_dir_in_use_is_seen_without_taking_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `report daily` asks whether a tick is running; taking the lock to find out could make a
+    # tick starting that moment skip.
+    data = DataDir(tmp_path)
+    assert data.in_use() is False  # no lock file yet
+    with data.lock():
+        assert data.in_use() is True
+        other = DataDir(tmp_path / "other")
+        with other.lock():
+            pass
+        assert other.in_use() is False  # a lock file nobody holds
+    assert data.in_use() is False
+    monkeypatch.setattr(run_module, "PROC_LOCKS", str(tmp_path / "missing"))
+    assert data.in_use() is None  # not Linux: unknown
+
+
+@pytest.mark.usefixtures("service_umask")
+def test_data_dir_lock_file_follows_the_umask(tmp_path: Path) -> None:
+    # Group-writable under the service's umask, so the reviewer's commands can take it too.
+    with DataDir(tmp_path).lock():
+        pass
+    assert (tmp_path / ".lock").stat().st_mode & 0o777 == 0o664
+
+
 def test_network_skips_are_retried_by_the_next_run(tmp_path: Path, registry: Router) -> None:
     registry.add_json(
         f"{REPLICATE_URL}/_changes?since=200&limit={FEED_PAGE_LIMIT}", {"results": []}

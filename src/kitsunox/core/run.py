@@ -102,6 +102,12 @@ STATIC_SNAPSHOT = "static-snapshot.json"
 CAPTURE_SNAPSHOT = "capture-snapshot.json"
 CORRELATE_SNAPSHOT = "correlate-snapshot.json"
 STAGE_SNAPSHOTS = (STATIC_SNAPSHOT, CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT)
+# A re-score (`collect.rescore_run`) keeps the tick's outputs once in this subdirectory of the
+# run, and records when it re-scored in `RESCORE_INFO`. Defined here, the lowest module the
+# re-score, the ledger and retention all import.
+RESCORE_ORIGINALS = "before-rescore"
+RESCORE_INFO = "rescore.json"
+PROC_LOCKS = "/proc/locks"  # the file locks held now (`DataDir.in_use`)
 CHAIN_OVERLAP = timedelta(minutes=15)
 # A run catches up on a gap this long (the machine was off or offline). Matches retention.
 MAX_CHAIN_GAP = timedelta(days=7)
@@ -220,7 +226,9 @@ class DataDir:
         """Exclusive, non-blocking lock on the data directory. Pruning deletes blobs that no run
         references, so it must never overlap a run that is still writing them."""
         self.root.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.root / ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+        # 0666 less the umask, like any file: under the system service (UMask=0002) the lock
+        # stays group-writable, so the reviewer's commands can take it too (decision 0027).
+        fd = os.open(self.root / ".lock", os.O_RDWR | os.O_CREAT, 0o666)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -231,6 +239,26 @@ class DataDir:
             yield
         finally:
             os.close(fd)  # closing releases the lock
+
+    def in_use(self) -> bool | None:
+        """Whether a process holds `lock()` now (a tick running, or a reviewer's command), seen
+        without taking the lock: taking it even for a moment could make a tick that starts
+        then skip. Read from `PROC_LOCKS` (Linux); None where that can't be read."""
+        try:
+            found = (self.root / ".lock").stat()
+        except FileNotFoundError:
+            return False
+        try:
+            text = Path(PROC_LOCKS).read_text(encoding="ascii", errors="replace")
+        except OSError:
+            return None
+        # `1: FLOCK  ADVISORY  WRITE 1234 103:01:33816586 0 EOF`: the device's major and
+        # minor in hex, then the inode (`fs/locks.c`).
+        lock_id = f"{os.major(found.st_dev):02x}:{os.minor(found.st_dev):02x}:{found.st_ino}"
+        return any(
+            "FLOCK" in fields and lock_id in fields
+            for fields in (line.split() for line in text.splitlines())
+        )
 
 
 @dataclass(frozen=True)
@@ -511,7 +539,8 @@ def _persist(
     manifest = manifest.model_copy(
         update={"snapshot_sha256": sha256_hex((run_dir / "snapshot.json").read_bytes())}
     )
-    (run_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2) + "\n")
+    # Last, and atomic: a run directory with a manifest is complete, never torn.
+    atomic_write(run_dir / "manifest.json", (manifest.model_dump_json(indent=2) + "\n").encode())
     return manifest
 
 

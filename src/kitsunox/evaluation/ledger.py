@@ -36,7 +36,13 @@ from pydantic import Field
 from kitsunox import __version__
 from kitsunox.core.models import Candidate, Persisted, Record, Severity, VersionSnapshot
 from kitsunox.core.rules import rules_fingerprint
-from kitsunox.core.run import CAPTURE_SNAPSHOT, STATIC_SNAPSHOT, RunManifest
+from kitsunox.core.run import (
+    CAPTURE_SNAPSHOT,
+    RESCORE_INFO,
+    RESCORE_ORIGINALS,
+    STATIC_SNAPSHOT,
+    RunManifest,
+)
 from kitsunox.ecosystems.npm.packument import is_registry_placeholder
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.rules.static import RULES as STATIC_RULES
@@ -50,8 +56,6 @@ from kitsunox.util.hashing import sha256_hex
 
 LIVE_DIR: Final = Path("eval") / "live"  # under the data directory
 LEDGER_DIR: Final = "ledger"
-RESCORE_ORIGINALS: Final = "before-rescore"  # collect.RESCORE_ORIGINALS (collect imports us)
-RESCORE_INFO: Final = "rescore.json"
 CORRELATE_INFO: Final = "correlate.json"
 REPORT_JSON: Final = Path("report") / "report.json"
 REPORT_INDEX: Final = Path("report") / "index.md"

@@ -1,0 +1,14 @@
+# Installed to /etc/systemd/system by tools/deploy/install.sh (decision 0027).
+[Unit]
+Description=Mount the ephemeral NVMe for Kitsunox (format only if blank)
+After=systemd-udev-settle.service local-fs.target
+Wants=systemd-udev-settle.service
+Before=systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/kitsunox-nvme-mount
+
+[Install]
+WantedBy=multi-user.target

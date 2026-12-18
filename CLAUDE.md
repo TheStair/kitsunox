@@ -30,9 +30,17 @@ unless the user asks.
 
 ### Resources
 
-Collection and development run on an Ubuntu VM with 4 vCPUs, 30 GB RAM and ~360 GB disk (the
-earlier laptop had 8 cores and 64 GB). Compute and runtime are not major constraints;
-correctness and output quality are. Parallelism within a stage is fine.
+Collection and development run on an Azure Ubuntu VM with 2 vCPUs and 16 GB RAM (no swap)
+since step 2 (earlier: a 4 vCPU / 30 GB VM, and a laptop with 8 cores and 64 GB). Its disks are
+tiers (decision 0027): a 30 GB OS disk (system, code, secrets; nothing that grows), a 1 TB SSD
+at `/srv/kitsunox` (the data directory and the reports clone) and a 110 GB ephemeral NVMe at
+`/mnt/nvme`, wiped when Azure deallocates the VM (only the pure Stage 2/3 caches;
+`data/cache` links there). The collector runs as the `kitsunox` system user from read-only code
+in `/opt/kitsunox` (`tools/deploy/`, decision 0027); the reviewer (`azureuser`) is in the
+`kitsunox` group and shares the data directory. Memory is the tight resource: a tick is capped
+at `MemoryMax=13G`, and Stage 4 and the report must stream runs from disk. Prefix long side
+jobs with `nice -n 10`. Correctness and output quality still come first; parallelism within a
+stage is fine.
 
 ---
 
@@ -116,8 +124,13 @@ uv run kitsunox collect                            # hourly tick: refresh lists,
 uv run kitsunox data prune                         # retention by data class (decision 0023; takes the data-dir lock)
                                                    # --keep-packument-days 3, --keep-small-tarball-days 30 (<= 1 MiB),
                                                    # --keep-tarball-days 7, --keep-repo-days 1 (archives), --keep-days 7 (the rest)
-uv run kitsunox schedule systemd --keep-days 1 --keep-repo-days 1 # write the hourly systemd user timer (see stages/ingest.md; same --keep-* options)
-                                                   # collect posts a daily Discord summary if KITSUNOX_DISCORD_WEBHOOK is in .env
+sudo tools/deploy/install.sh --repo ~/kitsunox --ref REF --uv ~/.local/bin/uv --reviewer azureuser --uninstall-user-timer
+                                                   # the isolated system service (decision 0027, tools/deploy/README.md): kitsunox user,
+                                                   # code in /opt/kitsunox, units from `kitsunox schedule system`; idempotent
+sudo /opt/kitsunox/app/tools/deploy/update.sh REF  # deploy another commit between ticks (waits for the data lock; rolls back a bad build)
+uv run kitsunox schedule systemd --keep-days 1 --keep-repo-days 1 # the earlier hourly systemd *user* timer (stages/ingest.md; same --keep-* options)
+                                                   # collect posts a daily Discord summary if KITSUNOX_DISCORD_WEBHOOK is in .env,
+                                                   # and pushes daily/YYYY-MM-DD.md + latest.md to the clone KITSUNOX_REPORTS_REPO names
 uv run kitsunox samples datadog --intent 2000      # DataDog malware samples (encrypted, metadata only)
 uv run kitsunox eval build <name> && uv run kitsunox eval run <name> --predictor stage1-rules
 uv run kitsunox triage <run_id>                    # Stage 1 on a recorded run
@@ -126,6 +139,7 @@ uv run kitsunox ast <run_id>                       # Stage 3 on a run Stage 2 pr
 uv run kitsunox correlate <run_id>                 # Stage 4: correlation, repo comparison, score
 uv run kitsunox report <run_id>                    # report.json + Markdown queue (data/runs/<id>/report/)
 uv run kitsunox queue                              # review queue across runs, by package (data/queue/)
+uv run kitsunox report daily 2026-12-17            # one UTC day's summary to stdout (collect pushes them, decision 0026)
 uv run kitsunox takedowns                          # npm takedowns seen in the feed (flags only, decision 0016)
 uv run kitsunox view                               # local web viewer on 127.0.0.1:8000: queue, runs, verdicts (docs/viewer.md)
 uv run kitsunox verdict <run_id> <rank> malicious --note "..." --by claude --expect NAME@VER   # record a verdict (--expect: ranks move when reports are rebuilt); `kitsunox verdicts` lists them
@@ -162,6 +176,7 @@ src/kitsunox/
   cli.py            # typer app; entry point `kitsunox`
 tests/              # mirrors src/ layout; fixtures/ holds inert samples
 docs/               # Markdown + Mermaid; see Documentation
+tools/deploy/       # the isolated deployment: install.sh, update.sh, NVMe mount (decision 0027)
 data/               # caches, raw downloads, results, malicious samples (gitignored, created at runtime)
 ```
 
@@ -327,20 +342,42 @@ Stage 4 and the report stream a run's versions from disk (`CandidateFile`, `RunV
 never load a whole run's candidates into memory (a 110k-version run was OOM-killed at 21.6 GB).
 
 Key invariants:
-- All network access for analysis goes through `HttpFetcher`, so runs stay replayable. The one
-  exception is output: `collect`'s daily Discord summary (`notify.py`, decision 0011), posted with
-  httpx after the tick. The webhook URL is a secret, and package names in it are escaped.
+- All network access for analysis goes through `HttpFetcher`, so runs stay replayable. The
+  exceptions are output: `collect`'s daily Discord summary (`notify.py`, decision 0011), posted with
+  httpx after the tick (the webhook URL is a secret, and package names in it are escaped), and
+  the daily summaries pushed with git to the private reports repository
+  (`reporting/daily.py`, `reports_repo.py`, decision 0026): package text in them is defanged
+  (`util.text.defang`) and escaped, git runs without a shell and never with package text on its
+  command line, and reports never go into the code repository. The tool owns `latest.md` and
+  `daily/` in that clone: a push refused because the remote moved is rebuilt on the remote
+  with this clone's versions of them, never merged or rebased; the publish step logs any
+  failure (only a `DiskSpaceError` propagates).
 - Analysis never reads the clock; it uses the run's `as_of`.
 - Tarballs are only ever extracted with `extract_tar_gz`. The one other reader is
   `stream_tar_gz` (decision 0021), which reads a hooked version over the 32 MB cap once as a
   stream, keeps its text and code and only hashes the rest; it shares `extract_tar_gz`'s
   guards and never writes or runs anything.
 - Stage 0 must never crash on one package: per-package errors go to `skipped.jsonl`.
-- A systemd user timer (`kitsunox-collect.timer`, from `kitsunox schedule systemd`; launchd's
-  `schedule plist` on macOS) runs `kitsunox collect` hourly against `data/`:
-  ingest, then Stages 1-4; Stage 2 captures tarballs (~14 GB/day) before npm deletes them,
-  and right after it the tarballs of small versions (<= 1 MiB declared) Stage 1 dropped are
-  captured as data, never read (`stages/capture.py`, `capture-snapshot.json`, decision 0024).
+- A systemd timer runs `kitsunox collect` hourly. On the VM it is the isolated system service
+  (`kitsunox-collect.timer` as the `kitsunox` user against `/srv/kitsunox/data`,
+  `tools/deploy/install.sh`, decision 0027: read-only code, `ProtectSystem=strict`, writes
+  only the data paths (all optional, `-`: a missing one would stop the unit before `collect`
+  runs), `UMask=0002` so the reviewer's group shares them; logs to the journal,
+  `journalctl -u kitsunox-collect`; root never follows a path the service can write, and
+  nobody runs git in the reports clone; never run a second collector next to it). A missing
+  disk is never a silent skip: the unit only wants and orders itself after the disks' mount
+  units, never `Requires=` them (`RequiresMountsFor=` made a missing SSD a silent dependency
+  failure), and `collect --require-mount` records the tick as crashed (or, with the data
+  directory on the missing disk, alerts every tick), alerts like a crash and exits 1 (the unit
+  is `failed`); the daily summaries name every gap between recorded ticks longer than the
+  schedule's interval (`collect --interval-minutes`, recorded per tick) plus 30 minutes as
+  missed ticks (`notify.missed_ticks`), webhook or not. Unit changes deploy with `install.sh`;
+  `update.sh` changes code only. Elsewhere:
+  `kitsunox schedule systemd` (a user timer) or launchd's `schedule plist` on macOS, against
+  `data/`. A tick is: ingest, then Stages 1-4; Stage 2 captures tarballs (~47 GB/day on this
+  VM, measured 2026-12-17; ~122 GB/day of blobs in all) before npm deletes them, and right
+  after it the tarballs of small versions (<= 1 MiB declared) Stage 1 dropped are captured as
+  data, never read (~3.5 GB/day; `stages/capture.py`, `capture-snapshot.json`, decision 0024).
   Network failures are retried, never silently skipped (decision 0009): don't catch
   `TransientFetchError` as if it were a missing package.
   Anything that writes runs or deletes blobs takes `DataDir.lock()`. Don't hand-edit
@@ -349,7 +386,12 @@ Key invariants:
   that references it (packuments 3 days, npm tarballs 30 days up to 1 MiB stored and 7 days
   above, GitHub archives 1 day, the rest `--keep-days`, 7), unless pinned (OSV-named) or held.
   Runs older than the packument lifetime are pruned: they can't be replayed and lose their
-  intermediate outputs (`triage`, `batches`, `static`, `ast` `.jsonl`). See
+  intermediate outputs (`triage`, `batches`, `static`, `ast` `.jsonl`). A run directory with
+  no manifest (a crashed tick) never stops the prune; a manifest that is there but can't be
+  read stops it before anything is deleted (`ManifestUnreadableError`, logged each tick); a
+  file it can't delete is logged and skipped. `kitsunox rescore` keeps what it writes
+  group-writable whatever the umask. `RESCORE_ORIGINALS` and `RESCORE_INFO` are defined once,
+  in `core/run.py`. See
   `docs/decisions/0006-scheduled-collection-and-retention.md` and `0023`. After a long gap a chained run
   reads at most `MAX_RUN_FEED_SPAN` of the feed, so the catch-up is split over several ticks
   (a single 4-day run of 405k changes peaked at 27.6 GB in Stage 0 on the 30 GB VM).

@@ -16,7 +16,8 @@ digest as Stage 2's fetch does, and the request recorded in `capture-snapshot.js
 (`core.run.CAPTURE_SNAPSHOT`). That is one of `STAGE_SNAPSHOTS`, so retention keeps the blobs
 by class like Stage 2's (a tarball of at most 1 MiB for 30 days, decision 0023), and the live
 decision ledger takes `tarball` / `tarball_size` from it for versions Stage 2 didn't read. A
-tarball whose digest doesn't match is left out of the snapshot.
+tarball whose digest doesn't match is left out of the snapshot. The declared size and the
+digest are both the publisher's, so a body over `CAPTURE_MAX_BYTES` (4 MiB) is refused unstored.
 
 Network failures are retried once, in a second pass after the first, then recorded in
 `capture.json` and left: a tarball not there an hour later is most likely gone. A
@@ -52,6 +53,11 @@ from kitsunox.util.http import (
 # The largest declared unpacked size captured: the small-tarball class (decision 0023) keeps
 # what this fetches for 30 days.
 CAPTURE_MAX_UNPACKED: Final = 1 << 20
+# The largest body fetched. The declared unpacked size is the publisher's word, and so is the
+# digest, so a false size could otherwise bring in a tarball of any size (the fetcher's default
+# is 256 MiB, eight at a time in memory). A gzipped tarball of 1 MiB of files is about that
+# size at worst, plus tar's 512-byte headers; 4 MiB leaves room. A larger one is not stored.
+CAPTURE_MAX_BYTES: Final = 4 << 20
 # What the capture of a run did: counts, and every version it could not capture.
 CAPTURE_INFO: Final = "capture.json"
 # One attempt a pass: a request that failed on the network gets exactly one more, in the
@@ -149,9 +155,11 @@ def capture_run(
     workers: int = 8,
     client: httpx.Client | None = None,
     seed: Snapshot | None = None,
+    max_bytes: int = CAPTURE_MAX_BYTES,
 ) -> CaptureResult:
     """Fetch and verify `targets`' tarballs into the blob store; write `capture-snapshot.json`
-    and `capture.json` into the run directory. A `seed` (the run's own earlier capture
+    and `capture.json` into the run directory. A body over `max_bytes` is refused unstored (a
+    failure). A `seed` (the run's own earlier capture
     snapshot, when re-scoring) serves what it holds and keeps it. Raises `DiskSpaceError` (and
     writes nothing) if the blob store refuses a write. The caller holds `DataDir.lock()`."""
     run_dir = data.run_dir(run_id)
@@ -163,6 +171,7 @@ def capture_run(
         immutable_index=data.immutable_index,
         client=client,
         retry=CAPTURE_RETRY,
+        max_bytes=max_bytes,
     )
     try:
         outcomes = dict(zip(targets, _fetch_all(fetcher, targets, workers), strict=True))
