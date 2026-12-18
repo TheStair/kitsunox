@@ -141,3 +141,10 @@ def test_combine_matches_score_on_per_rule_terms() -> None:
         ("npm.install-hook", False, 3.0),
     ]
     assert combine(terms) == 3.0 + 3.0 + 1.0
+
+
+@given(FINDINGS)
+def test_capping_every_low_rule_is_the_old_score(findings: list[Finding]) -> None:
+    """Option J (`eval redecide --low-cap-all`): the cap of stage versions 7 to 28."""
+    assert score(findings, cap_every_low=True) == old_score(findings)
+    assert score(findings, cap_every_low=True) <= score(findings)

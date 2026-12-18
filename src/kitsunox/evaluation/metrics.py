@@ -23,6 +23,14 @@ from pydantic import Field
 from kitsunox.core.models import Change, Entered, Persisted, Record
 from kitsunox.core.rules import RuleContext
 from kitsunox.evaluation.dataset import PROSPECTIVE, EvalDataset, EvalSample, Label, cell_key
+from kitsunox.evaluation.split import (
+    HELD,
+    HalfMeasures,
+    Judged,
+    MeasureSpec,
+    half_measures,
+    render_halves,
+)
 from kitsunox.stages.triage import triage
 
 # Where the funnel stops a version (`evaluation/ledger.Exit`): the first gate that drops it,
@@ -196,6 +204,54 @@ class EvalReport(Persisted):
     funnel_not_full: tuple[str, ...] = Field(
         default=(), description="Samples the funnel reports and full analysis doesn't."
     )
+    scope: str | None = Field(
+        default=None,
+        description="The samples evaluated when not the whole dataset (`--subset`, "
+        "`--samples-file`; step 4 W1).",
+    )
+    split_sha256: str | None = Field(
+        default=None, description="The dataset's split (`evaluation/split`), when it has one."
+    )
+    osv_labels: tuple[str, ...] = Field(
+        default=(), description="Label set ids M3 is measured under, the dataset's first."
+    )
+    inspected: int = Field(
+        default=0, description="Inspected samples, left out of the `/uninspected` scopes."
+    )
+    halves: HalfMeasures = Field(
+        default_factory=dict,
+        description="M3, M4 and `self_known_only` per half and cell (`split.half_measures`).",
+    )
+    redacted: int = Field(
+        default=0,
+        description="Held-out samples left out of `forwarded`, `gate_losses` and "
+        "`funnel_not_full`: held-out results are aggregates only (decision 0032).",
+    )
+
+
+Result = tuple[bool, Outcome | None]
+
+
+def judge(
+    dataset: EvalDataset,
+    changes: Mapping[str, Change],
+    predictor: Predictor,
+    *,
+    workers: int = 8,
+) -> list[Result]:
+    """Each sample's decision (and `Outcome`, for a predictor that gives one), in the dataset's
+    order."""
+    judge_one: Callable[[Change, EvalSample], Outcome] | None = getattr(predictor, "outcome", None)
+
+    def one(sample: EvalSample) -> Result:
+        change = changes[sample.key]
+        if judge_one is not None:
+            found = judge_one(change, sample)
+            return found.forwarded, found
+        return predictor.forward(change, sample), None
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(one, dataset.samples))
 
 
 def evaluate(
@@ -205,29 +261,25 @@ def evaluate(
     predictor: Predictor,
     *,
     workers: int = 8,
+    measures: MeasureSpec | None = None,
+    results: list[Result] | None = None,
 ) -> EvalReport:
     """Cells are keyed `<label>/<shape>[/<source>][/provisional]` (see `cell_key`), plus
     `<label>/all[/<source>]` rollups over settled samples (provisional benign labels may still
-    flip)."""
+    flip). With `measures` (the dataset has a split), the report also gets the per-half
+    measures, and held-out samples are left out of its per-sample lists. `results` are the
+    samples' results when the caller already has them (`judge`)."""
     tallies: dict[str, list[int]] = {}
     strata: dict[str, list[int]] = {}
     forwarded: list[str] = []
-    judge: Callable[[Change, EvalSample], Outcome] | None = getattr(predictor, "outcome", None)
 
     def add(key: str, hit: bool) -> None:
         cell = tallies.setdefault(key, [0, 0])
         cell[0] += 1
         cell[1] += hit
 
-    def one(sample: EvalSample) -> tuple[bool, Outcome | None]:
-        change = changes[sample.key]
-        if judge is not None:
-            found = judge(change, sample)
-            return found.forwarded, found
-        return predictor.forward(change, sample), None
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(one, dataset.samples))
+    if results is None:
+        results = judge(dataset, changes, predictor, workers=workers)
     for sample, (hit, _) in zip(dataset.samples, results, strict=True):
         if hit:
             forwarded.append(sample.key)
@@ -240,16 +292,30 @@ def evaluate(
             tally[1] += hit
     outcomes = {s.key: o for s, (_, o) in zip(dataset.samples, results, strict=True) if o}
     funnel, losses, not_full = _funnel_cells(dataset, changes, outcomes)
+    halves: HalfMeasures = {}
+    held: frozenset[str] = frozenset()
+    if measures is not None:
+        judged = {
+            s.key: Judged(caught=hit, self_known_only=bool(o and o.self_known_only))
+            for s, (hit, o) in zip(dataset.samples, results, strict=True)
+        }
+        halves = half_measures(dataset.samples, judged, measures)
+        held = measures.split.keys(HELD) & {s.key for s in dataset.samples}
     return EvalReport(
         dataset=dataset.name,
         dataset_sha256=dataset_sha256,
         predictor=predictor.name,
         cells={k: Cell(total=t, forwarded=f) for k, (t, f) in sorted(tallies.items())},
         weighted_pass_through=_reweight(strata, dataset.population),
-        forwarded=tuple(sorted(forwarded)),
+        forwarded=tuple(sorted(k for k in forwarded if k not in held)),
         funnel=funnel,
-        gate_losses=losses,
-        funnel_not_full=not_full,
+        gate_losses=tuple(x for x in losses if x.split(" ", 1)[0] not in held),
+        funnel_not_full=tuple(k for k in not_full if k not in held),
+        split_sha256=None if measures is None else measures.split_sha256,
+        osv_labels=() if measures is None else tuple(measures.labels),
+        inspected=0 if measures is None else len(measures.inspected),
+        halves=halves,
+        redacted=len(held),
     )
 
 
@@ -372,10 +438,12 @@ def _reweight(strata: Mapping[str, list[int]], population: Mapping[str, int]) ->
     return result
 
 
-def render_markdown(report: EvalReport) -> str:
+def render_markdown(report: EvalReport, *, show_held: bool = True) -> str:
+    """The report as Markdown; the held-out half's measures only when `show_held` (a look)."""
+    scope = f", samples `{report.scope}`" if report.scope else ""
     rows = [
         f"Predictor `{report.predictor}` on dataset `{report.dataset}` "
-        f"(sha256 `{report.dataset_sha256[:12]}`)",
+        f"(sha256 `{report.dataset_sha256[:12]}`{scope})",
         "",
         "| Cell | Samples | Forwarded | Rate | Meaning |",
         "|---|---|---|---|---|",
@@ -391,6 +459,9 @@ def render_markdown(report: EvalReport) -> str:
         rows += [f"- {k}: {v:.1%}" for k, v in report.weighted_pass_through.items()]
     if report.funnel:
         rows += _render_funnel(report)
+    rows += render_halves(report.halves, show_held=show_held)
+    if report.redacted:
+        rows += ["", f"Held-out samples never listed one by one: {report.redacted}"]
     return "\n".join(rows) + "\n"
 
 

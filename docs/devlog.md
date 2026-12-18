@@ -2,6 +2,61 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-18: step 4 W1: a frozen DataDog split, the OSV-labelled miss rate, `eval redecide`
+
+**Stage(s):** Evaluation only (`evaluation/split.py`, `redecide.py`, `metrics.py`,
+`harness.py`, `cli.py`; a `cap_every_low` option in `core/scoring.py` that only
+`eval redecide` uses). No rule, stage version or score changed.
+**Context:** Step 4 changes rules, and every rule since step 1 was tuned on all 3,444 DataDog
+samples. Before any rule moves, the evaluation needs a half no step-4 rule is tuned on, a
+measure close to what matters live (the share of OSV-labelled releases we miss), and a fast way
+to measure noise cuts. The protocol is decision
+[0032](decisions/0032-step4-evaluation-protocol.md).
+
+### Decisions
+- **Split by campaign, not by release**: union-find over package name and, for shape B, the
+  publisher (shape A by name only: a compromised account's other packages are benign), then
+  `HMAC-SHA256(b"kitsunox-step4-split-v1", "npm:" + smallest name)[0] & 1`. A release-level or
+  account-keyed split looked balanced but leaks campaigns across the halves. Our own runs'
+  samples stay out of the split.
+- **M3 uses `LabelSet.match`**, the dataset builder's matcher, under the dataset's label set
+  and a second one. The earlier 14.3% (454 of 3,179) came from the rows' OSV ids and is not
+  used.
+- **Held-out results are aggregates only, and every look is logged.** A run that includes
+  held-out samples refuses to start without `--looks-log` and `--look-note`; held-out sample
+  keys are never printed or saved in reports (`EvalReport.redacted`). `eval redecide` prints
+  per-half loss counts without a look, because the brief asks for "0 OSV-labelled lost on both
+  halves" for every cut; its held-out measures need a look.
+- **`eval redecide` re-runs Stage 4** on the cut rows (as `FunnelPredictor` does) instead of
+  patching the final finding list as the prototype `dd_sim_pub.py` did, so a removed finding
+  also changes what Stage 4 compares and lowers. It still reproduces the prototype exactly.
+- **The inspected list** (`notes/step4/inspected.txt` on the VM, 207 samples: 105 tune, 102
+  held): the 121 drawn misses, every `name@version` named in a prototype output people read,
+  and every sample of a package named in backticks in the step-4 notes. Machine dumps that
+  list every miss don't count, or nothing would be left uninspected.
+
+### Challenges
+- **The look limit vs. W1's own acceptance.** Checking that the tool reproduces step 3's
+  held-out numbers is itself a look. It was logged as look 1 with a note: those numbers were
+  already in the brief, so it is not one of the three step-4 looks. The code numbers looks but
+  doesn't cap them; the log is the record.
+
+### Evaluation snapshot
+- Split: 2,023 groups; tune 1,725 samples (step 3 recall 87.13%, OSV-labelled 1,547, missed
+  156 = **10.08%**), held 1,719 (79.12%, 1,536, **260 = 16.93%**), identical under label sets
+  `20261217T044121Z` and `20261218T012406Z`. Exactly the brief's table. Without the inspected
+  samples: tune 6.49%, held 13.37%.
+- `eval redecide` (10 s): A loses 10 (all `esoftplay`, tune), F 12 (+2 `securegate-cli-tool`,
+  held), F+J 16, F + `install-script-changed` weak 14; 0 OSV-labelled in every case. Each also
+  clears 2 benign live samples.
+- `eval run --subset tune --samples-file` (200 samples, `full`): 5 min 31 s, same 178 catches
+  as step 3.
+
+### Open questions / next steps
+- W2: the offline live replay and the M1/M2 counts.
+- The held-out half already misses 16.93% of its OSV-labelled samples, above the 15% target,
+  so step 4 needs a real held-out gain (mostly shape B), not just no loss.
+
 ## 2026-12-18: step 3: the funnel, measured first and then built in shadow mode; the LOW fix; "unwanted" removed
 
 **Stage(s):** Stages 1-4: gates between the stages, the intel rules moved into Stage 1, and

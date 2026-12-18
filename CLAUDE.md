@@ -135,6 +135,9 @@ uv run kitsunox schedule systemd --keep-days 1 --keep-repo-days 1 # the earlier 
                                                    # and pushes daily/YYYY-MM-DD.md + latest.md to the clone KITSUNOX_REPORTS_REPO names
 uv run kitsunox samples datadog --intent 2000      # DataDog malware samples (encrypted, metadata only)
 uv run kitsunox eval build <name> && uv run kitsunox eval run <name> --predictor stage1-rules
+uv run kitsunox eval split <name>                  # step 4 tuning / held-out halves (decision 0032); then eval run --subset tune|held,
+                                                   # --samples-file, --osv-labels, --inspected; held-out samples need --looks-log + --look-note
+uv run kitsunox eval redecide <name> --remove RULE[:unchanged] [--demote ...] [--weak ...] [--low-cap-all]   # cuts re-decided from the full dump
 uv run kitsunox triage <run_id>                    # Stage 1 on a recorded run
 uv run kitsunox static <run_id>                    # Stage 2 on a triaged run (fetches tarballs)
 uv run kitsunox ast <run_id>                       # Stage 3 on a run Stage 2 processed

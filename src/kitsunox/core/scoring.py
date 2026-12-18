@@ -73,26 +73,28 @@ def at_least(severity: Severity, threshold: Severity) -> bool:
     return SEVERITY_ORDER.index(severity) >= SEVERITY_ORDER.index(threshold)
 
 
-def combine(terms: Iterable[tuple[str, bool, float]]) -> float:
+def combine(terms: Iterable[tuple[str, bool, float]], *, cap_every_low: bool = False) -> float:
     """The score of per-rule terms: `(rule id, whether all its findings are LOW, its largest
     weight)`, one per rule, INFO-only rules left out. `score` builds them from findings; the
-    report rebuilds the number from its own terms with it."""
+    report rebuilds the number from its own terms with it. `cap_every_low` caps every LOW-only
+    rule together, as stage versions 7-28 did (option J; only `eval redecide` measures it)."""
     above_low: list[float] = []
     generic_low: list[float] = []
     other_low: list[float] = []
     for rule, low_only, weight in terms:
         if not low_only:
             above_low.append(weight)
-        elif rule in GENERIC_LOW:
+        elif cap_every_low or rule in GENERIC_LOW:
             generic_low.append(weight)
         else:
             other_low.append(weight)
     return sum(above_low) + min(sum(generic_low), GENERIC_LOW_CAP) + sum(other_low)
 
 
-def score(findings: Iterable[Finding]) -> float:
+def score(findings: Iterable[Finding], *, cap_every_low: bool = False) -> float:
     """Each rule once, at its largest weight; INFO findings count nothing; the generic LOW-only
-    rules (`GENERIC_LOW`) together count at most `GENERIC_LOW_CAP`."""
+    rules (`GENERIC_LOW`) together count at most `GENERIC_LOW_CAP` (with `cap_every_low`, every
+    LOW-only rule does; see `combine`)."""
     weights: dict[str, float] = {}
     above_low: set[str] = set()
     for f in findings:
@@ -101,7 +103,10 @@ def score(findings: Iterable[Finding]) -> float:
         weights[f.rule_id] = max(weights.get(f.rule_id, 0.0), f.weight)
         if f.severity != Severity.LOW:
             above_low.add(f.rule_id)
-    return combine((rule, rule not in above_low, weight) for rule, weight in weights.items())
+    return combine(
+        ((rule, rule not in above_low, weight) for rule, weight in weights.items()),
+        cap_every_low=cap_every_low,
+    )
 
 
 def _severe(finding: Finding) -> bool:

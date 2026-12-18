@@ -64,9 +64,13 @@ from kitsunox.ecosystems.npm.registry import ECOSYSTEMS_REGISTRY, NpmEcosystem, 
 from kitsunox.evaluation.confirmations import scan_takedowns
 from kitsunox.evaluation.harness import (
     PREDICTOR_NAMES,
+    dataset_store,
     make_dataset,
     make_predictor,
+    make_split,
     run_eval,
+    run_redecide,
+    select,
     sync_datadog,
     sync_labels,
 )
@@ -84,8 +88,10 @@ from kitsunox.evaluation.live import (
     run_live_eval,
 )
 from kitsunox.evaluation.metrics import render_markdown
+from kitsunox.evaluation.redecide import Cut, Cuts, render_redecision
 from kitsunox.evaluation.replay import parse_ref, record_replay, replay_version
 from kitsunox.evaluation.sample import find_row, ledger_verdict, read_samples, write_samples
+from kitsunox.evaluation.split import HALVES, Half, cell_counts, read_keys, record_look
 from kitsunox.githost.github import TOKEN_ENV, is_archive_url
 from kitsunox.notify import (
     DEFAULT_INTERVAL_MINUTES,
@@ -906,6 +912,69 @@ def eval_build(
     typer.echo(f"saved to {path} (sha256 {sha})")
 
 
+class SubsetChoice(StrEnum):
+    TUNE = "tune"
+    HELD = "held"
+
+
+OsvLabelsOption = Annotated[
+    str | None,
+    typer.Option(
+        "--osv-labels",
+        help="A second label set id (in labels/) to measure M3 under, besides the dataset's.",
+    ),
+]
+InspectedOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--inspected",
+        help="Sample keys read while designing rules, one per line: the measures are also "
+        "given without them (`/uninspected`).",
+    ),
+]
+LooksLogOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--looks-log",
+        help="The held-out looks log (decision 0032): printing held-out results appends a "
+        "line to it. Needed whenever held-out results would be printed.",
+    ),
+]
+LookNoteOption = Annotated[
+    str | None, typer.Option("--look-note", help="Why this look (required with --looks-log).")
+]
+
+
+def _look(log: Path | None, note: str | None, what: str) -> None:
+    """Record one held-out look and say so."""
+    if log is None or note is None:
+        raise ValueError("a look needs --looks-log and --look-note")
+    number = record_look(log, at=datetime.now(UTC), what=what, note=note)
+    typer.echo(f"held-out look {number} recorded in {log}")
+
+
+def _keys(path: Path | None) -> frozenset[str]:
+    return read_keys(path) if path is not None else frozenset()
+
+
+@eval_app.command("split")
+def eval_split(name: str, data_dir: DataDirOption = DEFAULT_DATA_DIR) -> None:
+    """Split dataset NAME's third-party samples into a tuning half and a held-out half
+    (decision 0032) and save the split next to it. Prints the halves' sizes, no results."""
+    data = DataDir(data_dir)
+    try:
+        split, path, sha = make_split(data, ecosystem=NPM, name=name)
+    except (LookupError, FileNotFoundError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+
+    dataset = dataset_store(data).load(NPM, name)
+    typer.echo(f"split of {name}: {len(split.halves)} samples in {split.groups} groups")
+    for half, cells in cell_counts(dataset, split).items():
+        typer.echo(f"  {half}: " + ", ".join(f"{c} {n}" for c, n in cells.items()))
+    typer.echo(f"saved to {path} (sha256 {sha})")
+
+
 @eval_app.command("run")
 def eval_run(
     name: str,
@@ -913,8 +982,22 @@ def eval_run(
         str, typer.Option(help=f"One of: {', '.join(PREDICTOR_NAMES)}.")
     ] = "popularity-only",
     data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    subset: Annotated[
+        SubsetChoice | None,
+        typer.Option(help="Only one half of the dataset's split (`eval split`)."),
+    ] = None,
+    samples_file: Annotated[
+        Path | None,
+        typer.Option(help="Only these sample keys (one per line; with --subset, those in it)."),
+    ] = None,
+    osv_labels: OsvLabelsOption = None,
+    inspected: InspectedOption = None,
+    looks_log: LooksLogOption = None,
+    look_note: LookNoteOption = None,
 ) -> None:
-    """Score a predictor on dataset NAME and print a Markdown table."""
+    """Score a predictor on dataset NAME and print a Markdown table. On a dataset with a
+    split, the report adds M3, M4 and self-known-only per half and cell; a run that includes
+    held-out samples is a held-out look and needs --looks-log and --look-note."""
     if predictor not in PREDICTOR_NAMES:
         typer.echo(
             f"unknown predictor {predictor!r}; choose from {', '.join(PREDICTOR_NAMES)}", err=True
@@ -922,15 +1005,114 @@ def eval_run(
         raise typer.Exit(code=2)
     data = DataDir(data_dir)
     try:
+        selection = select(
+            data,
+            NPM,
+            name,
+            subset=_half(subset),
+            samples=read_keys(samples_file) if samples_file is not None else None,
+        )
+        if selection.held and (looks_log is None or look_note is None):
+            raise LookupError(
+                f"these samples include {selection.held} held-out ones: a held-out look needs "
+                "--looks-log and --look-note (decision 0032); tune with --subset tune"
+            )
         chosen = make_predictor(data, NPM, predictor, dataset=name)
+        report = run_eval(
+            data,
+            ecosystem=NPM,
+            dataset_name=name,
+            predictor=chosen,
+            selection=selection,
+            osv_labels=osv_labels,
+            inspected=_keys(inspected),
+        )
     except (LookupError, FileNotFoundError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
-    report = run_eval(data, ecosystem=NPM, dataset_name=name, predictor=chosen)
-    typer.echo(render_markdown(report))
+    if selection.held:
+        _look(
+            looks_log,
+            look_note,
+            f"eval run {name} --predictor {predictor} on {selection.scope or 'every sample'} "
+            f"({selection.held} held-out samples)",
+        )
+    typer.echo(render_markdown(report, show_held=bool(selection.held)))
     notes = getattr(chosen, "notes", None)
     if notes:
         typer.echo(f"notes: {dict(sorted(notes.items()))}")
+
+
+def _half(choice: SubsetChoice | None) -> Half | None:
+    return next((h for h in HALVES if choice is not None and h == choice.value), None)
+
+
+class VariantChoice(StrEnum):
+    FULL = "full"
+    FUNNEL = "funnel"
+
+
+@eval_app.command("redecide")
+def eval_redecide(
+    name: str,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    remove: Annotated[
+        list[str] | None,
+        typer.Option(
+            help="Drop RULE's findings (repeat); RULE:unchanged only on unchanged install code."
+        ),
+    ] = None,
+    demote: Annotated[
+        list[str] | None,
+        typer.Option(help="Make RULE's findings LOW, weight at most 1 (repeat; RULE:unchanged)."),
+    ] = None,
+    weak: Annotated[
+        list[str] | None,
+        typer.Option(help="Add RULE to WEAK_ALONE: its MEDIUM no longer reports alone."),
+    ] = None,
+    low_cap_all: Annotated[
+        bool, typer.Option(help="Cap every LOW-only rule together at 3 (option J).")
+    ] = False,
+    variant: Annotated[
+        VariantChoice, typer.Option(help="Re-decide `full` (shadow) or `funnel` (enforce).")
+    ] = VariantChoice.FULL,
+    osv_labels: OsvLabelsOption = None,
+    inspected: InspectedOption = None,
+    looks_log: LooksLogOption = None,
+    look_note: LookNoteOption = None,
+) -> None:
+    """Re-decide dataset NAME's `full` dump with findings removed or demoted (no file is read
+    again): the samples each half loses or gains, with the OSV-labelled share. The held-out
+    half's measures are printed only as a look (--looks-log and --look-note)."""
+    if looks_log is not None and look_note is None:
+        typer.echo("--looks-log needs --look-note", err=True)
+        raise typer.Exit(code=2)
+    try:
+        cuts = Cuts(
+            cuts=tuple(
+                [Cut.parse("remove", r) for r in remove or []]
+                + [Cut.parse("demote", r) for r in demote or []]
+            ),
+            weak=frozenset(weak or ()),
+            low_cap_all=low_cap_all,
+        )
+        result, path = run_redecide(
+            DataDir(data_dir),
+            ecosystem=NPM,
+            dataset_name=name,
+            cuts=cuts,
+            variant="funnel" if variant is VariantChoice.FUNNEL else "full",
+            osv_labels=osv_labels,
+            inspected=_keys(inspected),
+        )
+    except (LookupError, FileNotFoundError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    show_held = looks_log is not None
+    if show_held:
+        _look(looks_log, look_note, f"eval redecide {name} ({'; '.join(cuts.labels) or 'none'})")
+    typer.echo(render_redecision(result, show_held=show_held))
+    typer.echo(f"saved to {path}")
 
 
 @app.command("collect")

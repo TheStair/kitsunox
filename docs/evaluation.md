@@ -13,6 +13,11 @@ uv run kitsunox samples datadog --intent 2000   # DataDog npm samples (~5 GB, ke
 uv run kitsunox eval run <name> --predictor stage1-rules   # or stage1, popularity-only, forward-all
 uv run kitsunox eval run <name> --predictor full       # every stage, live code; writes the dump
 uv run kitsunox eval run <name> --predictor funnel     # re-decided from the dump (also funnel@1..3)
+uv run kitsunox eval split <name>                      # tuning / held-out halves (step 4, decision 0032)
+uv run kitsunox eval run <name> --predictor full --subset tune [--samples-file KEYS]
+uv run kitsunox eval run <name> --predictor full --osv-labels <id> --inspected inspected.txt \
+    --looks-log heldout-looks.md --look-note "checkpoint 1"   # includes held-out samples: a look
+uv run kitsunox eval redecide <name> --remove npm.install-download:unchanged [--low-cap-all]
 ```
 
 - **Labels** (`evaluation/labels.py`): every OSV `MAL-` record for npm, reduced to
@@ -122,6 +127,32 @@ predictors):
   split by `base_available`. Every malicious gate loss is listed by sample
   (`EvalReport.gate_losses`);
 - how the samples entered Stage 4 (`gates`, `git-dependency`, `audit`, `none`).
+
+### The step 4 split, M3 and `eval redecide` (decision 0032)
+
+Step 4 changes rules and judges them on DataDog, so it freezes a split first
+([0032](decisions/0032-step4-evaluation-protocol.md)):
+
+- **`eval split`** groups the third-party samples by union-find over package names and, for
+  shape B, publishers (shape A joins by name only), and sends each group to the tuning or the
+  held-out half by `HMAC-SHA256(b"kitsunox-step4-split-v1", "npm:" + smallest name)[0] & 1`.
+  It writes `eval/datasets/npm/<name>.split.json` (pinned to the dataset's SHA-256). Our own
+  runs' samples are in neither half.
+- **Per-half measures** (`EvalReport.halves`, whenever the dataset has a split): per half and
+  cell (`A`, `A/follow-on`, `B`, `B/follow-on`, `all`), M4 (all-sample recall), M3 (the
+  OSV-labelled miss rate, by `LabelSet.match`, under the dataset's label set and the one
+  `--osv-labels` names), `self_known_only`, and the same without the inspected samples
+  (`--inspected`, the frozen `notes/step4/inspected.txt` on the VM).
+- **Subsets:** `--subset tune|held` and `--samples-file` run only some samples; the report is
+  `<name>--<predictor>--<scope>.json`, and a subset `full` run writes its own dump.
+- **Held-out looks:** held-out samples are never listed one by one (`EvalReport.redacted`
+  counts those left out). A run on samples that include held-out ones needs `--looks-log` and
+  `--look-note`, and appends a numbered line to the log.
+- **`eval redecide`** re-decides the `full` dump with findings removed (`--remove
+  RULE[:unchanged]`), demoted (`--demote`), made weak alone (`--weak`) or with every LOW-only
+  rule capped (`--low-cap-all`), and prints per half the samples dropped and added, with the
+  OSV-labelled share. It takes about 10 seconds on `baseline-1217` (one 1 h 38 min `eval run` for the
+  `full` dump first), but it only measures removals and demotions. Its result is saved as `<name>--redecide--<digest>.json`.
 
 ### Why malicious samples will be scarce at first
 
@@ -610,5 +641,6 @@ Target sizes for the first iteration: ~500 known-bad (with as many shape A as we
 | 2026-11-14 | Stages 2-3 (round 11 O, option B, vs main `35be883`) | the same subsets: live day 2026-11-11 (839 affected), the 108 affected replay-set versions, `vm-day1` `pipeline+4` on the 92 affected samples, 3 sample misses | a partially read base is no base for a version read whole (owner's option B; `STAGE_VERSION` 27) | `vm-day1`: 19 -> **85** of 88 affected malicious, 0 lost | live: 0 positives lost, +81 unverdicted, 0 benign added; `doc-detective@5.0.0-v5-rc.16` stays reported | replay set: 0 positives lost, 6 benign added, 12 benign + 1 unverified leave; `vm-day1` benign +1 of 4 | sample miss `@plannotator/opencode@0.28.45` reported; proposal `partial-reads-round11-O.md` |
 | 2026-11-15 | Stage 4 (round 12 P: `npm.known-malware.self`, branch, vs main `039aed5`) | every live tick ledger on disk (241, 2026-10-28 22:18 to 2026-11-15 01:13, 17.1 days, 1,581,270 distinct versions; the real rule on each row with the run's own label set); the 3,716 verdicted live versions (rule on every recorded candidate, the 3 it fires on replayed with r5/K's harness); `vm-day1` (rule on all 4,944 samples, `pipeline+4` on the 68 the 10-31 report missed, main vs branch) | `npm.known-malware.self` (new, HIGH 5, `STAGE_VERSION` 28): the package's own OSV record covers the release; all-versions projections only within 90 days of the record; live evaluation counts a version it alone reports as flagged only where a verdict decides | `vm-day1`: **+18 malicious** (A +3/965, B +2/905, B follow-ons +13/1,093; main already reports 50 of the 68), 0 of 1,500 benign touched; partly OSV grading itself | live: **+5** reported, 0 benign-looking (`@ifasn/ms-doc-mcp` 2.0.9, 2.1.1, catch-up, OSV-observed; `@kelvdra/baileys@1.0.7-rc.1`, `sauruspro-bail@5.3.1`, `spencer-baileys@1.0.5`; none verdicted); the window turns 8 benign-looking into INFO (`@emilgroup/discount-sdk` ×5, `@magda/semantic-indexer-sdk@7.1.1`, `uol-simple-api-futebol` ×2); without it +13 | replay set: 0 positives lost, 0 decisions changed (+1 benign without the window); OSV matrices unchanged by construction | M's estimate (~17 positive) used the newest label set; the run's own set lacked those records (export lag up to 7 days); proposal `self-known-malware-round12-P.md` |
 | 2026-12-18 | Stages 1-4, the funnel (step 3, `3b20c71`; rules frozen) | `baseline-1217` (DataDog `c8768edd47d3`, 3,444; 1,306 benign, 957 provisional) | `full` (the dump) and `funnel` (enforce mode re-decided from it); `funnel@3` = the honest Stages 1-3 column | **99.0%** (follow-on 97.5%; upper 98.1%) | **74.6%** (follow-on 69.9%) | **0.48%** weighted (the same 4 provisional A as step 1; 0 of 349 settled) | All 83.1% (2,863): the same samples as step 1's `pipeline+4`, so the LOW fix (0028) and intel in Stage 1 (0029) change nothing here. Gate loss 0 at g1-g3, funnel-not-full 0, 17 reports rest on `known-malware.self` alone. `funnel@3` 83.1% (2,861; the 2 more are git dependencies), `funnel@2` 75.0%, `funnel@1` 52.1%; step 1's `pipeline` (72.2%) is Stages 1-2, not 1-3. Gate 2 is barely exercised: 848 of the 922 follow-ons that reach it have no base. `full` 1 h 38 min, 3.9 GB peak. Notes: `/srv/kitsunox/notes/step3/README.md` (VM) |
+| 2026-12-18 | Evaluation (step 4 W1: split, M3, `eval redecide`; no rule change) | `baseline-1217` with its split (`eval split`: 2,023 groups; tune 1,725, held 1,719) | step 3's `full` dump re-decided (`eval redecide`, no cuts) | tune: A 98.4%, A follow-on 98.5%; held: A 99.6%, A follow-on 96.3% | tune: B 85.7%, B follow-on 72.4%; held: B 64.6%, B follow-on 67.5% | benign unchanged (0 of 349 settled) | Reproduces the brief's split table exactly: tune 1,725 samples, 1,503 caught (87.13%), OSV-labelled 1,547, missed 156 (**M3 10.08%**); held 1,719, 1,360 (79.12%), 1,536, **260 (16.93%)**, under both label sets (`20261217T044121Z`, `20261218T012406Z`). Without the 207 inspected samples: tune M3 6.49%, held M3 13.37%. `eval redecide` reproduces the prototype's cut losses (all 0 OSV-labelled): A (`--remove npm.install-download:unchanged`) 10 (tune, `esoftplay`); F (+ `npm.install-persistence:unchanged`) 12 (10 tune, 2 held); F+J (+ `--low-cap-all`) 16 (14 tune, 2 held); F + `--weak npm.install-script-changed` 14. Each also clears 2 benign live samples. A 200-sample tuning subset of `full` (`--subset tune --samples-file`) ran in 5 min 31 s and matched step 3 on all 200. Decision 0032 |
 | 2026-10-27 | Stage 1 | `day1` | baseline `popularity-only` | 21.8% | 0.0% | 13.9% weighted | |
 | 2026-10-27 | Phase 3 label fixes | `first-24h` | baseline `popularity-only` | n/a | n/a | 13.5% weighted (A 14.0%, B 0%; raw sample 33.3%) | 14,743 of 105,350 shape-A releases are watched. Before the fixes, this row read "recall 0/29", every one a label artifact |

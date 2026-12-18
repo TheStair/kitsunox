@@ -861,9 +861,18 @@ class FunnelPredictor:
     def outcome(self, change: Change, sample: EvalSample) -> Outcome:
         row = self.rows.get(sample.key)
         if row is None:
-            with self._lock:
-                self.notes["not in the dump (not forwarded)"] += 1
+            self.note("not in the dump (not forwarded)")
             return Outcome(forwarded=False)
+        decided = decide_row(row, Candidate(change=change), self.stage4_for(sample), EVAL_SALT)
+        return outcome(row, decided, self.variant)
+
+    def note(self, key: str) -> None:
+        with self._lock:
+            self.notes[key] += 1
+
+    def stage4_for(self, sample: EvalSample) -> Stage4:
+        """Stage 4 for this sample, as the collector ran it: the watchlist its samples were
+        imported with and the pinned dependency records."""
         watchlist = self.loaded.get(self.watchlists.get(sample.run_id) or "")
 
         def stage4(
@@ -880,8 +889,7 @@ class FunnelPredictor:
             )
             return correlate(candidate, ctx, CORRELATION_RULES)
 
-        decided = decide_row(row, Candidate(change=change), stage4, EVAL_SALT)
-        return outcome(row, decided, self.variant)
+        return stage4
 
 
 FUNNEL_VARIANTS: Final[tuple[Variant, ...]] = ("funnel", "funnel@1", "funnel@2", "funnel@3")
