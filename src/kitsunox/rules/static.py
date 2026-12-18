@@ -1471,6 +1471,53 @@ class Network(RegexRule):
     )
 
 
+class NulInSource:
+    """A NUL byte in a source file's first 8 KB (step 4 W3). Tools that take a file with a NUL
+    byte near its top for binary skip it (`grep -I`, git's diff, every Kitsunox reader before
+    step 4), while Node runs a `.js` file whatever bytes its comments and strings hold: one
+    `/*\\0*/` at the top hid a payload from all of Stage 2's regular expressions. Stage 2 now
+    reads such a file as code with its NUL bytes as spaces (`util.binary`), so the rest of the
+    rules see the payload; this LOW finding (in `GENERIC_LOW`) records that the file was built
+    to look binary. It sees the text with its NUL bytes (`stages.static.analyse`), and Stage 2
+    keeps it only for a source or script file (`util.binary.source_file`).
+
+    The live cost measured before it was built: 8 of 242,397 source files in 1,454 tarballs of
+    the development slices hold a NUL in their first 8 KB, none of them matching above LOW once
+    read (`docs/stages/static.md`)."""
+
+    id: ClassVar[str] = "static.nul-in-source"
+    version: ClassVar[int] = 1
+    severity: ClassVar[Severity] = Severity.LOW
+    weight: ClassVar[float] = 1.0
+    title: ClassVar[str] = "NUL byte in a source file"
+    # The head, in characters: at least the first 8 KB (`util.binary.SNIFF_BYTES`) of bytes.
+    head_chars: ClassVar[int] = 8192
+
+    def evaluate_text(self, text: str) -> Sequence[FileMatch]:
+        head = text[: self.head_chars]
+        first = head.find("\x00")
+        if first == -1:
+            return ()
+        count = head.count("\x00")
+        line, snippet = _line_and_snippet(text, first, first + 1)
+        return (
+            FileMatch(
+                rule_id=self.id,
+                rule_version=self.version,
+                severity=self.severity,
+                weight=self.weight,
+                title=self.title,
+                explanation=(
+                    f"{count} NUL byte{'s' if count != 1 else ''} in the file's first 8 KB: tools"
+                    " that take such a file for binary skip it, while Node runs it. Read as code,"
+                    " with the NUL bytes as spaces."
+                ),
+                line=line,
+                snippet=snippet.replace("\x00", "\\0"),
+            ),
+        )
+
+
 _RC: Final = (
     r"(?:\.bashrc|\.bash_profile|\.bash_login|\.zshrc|\.zprofile|\.zshenv|\.zlogin|\.profile"
     r"|\.cshrc|\.tcshrc|\.kshrc|\.config/fish/config\.fish|config\.fish)"
@@ -1844,4 +1891,5 @@ RULES: Final = (
     ProcessExec(),
     Network(),
     PaddedCode(),
+    NulInSource(),
 )

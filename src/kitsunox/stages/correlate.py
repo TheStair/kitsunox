@@ -15,7 +15,7 @@ human should review.
   findings arrive with the candidate.
 - **Score** (`core/scoring.py`, re-exported here): each rule counts once, at its largest
   weight (Stage 2 reports one finding per file, and twenty matching files are not twenty
-  signals); INFO counts nothing; the seven generic Stage 2 regexes (`GENERIC_LOW`) together
+  signals); INFO counts nothing; the generic Stage 2 file rules (`GENERIC_LOW`) together
   add at most 3 when they are only LOW. Every term is a named rule, so the report can show how
   the number was reached. Reports are ordered by it.
 - **Decision:** report a version when any finding is MEDIUM or above (each stage's own bar, so

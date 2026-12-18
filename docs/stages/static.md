@@ -159,10 +159,12 @@ or `None` (not read).
   the whole stream (`util.hashing.IntegrityCheck`): a mismatch is the same `IntegrityError` as
   a whole read's. A connection cut mid-stream restarts the download (retried, then
   `TransientFetchError`, decision 0009).
-- **What is kept** (`PARTIAL_POLICY`): every text file up to 16 MB, 64 MB in all. A file is
-  binary when its first 8 KiB hold a NUL byte (what `analyse` skips anyway) unless its
-  extension is a source one (`SOURCE_EXTENSIONS`: `.js`, `.ts`, `.json`, `.sh`, `.ps1`,
-  `.bat`, `.py`, `.gyp`, ...). A binary keeps only its path, size, SHA-256, mode and first 512
+- **What is kept** (`PARTIAL_POLICY`, version 2 since step 4 W3): every text file up to 16
+  MB, 64 MB in all. A file is binary when its first 8 KiB look binary
+  (`util.binary.looks_binary`: a binary format's magic number, or under 70% printable; until
+  version 2, one NUL byte), what `analyse` skips anyway, unless its extension is a source one
+  (`util.binary.SOURCE_EXTENSIONS`: `.js`, `.ts`, `.json`, `.sh`, `.ps1`, `.bat`, `.py`,
+  `.gyp`, ...; [below](#binary-or-text-and-nul-bytes-staticnul-in-source-step-4-w3-2026-12-18)). A binary keeps only its path, size, SHA-256, mode and first 512
   bytes. When the budget is full, a more important file evicts less important kept ones,
   largest first (`_keep_rank`, `partial_policy`): `package.json`, `binding.gyp`, the paths the
   version's install hooks name in its metadata and text under a binary format's name first,
@@ -170,7 +172,8 @@ or `None` (not read).
   (documentation, types, source maps, tests, data).
 - **What is stored**: a deterministic tar.gz re-pack of the kept files plus a manifest
   (`util/partial.py`), recorded in `static-snapshot.json` and the immutable index under
-  `GET <tarball url> partial=1` with the tarball's URL and the content type
+  `GET <tarball url> partial=2` (the policy's version; `partial=1` before step 4 W3, which a
+  version 2 read never serves) with the tarball's URL and the content type
   `application/vnd.kitsunox.partial+gzip`. A re-score serves it from the run's snapshot; Stages
   3 and 4 read it through the immutable index; retention, pins and the hold treat it as the
   version's captured artifact. Stage 4 does not
@@ -198,9 +201,12 @@ Rules only see a file's content, so their result is a pure function of
 `data/cache/static/<rules fingerprint>/`). A file already analysed in any earlier version or
 package costs a lookup. The database is shared by the stage's threads and by `eval run`
 (WAL mode); a missing or damaged database is a miss and is recreated, never an error. Rows
-unused for more than 2 whole days are pruned. Changing any rule's version changes the fingerprint, so nothing
-stale is reused. Findings are stored without the path, and the path is added when they are
-attributed.
+unused for more than 2 whole days are pruned. Changing any rule's version, or how text is
+read (`TEXT_READING`, a versioned entry of the fingerprint: 2 since step 4 W3), changes the
+fingerprint, so nothing stale is reused. Findings are stored without the path, and the path is
+added when they are attributed. A content is stored as read as text; a binary one that isn't a
+source file is skipped before the cache is asked, so the same bytes are still read under a
+`.js` name.
 
 ## Rules (first set, ecosystem-agnostic, `rules/static.py`)
 
@@ -219,11 +225,85 @@ attributed.
 | `static.obfuscated` (v2) | many `_0x`-style identifiers (javascript-obfuscator output); LOW (weight 1) in Emscripten glue with fewer than 100 such names and no obfuscator string array (v2) | MEDIUM |
 | `static.npm-publish` | npm token use or `npm publish` from code (worm behaviour). Stage 3's `npm.publish-at-load` (MEDIUM) reports the command when it runs at load or install | LOW (v2; was MEDIUM) |
 | `static.process-exec` | `child_process` | LOW |
+| `static.nul-in-source` (step 4 W3) | a NUL byte in a source or script file's first 8 KB (the file is read anyway, NUL bytes as spaces); kept only for a source file; [below](#binary-or-text-and-nul-bytes-staticnul-in-source-step-4-w3-2026-12-18) | LOW (weight 1, in `GENERIC_LOW`) |
 | `static.network` | `http`, `https`, `net`, `dns`, `dgram` modules | LOW |
 | `static.shell-startup` (2026-11-08) | writes to shell start-up files (`~/.bashrc`, `~/.zshrc`, `~/.profile`, fish's `config.fish`, the PowerShell profile). Forms: `hook` (an install hook in `package.json` appends to one), `inject` (code that writes files holds a line sourcing a file under `$HOME`, or a prompt that runs a command: `setopt prompt_subst`, `PROMPT="$(...)"`), `shell` (a shell command elsewhere appends to one), `code` (a start-up file's name, a file write within 1,000 characters and a home-directory reference). v2 (2026-11-13): `inject` is never demoted as "not new" (`ALWAYS_NEW_FORMS`) and is carried to unchanged follow-ons; [below](#shell-start-up-files-staticshell-startup-2026-11-08) | MEDIUM (weight 3) for `hook` and `inject`; LOW for `shell` and `code` |
 | `static.padded-code` (v2, 2026-11-10, `rules/padding.py`) | code pushed off screen: on one line, a run of 100+ spaces or tabs, then 200+ characters of code (not a comment, table cell or markup, not inside a string, with code punctuation, or shell code: a chained command or a pipe into a shell, v2); a run that is the line's indentation counts only when it is 100+ deeper than the line before's. One finding per file; [below](#code-hidden-behind-whitespace-staticpadded-code-2026-11-10) | MEDIUM (weight 3) |
 | `static.channel-follow` (2026-11-08) | a WhatsApp library (Baileys fork) following channels with the user's account: a FOLLOW query or `newsletterFollow(...)` call outside the library's own follow method, in a file that also names channels (`...@newsletter`, `0029V...` invite codes, also in base64 or char codes), fetches them, or calls it an auto-follow/auto-join; not behind an `if (... === true)` opt-in. Never demoted as "not new" | MEDIUM (weight 3), "unwanted" |
 | `static.channel-tagging` (2026-11-09) | a WhatsApp library (Baileys fork) tagging the user's messages with a channel: a fixed `...@newsletter` JID written as `newsletterJid` in a file that builds the forwarded-newsletter context (`forwardedNewsletterMessageInfo`). Never demoted as "not new"; [below](#whatsapp-channel-tagging-staticchannel-tagging-2026-11-09) | MEDIUM (weight 3), "unwanted" |
+
+### Binary or text, and NUL bytes (`static.nul-in-source`, step 4 W3, 2026-12-18)
+
+Until step 4 one NUL byte in a file's first 8 KB made it binary everywhere: the file rules
+skipped it (`analyse`), `static.disguised-file` took it for no script, the install-code rules
+took it for "binary code", and a partial read kept only its head. A payload that starts with
+`/*\0*/`, or holds `"\0"` in a string near its top, was invisible to every regular expression
+while Node still ran it (step 4's bypass analysis on `2537b30`: the probe's
+`static.function-require` MEDIUM and HIGH `exfil-endpoint` vanished with the NUL byte at 0, at
+8,191 or inside a string, and came back at 8,192). Stage 3 still found its capabilities, with
+parse errors.
+
+Now `util/binary.py` decides, the same way for all of them:
+
+- **A source or script file** (`SOURCE_EXTENSIONS`: `.js`, `.cjs`, `.mjs`, `.jsx`, `.ts`,
+  `.cts`, `.mts`, `.tsx`, `.json`, `.json5`, `.sh`, `.bash`, `.zsh`, `.ps1`, `.psm1`, `.bat`,
+  `.cmd`, `.vbs`, `.py`, `.gyp`, `.gypi`) **is always read**, with its NUL bytes as spaces
+  (offsets and lines unchanged). Over 16 MB it is still skipped (W6's subject).
+- **Any other file is binary** when its first bytes are a binary format's magic number that
+  can't begin text (`BINARY_SIGNATURES`: the `FORMATS` signatures holding a control or
+  non-ASCII byte: PNG, JPEG, ELF, Mach-O, ZIP, gzip, WebAssembly, ...), or when under 70% of
+  its first 8 KB, read as UTF-8, is printable (an invalid byte, a C0 control other than tab,
+  line feed, form feed and carriage return, DEL and the C1 controls count as unprintable). A
+  text-like magic number (`GIF8`, `%PDF`, `MZ`, sfnt's `true`) decides nothing alone: a script
+  can start with it (`true;require(...)`).
+- Three signatures were added from the development slices, where reading them as text cost
+  findings: a glTF binary model (`glTF` and its version, 8 `cube-video` `.glb` files matched
+  `static.padded-code` MEDIUM), an Electron asar archive (`04 00 00 00`, then a JSON file
+  index: `@lumyne/omni-desktop-app`'s `app/tools/bootstrap.bin` became a HIGH
+  `static.disguised-file` in 3 versions) and an ID3v2 tag's version bytes (`ID3\x04\x00`: 4
+  `autokast` click sounds matched `static.encoded-blob`). All three read 75-99% printable.
+
+**`static.nul-in-source`** (LOW, weight 1, in `GENERIC_LOW`) records a NUL byte in a source
+file's first 8 KB (in characters: at least the first 8 KB): the file was built, or happens, to
+look binary to tools that stop at one. It sees the text with its NUL bytes; every other rule
+sees spaces. A non-source file with a NUL byte (a `.txt`) is read when it doesn't look binary,
+but the rule's finding is dropped there.
+
+Versions: `TEXT_READING` 2 (Stage 2's fingerprint), `PARTIAL_POLICY` 2 (a new request key, so
+a version read partially is read again), `static.disguised-file` v2 (its text test is
+`looks_binary`, which also replaces v1's "over 2% control bytes"), and on Stage 3's install
+rules `npm.install-script-code` v5, `-changed` v7, `-loader` v2, `-exfil` v2
+([ast.md](ast.md#nul-bytes-in-install-files-step-4-w3-2026-12-18)).
+
+Tests: `tests/stages/test_static_nul.py` (the bypass probes at 0, 8,191 and in a string give
+their twin's MEDIUM+ findings plus the LOW; 8,192 gives no LOW; a real binary is skipped
+unless named as code; the cache serves the same bytes under both names), `tests/util/test_binary.py`
+(the decision, the boundary, the container signatures, a property: one NUL byte past the first
+bytes never makes printable text binary), and twins in `test_disguised.py`,
+`test_archive_partial.py`, `test_capability_rules.py` and `test_install_loader.py`.
+
+**Measured** (2026-12-18; `notes/step4/w3.md`, [evaluation.md](../evaluation.md#results-log)):
+
+- **Development slices** (`sha256(url) % 16` in {3, 11}; 11,677 of 11,856 tarballs still
+  mapped to a blob, 1,722,730 files of which 1,209,062 source files): 76 source files in 38
+  tarballs change, each gaining `static.nul-in-source` (LOW) and one also 3 LOW
+  `static.sensitive-path`; **0 new MEDIUM+**, 0 findings lost, 0 `static.disguised-file`
+  changes. The brief's sub-sample (1,454 tarballs, 1,431 mapped; 147,227 source files of
+  206,107): **8 source files change, 0 new MEDIUM+**, the same 8 files the bypass analysis
+  counted. Before the three container signatures, the same run gave 8 `.glb` files a
+  `static.padded-code` MEDIUM (1 tarball) and 3 asar archives a HIGH `static.disguised-file`
+  (3 versions): those were the cost of reading text-like binaries, and the signatures remove it.
+- **Offline replay** of the four step-3 runs (4.03 feed-hours) against `baseline-2537b30`:
+  **0 releases added, 0 removed by the reading**; 6 versions gain only `static.nul-in-source`.
+  The replay shows 6 releases removed (104 → 98, M2 73 → 70), all of them versions read
+  partially (`@exla/rudder` ×4, `@strvmarv/total-recall@4.12.0`,
+  `@zogien/native-sdk@0.11.1-fork.11`): the copy holds their `partial=1` re-packs, which a
+  `partial=2` read can't use offline, so their files were "not evaluated" (68 versions, 353
+  refused requests against 41). Live, such a version is streamed again. On all 1,474
+  recorded re-packs of the 27 copied runs, the new reading of the kept files gives 23
+  `static.nul-in-source` (LOW) and nothing else; under version 2 at most 455 omitted
+  "binary" files would be kept (their 512-byte heads read as text; mostly PDF.js cmaps) and
+  71 kept ones omitted (cmaps, signatures, legacy-encoded test text).
 
 ### Known-family signatures (`static.known-signature`, `rules/signatures.py`, 2026-11-01)
 
@@ -668,6 +748,11 @@ Measured with the real code (round 6 T, [precision-round6-T](../proposals/precis
 - **Follow-ons since round 6 U:** `correlate.follow-on` reports `pdf-html5-page-flip@2.0.2` as
   a follow-on of 2.0.1 too; this rule is what flags such a file on first sight, whatever it
   holds besides.
+
+v2 (step 4 W3, 2026-12-18): a file is text unless it looks binary (`util.binary.looks_binary`),
+so a script with a NUL byte near its top (or with 2-30% other control bytes) under a font's
+name is a disguise like its twin; an asar archive is an archive
+([above](#binary-or-text-and-nul-bytes-staticnul-in-source-step-4-w3-2026-12-18)).
 
 Known limits: a payload in a format the rule doesn't know (an encrypted blob, a text claim such
 as `.txt` or `.json`) is not classified, nor is a polyglot (a real PNG with code appended); the
@@ -1312,6 +1397,15 @@ the blob. Evaluation tarballs live in their own store and are not pruned.
   could still be fetched, none is reported when read
   ([stage2-routing-recall](../proposals/stage2-routing-recall.md)); since small updates are
   routed, `@atedone/workspace-context` is, through `static.shell-startup`.
+- A file that isn't named as code is still binary to Stage 2 when it starts with a binary
+  format's magic number or is under 70% printable in its first 8 KB, so a payload behind
+  `\x89PNG` or 3 KB of invalid bytes in a comment, in a file a loader `require`s under another
+  name (`lib/x.dat`), is skipped by the file rules (step 4 W3). One NUL byte no longer does
+  that. Stage 3's parse of loaded files whatever their extension (W8) and the format checks
+  (W7) are meant to close it. Text in a legacy 8-bit encoding (KOI8-R, ISO-8859-8 and GBK test
+  files in `kiokuko-dsh`'s partial reads) reads under 70% printable and is skipped too, unless
+  named as code. On the development slices 9 files that were read became binary (PDF.js
+  cmaps, Kotlin build caches, signatures), none of them with a finding.
 - File rules see one file: an opt-in set in another file (`lexzymods-baileys`) or a start-up
   file named in one file and written in another (`@atedone` 0.0.13 on) isn't put together.
 - Regular expressions don't understand code: a URL in a comment and one in a `fetch` look the
@@ -1321,5 +1415,5 @@ the blob. Evaluation tarballs live in their own store and are not pruned.
 
 Contents are decoded as text with replacement characters and only ever matched against regular
 expressions. Evidence snippets are truncated and are untrusted data for any renderer. Files over
-16 MB are skipped (`MAX_FILE_BYTES`), and so are files with a NUL byte in their first 8 KB
-(binaries).
+16 MB are skipped (`MAX_FILE_BYTES`), and so are binaries that aren't named as code
+(`util.binary.looks_binary`; until step 4 W3, any file with a NUL byte in its first 8 KB).

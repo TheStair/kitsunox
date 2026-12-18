@@ -2,6 +2,59 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-18: step 4 W3: one NUL byte no longer makes a file binary
+
+**Stage(s):** Stage 2 (`util/binary.py`, `stages/static.py`, `rules/static.py`,
+`rules/disguised.py`, `util/archive.py`'s partial selection) and Stage 3's install rules
+(`install_code.py`, `install_loader.py`); `GENERIC_LOW` in `core/scoring.py`.
+**Context:** The bypass analysis (`bypass2.py`) showed that one NUL byte anywhere in a file's
+first 8 KB hid it from every Stage 2 regex, from `static.disguised-file` and from the install-code
+rules, while Node runs the file unchanged: `/*\0*/` on line 1, or `"\0"` in a string, removed the
+probe's MEDIUM `static.function-require` and HIGH exfil findings. See
+[static.md](stages/static.md#binary-or-text-and-nul-bytes-staticnul-in-source-step-4-w3-2026-12-18).
+
+### Decisions
+- **One decision for all readers** (`util/binary.py`): a file named as source or script is
+  always read, NUL bytes as spaces; any other file is binary by a binary format's magic number
+  (only signatures with a non-printable byte, so `true;require(...)` under an sfnt name is
+  still text) or by under 70% printable in its first 8 KB, as the brief specified. NUL as space
+  keeps offsets and lines, so evidence points at the right place.
+- **`static.nul-in-source` (LOW 1, in `GENERIC_LOW`)**: a NUL byte in a source file's head is
+  worth a reviewer's glance, never a report on its own. It is dropped for non-source files.
+- **The partial-read policy is bumped too** (`PARTIAL_POLICY` 2): on the 1,474 recorded re-packs
+  the new definition would omit 71 kept files and might keep up to 455 omitted ones, so a
+  `partial=1` blob no longer describes what version 2 keeps.
+- **The content cache knows the name**: binary non-source contents are skipped before the
+  cache, and the cache stores what a source read gives, so the same bytes as `x.bin` and `x.js`
+  can't poison each other (tested).
+
+### Challenges
+- **Text-like binaries cost findings at first.** The first development-slice run gave 8 `.glb`
+  models a `static.padded-code` MEDIUM, an Electron asar archive (`bootstrap.bin`, 3 versions)
+  a HIGH `static.disguised-file`, and 4 mp3 click sounds an `encoded-blob` LOW: all read 75-99%
+  printable.
+  - **Resolution:** glTF, asar and ID3v2 signatures, taken from the development slices only.
+  - **Why it worked:** rerun, 0 new MEDIUM+ on both slices.
+- **Old tests encoded the bypass** (`a.js` with `\0\1` as "binary code"); they now use a real
+  ELF under `./bin/tool`, and each reader has a NUL twin test.
+- **The replay can't serve `partial=2`.** The copy holds `partial=1` re-packs, so the six
+  partially read releases the baseline reported were "not evaluated" offline. Checked apart:
+  their kept files' findings don't change under the new reading.
+
+### Evaluation snapshot
+- Development slices: the brief's 1,454-tarball sample, 8 source files change, 0 new MEDIUM+
+  (acceptance met); both slices (11,677 tarballs, 1.72 M files), 76 files, only LOW gained.
+- Offline replay of the four step-3 runs: 0 releases added (6 versions gain only the LOW);
+  M2 73 → 70 only through the 6 partial reads refused offline. DataDog not measured (checkpoint 1).
+
+### Open questions / next steps
+- A non-source file behind a magic number or 3 KB of invalid bytes is still binary to Stage 2,
+  and so is legacy 8-bit text: W7 (format checks) and W8 (loaded files parsed whatever their
+  name) are meant to close the first.
+- After a partial-policy bump, an offline replay can't evaluate the copied runs' partial reads
+  (here 68 versions over four runs): later cuts measured on this copy should be read with that
+  gap in mind, or compared against a baseline replayed with the same policy.
+
 ## 2026-12-18: step 4 W2: the offline live replay and M1/M2
 
 **Stage(s):** Evaluation only (`evaluation/replay_copy.py`, `replay_run.py`,

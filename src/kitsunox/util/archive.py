@@ -27,6 +27,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import IO, Any, Final, Literal
 
+from kitsunox.util.binary import SNIFF_BYTES, looks_binary
+
 
 class ArchiveError(ValueError):
     """The archive is malformed or exceeds a safety limit."""
@@ -66,10 +68,10 @@ OmitReason = Literal["binary", "file", "budget"]
 
 @dataclass(frozen=True)
 class OmittedFile:
-    """A regular file a partial read (`stream_tar_gz`) did not keep: `binary` (a NUL byte in
-    its first bytes), `file` (over the per-file limit) or `budget` (the kept bytes were used
-    up by more important files). `head` holds a binary's first bytes, enough to tell its
-    format; empty for text."""
+    """A regular file a partial read (`stream_tar_gz`) did not keep: `binary` (its first bytes
+    look binary, `util.binary.looks_binary`), `file` (over the per-file limit) or `budget`
+    (the kept bytes were used up by more important files). `head` holds a binary's first
+    bytes, enough to tell its format; empty for text."""
 
     path: str
     size: int
@@ -309,7 +311,6 @@ PARTIAL_LIMITS: Final = ExtractLimits(
     max_files=50_000,
     max_ratio=1000,
 )
-SNIFF_BYTES: Final = 8192  # a NUL byte in these makes a file binary (as `static.analyse`)
 BLOCK: Final = tarfile.BLOCKSIZE
 _STREAM_CHUNK: Final = 1 << 20
 _TAIL_BYTES: Final = 1024
@@ -317,8 +318,10 @@ _TAIL_BYTES: Final = 1024
 
 @dataclass(frozen=True)
 class KeepPolicy:
-    """What a partial read keeps. A file is binary when its first `SNIFF_BYTES` hold a NUL
-    byte, unless `text(path)` (a source or script extension: always text). Binaries are never
+    """What a partial read keeps. A file is binary when its first `SNIFF_BYTES` look binary
+    (`util.binary.looks_binary`: a binary format's magic number, or under 70% printable;
+    before step 4 W3, one NUL byte), unless `text(path)` (a source or script extension: always
+    text). Binaries are never
     kept; their first `head_bytes` are. Text is kept up to `max_file_bytes` a file and
     `max_kept_bytes` in all; when the budget is full, a file of a lower `rank(path, head)`
     evicts kept files of a higher rank, highest rank and largest first. `version` names the
@@ -469,7 +472,7 @@ class _Selection:
             self.duplicates.append(path)
             self._drop(path)
         policy = self.policy
-        binary = b"\x00" in head[:SNIFF_BYTES] and not policy.text(path)
+        binary = not policy.text(path) and looks_binary(head[:SNIFF_BYTES])
         reason: OmitReason | None = "binary" if binary else None
         if reason is None and size > policy.max_file_bytes:
             reason = "file"

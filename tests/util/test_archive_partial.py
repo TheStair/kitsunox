@@ -287,3 +287,22 @@ def test_every_chunk_is_consumed() -> None:
 
     stream_tar_gz(counted(), policy())
     assert sum(seen) == len(data)
+
+
+def test_one_nul_byte_no_longer_makes_a_file_binary() -> None:
+    """Step 4 W3: text with a NUL byte at the top is kept even when its name isn't code; a
+    real binary (by its magic number, or mostly unprintable) is still only listed."""
+    noise = bytes((i * 37 + 11) % 256 for i in range(4096))
+    data = make_tar_gz(
+        [
+            TarEntry("package/lib/run.dat", b"\x00/* payload */ require('child_process');\n"),
+            TarEntry("package/bin/tool", BINARY),
+            TarEntry("package/assets/noise.dat", noise),
+        ]
+    )
+    archive = stream_tar_gz([data], policy(), strip_components=1)
+    assert set(archive.files) == {"lib/run.dat"}
+    assert {o.path: o.reason for o in archive.omitted} == {
+        "bin/tool": "binary",
+        "assets/noise.dat": "binary",
+    }

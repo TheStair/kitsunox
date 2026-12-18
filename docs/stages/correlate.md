@@ -882,9 +882,9 @@ its truth: never in the OSV matrices, and not in the headline when there is no v
   whose code is exactly the repository's at a commit ahead of the previous release's is built
   but off too (`CLEAR_HISTORY`; Repository history, below).
 - **Score** (`core/scoring.py`): the sum over the rules that fired, each counted once at its
-  largest weight (Stage 2 reports a finding per matching file), INFO excluded. Stage 2's seven
-  generic regexes (`GENERIC_LOW`: process-exec, network, dynamic-code, env-harvest,
-  npm-publish, sensitive-path, encoded-blob), when all their findings are LOW, together add at
+  largest weight (Stage 2 reports a finding per matching file), INFO excluded. Stage 2's
+  generic file rules (`GENERIC_LOW`: process-exec, network, dynamic-code, env-harvest,
+  npm-publish, sensitive-path, encoded-blob, and since step 4 W3 nul-in-source), when all their findings are LOW, together add at
   most `GENERIC_LOW_CAP` (3), so they alone never report a version: a large release matches
   most of them at once, many in CHANGELOGs and tests. Such LOW-only versions were 165 of the
   1,078 unreviewed live-queue versions still reported on 2026-10-30. Every other rule counts

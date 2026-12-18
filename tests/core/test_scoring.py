@@ -115,11 +115,13 @@ def test_the_takeover_shape_reports() -> None:
     assert decision.reason == "score 6 >= 6"
 
 
-def test_eight_generic_regex_findings_alone_still_give_three() -> None:
-    """All seven generic regexes, one of them in two files: eight LOW findings, still 3."""
+def test_every_generic_rule_finding_alone_still_gives_three() -> None:
+    """All eight generic file rules (step 4 W3 added `static.nul-in-source`), one of them in
+    two files: nine LOW findings, still 3."""
     findings = [finding(rule, Severity.LOW, 1.0) for rule in sorted(GENERIC_LOW)]
     findings.append(finding("static.network", Severity.LOW, 1.0))
-    assert len(findings) == 8
+    assert "static.nul-in-source" in GENERIC_LOW
+    assert len(findings) == 9
     assert score(findings) == GENERIC_LOW_CAP == 3.0
     assert not decide(findings).forwarded
 

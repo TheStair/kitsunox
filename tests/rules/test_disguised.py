@@ -309,3 +309,39 @@ def test_a_partial_read_s_binaries_are_checked_by_their_heads() -> None:
         (Severity.HIGH, "img/odd.png"),
         (Severity.LOW, "fonts/a.woff"),
     ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"/*\x00*/\n" + STEALER,  # step 4 W3: a NUL byte at the top made it binary
+        b"/*" + b" " * 8187 + b"\x00*/\n" + STEALER,  # at the last byte of the head
+        b"/*" + b"\x00" * 20 + b"*/\n" + STEALER,  # 6%: over v1's 2% of control bytes
+    ],
+)
+def test_a_nul_byte_no_longer_hides_a_disguised_script(content: bytes) -> None:
+    (twin,) = run({"dist/fonts/icons.woff2": STEALER})
+    (probe,) = run({"dist/fonts/icons.woff2": content})
+    assert probe[0] is twin[0] is Severity.HIGH
+    assert DisguisedFile.version == 2
+
+
+def test_a_mostly_unprintable_head_is_still_binary() -> None:
+    """Under 70% printable in the first 8 KB: binary, so no script (`util.binary`)."""
+    assert run({"dist/fonts/icons.woff2": b"/*" + b"\x00" * 400 + b"*/\n" + STEALER}) == []
+
+
+def test_a_program_under_an_image_name_is_still_a_program() -> None:
+    """PE's `MZ` is text-like, so it is trusted only for a file that looks binary."""
+    ((severity, _, why),) = run({"a.png": b"MZ\x90\x00" + bytes(60)})
+    assert severity is Severity.HIGH and "Windows PE executable" in why
+    assert run({"a.png": b"MZ is the name of the band.\n"}) == []
+
+
+def test_an_asar_archive_under_a_data_name_is_no_disguise() -> None:
+    """An Electron asar archive (a JSON index, then the files) read 99% printable, and as a
+    script once one NUL byte no longer made it binary: binary by its magic number instead."""
+    asar = b"\x04\x00\x00\x00\x04\x02\x00\x00" + b'{"files":{"main.mjs":{}}}' + STEALER
+    assert run({"app/tools/bootstrap.bin": asar, "app/x.mjs": b"read('bootstrap.bin')"}) == []
+    ((severity, _, why),) = run({"fonts/a.woff2": asar})
+    assert severity is Severity.LOW and "asar archive" in why

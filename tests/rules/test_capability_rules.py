@@ -33,6 +33,10 @@ SNAP = VersionSnapshot(
 PLAIN = {"index.js": b'const fs = require("fs")'}
 
 
+# The head of an ELF program, inert: a magic number and zeros.
+ELF = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56
+
+
 def pkg(hook: str | None = None, files: dict[str, bytes] | None = None) -> dict[str, bytes]:
     tree = dict(PLAIN) | (files or {})
     if hook is not None:
@@ -155,8 +159,10 @@ def test_a_newly_run_binary_or_long_install_file() -> None:
     (newly,) = rule.evaluate_code(change(pkg("node b.js", {"b.js": b"2"}), old))
     assert "b.js (newly run)" in newly.explanation
     assert newly.evidence[0].snippet == "@@ -0,0 +1 @@\n+2"
-    binary = pkg("node a.js", {"a.js": b"\x00\x01"})
-    (found,) = rule.evaluate_code(change(binary, old))
+    # A program the hook runs (step 4 W3: binary by its magic number, not by one NUL byte).
+    shell = pkg("./bin/tool", {"bin/tool": b"#!/bin/sh\necho 1\n"})
+    binary = pkg("./bin/tool", {"bin/tool": ELF})
+    (found,) = rule.evaluate_code(change(binary, shell))
     assert found.evidence[0].snippet == "(binary file changed)"
     long_old = pkg("node a.js", {"a.js": b"x\n" * (install_code.MAX_DIFFED_LINES + 1)})
     (found,) = rule.evaluate_code(change(long_old, old))
@@ -361,7 +367,8 @@ def test_newly_run_long_and_binary_install_files_under_v5() -> None:
     risky = pkg("node a.js && node b.js", {"b.js": b'require("https").get(u)'})
     (found,) = rule.evaluate_code(change(risky, old))
     assert found.severity is Severity.MEDIUM
-    (binary,) = rule.evaluate_code(change(pkg("node a.js", {"a.js": b"\x00\x01"}), old))
+    shell = pkg("./bin/tool", {"bin/tool": b"#!/bin/sh\necho 1\n"})
+    (binary,) = rule.evaluate_code(change(pkg("./bin/tool", {"bin/tool": ELF}), shell))
     assert binary.explanation.endswith(" The change touches binary code.")
     # Too long to diff: only matches the previous version didn't have count.
     body = b"f(x)\n" * (install_code.MAX_DIFFED_LINES + 1)
@@ -842,3 +849,32 @@ def test_a_function_literals_constructor_given_the_loader_is_medium() -> None:
     (finding,) = FunctionConstructor().evaluate_code(change(pkg(files={"x.js": code}), PLAIN))
     assert finding.severity is Severity.MEDIUM
     assert "hands Node's" in finding.explanation
+
+
+@pytest.mark.parametrize(
+    "prefix", [b"/*\x00*/", b"/*" + b" " * 8187 + b"\x00*/", b'const nul = "\x00";']
+)
+def test_a_nul_byte_in_install_code_reads_like_its_twin(prefix: bytes) -> None:
+    """Step 4 W3: a `.js` install file with a NUL byte in its first 8 KB was binary: no hidden
+    code was seen, and any change to it read "binary code". Now it is read, NUL bytes as
+    spaces, and gives its twin's findings."""
+    clean = pkg("node p.js", {"p.js": b"import { execSync } from 'node:child_process';\nf(1)\n"})
+    padded = pkg("node p.js", {"p.js": prefix + b"\n" + _PADDED})
+    twin = pkg("node p.js", {"p.js": b" " * len(prefix) + b"\n" + _PADDED})
+    (found,) = InstallScriptCode().evaluate_code(change(padded, clean))
+    (expected,) = InstallScriptCode().evaluate_code(change(twin, clean))
+    assert found.explanation == expected.explanation and found.severity is Severity.MEDIUM
+    assert InstallScriptCode.version == 5 and InstallScriptChanged.version == 7
+    hidden = install_code.hidden_code("p.js", prefix + b"\n" + _PADDED)
+    assert hidden == install_code.hidden_code("p.js", b" " * len(prefix) + b"\n" + _PADDED)
+    # A change to such a file is read, not "binary code": an inert one stays LOW.
+    old = pkg("node a.js", {"a.js": prefix + b"\nf(1)\n"})
+    (inert,) = InstallScriptChanged().evaluate_code(
+        change(pkg("node a.js", {"a.js": prefix + b"\nf(2)\n"}), old)
+    )
+    assert inert.severity is Severity.LOW and "binary" not in inert.explanation
+    assert "\x00" not in (inert.evidence[0].snippet or "")
+
+
+def test_a_program_has_no_hidden_code() -> None:
+    assert install_code.hidden_code("bin/tool", ELF + b"\t" * 120 + b"f(x)\n") is None

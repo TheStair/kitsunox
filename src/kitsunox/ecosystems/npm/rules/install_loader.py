@@ -58,6 +58,7 @@ from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.lang.javascript import language_for
 from kitsunox.lang.shell import mask_script_messages
 from kitsunox.stages.ast import CodeChange
+from kitsunox.util.binary import read_as_binary, without_nul
 
 _I: Final = re.IGNORECASE
 _SHELL: Final = r"(?:sudo\s+(?:-\S+\s+)*)?(?:env\s+(?:\S+=\S*\s+)*)?(?:/\S*/)?(?:ba|z|da|k)?sh\b"
@@ -272,10 +273,13 @@ class InstallScriptLoader(BaseRule):
     """Install code (a shell, PowerShell or batch script the hooks run, any other install file,
     or a hook command line) fetches or decodes code and runs it, or hides it in the ways such
     loaders do (module docstring, `SHAPES`). Added 2026-11-10 (round 4,
-    `docs/proposals/precision-round4-G.md`)."""
+    `docs/proposals/precision-round4-G.md`).
+
+    v2 (step 4 W3, 2026-12-18): a script install file with a NUL byte in its first 8 KB is
+    read, its NUL bytes as spaces (`is_script`); until then it was binary and not read."""
 
     id = "npm.install-script-loader"
-    version = 1
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code downloads or decodes code and runs it"
@@ -321,10 +325,13 @@ class InstallScriptExfil(BaseRule):
     `docs/proposals/precision-round4-G.md`): three `vm-day1` malicious samples whose hook runs
     such a script were reported by nothing (`justgetit@1.2.4` links `~/.ssh/id_ed25519` into
     the package, `ts-form-helpers` 1.0.3 pipes `env` into `curl --data-binary @-`, 1.0.12 reads
-    `metadata.google.internal` for a GCP token)."""
+    `metadata.google.internal` for a GCP token).
+
+    v2 (step 4 W3, 2026-12-18): a script install file with a NUL byte in its first 8 KB is
+    read, its NUL bytes as spaces (`is_script`), like `npm.install-script-loader` v2."""
 
     id = "npm.install-script-exfil"
-    version = 1
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install script sends data away or reads credentials"
@@ -387,7 +394,7 @@ def loader_shapes(
     scripts and hook command lines, as (shape, host or "", path, 1-based line, text around
     it), comments and messages masked (`loader_text`)."""
     texts = {
-        path: loader_text(path, data)
+        path: loader_text(path, without_nul(data))
         for path, data in sorted(install_files.items())
         if is_script(path, data)
     }
@@ -414,8 +421,11 @@ def loader_shapes(
 def is_script(path: str, data: bytes) -> bool:
     """A shell, PowerShell or batch file (`install.SCRIPT_SUFFIXES`), or a text file with no
     suffix that starts with `#!` (`"install": "./build"`). JavaScript install files are not
-    read: there the same text is mostly help messages (module docstring)."""
-    if b"\x00" in data[:8192] or language_for(path) is not None:
+    read: there the same text is mostly help messages (module docstring). A script file is
+    read whatever bytes it holds; a file with no suffix, unless it looks binary
+    (`util.binary.read_as_binary`; until step 4 W3, one NUL byte in the first 8 KB made any
+    file binary)."""
+    if language_for(path) is not None or read_as_binary(path, data):
         return False
     name = path.rsplit("/", 1)[-1]
     return name.lower().endswith(SCRIPT_SUFFIXES) or ("." not in name and data.startswith(b"#!"))
@@ -435,6 +445,7 @@ def hidden_in_script(path: str, data: bytes) -> tuple[int, str] | None:
     ... | sh`), which it blanked whole. As (1-based line, the code that follows)."""
     if not is_script(path, data):
         return None
+    data = without_nul(data)
     text = _COMMENT_LINE.sub(_blank, data.decode("utf-8", "replace"))
     for match in _PADDED.finditer(text):
         line_start = text.rfind("\n", 0, match.start()) + 1

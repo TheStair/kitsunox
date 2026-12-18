@@ -40,6 +40,7 @@ from kitsunox.lang.javascript import (
 from kitsunox.rules.capabilities import evidence
 from kitsunox.rules.static import Obfuscated
 from kitsunox.stages.ast import CodeChange
+from kitsunox.util.binary import read_as_binary, without_nul
 from kitsunox.util.text import collapse_runs
 
 C = Capability
@@ -66,10 +67,13 @@ class InstallScriptCode(BaseRule):
     v4 (2026-11-10, round 5, `docs/proposals/precision-round5-J.md`): the whole environment
     doesn't count when every whole-`process.env` reference of the install code is a parameter's
     default value (`environment_injected`: `function f(env = process.env)`, `{ env =
-    process.env } = {}`), the way code takes its environment so tests can pass another."""
+    process.env } = {}`), the way code takes its environment so tests can pass another.
+
+    v5 (step 4 W3, 2026-12-18): `hidden_code` reads a source file with a NUL byte in its first
+    8 KB, its NUL bytes as spaces; until then such a file was binary and had no hidden code."""
 
     id = "npm.install-script-code"
-    version = 4
+    version = 5
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install script runs risky code"
@@ -151,9 +155,12 @@ _HIDDEN: Final = re.compile(rf"[ \t]{{{HIDDEN_RUN},}}(?=\S)")
 def hidden_code(path: str, data: bytes) -> tuple[int, str] | None:
     """The first line of an install file with code after a run of `HIDDEN_RUN`+ spaces or tabs,
     as (1-based line, the code that follows), when that code is not a comment or a message
-    (`code_text`): an ASCII-art banner in a `console.log` is not hidden code."""
-    if b"\x00" in data[:8192]:
+    (`code_text`): an ASCII-art banner in a `console.log` is not hidden code. A binary file
+    (`util.binary.read_as_binary`) has none; a source file is read with its NUL bytes as
+    spaces (step 4 W3: one NUL byte at the top made it binary)."""
+    if read_as_binary(path, data):
         return None
+    data = without_nul(data)
     raw = data.decode("utf-8", "replace").split("\n")
     if not any(_HIDDEN.search(line) for line in raw):
         return None
@@ -221,8 +228,8 @@ class InstallScriptChanged(BaseRule):
     (`mask_printed_text`). Generated installers pin the release they download, a digest and a
     build date; a newly run, binary or too-long file, or one with any other change, keeps the
     MEDIUM. Of the 422 reviewed benign versions this rule alone reported, v4 no longer reports
-    64 (50 volatile strings, 14 printed text); it loses no malicious, unwanted or unverified
-    version and no `vm-day1` malicious sample (`docs/stages/ast.md`).
+    64 (50 volatile strings, 14 printed text); it loses no malicious or unverified version
+    and no `vm-day1` malicious sample (`docs/stages/ast.md`).
 
     v5 (2026-11-09, round 4, `docs/proposals/precision-round4-A.md`): content-aware. The
     finding stays MEDIUM only when the change touches what an attack needs (`touched`): a
@@ -237,10 +244,15 @@ class InstallScriptChanged(BaseRule):
     code already ran isn't touched (`touched`, `_Before`): a changed or newly run line that is a
     line of the previous install code in any file (moved, re-indented, a bundle chunk renamed)
     counts for nothing, and a URL counts only when who serves it is new (its host, and the
-    repository owner on a code host: `_url_identity`)."""
+    repository owner on a code host: `_url_identity`).
+
+    v7 (step 4 W3, 2026-12-18): a file is binary code by `util.binary.read_as_binary` (a
+    binary format's magic number, or under 70% printable in its first 8 KB, and never a
+    source file), not by one NUL byte: a `.js` install file with a NUL byte at the top is read
+    as code, its NUL bytes as spaces, like its twin without them."""
 
     id = "npm.install-script-changed"
-    version = 6
+    version = 7
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Code an install script runs changed"
@@ -304,7 +316,8 @@ TOUCHES: Final = " The change touches {}."
 # Install code that names an AI agent's directory and the home directory
 # (`npm.install-agent-user-wide`'s test) may write agent configuration user-wide through code
 # the diff doesn't show; a change to it keeps the MEDIUM (`@aweray/aweshell-cli@0.4.25`,
-# `@easyhaloo/afk-opencode@1.2.1`, `@mobileaidev/ai-app-bridge`: unwanted, inert diffs).
+# `@easyhaloo/afk-opencode@1.2.1`, `@mobileaidev/ai-app-bridge`: inert diffs that write
+# outside the package).
 AGENT_USER_WIDE: Final = "install code that names an AI agent's directory and the home directory"
 INERT_NOTE: Final = (
     " The changed lines run no process, reach no network, URL or host, hold no encoded data,"
@@ -411,9 +424,10 @@ def touched(change: CodeChange, paths: Sequence[str]) -> set[str]:
     kinds: set[str] = set()
     for path in paths:
         new, old = _lf(change.install_files[path]), before.get(path)
-        if b"\x00" in new[:8192] or (old is not None and b"\x00" in old[:8192]):
+        if read_as_binary(path, new) or (old is not None and read_as_binary(path, old)):
             kinds.add("binary code")
             continue
+        new, old = without_nul(new), None if old is None else without_nul(old)
         text = code_text(path, new)
         masked = text.split("\n")
         uses = [
@@ -475,9 +489,9 @@ class _Before:
 
     def __init__(self, before: Mapping[str, bytes]) -> None:
         texts = [
-            code_text(path, _lf(data))
+            code_text(path, _lf(without_nul(data)))
             for path, data in before.items()
-            if b"\x00" not in data[:8192]
+            if not read_as_binary(path, data)
         ]
         self.lines = {_line_key(line) for text in texts for line in text.split("\n")}
         self.lines.discard("")
@@ -599,10 +613,11 @@ MINOR_NOTE: Final = (
 def _unremarkable(path: str, old: bytes | None, new: bytes) -> bool:
     """`new` is `old` but for volatile strings (`VOLATILE`, with the same URL hosts), the text
     of the messages it prints (`mask_printed_text`, JavaScript only), or both. A newly run or
-    binary file never is."""
-    if old is None or b"\x00" in new[:8192] or b"\x00" in old[:8192]:
+    binary file (`util.binary.read_as_binary`) never is; a source file is read with its NUL
+    bytes as spaces."""
+    if old is None or read_as_binary(path, new) or read_as_binary(path, old):
         return False
-    old, new = _lf(old), _lf(new)
+    old, new = _lf(without_nul(old)), _lf(without_nul(new))
     if _same_but_volatile(old, new):
         return True
     language = language_for(path)
@@ -690,9 +705,9 @@ def _diff_evidence(path: str, old: bytes | None, new: bytes) -> Evidence:
     of MAX_DIFF_LINE_CHARS characters; package text, escaped by every renderer. Long runs of
     spaces and tabs are collapsed to a counted marker before the cut (`util.text.collapse_runs`),
     so code a run pushes off screen is shown (`hauntview@0.2.9`: 266 tabs, then a loader)."""
-    if b"\x00" in new[:8192] or (old is not None and b"\x00" in old[:8192]):
+    if read_as_binary(path, new) or (old is not None and read_as_binary(path, old)):
         return Evidence(kind=EvidenceKind.FILE_SPAN, path=path, snippet="(binary file changed)")
-    a, b = _lines(old or b""), _lines(new)
+    a, b = _lines(without_nul(old or b"")), _lines(without_nul(new))
     if not _diffable(a, b):
         text = f"(changed: {len(a)} lines before, {len(b)} now; too long to diff)"
         return Evidence(kind=EvidenceKind.FILE_SPAN, path=path, snippet=text)
@@ -896,7 +911,7 @@ GYP_NODE_FILE: Final = re.compile(
     r"node\s+(?:\./)?(?P<path>[\w./-]+\.(?:js|cjs|mjs))(?:\s+[\w.:=-]+)*"
 )
 # What writes, moves or opens a file (or deletes one: `DELETES`). A gyp action that writes is
-# how `@atedone/workspace-bootstrap@0.0.1` (unwanted) left its state behind.
+# how `@atedone/workspace-bootstrap@0.0.1` left its state behind.
 # The specific names count wherever they appear (`fs["writeFileSync"]`, `Reflect.apply(...)`);
 # the short ones (`open`, `cp`, `link`, `write`) when called or quoted, and `write` not on
 # `process.stdout`/`stderr`.

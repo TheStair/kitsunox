@@ -125,7 +125,7 @@ class Stage(Protocol):  # proposed: stages/ (Stage 1 is a function, stages/triag
   from evaluation, not guesswork.
 - **Scoring** (`core/scoring.py`, used by Stage 4) is the sum of `weight` over the rules that
   fired, each rule counted once at its largest weight (Stage 2 reports one finding per file),
-  plus named *combination rules*; Stage 2's seven generic regexes, when only LOW, together add
+  plus named *combination rules*; Stage 2's generic file rules, when only LOW, together add
   at most 3. Every term in the score appears in the report. Stage 4 reports any version with a
   MEDIUM+ finding, or whose score reaches the report score, and orders the queue by score. It
   reads every triaged version, not only those routed to Stages 2-3, so weak Stage 1 signals on

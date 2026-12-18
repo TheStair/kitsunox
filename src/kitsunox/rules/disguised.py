@@ -52,56 +52,13 @@ from kitsunox.rules.static import (
     ProcessExec,
     SensitivePath,
 )
+from kitsunox.util.binary import FORMATS, looks_binary, without_nul
 
-# Magic numbers: (offset, bytes). A format matches when any of its signatures does.
-_SIG = tuple[tuple[int, bytes], ...]
-_MP4: Final[_SIG] = ((4, b"ftyp"), (4, b"moov"), (4, b"mdat"), (4, b"wide"), (4, b"free"))
-FORMATS: Final[Mapping[str, _SIG]] = {
-    "woff": ((0, b"wOFF"),),
-    "woff2": ((0, b"wOF2"),),
-    "sfnt": ((0, b"\x00\x01\x00\x00"), (0, b"true"), (0, b"OTTO"), (0, b"ttcf"), (0, b"typ1")),
-    "eot": ((34, b"LP"),),
-    "png": ((0, b"\x89PNG"),),
-    "jpeg": ((0, b"\xff\xd8\xff"),),
-    "gif": ((0, b"GIF8"),),
-    "ico": ((0, b"\x00\x00\x01\x00"), (0, b"\x00\x00\x02\x00")),
-    "bmp": ((0, b"BM"),),
-    "tiff": ((0, b"II*\x00"), (0, b"MM\x00*")),
-    "icns": ((0, b"icns"),),
-    "psd": ((0, b"8BPS"),),
-    "riff": ((0, b"RIFF"),),  # WebP, WAV, AVI
-    "iso-bmff": _MP4,  # MP4, MOV, M4A, AVIF, HEIC, 3GP
-    "ogg": ((0, b"OggS"),),
-    "flac": ((0, b"fLaC"),),
-    "mp3": ((0, b"ID3"), (0, b"\xff\xfb"), (0, b"\xff\xf3"), (0, b"\xff\xf2"), (0, b"\xff\xfa")),
-    "aac": ((0, b"\xff\xf1"), (0, b"\xff\xf9")),
-    "matroska": ((0, b"\x1a\x45\xdf\xa3"),),  # WebM, MKV
-    "midi": ((0, b"MThd"),),
-    "wasm": ((0, b"\x00asm"),),
-    "pdf": ((0, b"%PDF"),),
-    "zip": ((0, b"PK\x03\x04"), (0, b"PK\x05\x06"), (0, b"PK\x07\x08")),
-    "gzip": ((0, b"\x1f\x8b"),),
-    "bzip2": ((0, b"BZh"),),
-    "xz": ((0, b"\xfd7zXZ\x00"),),
-    "7z": ((0, b"7z\xbc\xaf\x27\x1c"),),
-    "zstd": ((0, b"\x28\xb5\x2f\xfd"),),
-    "rar": ((0, b"Rar!\x1a\x07"),),
-    "tar": ((257, b"ustar"),),
-    "elf": ((0, b"\x7fELF"),),
-    "pe": ((0, b"MZ"),),
-    "macho": (
-        (0, b"\xfe\xed\xfa\xce"),
-        (0, b"\xfe\xed\xfa\xcf"),
-        (0, b"\xce\xfa\xed\xfe"),
-        (0, b"\xcf\xfa\xed\xfe"),
-        (0, b"\xca\xfe\xba\xbe"),
-    ),
-}
 EXECUTABLES: Final = frozenset({"elf", "pe", "macho"})
 # Magic numbers short enough for text to start with (`BM...`, `MZ...`): trusted only when the
 # file doesn't read as text, which real bitmaps, programs and MP3 frames never do.
 WEAK_MAGIC: Final = frozenset({"bmp", "pe", "mp3", "aac", "eot", "tar"})
-ARCHIVES: Final = frozenset({"zip", "gzip", "bzip2", "xz", "7z", "zstd", "rar", "tar"})
+ARCHIVES: Final = frozenset({"zip", "gzip", "bzip2", "xz", "7z", "zstd", "rar", "tar", "asar"})
 # What each claimed extension's family is called in an explanation, and the formats where an
 # archive or executable is expected there (and so is no disguise).
 _FONT = "font"
@@ -145,11 +102,7 @@ ARCHIVE_NAMES: Final = frozenset(
 _EXPECTS_EXECUTABLE: Final = NATIVE | frozenset({"bin", "dat"})
 _EXPECTS_ARCHIVE: Final = ARCHIVE_NAMES | frozenset({"bin", "dat"})
 
-HEAD_BYTES: Final = 8192
 MAX_DECODE_BYTES: Final = 4 * 1024 * 1024
-# Text: no NUL in the head, and at most this share of other control bytes (tab, CR, LF, FF
-# aside).
-MAX_CONTROL_RATIO: Final = 0.02
 
 _LFS: Final = re.compile(rb"\s*version https://git-lfs\.github\.com/spec/")
 _BASE64: Final = re.compile(rb"[A-Za-z0-9+/=_\-\s]+")
@@ -293,14 +246,13 @@ def detect_format(content: bytes, *, binary: bool = False) -> str | None:
 
 
 def _text(content: bytes) -> str | None:
-    """`content` as text, or None when it reads as binary."""
-    head = content[:HEAD_BYTES]
-    if b"\x00" in head:
+    """`content` as text, its NUL bytes as spaces, or None when it reads as binary: a binary
+    format's magic number or under 70% printable in its head (`util.binary.looks_binary`;
+    until v2 one NUL byte in the head, or over 2% other control bytes, made it binary), or
+    invalid UTF-8 past the head."""
+    if looks_binary(content):
         return None
-    controls = sum(1 for b in head if b < 32 and b not in (9, 10, 12, 13))
-    if head and controls / len(head) > MAX_CONTROL_RATIO:
-        return None
-    text = content.decode("utf-8", errors="replace")
+    text = without_nul(content).decode("utf-8", errors="replace")
     if text.count("�") > max(8, len(text) // 100):
         return None
     return text
@@ -427,9 +379,16 @@ def _referenced_by(path: str, files: Mapping[str, bytes]) -> str | None:
 
 
 class DisguisedFile(BaseRule):
-    """A file named as a binary format whose bytes are a script or a program."""
+    """A file named as a binary format whose bytes are a script or a program.
+
+    v2 (step 4 W3, 2026-12-18): one NUL byte no longer makes a file binary (`_text`): a script
+    under a font's name with a NUL byte in its first 8 KB (`/*\\0*/` at the top) read as
+    binary and so as no disguise. A file is binary by a binary format's magic number or under
+    70% printable in its first 8 KB (`util.binary.looks_binary`), which also replaces v1's
+    "over 2% control bytes"."""
 
     id = "static.disguised-file"
+    version = 2
     severity = Severity.HIGH
     weight = 5.0
     title = "File disguised as a binary format"

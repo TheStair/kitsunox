@@ -51,6 +51,7 @@ from kitsunox.rules.static import (
     ChannelFollow,
     ChannelTagging,
     HardcodedIp,
+    NulInSource,
     ShellStartup,
 )
 from kitsunox.stages.funnel import (
@@ -65,6 +66,8 @@ from kitsunox.stages.funnel import (
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.triage import at_least
 from kitsunox.util.archive import KeepPolicy
+from kitsunox.util.binary import SOURCE_EXTENSIONS, looks_binary, source_file
+from kitsunox.util.binary import extension as file_extension
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.http import FetchError, FetchMode, HttpFetcher, Snapshot, TransientFetchError
 from kitsunox.util.sqlite_cache import SqliteCache
@@ -139,11 +142,30 @@ def new_contents(
             )
 
 
+class TextReading:
+    """How Stage 2 reads a file's text for its file rules, versioned like a rule so that a
+    change to it changes the rule-set fingerprint (`ContentCache`, the ledger's `stage2`).
+    2 (step 4 W3): a file is binary by a binary format's magic number or under 70% printable
+    in its first 8 KB, not by one NUL byte; a source or script file is always read, its NUL
+    bytes as spaces (`util.binary`)."""
+
+    id: Final = "static.text-reading"
+    version: Final = 2
+
+
+TEXT_READING: Final = TextReading()
+
+
 class ContentCache:
     """Rule results by content hash, per rule-set fingerprint, in one SQLite database
     (`util.sqlite_cache`, decision 0025); `path` None: nothing is cached. A pure-function cache:
-    entries never need invalidating, because changing a rule changes the fingerprint (the
-    row's scope). Thread-safe; a damaged or unavailable database is a miss, never an error."""
+    entries never need invalidating, because changing a rule or how text is read
+    (`TEXT_READING`) changes the fingerprint (the row's scope). Thread-safe; a damaged or
+    unavailable database is a miss, never an error.
+
+    A content is cached as read as text: a binary file that isn't a source file (`source`
+    False) is skipped before the cache is asked, so the same bytes under a `.js` name are
+    still read."""
 
     def __init__(
         self,
@@ -153,17 +175,23 @@ class ContentCache:
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.rules = rules
-        self.fingerprint = rules_fingerprint(rules)
+        self.fingerprint = rules_fingerprint([*rules, TEXT_READING])
         self.store = SqliteCache(path, self.fingerprint, clock=clock) if path else None
 
-    def matches(self, digest: str, content: bytes) -> tuple[FileMatch, ...]:
+    def matches(
+        self, digest: str, content: bytes, *, source: bool = False
+    ) -> tuple[FileMatch, ...]:
+        """The file rules' matches of `content` (SHA-256 `digest`). `source`: the file is a
+        source or script file (`util.binary.source_file`), read as text even when binary."""
+        if not source and _skipped(content):
+            return ()
         cached = self.store.get(digest) if self.store is not None else None
         if cached is not None:
             try:
                 return tuple(FileMatch.model_validate(m) for m in json.loads(cached))
             except ValueError, TypeError:
                 pass  # a damaged entry is a miss: recompute and overwrite it
-        result = analyse(content, self.rules)
+        result = analyse(content, self.rules, source=True)
         if self.store is not None:
             self.store.put(digest, json.dumps([m.model_dump(mode="json") for m in result]).encode())
         return result
@@ -356,8 +384,11 @@ class BaseFiles:
         self._anywhere: frozenset[tuple[str, str]] | None = None
 
     def counterparts(self, path: str) -> list[bytes]:
+        return [self.tree[p] for p in self._counterpart_paths(path)]
+
+    def _counterpart_paths(self, path: str) -> list[str]:
         if path in self.tree:
-            return [self.tree[path]]
+            return [path]
         name = unhashed(path)
         if name is None:
             return []
@@ -366,7 +397,7 @@ class BaseFiles:
             for other in sorted(self.tree):
                 if (other_name := unhashed(other)) is not None:
                     self._by_name.setdefault(other_name, []).append(other)
-        return [self.tree[p] for p in self._by_name.get(name, ())]
+        return list(self._by_name.get(name, ()))
 
     def keys(self, path: str, cache: ContentCache) -> frozenset[tuple[str, str]]:
         """What `path`'s counterparts matched (nothing if it has none), once per chunk name."""
@@ -377,8 +408,8 @@ class BaseFiles:
         if memo not in self._keys:
             self._keys[memo] = frozenset(
                 _key(m)
-                for content in self.counterparts(path)
-                for m in cache.matches(sha256_hex(content), content)
+                for other in self._counterpart_paths(path)
+                for m in _path_matches(cache, other, self.tree[other])
             )
         return self._keys[memo]
 
@@ -392,9 +423,19 @@ class BaseFiles:
                 _key(m)
                 for path, content in sorted(self.tree.items())
                 if not NON_EXECUTING.search(path)
-                for m in cache.matches(sha256_hex(content), content)
+                for m in _path_matches(cache, path, content)
             )
         return self._anywhere
+
+
+def _path_matches(cache: ContentCache, path: str, content: bytes) -> tuple[FileMatch, ...]:
+    """The file rules' matches of the file at `path`: read as text when it is a source file
+    or doesn't look binary, and `static.nul-in-source` kept only for a source file."""
+    source = source_file(path)
+    matches = cache.matches(sha256_hex(content), content, source=source)
+    if source or not any(m.rule_id == NulInSource.id for m in matches):
+        return matches
+    return tuple(m for m in matches if m.rule_id != NulInSource.id)
 
 
 def _base_keys(base: BaseFiles, path: str, cache: ContentCache) -> frozenset[tuple[str, str]]:
@@ -411,7 +452,10 @@ def content_matches(
 ) -> list[FileMatch]:
     """A new content's matches as Stage 2 reports them (`_demoted` against the base).
     `loaded`: what the version's install hooks and entry points load (`LoadedFiles`)."""
-    matches = cache.matches(item.sha256, content)
+    source = source_file(item.path)
+    matches = cache.matches(item.sha256, content, source=source)
+    if not source:
+        matches = tuple(m for m in matches if m.rule_id != NulInSource.id)
     before = _base_keys(base, item.path, cache) if matches else frozenset()
     note = PREVIOUS_NOTE
     if any(m.severity not in (Severity.INFO, Severity.LOW) for m in matches) and not (
@@ -478,11 +522,29 @@ def _all_ips_shown(content: bytes, matches: Sequence[FileMatch]) -> bool:
     return every == sum(m.rule_id == HardcodedIp.id for m in matches)
 
 
-def analyse(content: bytes, rules: Sequence[FileRule] = RULES) -> tuple[FileMatch, ...]:
-    if len(content) > MAX_FILE_BYTES or b"\x00" in content[:8192]:
-        return ()  # too large for regex triage, or binary
-    text = content.decode("utf-8", errors="replace")
-    return tuple(m for rule in rules for m in rule.evaluate_text(text))
+def _skipped(content: bytes) -> bool:
+    """Whether the file rules skip `content` when it isn't a source file: too large for
+    regex triage, or binary (`util.binary.looks_binary`)."""
+    return len(content) > MAX_FILE_BYTES or looks_binary(content)
+
+
+def analyse(
+    content: bytes, rules: Sequence[FileRule] = RULES, *, source: bool = False
+) -> tuple[FileMatch, ...]:
+    """The file rules' matches of `content`, read as UTF-8 with its NUL bytes as spaces
+    (`util.binary.without_nul`); `static.nul-in-source` reads the text with them. Nothing for
+    a file over `MAX_FILE_BYTES`, or for a binary one (`util.binary.looks_binary`) unless
+    `source`: a source or script file is always read (step 4 W3; until then one NUL byte in
+    the first 8 KB skipped any file)."""
+    if len(content) > MAX_FILE_BYTES or (not source and looks_binary(content)):
+        return ()
+    raw = content.decode("utf-8", errors="replace")
+    text = raw.replace("\x00", " ") if "\x00" in raw else raw
+    return tuple(
+        m
+        for rule in rules
+        for m in rule.evaluate_text(raw if isinstance(rule, NulInSource) else text)
+    )
 
 
 def analyse_batch(
@@ -648,25 +710,8 @@ def has_hook(snapshot: VersionSnapshot) -> bool:
     return hooked is not None and hooked(snapshot.manifest)
 
 
-# Source and script extensions a partial read always keeps as text, a NUL byte or not: what the
-# file rules, Stage 3 and the install-code rules read (`lang.javascript.language_for`,
-# `rules.disguised.SCRIPT_MARKERS`, npm's `binding.gyp`).
-SOURCE_EXTENSIONS: Final = frozenset(
-    {
-        *("js", "cjs", "mjs", "jsx", "ts", "cts", "mts", "tsx", "json", "json5"),
-        *("sh", "bash", "zsh", "ps1", "psm1", "bat", "cmd", "vbs", "py"),
-        *("gyp", "gypi"),
-    }
-)
-
-
-def _extension(path: str) -> str:
-    name = path.rsplit("/", 1)[-1]
-    return name.rsplit(".", 1)[-1].lower() if "." in name.lstrip(".") else ""
-
-
-def _always_text(path: str) -> bool:
-    return _extension(path) in SOURCE_EXTENSIONS
+# Source and script extensions a partial read always keeps as text, binary or not:
+# `util.binary.SOURCE_EXTENSIONS`.
 
 
 def _keep_rank(path: str, head: bytes) -> int:
@@ -675,7 +720,7 @@ def _keep_rank(path: str, head: bytes) -> int:
     candidates); (1) the package's own code; (2) code and JSON under `node_modules/`, and its
     own JSON; (3) the rest: documentation, type declarations, source maps, tests, data."""
     name = path.rsplit("/", 1)[-1]
-    extension = _extension(path)
+    extension = file_extension(path)
     if path == "package.json" or name == "binding.gyp" or extension in CLAIMS:
         return 0
     if NON_EXECUTING.search(path) or TEST_FILES.search(path):
@@ -687,11 +732,12 @@ def _keep_rank(path: str, head: bytes) -> int:
     return 1
 
 
+# Version 2 (step 4 W3): a file is binary by `util.binary.looks_binary`, not by one NUL byte.
 PARTIAL_POLICY: Final = KeepPolicy(
-    version=1,
+    version=2,
     max_file_bytes=PARTIAL_FILE_BYTES,
     max_kept_bytes=PARTIAL_KEPT_BYTES,
-    text=_always_text,
+    text=source_file,
     rank=_keep_rank,
 )
 

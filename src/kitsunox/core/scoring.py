@@ -5,7 +5,7 @@ how the number was reached, and the evaluation reads the same constants.
 - **Score:** each rule counts once, at its largest weight (Stage 2 reports one finding per
   file, and twenty matching files are not twenty signals); INFO counts nothing. Rules with a
   finding above LOW count in full. Rules whose findings are all LOW count in full too, except
-  the seven generic Stage 2 regexes (`GENERIC_LOW`), which together add at most
+  the generic Stage 2 file rules (`GENERIC_LOW`), which together add at most
   `GENERIC_LOW_CAP` (decision 0028):
 
       score = sum(rules with a finding above LOW)
@@ -31,7 +31,7 @@ REPORT_SEVERITY: Final = Severity.MEDIUM
 # points of recall on malicious updates for 2.0, 0.8 and 0.4 points of benign updates reported;
 # at 6 they add neither. Below 6, routine LOWs (process-exec + network + npm-publish) add up.
 REPORT_SCORE: Final = 6.0
-# Stage 2's generic regexes. A large release matches most of them at once, many in CHANGELOGs
+# Stage 2's generic file rules. A large release matches most of them at once, many in CHANGELOGs
 # and tests: such LOW-only versions were 165 of the 1,078 unreviewed live-queue versions still
 # reported on 2026-10-30. Their LOW findings together add at most `GENERIC_LOW_CAP`, so they
 # alone never reach `REPORT_SCORE`; a weak MEDIUM (`WEAK_ALONE`, 3) with them still reaches 6.
@@ -52,6 +52,8 @@ GENERIC_LOW: Final = frozenset(
         "static.npm-publish",
         "static.sensitive-path",
         "static.encoded-blob",
+        # Step 4 W3: a NUL byte in a source file's first 8 KB is odd, not an attack by itself.
+        "static.nul-in-source",
     }
 )
 GENERIC_LOW_CAP: Final = 3.0
