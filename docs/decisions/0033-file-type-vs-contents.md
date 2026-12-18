@@ -1,0 +1,111 @@
+# 0033: File type against contents: programs under any name, and formats walked to their end
+
+**Date:** 2026-12-18
+**Status:** Accepted (step 4 brief, item W7: the owner's idea 1; the design notes
+`notes/step4/analysis-3.md` §2, `design-5.md` D4 and `design-6.md` B5 on the VM).
+**Code:** `util/formats.py` (`walk`, `WALKS`, `program_format`), `rules/disguised.py`
+(`static.disguised-file` v3: `disguise`, `head_disguise`, `native_name`, `script_in`),
+`rules/format_mismatch.py` (`static.format-mismatch` v1), `ecosystems/npm/rules/artifact.py`
+(`platform_package`, the two rules registered). Stage 2 only.
+
+## Context
+
+The owner's idea: check that a file is what its name says. `static.disguised-file` (round 6 T,
+2026-11-11) already did part of it, and the step 4 bypass study (`polyglot2.py`, 20 inert
+probes) showed where it stopped:
+
+- it looked only at names in `CLAIMS` (fonts, images, media, archives, native modules, `.bin`,
+  `.dat`), so an ELF program named `.js` or `.txt` passed;
+- any matching magic number cleared a file, so `GIF89a=1;` followed by JavaScript, or `wOF2/*`
+  then `*/` and a script, was "a GIF" or "a font";
+- a real file of a format with something after it (a PNG with JavaScript or a ZIP appended, a
+  PDF with a script after `%%EOF`, a WebAssembly module with a script after its sections) or
+  inside it (a script in a PNG `tEXt` chunk), and an SVG that runs a script, were never
+  looked at;
+- a `MZ` start counted as a Windows program, and `0xCAFEBABE` as a Mach-O fat binary, so the
+  first is easy to trip and the second is every Java `.class` file.
+
+It caught 2-3 of the probes.
+
+## Options
+
+1. **Flag by extension alone** (JavaScript markers under any non-code name). Rejected: in the
+   1,454-tarball sample 37 tarballs have JavaScript markers under other extensions (`.mdx`,
+   `.swift`, `.kt`) and 12 in files with no extension (CLI launchers). A script under a text
+   name is text; whether it runs is Stage 3's question (W8 parses a file a `require` or a
+   hook loads, whatever its name).
+2. **Magic numbers only, but on every file.** Closes the ELF-as-`.js` gap, nothing else.
+3. **Walk each format's structure to its real end** (chosen), as the prototype `feat.py`
+   did: what follows the end, or a structure that breaks, is what a magic number can't see.
+
+## Decision
+
+### `static.disguised-file` v3
+
+- **Programs under any name.** Every file is checked for a native program, told by its
+  header (`program_format`): ELF; Mach-O, with a fat binary's architecture count at most 20 (a
+  Java class file's version reads as 45 or more there); PE only with `PE\0\0` at the offset
+  its DOS header names. A program is HIGH unless its name is a program's (`native_name`):
+  `.node`, `.so` and `.so.N`, `.dylib`, `.dll`, `.exe`, `.elf`, `.bare`, `.wasm`; **no
+  extension, anywhere**; or, in a platform package (npm: `os` or `cpu` in its manifest), any
+  name but a binary format's or a source file's. `.bin` and `.dat` no longer expect programs.
+- **A magic number no longer clears text.** Under a binary format's name, text that starts
+  like a format is cleared only when the format's structure walks to an end (an uncompressed
+  PDF). `GIF89a=1;` and then a script, or a font magic in a comment, is the script it is.
+- **Unchanged:** scripts and archives are still judged only under `CLAIMS` names, with the
+  same severities (HIGH with capabilities, MEDIUM when a code file names it, LOW otherwise;
+  INFO for a launcher under a program name; LOW for an archive under a font, image or media
+  name).
+
+### `static.format-mismatch` v1 (new)
+
+Every file whose first bytes are a format `util.formats` walks, and that either claims a
+binary format by its name or reads as binary (a text file under a text name that happens to
+start with `GIF8` or `true` is text). The walks: PNG chunks to `IEND`, GIF blocks to `0x3B`,
+JPEG segments to `EOI` (`bytes.find` through entropy data), WOFF/WOFF2 header length, sfnt
+`max(offset + length)` padded to 4, RIFF size, ICO directory, BMP size, ZIP end of central
+directory plus comment, gzip members (at most 64 MiB inflated), PDF's last `%%EOF`, and
+WebAssembly sections in the order the specification allows (a module ends where its sections
+stop holding together; it never "breaks"). Files over 16 MiB aren't walked. Results are cached
+by content SHA-256 (16,384 entries in memory per process): a font every release ships is
+walked once.
+
+| Shape | Severity |
+|---|---|
+| a script after the end that uses process execution, the network, credentials or dynamic code; a program after the end; a broken structure whose bytes (after the magic, or the printable run that ends the file) are such a script | HIGH 5 |
+| the same script without those capabilities; an archive after the end; a script embedded in an image or a font (a printable run of 256+ characters that reads as one) | MEDIUM 3 |
+| an SVG document with a `<script>` under a name that isn't markup's (`logo.png`, `a.js`, no extension) | HIGH 5 |
+| an SVG document with a `<script>` under a markup name (`.svg`, `.html`, `.xml`, `.vue`, ...) | MEDIUM 3 with those capabilities, LOW 1 without |
+| any other bytes after the end (padding aside) | INFO |
+
+Script text inside WebAssembly, PDFs and archives is never looked for (wasm-bindgen's glue is
+in every Rust module's data section; documents and archives hold text); a script after their
+end is. A file `static.disguised-file` reports is left to it, so one file is one finding.
+"Capabilities" are the same patterns `disguised-file` uses (`rules.disguised.CAPABILITIES`).
+
+### Where the brief was changed
+
+- **Extension-less programs are programs' names everywhere**, not only under `bin/`: the
+  development slices hold 82 such programs in 49 tarballs outside `bin/`
+  (`vendor/ripgrep/linux-x64/rg`, `runtime/open-computer-use`, `prebuilt/linux/x64/linux-bridge`,
+  macOS `.app/Contents/MacOS/...`). The brief's rule would have made each a HIGH finding.
+- **SVG under markup names.** The brief says HIGH for an SVG script "under a non-SVG name".
+  An SVG document saved as `.html`, `.xml` or a template is a page, so those names get the
+  `.svg` severities; every other name gets HIGH.
+
+## Consequences
+
+- Measured (`notes/step4/w7.md`): 18 of the 20 `polyglot2.py` probes are caught, each by one
+  rule; the two misses are JavaScript named `.css` and `.foo`, the two the brief's "14 of 16"
+  also leaves to W8. On both development
+  slices (11,677 tarballs, 1,722,730 files): **0 MEDIUM or above**, 5 INFO (4 trailing bytes,
+  1 `.exe` launcher); 7,491 files walked, none broken. On DataDog's tuning half the rules
+  catch `3layerdipstackuew4bh` and `opiumbest` (SVG scripts) among step 3's misses.
+- An SVG script's capabilities come from the shared patterns, which count an
+  `http://www.w3.org/...` namespace URL in the script as "network": that is all
+  `3layerdipstackuew4bh`'s scripts have.
+- A follow-on too small for Stage 2's routing isn't read, so `static.format-mismatch` can't see
+  it there; it isn't in Stage 4's `FOLLOW_ON_ALONE` (`static.disguised-file` is). Not changed
+  here (Stage 4).
+- A payload in a format no walk knows (TIFF, MP4, Ogg, an encrypted blob) is still only
+  checked for being a program; so is a script under a text name.

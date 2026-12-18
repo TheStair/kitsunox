@@ -2,6 +2,73 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-18: step 4 W7: file type against contents (`static.disguised-file` v3, `static.format-mismatch`)
+
+**Stage(s):** Stage 2 (`util/formats.py` new; `rules/disguised.py`: `static.disguised-file`
+v3; `rules/format_mismatch.py` new: `static.format-mismatch` v1;
+`ecosystems/npm/rules/artifact.py`: `platform_package`, both registered).
+**Context:** The owner's idea 1: check that a file is what its name says. The round-6 rule
+only looked at names that claim a binary format and let any matching magic number clear a
+file, so 2-3 of the 20 inert `polyglot2.py` probes were caught: an ELF named `.js`,
+`GIF89a=1;` and then a script, a real PNG with JavaScript or a ZIP appended, a PDF with a
+script after `%%EOF`, an SVG that runs a script all passed. See
+[decision 0033](decisions/0033-file-type-vs-contents.md) and
+[stages/static.md](stages/static.md#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18).
+
+### Decisions
+- **Two rules, one finding per file.** `disguised-file` keeps "is it what its name says"
+  (now for programs under every name, and with a magic number no longer clearing text);
+  the new `format-mismatch` asks "what does a real file of this format hold besides it",
+  by walking the format to its real end. A file `disguised-file` reports is left to it.
+- **Walk the structure, don't trust the magic.** Chunk chains, block chains, header
+  lengths, table directories, the ZIP end record, gzip members, the last `%%EOF`, and
+  WebAssembly sections in the specification's order (a module ends where its sections stop
+  holding together, so appended text is trailing data, never a "broken" module). A text file
+  under a binary format's name is cleared only when its format walks to an end.
+- **Programs by header.** PE needs `PE\0\0` where its DOS header points; a fat Mach-O at most
+  20 architectures, so the 289 Java `.class` files in the slices (same `0xCAFEBABE` magic)
+  aren't programs.
+- **Extension-less programs are programs' names everywhere** (the brief said under `bin/`
+  only). The slices hold 82 such programs outside `bin/` in 49 tarballs (vendored
+  `ripgrep`, platform packages' root binaries, macOS app bundles); each would have been a
+  HIGH finding.
+- **SVG under markup names** (`.html`, `.xml`, templates) takes the `.svg` severities, not
+  HIGH: a page with a script is a page.
+- **Broken structures:** the bytes after the magic, or the printable run (64+ characters)
+  that ends the file, are read as a possible script. That also catches the two "random bytes
+  after the magic, JavaScript appended" probes the prototype missed.
+
+### Challenges
+- **A regular expression that never finished.** The first SVG-root test was
+  `(?:\s+|<\?xml.*?\?>|<!--.*?-->|...)*<svg`, a nested quantifier: on the first dev-slice
+  sample it ran for ten minutes on one file's leading whitespace. Found with a
+  `faulthandler` stack dump.
+  - **Resolution:** a linear scan over the prologue (whitespace, `<?...?>`, comments,
+    doctype), then `<svg`. The whole dev-slice pass then took 105 s.
+- **DataDog zips decrypt slowly** (ZipCrypto in Python, about one sample a second): reading
+  the whole tuning half would have been a long job. Only step 3's 222 tuning-half misses
+  were read: the two rules only add findings, so nothing else could change.
+
+### Evaluation snapshot
+- Probes: **18 of 20** (each by one rule); the misses are JavaScript named `.css` and
+  `.foo`, left to W8.
+- Development slices (11,677 tarballs, 1,722,730 files): **0 MEDIUM+**; 5 INFO (4 trailing
+  bytes, 1 `.exe` launcher). 7,491 files walked, none broken; 8,976 SVGs, none with a script.
+- DataDog tuning half: `3layerdipstackuew4bh@0.1.4` and `opiumbest@1.1.1` are caught (SVG
+  scripts, MEDIUM). `3layerdipstackuew4bh`'s "network" capability is only the XHTML
+  namespace URL in its scripts. `llm-oracle@1.0.2` (a PE named `Base64Decode.ts`) is HIGH
+  but Stage 1 drops it. No held-out look.
+- Offline replay of the four step-3 runs (`ws-w7` against `ws-w6`): **M1 98 → 98, M2 70 → 70,
+  0 added, 0 removed**; `format-mismatch` 0 fires, `disguised-file` the same INFO launcher as
+  v2. Stage 2 0.51 minutes per feed-hour with a warm file-rule cache (0.48 at W5).
+
+### Open questions / next steps
+- `static.format-mismatch` isn't in Stage 4's `FOLLOW_ON_ALONE`: a follow-on too small for
+  Stage 2's routing that keeps a polyglot isn't read.
+- An SVG script's capabilities use the shared patterns, which count a namespace URL as
+  "network"; a stricter reading would lose `3layerdipstackuew4bh`.
+- Formats without a walk (TIFF, MP4, Ogg, MP3, EOT) are only checked for being programs.
+
 ## 2026-12-18: step 4 W6: oversized files and packages (`static.oversized-source`)
 
 **Stage(s):** Stage 2 (`stages/static.py`: `analyse`, `read_mode`, `ArtifactFiles`,
