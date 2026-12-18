@@ -264,12 +264,12 @@ def test_a_data_file_is_not_data_when_the_package_loads_code_it_doesnt_name() ->
     ("path", "rank"), [("lib/history.js", 1), ("HISTORY.md", 3), ("LICENSE", 3)]
 )
 def test_a_partial_read_keeps_code_named_like_documentation_as_code(path: str, rank: int) -> None:
-    assert PARTIAL_POLICY.version == 3
+    assert PARTIAL_POLICY.version >= 3  # 4 since step 4 W6 (oversized text kept)
     assert PARTIAL_POLICY.rank(path, b"") == rank
 
 
 def test_the_demotion_is_versioned_in_the_ledger() -> None:
-    assert FILE_DEMOTION.version == 3  # step 4 W5: local paths read with escapes decoded
+    assert FILE_DEMOTION.version == 4  # step 4 W6: an oversized file loaded by name counts
     assert pipeline_fingerprints()["stage2"] == rules_fingerprint(
         [*RULES, *ARTIFACT_RULES_BY_ECOSYSTEM["npm"], TEXT_READING, FILE_DEMOTION]
     )

@@ -92,12 +92,13 @@ def test_obfuscation_needs_many_identifiers() -> None:
     assert len(Obfuscated().evaluate_text(many)) == 1
 
 
-def test_binary_and_huge_files_are_skipped() -> None:
+def test_binary_files_are_skipped() -> None:
     elf = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56 + b"eval(x)"
     assert analyse(elf) == ()  # a binary format's magic number
     assert analyse(b"\x01\x02\x03" * 100 + b"eval(x)") == ()  # under 70% printable
-    assert analyse(b"eval(x)" + b" " * (17 * 1024 * 1024)) == ()
-    assert analyse(b"eval(x)" + b" " * (17 * 1024 * 1024), source=True) == ()
+    # Step 4 W6: a file over 16 MiB is no longer skipped: its first and last 2 MiB are read.
+    huge = {m.rule_id for m in analyse(b"eval(x)" + b" " * (17 * 1024 * 1024))}
+    assert huge == {"static.dynamic-code", "static.oversized-source"}
 
 
 def test_one_nul_byte_no_longer_makes_a_file_binary() -> None:

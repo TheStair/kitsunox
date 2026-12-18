@@ -30,6 +30,7 @@ from kitsunox.ecosystems.npm.rules.artifact import RULES as NPM_ARTIFACT_RULES
 from kitsunox.rules.static import RULES
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.static import (
+    HOOKLESS_STREAM_MAX,
     MAX_ARTIFACT_BYTES,
     MAX_HOOK_ARTIFACT_BYTES,
     MAX_PARTIAL_ARTIFACT_BYTES,
@@ -743,11 +744,12 @@ class FakePartialEcosystem(FakeEcosystem):
     def __init__(self) -> None:
         super().__init__()
         self.partial: list[str] = []
+        self.policies: list[KeepPolicy] = []
 
     def fetch_artifact_partial(self, artifact: ArtifactRef, policy: KeepPolicy) -> ArtifactTree:
         self.partial.append(artifact.url)
+        self.policies.append(policy)
         assert policy.version == PARTIAL_POLICY.version
-        assert policy.rank("setup.js", b"") == 0  # the hook's script (`snapshot(hook=...)`)
         return ArtifactTree(files=CLEAN)
 
 
@@ -758,17 +760,45 @@ def test_a_hooked_version_over_its_limit_is_read_partially_up_to_the_ceiling() -
         max_bytes=1000,
         hook_max_bytes=2000,
         partial_max_bytes=5000,
+        hookless_max_bytes=3000,
     )
     assert files(snapshot("1.0.1", size=2000, hook="postinstall")) == BAD  # whole
     assert files(snapshot("1.0.1", size=5000, hook="postinstall")) == ArtifactTree(files=CLEAN)
     assert files(snapshot("1.0.1", size=5001, hook="postinstall")) == Unavailable(
         reason="declared unpacked size 5001 bytes"
     )
-    assert files(snapshot("1.0.1", size=1001)) == Unavailable(  # no hook: as before
-        reason="declared unpacked size 1001 bytes"
-    )
     assert len(ecosystem.fetched) == 1
     assert ecosystem.partial == ["https://r.test/kx-1.0.1.tgz"]
+    (policy,) = ecosystem.policies
+    assert policy.rank("setup.js", b"") == 0  # the hook's script (`snapshot(hook=...)`)
+
+
+def test_a_version_without_a_hook_is_streamed_up_to_its_own_ceiling() -> None:
+    """Step 4 W6: a hookless version over the 16 MB cap is read partially up to
+    `HOOKLESS_STREAM_MAX` (here 3000), its text and code kept; above that it stays a size-cap
+    exit, never downloaded."""
+    ecosystem = FakePartialEcosystem()
+    files = ArtifactFiles(
+        ecosystem,  # type: ignore[arg-type]
+        max_bytes=1000,
+        hook_max_bytes=2000,
+        partial_max_bytes=5000,
+        hookless_max_bytes=3000,
+    )
+    assert files.read_mode(snapshot("1.0.1", size=1000)) == "whole"
+    assert files.read_mode(snapshot("1.0.1", size=1001)) == "partial"
+    assert files(snapshot("1.0.1", size=1001)) == ArtifactTree(files=CLEAN)
+    assert files(snapshot("1.0.1", size=3000)) == ArtifactTree(files=CLEAN)
+    assert files(snapshot("1.0.1", size=3001)) == Unavailable(
+        reason="declared unpacked size 3001 bytes"
+    )
+    assert ecosystem.fetched == []
+    assert len(ecosystem.partial) == 2
+    # No hook names a file, so the plain policy: the package's own code before the rest.
+    assert all(p == PARTIAL_POLICY for p in ecosystem.policies)
+    # An ecosystem that can't stream reads nothing over the cap, as before.
+    plain = ArtifactFiles(FakeEcosystem(), max_bytes=1000)  # type: ignore[arg-type]
+    assert plain.read_mode(snapshot("1.0.1", size=1001)) is None
 
 
 def test_read_mode_depends_on_the_metadata_only() -> None:
@@ -779,7 +809,12 @@ def test_read_mode_depends_on_the_metadata_only() -> None:
     ceiling = MAX_PARTIAL_ARTIFACT_BYTES
     assert read_mode(snapshot("1.0.1", size=ceiling, hook="install")) == "partial"
     assert read_mode(snapshot("1.0.1", size=ceiling + 1, hook="install")) is None
-    assert read_mode(snapshot("1.0.1", size=MAX_ARTIFACT_BYTES + 1)) is None
+    # Without a hook (step 4 W6): whole to 16 MiB, streamed to 32 MiB, then not read.
+    assert HOOKLESS_STREAM_MAX == 32 * 1024 * 1024 == MAX_HOOK_ARTIFACT_BYTES
+    assert read_mode(snapshot("1.0.1", size=MAX_ARTIFACT_BYTES)) == "whole"
+    assert read_mode(snapshot("1.0.1", size=MAX_ARTIFACT_BYTES + 1)) == "partial"
+    assert read_mode(snapshot("1.0.1", size=HOOKLESS_STREAM_MAX)) == "partial"
+    assert read_mode(snapshot("1.0.1", size=HOOKLESS_STREAM_MAX + 1)) is None
 
 
 @pytest.mark.parametrize(

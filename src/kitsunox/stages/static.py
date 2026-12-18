@@ -53,6 +53,7 @@ from kitsunox.rules.static import (
     ChannelTagging,
     HardcodedIp,
     NulInSource,
+    OversizedSource,
     ShellStartup,
 )
 from kitsunox.stages.funnel import (
@@ -75,7 +76,8 @@ from kitsunox.util.sqlite_cache import SqliteCache
 
 STAGE_ID: Final = "static"
 # 16 MB, not 2: the Shai-Hulud payload (`bun_environment.js`) is ~10 MB, and 698 of 965
-# first-release compromised samples added a file over 2 MB (2026-10-27).
+# first-release compromised samples added a file over 2 MB (2026-10-27). A larger file is read
+# in its first and last 2 MiB (step 4 W6, `analyse`, `static.oversized-source`).
 MAX_FILE_BYTES: Final = 16 * 1024 * 1024
 MAX_ARTIFACT_BYTES: Final = MAX_FILE_BYTES
 # A version that declares an install hook is read up to 32 MB declared: the hook runs on every
@@ -89,9 +91,19 @@ MAX_HOOK_ARTIFACT_BYTES: Final = 2 * MAX_ARTIFACT_BYTES
 # 2026-11-11..13, 1,408 of the 1,411 hooked versions over 32 MB that Stage 2 skipped were at most
 # 512 MB, the other 3 were 659 MB.
 MAX_PARTIAL_ARTIFACT_BYTES: Final = 1 << 30
-# What a partial read keeps of each text file, and of all of them (decision 0021).
-PARTIAL_FILE_BYTES: Final = MAX_FILE_BYTES
+# A version without an install hook over the 16 MB cap is read partially too, up to 32 MiB
+# declared (step 4 W6, decision 0021 addendum): streamed once, its text and code kept, its
+# binaries only listed. Until then it was not read at all (a `size-cap` exit), so a package
+# padded past 16 MB hid its code from Stages 2 and 3 (21 DataDog misses are 21-189 MB without
+# a hook). Coordinator decision (2026-12-18): 32 MiB, not 64, to protect the tick budget
+# (about 55 GB a day declared instead of 137); the owner can raise it. Measured on 37 live
+# runs: 2,356 versions and 56.5 GB declared a day, about 19 GB of it downloaded.
+HOOKLESS_STREAM_MAX: Final = 32 * 1024 * 1024
+# What a partial read keeps of all its text files, and of each (decision 0021). Until step 4
+# W6 a text file over `MAX_FILE_BYTES` was not kept (`file`); now one is kept while it fits
+# the budget, and `analyse` reads its first and last 2 MiB as for a version read whole.
 PARTIAL_KEPT_BYTES: Final = 64 * 1024 * 1024
+PARTIAL_FILE_BYTES: Final = PARTIAL_KEPT_BYTES
 INSTALL_HOOK_BY_ECOSYSTEM: Final[dict[str, Callable[[Mapping[str, Any]], bool]]] = {
     "npm": has_install_hook
 }
@@ -148,10 +160,12 @@ class TextReading:
     change to it changes the rule-set fingerprint (`ContentCache`, the ledger's `stage2`).
     2 (step 4 W3): a file is binary by a binary format's magic number or under 70% printable
     in its first 8 KB, not by one NUL byte; a source or script file is always read, its NUL
-    bytes as spaces (`util.binary`)."""
+    bytes as spaces (`util.binary`).
+    3 (step 4 W6): a file over `MAX_FILE_BYTES` is read in its first and last 2 MiB
+    (`analyse`), no longer skipped."""
 
     id: Final = "static.text-reading"
-    version: Final = 2
+    version: Final = 3
 
 
 TEXT_READING: Final = TextReading()
@@ -238,10 +252,12 @@ class FileDemotion:
     package loads code it doesn't name (`LoadedFiles.unnamed`).
     3 (step 4 W5): the files the package names to run are read with escapes decoded
     (`lang.fold.fold_string`, through `lang.javascript.local_paths`): `require("./\\x70ayload")`
-    names `./payload`."""
+    names `./payload`.
+    4 (step 4 W6): a file over `MAX_FILE_BYTES` that the install hooks or entry points load
+    by name counts as loaded, though the followers skip it for its size (`_npm_loaded`)."""
 
     id: Final = "static.file-demotion"
-    version: Final = 3
+    version: Final = 4
 
 
 FILE_DEMOTION: Final = FileDemotion()
@@ -511,6 +527,7 @@ def content_matches(
     matches = cache.matches(item.sha256, content, source=source)
     if not source:
         matches = tuple(m for m in matches if m.rule_id != NulInSource.id)
+    matches = tuple(_oversized_loaded(m, item.path, loaded) for m in matches)
     before = _base_keys(base, item.path, cache) if matches else frozenset()
     note = PREVIOUS_NOTE
     if any(m.severity not in (Severity.INFO, Severity.LOW) for m in matches) and not (
@@ -521,12 +538,35 @@ def content_matches(
     return [_demoted(m, item.path, before, note, manifest, loaded) for m in matches]
 
 
+# A file's own data, not code that runs when loaded: `require("./x.json")` parses it.
+DATA_EXTENSIONS: Final = SOURCE_EXTENSIONS - CODE_EXTENSIONS
+
+
+def _oversized_loaded(match: FileMatch, path: str, loaded: Container[str]) -> FileMatch:
+    """`static.oversized-source` raised to MEDIUM 3 for a file the version's install hooks or
+    entry points load by name (`LoadedFiles.named`; step 4 W6), unless the file is JSON data;
+    any other match as it is."""
+    if match.rule_id != OversizedSource.id or file_extension(path) in DATA_EXTENSIONS:
+        return match
+    named = loaded.named(path) if isinstance(loaded, LoadedFiles) else path in loaded
+    return OversizedSource.loaded(match) if named else match
+
+
 def _npm_loaded(tree: Tree, install: Mapping[str, bytes] | None) -> Mapping[str, bytes]:
+    """What npm's install hooks and entry points load (`install_sources`, `load_sources`),
+    and the files over `MAX_FILE_BYTES` those load by a constant path: the followers skip a
+    file over their size caps (`followed_files`), and such a file runs all the same (step 4
+    W6, `static.oversized-source`)."""
     from kitsunox.ecosystems.npm.entry import load_sources
-    from kitsunox.ecosystems.npm.install import install_sources
+    from kitsunox.ecosystems.npm.install import followed_files, install_sources
 
     sources = install_sources(tree) if install is None else install
-    return {**sources, **load_sources(tree)}
+    loaded = {**sources, **load_sources(tree)}
+    largest = max((len(tree[path]) for path in tree), default=0)
+    if largest > MAX_FILE_BYTES:
+        followed = followed_files(loaded, tree, depth=1, max_files=len(tree) + 1, max_bytes=largest)
+        loaded |= {p: c for p, c in followed.items() if len(c) > MAX_FILE_BYTES}
+    return loaded
 
 
 def _npm_install(tree: Tree) -> Mapping[str, bytes]:
@@ -634,9 +674,10 @@ def _all_ips_shown(content: bytes, matches: Sequence[FileMatch]) -> bool:
 
 
 def _skipped(content: bytes) -> bool:
-    """Whether the file rules skip `content` when it isn't a source file: too large for
-    regex triage, or binary (`util.binary.looks_binary`)."""
-    return len(content) > MAX_FILE_BYTES or looks_binary(content)
+    """Whether the file rules skip `content` when it isn't a source file: when it is binary
+    (`util.binary.looks_binary`). Until step 4 W6 a file over `MAX_FILE_BYTES` was skipped
+    too; now its first and last `OversizedSource.excerpt_bytes` are read (`analyse`)."""
+    return looks_binary(content)
 
 
 def analyse(
@@ -644,11 +685,35 @@ def analyse(
 ) -> tuple[FileMatch, ...]:
     """The file rules' matches of `content`, read as UTF-8 with its NUL bytes as spaces
     (`util.binary.without_nul`); `static.nul-in-source` reads the text with them. Nothing for
-    a file over `MAX_FILE_BYTES`, or for a binary one (`util.binary.looks_binary`) unless
-    `source`: a source or script file is always read (step 4 W3; until then one NUL byte in
-    the first 8 KB skipped any file)."""
-    if len(content) > MAX_FILE_BYTES or (not source and looks_binary(content)):
+    a binary file (`util.binary.looks_binary`) unless `source`: a source or script file is
+    always read (step 4 W3; until then one NUL byte in the first 8 KB skipped any file).
+
+    A file over `MAX_FILE_BYTES` (step 4 W6; until then skipped) is read in two excerpts, its
+    first and its last `OversizedSource.excerpt_bytes`, each matched on its own (a match's
+    line in the last one counts the lines before it), and gets `static.oversized-source`
+    (when `OversizedSource` is among `rules`). `static.nul-in-source` reads only the first."""
+    if not source and looks_binary(content):
         return ()
+    if len(content) <= MAX_FILE_BYTES:
+        return _matches(content, rules)
+    excerpt = OversizedSource.excerpt_bytes
+    tail = len(content) - excerpt
+    lines_before = content.count(b"\n", 0, tail)
+    head_matches = _matches(content[:excerpt], rules)
+    tail_matches = tuple(
+        m.model_copy(update={"line": m.line + lines_before})
+        for m in _matches(content[tail:], [r for r in rules if not isinstance(r, NulInSource)])
+    )
+    oversized = tuple(
+        rule.match(len(content), MAX_FILE_BYTES)
+        for rule in rules
+        if isinstance(rule, OversizedSource)
+    )
+    return head_matches + tail_matches + oversized
+
+
+def _matches(content: bytes, rules: Sequence[FileRule]) -> tuple[FileMatch, ...]:
+    """The file rules' matches of `content` read whole as text (`analyse`)."""
     raw = content.decode("utf-8", errors="replace")
     text = raw.replace("\x00", " ") if "\x00" in raw else raw
     return tuple(
@@ -846,8 +911,10 @@ def _keep_rank(path: str, head: bytes) -> int:
 # Version 2 (step 4 W3): a file is binary by `util.binary.looks_binary`, not by one NUL byte.
 # Version 3 (step 4 W4): code named like documentation (`lib/history.js`) is the package's
 # own code (rank 1), not documentation (rank 3; `non_executing`).
+# Version 4 (step 4 W6): a text file over `MAX_FILE_BYTES` is kept while it fits the budget
+# (`PARTIAL_FILE_BYTES`), no longer omitted as over the per-file limit.
 PARTIAL_POLICY: Final = KeepPolicy(
-    version=3,
+    version=4,
     max_file_bytes=PARTIAL_FILE_BYTES,
     max_kept_bytes=PARTIAL_KEPT_BYTES,
     text=source_file,
@@ -900,14 +967,16 @@ def read_mode(
     max_bytes: int = MAX_ARTIFACT_BYTES,
     hook_max_bytes: int = MAX_HOOK_ARTIFACT_BYTES,
     partial_max_bytes: int = MAX_PARTIAL_ARTIFACT_BYTES,
+    hookless_max_bytes: int = HOOKLESS_STREAM_MAX,
 ) -> ReadMode | None:
     """How Stage 2 reads this version's files, from its metadata alone: whole up to
     `fetch_limit`; partially (decision 0021) when it declares an install hook and at most
-    `partial_max_bytes`; else not at all (None)."""
+    `partial_max_bytes`, or declares none and at most `hookless_max_bytes` (step 4 W6); else
+    not at all (None)."""
     size = snapshot.artifact.unpacked_size if snapshot.artifact else None
     if size is None or size <= fetch_limit(snapshot, max_bytes, hook_max_bytes):
         return "whole"
-    if has_hook(snapshot) and size <= partial_max_bytes:
+    if size <= (partial_max_bytes if has_hook(snapshot) else hookless_max_bytes):
         return "partial"
     return None
 
@@ -944,13 +1013,15 @@ class ArtifactFiles:
     unpacked size over `max_bytes`, or `hook_max_bytes` for a version with an install hook
     (`fetch_limit`): almost all of that volume is platform binaries that the rules skip anyway
     (2026-10-27: versions over 16 MB were 9% of releases and 86% of bytes). A base is held to
-    its own limit, so a hook added to a large package can leave its hookless base unread: all
-    the files then count as new (Stage 1 flags an added hook HIGH anyway).
+    its own limit, so a hook added to a large package can leave its hookless base unread, or
+    read partially, which is no base for a version read whole (`partial_base`): all the files
+    then count as new (Stage 1 flags an added hook HIGH anyway).
 
     A version with an install hook over its limit is read partially up to `partial_max_bytes`
-    (`read_mode`, decision 0021), when the ecosystem can (`PartialArtifacts`): streamed once,
-    its text and code kept under `PARTIAL_POLICY`, its binaries listed in the tree's
-    `omitted`. Base, previous release or the version itself: the same rule for each."""
+    (`read_mode`, decision 0021), and one without a hook up to `hookless_max_bytes` (step 4
+    W6), when the ecosystem can (`PartialArtifacts`): streamed once, its text and code kept
+    under `PARTIAL_POLICY`, its binaries listed in the tree's `omitted`. Base, previous
+    release or the version itself: the same rule for each."""
 
     def __init__(
         self,
@@ -958,15 +1029,23 @@ class ArtifactFiles:
         max_bytes: int = MAX_ARTIFACT_BYTES,
         hook_max_bytes: int = MAX_HOOK_ARTIFACT_BYTES,
         partial_max_bytes: int = MAX_PARTIAL_ARTIFACT_BYTES,
+        hookless_max_bytes: int = HOOKLESS_STREAM_MAX,
     ) -> None:
         self.ecosystem = ecosystem
         self.max_bytes = max_bytes
         self.hook_max_bytes = hook_max_bytes
         self.partial_max_bytes = partial_max_bytes
+        self.hookless_max_bytes = hookless_max_bytes
 
     def read_mode(self, snapshot: VersionSnapshot) -> ReadMode | None:
         """`read_mode` under this reader's limits; "partial" only when the ecosystem can."""
-        mode = read_mode(snapshot, self.max_bytes, self.hook_max_bytes, self.partial_max_bytes)
+        mode = read_mode(
+            snapshot,
+            self.max_bytes,
+            self.hook_max_bytes,
+            self.partial_max_bytes,
+            self.hookless_max_bytes,
+        )
         if mode == "partial" and not isinstance(self.ecosystem, PartialArtifacts):
             return None
         return mode

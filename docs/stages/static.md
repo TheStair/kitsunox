@@ -29,7 +29,9 @@ uv run kitsunox eval run <dataset> --predictor pipeline   # end to end: what the
   declare more than 16 MB unpacked (`MAX_ARTIFACT_BYTES`) are not fetched, or more than 32 MB
   if the version declares an install hook (`MAX_HOOK_ARTIFACT_BYTES`, `fetch_limit`; since
   2026-11-08). A version with an install hook over 32 MB is **read partially** up to 1 GiB
-  declared (`read_mode`, since round 11; [Partial reads](#partial-reads-of-large-hooked-versions-decision-0021)).
+  declared (`read_mode`, since round 11; [Partial reads](#partial-reads-of-large-hooked-versions-decision-0021)),
+  and since step 4 W6 a version without one over 16 MB is too, up to 32 MiB declared
+  (`HOOKLESS_STREAM_MAX`; [Oversized files and packages](#oversized-files-and-packages-staticoversized-source-step-4-w6-2026-12-18)).
   Stages 3 and 4 fetch through the same `ArtifactFiles`. Tarballs go into
   `data/blobs` (immutable, so each is downloaded once) and are recorded in the run's
   `static-snapshot.json`.
@@ -150,7 +152,9 @@ input also holds the audited gate-1 drops, in batches of their own
 
 A version that declares an install hook (`has_hook`) and more than 32 MB unpacked, up to
 `MAX_PARTIAL_ARTIFACT_BYTES` (1 GiB), is read partially
-([0021](../decisions/0021-partial-reads-of-large-hook-packages.md)); the same rule holds for
+([0021](../decisions/0021-partial-reads-of-large-hook-packages.md)), and since step 4 W6 so
+is a version without a hook over 16 MB, up to `HOOKLESS_STREAM_MAX` (32 MiB; the 0021
+addendum); the same rule holds for
 its base and its previous release, so a large hooked package is compared with a large hooked
 release before it. `read_mode(snapshot)` decides from the metadata alone: `whole`, `partial`
 or `None` (not read).
@@ -163,8 +167,9 @@ or `None` (not read).
   the whole stream (`util.hashing.IntegrityCheck`): a mismatch is the same `IntegrityError` as
   a whole read's. A connection cut mid-stream restarts the download (retried, then
   `TransientFetchError`, decision 0009).
-- **What is kept** (`PARTIAL_POLICY`, version 2 since step 4 W3, 3 since W4): every text file up to 16
-  MB, 64 MB in all. A file is binary when its first 8 KiB look binary
+- **What is kept** (`PARTIAL_POLICY`, version 2 since step 4 W3, 3 since W4, 4 since W6):
+  every text file while it fits the budget, 64 MB in all (until W6 at most 16 MB a file; a
+  larger one was omitted as `file`, and is now kept and read in its first and last 2 MiB). A file is binary when its first 8 KiB look binary
   (`util.binary.looks_binary`: a binary format's magic number, or under 70% printable; until
   version 2, one NUL byte), what `analyse` skips anyway, unless its extension is a source one
   (`util.binary.SOURCE_EXTENSIONS`: `.js`, `.ts`, `.json`, `.sh`, `.ps1`, `.bat`, `.py`,
@@ -177,8 +182,9 @@ or `None` (not read).
   file named like documentation, `lib/history.js`, is the package's own code).
 - **What is stored**: a deterministic tar.gz re-pack of the kept files plus a manifest
   (`util/partial.py`), recorded in `static-snapshot.json` and the immutable index under
-  `GET <tarball url> partial=3` (the policy's version; `partial=1` before step 4 W3 and
-  `partial=2` before W4, which a later read never serves) with the tarball's URL and the
+  `GET <tarball url> partial=4` (the policy's version; `partial=1` before step 4 W3,
+  `partial=2` before W4 and `partial=3` before W6, which a later read never serves) with the
+  tarball's URL and the
   content type
   `application/vnd.kitsunox.partial+gzip`. A re-score serves it from the run's snapshot; Stages
   3 and 4 read it through the immutable index; retention, pins and the hold treat it as the
@@ -254,7 +260,8 @@ Now `util/binary.py` decides, the same way for all of them:
 - **A source or script file** (`SOURCE_EXTENSIONS`: `.js`, `.cjs`, `.mjs`, `.jsx`, `.ts`,
   `.cts`, `.mts`, `.tsx`, `.json`, `.json5`, `.sh`, `.bash`, `.zsh`, `.ps1`, `.psm1`, `.bat`,
   `.cmd`, `.vbs`, `.py`, `.gyp`, `.gypi`) **is always read**, with its NUL bytes as spaces
-  (offsets and lines unchanged). Over 16 MB it is still skipped (W6's subject).
+  (offsets and lines unchanged). Over 16 MB it was still skipped until W6, which reads its
+  first and last 2 MiB ([below](#oversized-files-and-packages-staticoversized-source-step-4-w6-2026-12-18)).
 - **Any other file is binary** when its first bytes are a binary format's magic number that
   can't begin text (`BINARY_SIGNATURES`: the `FORMATS` signatures holding a control or
   non-ASCII byte: PNG, JPEG, ELF, Mach-O, ZIP, gzip, WebAssembly, ...), or when under 70% of
@@ -400,6 +407,97 @@ ledger fingerprint) and `tests/lang/test_effects.py` (`unnamed_load`).
   0 releases added, 0 removed**. One version's findings changed: `kage-baileys@26.12.85`'s
   README `static.channel-follow` is MEDIUM again (a `readFileSync` handed to `eval`), and the
   release was reported in both.
+
+### Oversized files and packages (`static.oversized-source`, step 4 W6, 2026-12-18)
+
+Two size limits let a payload pass unread until step 4 (the bypass analysis on `2537b30`):
+
+- **One file over `MAX_FILE_BYTES` (16 MiB)** was skipped by every file rule (`analyse`), and
+  Stage 3 records no uses in it (`lang.javascript.MAX_SOURCE_BYTES`): a JavaScript file of
+  16,777,419 bytes with its payload at the end gave no finding. A partial read did not even
+  keep it (omitted as `file`).
+- **A version without an install hook over 16 MB declared** was not downloaded at all: Stage 2
+  exited with no files (`g2:exit:no-files:size-cap`), and only Stage 1's metadata findings
+  were left. 21 DataDog misses are such packages (21-189 MB, no hook).
+
+Now:
+
+- **(a) A file over 16 MiB is read in its first and last 2 MiB** (`analyse`,
+  `OversizedSource.excerpt_bytes`): each excerpt is matched on its own, a match in the last
+  one gets its line in the whole file, and `static.nul-in-source` reads only the first. A
+  binary file is still skipped (`util.binary.looks_binary` on its first 8 KB), unless it is
+  named as code. **`static.oversized-source`** records that the middle was not read: LOW 1
+  (not in `GENERIC_LOW`), or **MEDIUM 3 when the version's install hooks or entry points load
+  the file** (`content_matches`, `LoadedFiles.named`), since then the unread middle runs.
+  JSON data that is loaded stays LOW (`require("./x.json")` parses it). The followers skip a
+  file over their own caps (4 MiB for what an entry point loads), so a file over 16 MiB that a
+  loaded file names by a constant path counts as loaded too (`_npm_loaded`; `FILE_DEMOTION`
+  4). The note saying it is loaded is no part of the "not new" comparison (`CONTEXT_NOTES`):
+  the same 20 MB bundle loaded by the previous release makes the finding LOW, "not new".
+- **(b) A routed version without an install hook over 16 MB is read partially**, up to
+  `HOOKLESS_STREAM_MAX` (32 MiB declared; coordinator decision 2026-12-18, 32 not 64, to keep
+  the tick budget; the owner can raise it): streamed once like a large hooked version
+  ([Partial reads](#partial-reads-of-large-hooked-versions-decision-0021)), its text and code
+  kept under `PARTIAL_POLICY`, its binaries only listed, and marked partial: it is not
+  compared with its repository when files were omitted, and it is no diff base for a version
+  read whole (`partial_base`). Above 32 MiB it stays a `size-cap` exit.
+- **Partial reads keep text over 16 MiB** while it fits the 64 MB budget (`PARTIAL_POLICY`
+  4), so (a) reads it there too; only text over 64 MB is still omitted as `file`.
+- Versions: `TEXT_READING` 3, `FILE_DEMOTION` 4 and the new rule change Stage 2's fingerprint
+  (the content cache starts cold); `PARTIAL_POLICY` 4 is a new request key (a version read
+  partially is streamed again); `static.partial-read` v2 (its text no longer says the package
+  has an install hook). No Stage 4 change (`STAGE_VERSION` stays 31).
+
+Tests: `tests/stages/test_static_oversized.py` (the 16,777,419-byte file with its payload at
+the end gives its small twin's findings plus the LOW, the tail's line numbers, a payload in
+the middle is missed, a file of exactly 16 MiB is read whole, an oversized binary is skipped,
+MEDIUM for an entry point, a hook's script and a file the entry requires past the follower's
+cap, LOW for an unloaded file and loaded JSON, "not new" for the same bundle, a partial read
+keeps the oversized file, a hookless partial read is no diff base, and `record_static`
+streaming a hookless 16.8 MB package end to end), and `tests/stages/test_static.py` (the read
+modes and `ArtifactFiles` for hookless versions).
+
+**Measured** (2026-12-18; `notes/step4/w6.md`, [evaluation.md](../evaluation.md#results-log)):
+
+- **(a) Development slices.** The brief's 1,454-tarball sample (1,431 mapped to a blob,
+  206,107 files): **1 file over 16 MiB**, `quarscope-harness@1.1.0-beta.21`'s
+  `docs/screenshots/demo.mp4` (22.6 MB), a binary: no finding. Both slices (11,677 tarballs,
+  1,722,730 files): 4 such files, 3 binaries (an `.mp4`, an ELF, a Mach-O) and one text file,
+  `thresh-bridge@1.3.16`'s `dist/webbridge.bundle.mjs` (21.3 MB, not loaded by name): LOW
+  `oversized-source` and 13 generic LOW matches; **0 MEDIUM+**. The slices hold only tarballs
+  read whole (a 16-32 MB hooked version can have such a file); a partial read's oversized
+  files are below.
+- **(a) Recorded partial reads** (1,474 re-packs in the 27 copied runs, hooked versions over
+  32 MB): 228 text files in 154 versions were omitted as over 16 MiB; 200 of them (16-64 MiB)
+  are now kept while the budget allows and read in excerpts. 19 of them (12 versions of
+  `@aeye/cletus`, `@central-icons-react/all` and `@letta-ai/letta-code`) are entry points, so
+  MEDIUM, but each one's previous release ships the same oversized entry (9 in the copy,
+  the other 3 streamed from npm), so each is LOW, "not new"; `@central-icons-react/all`'s
+  62 MB `index.js` doesn't even fit the 64 MB budget after its other code (omitted as
+  `budget`). Expected MEDIUM `oversized-source` from these: 0.
+- **(b) Volume** (37 live runs, 35.8 feed-hours, read-only): Stage 2 left **3,517 hookless
+  versions of 16-32 MiB** unread, **2,356 a day, 56.5 GB a day declared** (the brief's
+  estimate: about 55 GB); hookless versions over 32 MiB stay unread (about 210 a run).
+- **(b) One run streamed** (`20261218T042534Z`, 1.017 feed-hours, 98 versions, 2.44 GB
+  declared; npm registry, 8 workers, after a tick): **0.80 GB downloaded** (about 19 GB a
+  day: the tarballs compress to a third), 1.18 GB of text kept; with the previous releases
+  already read (as a tick would have, in their own runs), **3.2 minutes** of wall time and
+  3.6 CPU minutes for the streams, Stage 2 and Stage 3's parse of the new contents. Stage 2
+  flags none of the 98 (only generic LOW matches, one LOW `oversized-source` and one LOW
+  `exfil-endpoint`). Cold (previous releases fetched too, nothing cached): 1.41 GB, 5.1
+  minutes.
+- **Offline replay** of the four step-3 runs (4.03 feed-hours, `ws-w6` against W5's
+  `ws-w5`): **M1 98 → 98, M2 70 → 70 (417.2 items a day both); 0 releases added, 0 removed**;
+  `static.oversized-source` fires on none of the versions the copy can serve. An offline
+  replay can't stream what the copy never recorded, so the hookless versions are refused
+  there and counted as not evaluated (refused requests 353 → 1,552); (b)'s cost is the
+  streamed run above. Stage 2 ran with a cold cache (the new fingerprint): 4.43 minutes per
+  feed-hour against 0.48 warm, the one slow tick to expect after deploy.
+- **Tick time.** Step 3's tick of `20261218T042534Z` took 27.7 minutes for 1.017 feed-hours
+  (27.2 a feed-hour). Adding the streamed run's 3.2 minutes in full gives **111.6%** of it,
+  over the brief's 110%; the 3.6 CPU minutes overlapping the tick's network waits on 2 vCPUs
+  would give about 106.6%. Over the four step-3 ticks (20.1 minutes a feed-hour, 72 hookless
+  versions a feed-hour), the same scaling gives 111.7%. Not measured in a real tick.
 
 ### Known-family signatures (`static.known-signature`, `rules/signatures.py`, 2026-11-01)
 
@@ -1492,11 +1590,17 @@ the blob. Evaluation tarballs live in their own store and are not pruned.
 - `dist.unpackedSize` is declared by the publisher, so an attacker can understate growth to
   skip routing, or overstate size to skip the download. A rule comparing declared and real size
   after download is a candidate.
-- Updates over 16 MB without an install hook, and hooked ones over 1 GiB, are seen by
-  Stage 1 only. A hook added to a package over 16 MB leaves its hookless base unread, so all
-  its files count as new (Stage 1 flags the added hook HIGH anyway).
-- A partial read does not read binaries (beyond their first 512 bytes), text over 16 MB, or
+- Versions over 32 MiB without an install hook, and hooked ones over 1 GiB, are seen by
+  Stage 1 only (step 4 W6 streams hookless ones up to 32 MiB; the owner can raise
+  `HOOKLESS_STREAM_MAX`). A hook added to a package over 16 MB leaves its hookless base unread
+  or read partially, which is no base for a version read whole, so all its files count as
+  new (Stage 1 flags the added hook HIGH anyway).
+- A partial read does not read binaries (beyond their first 512 bytes), text over 64 MB, or
   text past the 64 MB budget; `static.partial-read` says how much. A payload there is missed.
+- A file over 16 MB is read only in its first and last 2 MiB (step 4 W6): a payload in the
+  middle is missed, and Stage 3 doesn't parse such a file at all
+  (`lang.javascript.MAX_SOURCE_BYTES`). `static.oversized-source` says so on every such file,
+  MEDIUM when the install hooks or entry points load it.
 - Routing is not what misses most live malware: of the 24 live misses Stage 2 never read that
   could still be fetched, none is reported when read
   ([stage2-routing-recall](../proposals/stage2-routing-recall.md)); since small updates are

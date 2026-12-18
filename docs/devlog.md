@@ -2,6 +2,79 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-18: step 4 W6: oversized files and packages (`static.oversized-source`)
+
+**Stage(s):** Stage 2 (`stages/static.py`: `analyse`, `read_mode`, `ArtifactFiles`,
+`_npm_loaded`, `content_matches`, `HOOKLESS_STREAM_MAX`, `TEXT_READING` 3, `FILE_DEMOTION` 4,
+`PARTIAL_POLICY` 4; `rules/static.py`: `static.oversized-source` v1; `rules/partial.py`:
+`static.partial-read` v2).
+**Context:** Size was a free way past Stages 2 and 3. A file over 16 MiB was skipped by every
+file rule and by Stage 3's parser, so a 16,777,419-byte JavaScript file with its payload at
+the end gave nothing; and a version without an install hook over 16 MB declared was not
+downloaded at all (`size-cap`), which is how 21 DataDog misses (21-189 MB) passed. W6 reads
+the first and last 2 MiB of an oversized file and says the middle was not read, and streams
+hookless versions up to 32 MiB like the large hooked ones (decision 0021). See
+[stages/static.md](stages/static.md#oversized-files-and-packages-staticoversized-source-step-4-w6-2026-12-18)
+and the [0021 addendum](decisions/0021-partial-reads-of-large-hook-packages.md#addendum-2026-12-18-step-4-w6-hookless-versions-up-to-32-mib-and-oversized-text-kept).
+
+### Decisions
+- **Head and tail, matched apart.** Each 2 MiB excerpt is matched on its own (no false match
+  across the gap), a tail match's line counts the lines before it, and `nul-in-source` reads
+  only the head (its "top of the file" test means nothing in the tail). Binaries stay
+  skipped. Reading the whole file with a faster scanner was the alternative; the regexes are
+  the cost, and 2 x 2 MiB bounds it.
+- **LOW alone, MEDIUM when it runs.** An unread middle in a file nothing loads is a note.
+  In a file the install hooks or entry points load it is code nobody read that runs, so
+  MEDIUM 3 (reports alone). It is not in `GENERIC_LOW`: it is not a pattern match. Loaded
+  JSON stays LOW (it is parsed, not run). The same loaded bundle in the previous release is
+  LOW, "not new", like any other match: the "loaded" note is a `CONTEXT_NOTES` entry.
+- **Loaded past the followers' caps.** The entry follower skips files over 4 MiB, so a 20 MB
+  bundle that `index.js` requires never counted as loaded. `_npm_loaded` now adds, one hop
+  from the loaded files, the files over 16 MiB they name (`FILE_DEMOTION` 4: it changes what
+  counts as loaded, so the demotion fingerprint moves).
+- **32 MiB, not 64** (coordinator decision): about 56 GB a day declared, not 137.
+- **`PARTIAL_POLICY` 4, not asked for by the brief.** A hookless version up to 32 MiB that
+  pads one 17 MB code file would have had that file omitted as over the per-file limit, so the
+  stream would read nothing of it. Partial reads now keep a text file over 16 MiB while it
+  fits the 64 MB budget, and Stage 2 reads its excerpts. Being part of the request key, it
+  re-streams partially read versions once (offline replays can't serve the new key).
+- **`static.partial-read` v2**: its text said the package had an install hook; a hookless
+  partial read now exists.
+
+### Challenges
+- **Cost of (b) on the tick budget.** Measured on one live run streamed again from npm
+  (`20261218T042534Z`, 98 hookless versions, 2.44 GB declared): 0.80 GB downloaded and
+  3.2 minutes with the previous releases already read (5.1 cold). Against that run's step-3
+  tick (27.7 minutes for 1.017 feed-hours) it is **111.6%** if the 3.2 minutes add in full,
+  above the brief's 110%; about 106.6% if the 3.6 CPU minutes overlap the tick's network
+  waits. Not measured inside a real tick (no deploy).
+  - **Resolution:** reported as a borderline miss; the cap stays 32 MiB as decided. Lowering
+    it is the owner's lever.
+- **Offline replays can't measure (b).** The copied runs never fetched the hookless versions,
+  so a replay refuses them as not evaluated (refused 353 → 1,552 over the four runs), and
+  the measurement had to be a separate stream from the registry (generic user agent,
+  scratch blob store, nothing executed).
+- **First full test run: 6 failures**, all old expectations (huge files skipped, hookless
+  versions over 16 MB unavailable, `PARTIAL_POLICY` 3); updated with the change.
+
+### Evaluation snapshot
+- (a) The brief's 1,454-tarball sample: **1 file over 16 MiB** (an `.mp4`, no finding; the
+  brief expected 1). Both slices (11,677 tarballs): 4 (3 binaries; one unloaded 21.3 MB
+  bundle, LOW); **0 MEDIUM+**. Recorded partial reads (1,474): 200 text files over 16 MiB
+  now read; 19 are entry points, each also oversized in the previous release (LOW, "not new").
+- (b) 37 live runs: **2,356 hookless 16-32 MiB versions a day, 56.5 GB declared**
+  (about 19 GB downloaded at the measured compression); over 32 MiB stays a `size-cap` exit
+  (about 210 a run). Streamed run: Stage 2 flags none of 98 versions.
+- Offline replay of the four step-3 runs: **M1 98 → 98, M2 70 → 70, 0 added, 0 removed**;
+  Stage 2 ran cold once (4.43 minutes per feed-hour against 0.48: the new fingerprint).
+- DataDog not measured (checkpoint 1); no held-out look.
+
+### Open questions / next steps
+- A payload in the unread middle of an oversized file is still missed (the LOW or MEDIUM says
+  so); Stage 3 still doesn't parse files over 16 MiB (`MAX_SOURCE_BYTES`).
+- Hookless versions over 32 MiB, and text over 64 MB in partial reads, are still unread.
+- Tick time is at the edge of the 110% budget: watch the first ticks after deploy.
+
 ## 2026-12-18: step 4 W5: string folding, `const` aliases and `code.folded-indicator`
 
 **Stage(s):** Stage 3 (`lang/fold.py` new, `lang/javascript.py`: `EXTRACTOR_VERSION` 9 → 10,

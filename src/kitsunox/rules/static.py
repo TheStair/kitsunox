@@ -1518,6 +1518,71 @@ class NulInSource:
         )
 
 
+OVERSIZED_LOADED_NOTE: Final = (
+    " The install hooks or entry points load this file, so its unread middle runs."
+)
+
+
+class OversizedSource:
+    """A file over the size Stage 2 reads whole (step 4 W6). Until then a file over
+    `stages.static.MAX_FILE_BYTES` (16 MiB) was skipped by every file rule, and Stage 3 records
+    no uses in it either: one JavaScript file of 16,777,419 bytes with its payload at the end
+    passed with no finding. Stage 2 now reads its first and last `excerpt_bytes` (2 MiB each,
+    `stages.static.analyse`), and this finding says that the rest was not read: LOW 1, or
+    MEDIUM 3 when the version's install hooks or entry points load the file (Stage 2 raises it,
+    `stages.static.content_matches`, with `OVERSIZED_LOADED_NOTE`), because then the unread
+    middle runs.
+
+    It never matches text (`evaluate_text`): `stages.static.analyse` adds its match (`match`)
+    to a file over the limit that it reads as text. It is in `RULES` so that the rule-set
+    fingerprint (the content cache's and the ledger's) carries its version.
+
+    Measured before it was built: 1 file over 16 MB in 1,454 tarballs of the development
+    slices (an `.mp4`, a binary: no finding), see `docs/stages/static.md`."""
+
+    id: ClassVar[str] = "static.oversized-source"
+    version: ClassVar[int] = 1
+    severity: ClassVar[Severity] = Severity.LOW
+    weight: ClassVar[float] = 1.0
+    loaded_severity: ClassVar[Severity] = Severity.MEDIUM
+    loaded_weight: ClassVar[float] = 3.0
+    title: ClassVar[str] = "File too large to read whole"
+    excerpt_bytes: ClassVar[int] = 2 * 1024 * 1024
+
+    def evaluate_text(self, text: str) -> Sequence[FileMatch]:
+        return ()
+
+    def match(self, size: int, limit: int) -> FileMatch:
+        """The finding for a file of `size` bytes over `limit`, read in its first and last
+        `excerpt_bytes`."""
+        unread = max(size - 2 * self.excerpt_bytes, 0)
+        return FileMatch(
+            rule_id=self.id,
+            rule_version=self.version,
+            severity=self.severity,
+            weight=self.weight,
+            title=self.title,
+            explanation=(
+                f"The file is {size:,} bytes, over the {limit:,} that Stage 2 reads whole: only"
+                f" its first and last {self.excerpt_bytes // (1024 * 1024)} MiB were read, and"
+                f" the {unread:,} bytes between them were not (nor does Stage 3 parse it)."
+            ),
+            line=1,
+            snippet=f"{size:,} bytes",
+        )
+
+    @classmethod
+    def loaded(cls, match: FileMatch) -> FileMatch:
+        """`match` raised to MEDIUM 3: the install hooks or entry points load the file."""
+        return match.model_copy(
+            update={
+                "severity": cls.loaded_severity,
+                "weight": cls.loaded_weight,
+                "explanation": match.explanation + OVERSIZED_LOADED_NOTE,
+            }
+        )
+
+
 _RC: Final = (
     r"(?:\.bashrc|\.bash_profile|\.bash_login|\.zshrc|\.zprofile|\.zshenv|\.zlogin|\.profile"
     r"|\.cshrc|\.tcshrc|\.kshrc|\.config/fish/config\.fish|config\.fish)"
@@ -1818,6 +1883,9 @@ CONTEXT_NOTES: Final = (
     # snippet and change between versions while the URL doesn't.
     EXAMPLE_SCOPE_NOTE,
     OPTION_DEFAULT_NOTE,
+    # Step 4 W6: whether the package loads an oversized file depends on the package, not the
+    # file: the same 20 MB bundle loaded in the previous version is not new.
+    OVERSIZED_LOADED_NOTE,
 )
 
 
@@ -1892,4 +1960,5 @@ RULES: Final = (
     Network(),
     PaddedCode(),
     NulInSource(),
+    OversizedSource(),
 )
