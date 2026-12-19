@@ -76,7 +76,11 @@ from typing import Any, Final
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
 from kitsunox.ecosystems.npm.install import inline_blanked
-from kitsunox.ecosystems.npm.rules.install_persistence import SCRIPT_SUFFIXES, code_text
+from kitsunox.ecosystems.npm.rules.install_persistence import (
+    SCRIPT_SUFFIXES,
+    code_text,
+    install_change,
+)
 from kitsunox.ecosystems.npm.rules.install_shapes import URL, _home_host, _own_kind, own_repo
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts, snippet
 from kitsunox.lang.javascript import Capability, handed_to_runner, language_for, shown_or_kept
@@ -642,7 +646,7 @@ class InstallDownload(BaseRule):
             self.finding(
                 f"{TEXT} `npm install` "
                 + "; ".join(FORM_TEXT[form] for form in forms)
-                + f". {_why(change)}",
+                + f". {install_change(change)}",
                 *(
                     Evidence(
                         kind=EvidenceKind.FILE_SPAN,
@@ -661,15 +665,6 @@ TEXT: Final = (
     "Install code that changed (or is new) downloads code from outside the npm registry; the "
     "payload is not in the tarball."
 )
-
-
-def _why(change: CodeChange) -> str:
-    """Why the install code counts as new or changed."""
-    if change.previous_version is None:
-        return "A new package: no earlier release to compare with."
-    if change.install_unchanged is False:
-        return f"Installing it no longer runs exactly what {change.previous_version} ran."
-    return f"Its install code could not be compared with {change.previous_version}'s."
 
 
 FORM_TEXT: Final = {

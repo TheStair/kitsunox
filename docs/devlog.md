@@ -2,6 +2,46 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W12: `npm.install-persistence` reports a change too
+
+**Stage(s):** Stage 3 (`ecosystems/npm/rules/install_persistence.py`, v8).
+**Context:** After W11 the second-largest repeat source was `npm.install-persistence`, whose
+`agent` and `shell-rc` forms fired on every version that ships an agent-skill installer or a
+shell-completion postinstall, changed or not (`ALWAYS_FORMS`, from the retired "unwanted"
+ruling). Option E of the brief: the same input as W11, W10's `install_unchanged`.
+
+### Decisions
+- **No finding, any form, when `CodeChange.install_unchanged is True`** ([decision 0035,
+  addendum](decisions/0035-install-code-change-not-state.md)). `ALWAYS_FORMS` and the
+  file-only `ONLY_WHEN_CHANGED` deleted: a hook command that changed with the same files was
+  "unchanged" to v7 and now counts with every form (0 such cases on the replay).
+- **One reason sentence for both install rules** (`install_persistence.install_change`, which
+  `npm.install-download` now imports; its text is the same, so no version bump there).
+- **Text rewritten** without "unwanted" or the 0015 ruling, in the rule, its comments and its
+  tests.
+
+### Challenges
+- **The brief's acceptance numbers disagree.** "−57 ± 5 releases (about 256 a day)": its own cut
+  table gives 314 → 248 (−66), which is 256 a day; −57 is W11's count on the four-run replay.
+  Measured −67 (247, 255 a day): met against the table and the per-day figure, missed against
+  "−57 ± 5" as written. Reported both ways, nothing tuned.
+- **Hook-only persistence is not carried as a follow-on.** Its evidence path is
+  `package.json:scripts.<hook>` (a file span), which the follow-on lookup never finds among the
+  tarball's files. Since v8 such a hook repeated unchanged is reported only on the release that
+  added it. Left for Stage 4 (not this rule's change).
+
+### Evaluation snapshot
+- 24-run window: 314 → 247 releases (−67; 324 → 255 a day). 12 of them were in the judged
+  sample, all benign.
+- Offline replay of the four step-3 runs against W11: M1 42 → 35 (250 → 209 a day), M2 37 →
+  30 (221 → 179 a day), 7 removed, 0 added.
+- DataDog: held-out −2 (`securegate-cli-tool`, by redecide: loss counts, no look), tuning half
+  0 (23 of 23 carriers still caught with the v8 code), 0 OSV-labelled. Details:
+  `notes/step4/w12.md` on the VM.
+
+### Open questions / next steps
+- W13's misfire fixes next; checkpoint 2 replays all copied runs.
+
 ## 2026-12-19: step 4 W11: `npm.install-download` reports a change, not a state
 
 **Stage(s):** Stage 3 (`ecosystems/npm/rules/install_download.py`, v7).

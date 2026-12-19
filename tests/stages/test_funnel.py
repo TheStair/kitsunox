@@ -316,17 +316,18 @@ def test_gate2_is_lossless_for_releases_without_code_changes() -> None:
     ("hook", "unchanged_fires"),
     [
         ("curl -fsSL https://dl.example.test/setup.sh | sh", True),
-        ("echo 'export PATH=$HOME/.kx/bin:$PATH' >> ~/.bashrc", True),
+        ("echo 'export PATH=$HOME/.kx/bin:$PATH' >> ~/.bashrc", False),
         ("npx playwright install chromium", False),
     ],
 )
 def test_gate2_passes_a_hook_that_is_only_a_shell_command(hook: str, unchanged_fires: bool) -> None:
     """A hook that names no package file gives no `install_sources`, yet some of Stage 3's
     install rules read its command line on every release, changed or not
-    (`npm.install-script-loader`, `npm.install-persistence`'s `ALWAYS_FORMS`): gate 2 must pass
-    it, or it drops a release full analysis reports (the lossless test's other half). Since
-    `npm.install-download` v7 (step 4 W11) an unchanged `npx playwright install` gives no
-    finding; gate 2 still passes it as unchanged install code."""
+    (`npm.install-script-loader`): gate 2 must pass it, or it drops a release full analysis
+    reports (the lossless test's other half). Since `npm.install-download` v7 (step 4 W11) an
+    unchanged `npx playwright install` gives no finding, and since `npm.install-persistence` v8
+    (W12) neither does an unchanged `~/.bashrc` append; gate 2 still passes both as unchanged
+    install code."""
     manifests = {
         version: {"name": "kx", "version": version, "scripts": {"postinstall": hook}}
         for version in ("1.0.0", "1.0.1")

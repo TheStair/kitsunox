@@ -124,10 +124,11 @@ unavailable: ...` with its notes). In order:
    `unchanged` when its `funnel.install_fingerprint` equals the previous release's (option A,
    measured only; the one definition Stage 3's `CodeChange.install_unchanged` uses too, step
    4 W10, [below](#install-code-unchanged-step-4-w10)). A hook that is only a shell command
-   (`curl ... | sh`, `npx ...`, `echo ... >> ~/.bashrc`) names no file, yet the always-on
-   forms of `npm.install-persistence` and `npm.install-script-loader` read its command line on
-   every release, and `npm.install-download` whenever it is new or changed (since v7, step 4
-   W11, [decision 0035](../decisions/0035-install-code-change-not-state.md); before, on every
+   (`curl ... | sh`, `npx ...`, `echo ... >> ~/.bashrc`) names no file, yet
+   `npm.install-script-loader` reads its command line on every release, and
+   `npm.install-download` and `npm.install-persistence` whenever it is new or changed (since
+   v7 and v8, step 4 W11 and W12, [decision 0035](../decisions/0035-install-code-change-not-state.md);
+   before, the download rule and the persistence rule's `agent` and `shell-rc` forms on every
    release); until the step-3 review it was not counted, and gate 2 dropped such releases
    although full analysis reported them.
 4. `g2:pass:no-base`: a new package, a previous release unavailable or read partially, or the
@@ -849,10 +850,12 @@ changed `lib/sync.js` in almost every release but kept the injected block, so th
 new (`stages.static.ALWAYS_NEW_FORMS`; it is still LOW in documentation and tests), and
 Stage 4 carries a reported release's `inject` match to follow-ons that keep the file byte for
 byte (`FOLLOW_ON_ALONE`: 0.0.22 and 0.0.23 kept 0.0.21's `sync.js`). The other forms are
-unchanged; `hook` stays "not new" because Stage 3's `npm.install-persistence` v7 already
-reports a hook line that writes a start-up file on every version. The two rules differ in what
-they read: `npm.install-persistence` reads only install code (the files the hooks run and the
-hook command lines), on every version, changed or not; `static.shell-startup` reads every file
+unchanged; `hook` stays "not new": a hook command line is install code, which Stage 3's
+`npm.install-persistence` reads (v7: on every version; since v8, step 4 W12, only when the
+install code is new or changed, [decision 0035](../decisions/0035-install-code-change-not-state.md)),
+so the previous release's hook line is not new. The two rules differ in what they read:
+`npm.install-persistence` reads only install code (the files the hooks run and the hook
+command lines), when it is new or changed; `static.shell-startup` reads every file
 Stage 2 reads, including runtime code such as `@atedone`'s `lib/sync.js` (run by the package
 itself, not by a hook), but only contents an update adds. Install code that injects a
 `source` line is seen by both: one report, two findings on the same lines. Measured in the

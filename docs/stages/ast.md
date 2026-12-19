@@ -124,8 +124,8 @@ damaged database is a miss, never an error).
   the definition gate 2 uses ([static.md](static.md#install-code-unchanged-step-4-w10)), over
   the install files Stage 3 reads (with the files run as code under another name).
   `code_change` takes the base's registry metadata as `previous_manifest` (default: the base's
-  own `package.json`). `npm.install-download` v7 (W11) reads it: no finding when it is True;
-  `npm.install-persistence` (W12) will.
+  own `package.json`). `npm.install-download` v7 (W11) and `npm.install-persistence` v8 (W12)
+  read it: no finding when it is True.
 - **Rules** implement `CodeRule.evaluate_code(CodeChange)`. A version is flagged at MEDIUM
   or above.
 - **Output:** `ast.jsonl`, with the same batches in the same order, plus Stage 3 findings and a
@@ -159,7 +159,7 @@ is the malicious set.
 | `npm.install-inert` (v1) | a new package whose every install hook only runs package code (`node <file>`, `node -e`, chained with `&&`/`\|\|`/`;`) or a constant `echo`, that Stage 3 read in full and that reaches nothing outside the package; carries agent E's S5 guards (no Baileys `engine-requirements.js`, no `require.resolve`, no placeholder, no risky text, no deleting, readable UTF-8) and refuses probes (`PROBE_TEXT`). An explanation for Stage 4, which makes `npm.install-hook` LOW; [below](#inert-install-hooks-npminstall-inert-round-4) | INFO (weight 0) | live: see below | `vm-day1`: fires on none |
 | `npm.install-agent-user-wide` (v1) | install code that names an agent directory refers to the user's home directory (`os.homedir()`, `process.env.HOME`, `~/`, `$HOME` in the hook line, ...): it may write skills or agent settings user-wide, which the owner rules unwanted (decision 0015, addendum 2026-11-09). A reviewer's note: such code is never S3; [below](#s3-v2-copies-into-the-project-only-2026-11-09) | INFO (weight 0) | live: 311 of 479 versions whose install code names an agent directory (5.6 days), most unreported; reviewed: 148 of 202 | `vm-day1`: 1 of the 433 reported only through install rules (`aicp-tracker@1.0.7`, reported as before) |
 | `npm.install-download` (v7) | new or changed install code (or a hook command line; since v7, step 4 W11, nothing when `CodeChange.install_unchanged` is True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included, in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install); never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3) | live: see the round-6 R proposal; v7: 1,033 → 314 reports in the 24-run window | `vm-day1`: adds findings only; v7: `baseline-1217` −10 (`esoftplay` follow-ons), 0 OSV-labelled |
-| `npm.install-persistence` (v7) | new or changed install code (or a hook command line; v6, round 8 R: for the `agent` form any install code, changed or not; v7, round 9 Q4: also for `shell-rc`), comments and messages aside, writes an AI agent's configuration user-wide, a shell start-up file or the persistent PATH, or installs system packages; v2 (round 5): a system-package command that JavaScript only prints, returns or keeps in a table doesn't count, an argument list (`spawnSync("sudo", ["apt-get", "install", ...])`) does; v3 (round 5 M): changing the global or system git configuration for a key that runs code or redirects data in every repository (`git config --global core.hooksPath`, `credential.helper`, `url.*.insteadOf`, ...), or writing `~/.gitconfig`; v5 (round 6 S): in JavaScript an agent path or shell start-up file counts only when its value reaches a write (`lang/flow.py`), or the install code runs an installer it cannot read; an agent CLI command kept as data does not count; [below](#install-code-that-changes-the-machine-beyond-the-project-npminstall-persistence-2026-11-09) | MEDIUM (weight 3) | live (reviewed versions with install code): see the round-4 proposal | `vm-day1`: adds findings only |
+| `npm.install-persistence` (v8) | new or changed install code (or a hook command line; v6, round 8 R: for the `agent` form any install code, changed or not; v7, round 9 Q4: also for `shell-rc`; since v8, step 4 W12, every form only when `CodeChange.install_unchanged` is not True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, writes an AI agent's configuration user-wide, a shell start-up file or the persistent PATH, or installs system packages; v2 (round 5): a system-package command that JavaScript only prints, returns or keeps in a table doesn't count, an argument list (`spawnSync("sudo", ["apt-get", "install", ...])`) does; v3 (round 5 M): changing the global or system git configuration for a key that runs code or redirects data in every repository (`git config --global core.hooksPath`, `credential.helper`, `url.*.insteadOf`, ...), or writing `~/.gitconfig`; v5 (round 6 S): in JavaScript an agent path or shell start-up file counts only when its value reaches a write (`lang/flow.py`), or the install code runs an installer it cannot read; an agent CLI command kept as data does not count; [below](#install-code-that-changes-the-machine-beyond-the-project-npminstall-persistence-2026-11-09) | MEDIUM (weight 3) | live (reviewed versions with install code): see the round-4 proposal | `vm-day1`: adds findings only |
 | `npm.install-script-loader` (v2) | a shell, PowerShell or batch install script (run by a hook or started by install code) or a hook command line, comments and messages aside, fetches or decodes code and runs it, or hides it: `curl ... \| sh`, `bash -c "$(curl ...)"`, `base64 -d \| sh`, `/dev/tcp/`, `-EncodedCommand`, `irm ... \| iex`, `iex` of decoded text, `[char]` chains, `-join` reversals, `certutil -urlcache`/`-decode`, `bitsadmin /transfer`, `mshta`, `regsvr32 /i:http`, batch substring chains, code behind 100+ spaces that the hidden-code check skips; only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3); LOW (weight 1) for a download piped into a shell from the package's own site | live: 0 of the 3,716 verdicted versions change (64 have install scripts); 0 fires in a day of 2,044 hooked versions | `vm-day1`: fires on 8 malicious samples, all reported already (one, `@optimystic99/dev-utils@1.0.17`, otherwise only by `npm.install-hook`); 0 of 1,452 benign |
 | `npm.install-script-exfil` (v2) | the same scripts and hook lines pipe command output into an upload, upload a file, read the cloud metadata service, or name a credential file (SSH private key, `~/.npmrc`, `.aws/credentials`, ...); only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3) | live: as above, 0 | `vm-day1`: fires on 81; **3 newly reported** (`justgetit@1.2.4`, `ts-form-helpers` 1.0.3 and 1.0.12), 0 lost; 0 of 1,452 benign |
 | `agent.hostile-instructions` | agent text the install code may copy (`CodeChange.agent_files`) tells the agent to hide its activity from the user, ignore its earlier instructions, switch off its safeguards, or send credential files away | MEDIUM | live: 0 of the 3,244 reported verdicts, 0 of 3,552 hooked versions in the retained runs (narrowed after 2 benign live and 2 benign unreviewed packages) | `vm-day1`: 0 of 433 (one names an agent directory) |
@@ -1004,7 +1004,8 @@ ones it can change): **1 benign newly reported**, `node-sword-interface@1.0.127`
 `vm-day1`: the 4 samples with install scripts decide as before.
 
 It fires only when the install code is new or changed since the previous version
-(`ONLY_WHEN_CHANGED`), where the install rules already look: it names what that code does and
+(`ONLY_WHEN_CHANGED` until v7, which compared the install files only; since v8,
+`CodeChange.install_unchanged`, [below](#v8-every-form-only-on-new-or-changed-install-code-step-4-w12-2026-12-19)), where the install rules already look: it names what that code does and
 adds no report for an installer that is the same as in the version before. Two variants were
 measured and not built: a write call within a few lines of the path (loses 35-53 of 87
 unwanted user-wide writers: the path is computed in one helper and written in another), and
@@ -1333,6 +1334,33 @@ fires on unchanged code were already reported). Live runs on disk: the 4 `botmux
 reported again, and 181 versions not yet verdicted are newly reported (22 packages: shell
 completion blocks and PATH lines appended at install, unwanted by the owner's ruling;
 `bridge-agent` x4 likely benign, see the proposal). `vm-day1`: adds findings only.
+
+#### v8: every form only on new or changed install code (step 4 W12, 2026-12-19)
+
+[Decision 0035](../decisions/0035-install-code-change-not-state.md), addendum. No finding, for
+any form, when `CodeChange.install_unchanged` is True (W10's `funnel.install_fingerprint`),
+as `npm.install-download` v7. `ALWAYS_FORMS` (v6-v7: `agent` and `shell-rc` on every version)
+and `ONLY_WHEN_CHANGED` (the install-files-only comparison) are gone: a hook command that
+changed with the same files now reads as changed, and every form counts there. The text
+starts "Install code that changed (or is new) changes the user's machine beyond the
+project." and ends with the same reason sentence as `npm.install-download`
+(`install_persistence.install_change`); the retired "unwanted" ruling is no longer cited.
+MEDIUM, weight 3. A later release that keeps a reported release's install file byte for byte
+is still reported as its follow-on (`correlate.FOLLOW_ON_ALONE`, 7 days); a finding on a hook
+command line names no file and is not carried.
+
+Measured (`notes/step4/w12.md` on the VM):
+
+- **24-run window** (W11's re-decision with both rules removed where Stage 3's flag is True,
+  and the follow-on cascade): 314 → **247** releases (−67, 255 a day); the blob comparison
+  gives 248. 12 of the 67 are in the brief's judged sample, all benign.
+- **DataDog `baseline-1217`**: `eval redecide` drops 2 held-out samples (`securegate-cli-tool`
+  ×2), none of the tuning half, **0 OSV-labelled**. The v8 code on the 23 tuning-half samples
+  that carry the rule: 23 of 23 still caught.
+- **Offline replay** of the four step-3 runs (`ws-w12` against `ws-w11`): M1 42 → **35**
+  (250.4 → 208.6 a day), M2 37 → **30** (220.5 → 178.8 a day); 7 removed (`@lenne.tech/cli`,
+  `devez-vibe`, `@arbidocs/cli`, `@guandata/guancli`, `@xfe-repo/cli`, `@guandata/guanwf`,
+  `@sokeai/cli`), 0 added; the rule fires 21 → 2 times.
 
 #### NUL bytes in install files (step 4 W3, 2026-12-18)
 

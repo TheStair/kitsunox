@@ -356,8 +356,9 @@ ALWAYS_NEW: Final = frozenset({KnownSignature.id, ChannelFollow.id, ChannelTaggi
 # `docs/proposals/gap-fixes-round11-N2.md`). Code that plants a sourced file or a command prompt
 # in the user's shell start-up files does so on every release that ships it (`@atedone/
 # workspace-context` 0.0.19-0.0.25 changed `lib/sync.js` each time but kept the match, so only
-# 0.0.12 and 0.0.18 were reported). The `hook` form is left out: `npm.install-persistence` v7
-# (Stage 3) reads the hook command lines on every version, changed or not.
+# 0.0.12 and 0.0.18 were reported). The `hook` form is left out: a hook command line is install
+# code, which `npm.install-persistence` (Stage 3) reads when it is new or changed (v8, step 4
+# W12); the previous release's hook line is not new.
 ALWAYS_NEW_FORMS: Final = frozenset({(ShellStartup.id, "inject")})
 
 

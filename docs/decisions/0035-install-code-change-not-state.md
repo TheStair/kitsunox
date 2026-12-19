@@ -106,7 +106,47 @@ Measured (`notes/step4/w11.md` on the VM):
   250 a day), M2 71 → 37 items (423 → 221 a day), 57 removed, 0 added.
 - **The brief's judged sample** (120 window reports): 39 benign no longer reported; the likely
   malicious `@numkeys/rp-sdk@0.2.4` (a new package) and the two Baileys forks still are.
-- `npm.install-persistence` still has `ALWAYS_FORMS` (W12 changes it the same way).
 - Gate 2 is unchanged: it still passes install code, changed or not, and labels the unchanged
-  ones (`g2:pass:install-code:unchanged`); `npm.install-script-loader` and the always-on
-  forms of `npm.install-persistence` still read unchanged hook lines.
+  ones (`g2:pass:install-code:unchanged`); `npm.install-script-loader` still reads unchanged
+  hook lines.
+
+## Addendum 2026-12-19: `npm.install-persistence` v8 (step 4 W12, option E)
+
+**Code:** `ecosystems/npm/rules/install_persistence.py` (`ALWAYS_FORMS` and
+`ONLY_WHEN_CHANGED` deleted).
+
+The same decision for the install rule that reports install code reaching beyond the project
+(an agent's user-wide configuration, shell start-up files, the persistent PATH, system
+packages, the global git configuration). v6 and v7 reported its `agent` and `shell-rc` forms
+on every version whose install code did it, changed or not (`ALWAYS_FORMS`, under the retired
+"unwanted" ruling); the other forms needed changed install *files* (`ONLY_WHEN_CHANGED`, the
+file-only comparison of option 2 above).
+
+v8 gives no finding, for every form, when `CodeChange.install_unchanged is True`, and reads
+the rest as before; the explanation starts "Install code that changed (or is new) changes the
+user's machine beyond the project." and ends with the same "why" sentence as
+`npm.install-download` (one helper, `install_persistence.install_change`). A hook command that
+changed while the files stayed the same now reads as changed, so every form counts there,
+where v7 kept only `agent` and `shell-rc`.
+
+**What a later release keeps.** The release that added or changed the install code is
+reported; a later release that keeps that release's install file byte for byte is carried as a
+follow-on (`correlate.FOLLOW_ON_ALONE`, 7 days). A persistence finding on a hook command line
+(`package.json:scripts.<hook>`) names no file and is not carried, so a hook-only
+`echo ... >> ~/.bashrc` repeated unchanged is reported only on the release that added it. The
+same blind spot as above applies: what the unchanged install code writes is judged once.
+
+Measured (`notes/step4/w12.md` on the VM):
+
+- **24-run window** (W11's re-decision, now removing both rules where Stage 3's flag is True):
+  314 → **247** releases (−67; 324 → 255 a day). The brief's blob comparison gives 248 (−66),
+  the row of its cut table. Of the 67, 12 are in the brief's judged sample, all benign
+  (agent-skill installers, shell completions). E adds no release.
+- **DataDog `baseline-1217`**: `eval redecide --remove npm.install-persistence:unchanged`
+  drops **2 held-out samples** (the brief's `securegate-cli-tool` ×2), 0 tuning, **0
+  OSV-labelled**; none of the 7 held-out carriers is a partial read, so these are all v8 can
+  remove. The v8 code on the 23 tuning-half samples that carry the rule: 23 of 23 still caught.
+- **Offline replay** of the four step-3 runs against W11: M1 42 → **35** releases (250 → 209
+  a day), M2 37 → **30** items (221 → 179 a day); 7 removed, each reported by this rule alone,
+  0 added. Across all 16,187 versions only this rule's findings (21 → 2) and the INFO
+  `repo.compared` of a no-longer-flagged version change.
