@@ -2,6 +2,56 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W17: a dependency npm can't install is missing, stub or not
+
+**Stage(s):** Stage 1 intel (`npm.dependency.missing` v5, `npm.dependency.fresh-foreign` v5,
+the dependency record).
+**Context:** The one live OSV-labelled miss in the step-4 window,
+`tailwind-animated-css-plugin@3.2.9` (MAL-2026-22015), was the Tailwind-wrapper campaign again,
+with one change: its payload `postcss-animated-css-plugin` was not a 404 but a `0.0.0-stage`
+staged-publishing stub, created by the wrapper's own account 1.9 minutes earlier. The registry
+answered 200, so `npm.dependency.missing` saw a package that exists, and `fresh-foreign` saw
+the same account on both sides and stayed quiet. `^1.0.4` could never be installed. Its
+unlabelled twin `tailwind-animated-css@3.2.7` had the same shape and was still `latest`.
+
+### Decisions
+- **"Missing" means "npm can't install it", not "404".** A found dependency counts when, by
+  the run's `as_of`, it has only registry placeholders or nothing, was unpublished as a whole,
+  or has no version in the declared range (`ranges.max_satisfying`, loose, as npm). Same rule
+  id, version 5: it is the same detection (a wrapper waiting for its payload), refined.
+- **A shared account doesn't clear it.** That is what hid the live miss; the same account
+  creating the stub and the wrapper is the campaign's signature, not an alibi.
+- **Placeholders are nobody's work** (`fresh-foreign` v5): their accounts no longer count as
+  the dependency's, and a dependency with nothing installable is left to `missing`, as a 404
+  is. `name-embeds-popular` keeps its account check as it was (out of scope; `missing` covers
+  that case).
+- **The record gains a placeholder flag** (`DependencyVersion.placeholder`, the brief's
+  contract change) **and `DependencyRecord.unpublished_at`** (not in the brief): a wholly
+  unpublished package lists no version but keeps its version times, and only npm's
+  `time.unpublished.time` says whether that happened before `as_of`. Without it, the
+  `oxstyle` sibling edges (unpublished platform builds) were invisible, and counting every
+  unlisted version as gone would fire in DataDog evaluations, which look packuments up
+  months after the takedown.
+- **What it can't see, on purpose:** a tag (`latest`) is satisfied by any installable
+  version (no dist-tags in the record); a single unlisted version still counts as installable
+  (no time for its removal); Stage 4's `npm.undeclared.missing` still needs a 404.
+
+### Evaluation snapshot
+- 27 copied runs (26.15 feed-hours, 674 releases with dependency lookups), the dependency
+  rules re-run with each run's recorded lookups, W16 against W17: 30 newly uninstallable
+  edges, **2 MEDIUM (both Tailwind wrappers, now reported: score 0 -> 3 in a full offline
+  analysis) and 28 siblings INFO** (the brief's 28). 0 MEDIUM+ lost.
+- Cost: 2 items, 2.1 a day on the 24-run window, 1.8 on all 27 runs (brief: <= 2), both the
+  target campaign. Four step-3 runs: 0.
+- DataDog `baseline-1217` (pinned lookups): no MEDIUM+ change on either half; tuning-half gain
+  0, loss 0. The DataDog lookups were pinned long after the attacks, so this rule's DataDog
+  gain can't be measured there (the design said so).
+
+### Open questions / next steps
+- The window figure is 2.08 items a day against a budget of 2, carried by the campaign itself;
+  one more benign placeholder edge a day would cost a report. Watch it after deploy.
+- Notes: `/srv/kitsunox/notes/step4/w17.md` (VM).
+
 ## 2026-12-19: step 4 W16: the review item is what the reviewer counts
 
 **Stage(s):** Report (queue, daily summary, notifications, viewer); no detection change.

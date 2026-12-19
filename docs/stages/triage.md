@@ -75,7 +75,7 @@ outside data, in the order they had in Stage 4, with their code, ids and version
 | `npm.known-malware.self` | the same label set |
 | `npm.combination.revived-with-new-dependency` | Stage 1's `npm.dormant-revived` and `npm.dependency.added` |
 | `npm.dependency.fresh-foreign` | the registry records of added dependencies |
-| `npm.dependency.missing` | the same records (a 404) |
+| `npm.dependency.missing` | the same records (a 404; since v5 also only registry placeholders, unpublished, or no version in the range) |
 | `npm.dependency.name-embeds-popular` | the run's watchlist (and a record when looked up) |
 
 The rules are described in [correlate.md](correlate.md#rules), and the lookups (which names,

@@ -234,11 +234,15 @@ class DependencyStatus(StrEnum):
 @dataclass(frozen=True)
 class DependencyVersion:
     """One version of a dependency, as its registry record has it. `accounts` (maintainers and
-    publisher) is empty for a version the registry no longer lists (taken down)."""
+    publisher) is empty for a version the registry no longer lists (taken down). `placeholder`:
+    the registry made it, not the package's author (`packument.is_registry_placeholder`: a
+    staged-publishing `0.0.0-stage` stub or npm's security holder), or its version is
+    `0.0.1-security`. It holds nothing to install (step 4 W17)."""
 
     version: str
     published_at: datetime
     accounts: tuple[str, ...] = ()
+    placeholder: bool = False
 
 
 @dataclass(frozen=True)
@@ -246,13 +250,16 @@ class DependencyRecord:
     """What the registry says about a package another one depends on. `versions` is every
     version with a publish time (oldest first), including later ones: rules keep those no
     later than `as_of`. `maintainers` is the record's current top-level list. `transient`: a
-    `FAILED` lookup that failed on the network, so a retry pass may recover it."""
+    `FAILED` lookup that failed on the network, so a retry pass may recover it.
+    `unpublished_at`: when the whole package was unpublished (npm keeps its version times and
+    lists no version), if it was (step 4 W17)."""
 
     name: str
     status: DependencyStatus
     versions: tuple[DependencyVersion, ...] = ()
     maintainers: tuple[str, ...] = ()
     transient: bool = False
+    unpublished_at: datetime | None = None
 
 
 class DependencyLookup(Protocol):

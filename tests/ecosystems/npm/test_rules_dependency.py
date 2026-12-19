@@ -36,6 +36,8 @@ from kitsunox.ecosystems.npm.rules.correlate import (
 )
 from kitsunox.reporting.report import stage_of
 from kitsunox.stages.correlate import (
+    DECLARED_ONLY,
+    FOLLOW_ON_ALONE,
     NOT_EVALUATED,
     CorrelationContext,
     DependencyRecord,
@@ -466,7 +468,7 @@ def test_a_missing_unrelated_dependency_reports_alone() -> None:
         {"@utilitycraft/tailwindcss-motion-atelier": "^1.0.4", "kept": "^1"},
     )
     (found,) = missing(candidate, ctx(kept=packument("kept", OLD)))  # unknown names are 404
-    assert found.rule_id == "npm.dependency.missing" and found.rule_version == 4
+    assert found.rule_id == "npm.dependency.missing" and found.rule_version == 5
     assert found.severity is Severity.MEDIUM and found.weight == 3.0
     assert "`@utilitycraft/tailwindcss-motion-atelier`" in found.explanation
     assert "HTTP 404" in found.explanation and "`kept`" not in found.explanation
@@ -506,8 +508,8 @@ def test_a_malformed_alias_is_info() -> None:
     candidate = update(deps, name="@graphql-hive/gateway-runtime")
     (found,) = missing(candidate, ctx())
     assert found.severity is Severity.INFO and found.weight == 0.0
-    assert found.rule_version == 4
-    assert "`0.108.5`: a malformed alias (publish bug)" in found.explanation
+    assert found.rule_version >= 4
+    assert "`0.108.5` (HTTP 404): a malformed alias (publish bug)" in found.explanation
     assert not decide([found]).forwarded
 
 
@@ -625,7 +627,7 @@ def test_siblings_are_info() -> None:
     candidate = new_package("envdoc-cli", "0.1.2", {"envdoc-cli-darwin-arm64": "0.1.2"})
     (found,) = missing(candidate, ctx())
     assert found.severity is Severity.INFO and found.weight == 0.0
-    assert "`envdoc-cli-darwin-arm64`: its specifier is this release's own version" in (
+    assert "`envdoc-cli-darwin-arm64` (HTTP 404): its specifier is this release's own version" in (
         found.explanation
     )
     assert not decide([found]).forwarded and score([found]) == 0.0
@@ -662,6 +664,325 @@ def test_popular_or_short_names_make_no_kin() -> None:
         None,
     )
     assert bare == "its name extends `react`"  # without a watchlist nothing is popular
+
+
+# `npm.dependency.missing` v5 and `fresh-foreign` v5 (step 4 W17): a dependency the registry
+# has but npm can't install. Shapes from the live runs of 2026-12-17/18.
+STUB_MANIFEST: Mapping[str, Any] = {
+    "stub": True,
+    "description": "Temporary package placeholder for staged publishing",
+}
+
+
+def registry(
+    name: str,
+    versions: Sequence[tuple[str, datetime, str | None, Mapping[str, Any]]],
+    *,
+    maintainers: Sequence[str] = (),
+    removed: Sequence[str] = (),
+    unpublished: datetime | None = None,
+) -> DependencyRecord:
+    """A packument for `name` with `versions` (version, publish time, publisher, extra manifest
+    keys), run through the real parser. Versions in `removed` keep only their `time` entry;
+    `unpublished`: the whole package was unpublished then (every version removed)."""
+    people = [{"name": m} for m in maintainers]
+    if unpublished is not None:
+        removed = [v for v, _, _, _ in versions]
+        gone = {"time": iso(unpublished), "versions": removed}
+    doc: dict[str, Any] = {
+        "name": name,
+        "maintainers": people,
+        "time": {v: iso(t) for v, t, _, _ in versions}
+        | ({"unpublished": gone} if unpublished is not None else {}),
+        "versions": {
+            v: {
+                "name": name,
+                "version": v,
+                "maintainers": [{"name": who}] if who else [],
+                "_npmUser": {"name": who} if who else None,
+                **extra,
+            }
+            for v, _, who, extra in versions
+            if v not in removed
+        },
+    }
+    return dependency_record(Packument(doc, expected_name=name))
+
+
+CAMPAIGN = "rtrtrtrtrtrtr343rere"  # published the wrapper and created the stub
+STAGED = PUBLISHED - timedelta(minutes=2)
+
+
+def wrapper(spec: str = "^1.0.4") -> Candidate:
+    """`tailwind-animated-css-plugin@3.2.9` (MAL-2026-22015): a new package whose plugin
+    requires its payload dependency."""
+    new = snap(
+        "tailwind-animated-css-plugin",
+        "3.2.9",
+        {"postcss": "^8.4.5", "postcss-animated-css-plugin": spec},
+        published_at=PUBLISHED,
+        publisher=CAMPAIGN,
+        maintainers=(CAMPAIGN,),
+    )
+    return Candidate(change=Change(new=new))
+
+
+def payload(*versions: tuple[str, datetime, str | None, Mapping[str, Any]]) -> CorrelationContext:
+    stub = ("0.0.0-stage", STAGED, CAMPAIGN, STUB_MANIFEST)
+    record = registry("postcss-animated-css-plugin", versions or (stub,), maintainers=(CAMPAIGN,))
+    return ctx(**{"postcss-animated-css-plugin": record})
+
+
+def test_a_stub_only_dependency_fires_whoever_created_it() -> None:
+    """The live miss: `^1.0.4` of a dependency whose only version is a `0.0.0-stage` stub
+    created by the wrapper's own account. The registry answers 200, so v4 saw nothing, and the
+    shared account kept `fresh-foreign` quiet."""
+    candidate, context = wrapper(), payload()
+    (found,) = missing(candidate, context)
+    assert found.rule_version == 5
+    assert (found.severity, found.weight) == (Severity.MEDIUM, 3.0)
+    assert found.explanation.startswith(
+        "Depends on `postcss-animated-css-plugin` (only registry placeholders: 0.0.0-stage), "
+        "which npm could not install from the registry when this run looked"
+    )
+    assert found.evidence[0].path == "package.json:dependencies.postcss-animated-css-plugin"
+    assert found.evidence[0].after == "postcss-animated-css-plugin: ^1.0.4"
+    assert decide([found]).forwarded and score([found]) == 3.0
+    # Any range: no version but the stub.
+    for spec in ("*", "", "latest", "1.0.4", "npm:postcss-animated-css-plugin@^1"):
+        assert [f.severity for f in missing(wrapper(spec), context)] == [Severity.MEDIUM], spec
+    # `fresh-foreign` leaves it to this rule: no finding, rather than "same author, clear".
+    assert not fresh_foreign(candidate, context)
+
+
+def test_a_range_nothing_satisfies_fires() -> None:
+    """Real versions exist, but none in the declared range: installing fails until someone
+    publishes one that fits."""
+    real: tuple[str, datetime, str | None, Mapping[str, Any]] = ("0.1.0", OLD, "stranger", {})
+    context = payload(real, ("1.0.3", FRESH, "stranger", {}))
+    (found,) = missing(wrapper("^1.0.4"), context)
+    assert found.severity is Severity.MEDIUM
+    assert "(no version satisfies `^1.0.4`; it has 0.1.0, 1.0.3)" in found.explanation
+    # Prereleases count only when the range names one on the same version, as npm reads it.
+    beta = payload(("1.0.4-beta.2", FRESH, "stranger", {}))
+    assert missing(wrapper("^1.0.4"), beta)
+    assert not missing(wrapper("^1.0.4-beta.1"), beta)
+    # A loose range, as npm parses it.
+    assert not missing(wrapper("~ 1.0.3"), context)
+    many = payload(*((f"0.{i}.0", OLD + timedelta(days=i), "stranger", {}) for i in range(8)))
+    (found,) = missing(wrapper("^1.0.4"), many)
+    assert "it has 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.7.0 (+3 earlier))" in found.explanation
+
+
+def test_a_satisfiable_dependency_gives_nothing() -> None:
+    context = payload(("0.0.0-stage", OLD, CAMPAIGN, STUB_MANIFEST), ("1.0.5", FRESH, CAMPAIGN, {}))
+    alias = "npm:postcss-animated-css-plugin@^1.0.0"
+    for spec in ("^1.0.4", "1.0.5", "*", "", "latest", "next", ">=1", alias):
+        assert not missing(wrapper(spec), context), spec
+    # `*` takes `latest`, even a prerelease; a tag may name any version (no dist-tags here).
+    beta = payload(("2.0.0-rc.1", FRESH, "stranger", {}))
+    for spec in ("*", "", "beta"):
+        assert not missing(wrapper(spec), beta), spec
+    # A version the registry no longer lists still counts: the record can't say when it went
+    # (a DataDog evaluation looks packuments up long after the takedown).
+    removed = registry(
+        "postcss-animated-css-plugin", [("1.0.4", FRESH, "stranger", {})], removed=("1.0.4",)
+    )
+    assert not missing(wrapper(), ctx(**{"postcss-animated-css-plugin": removed}))
+
+
+def test_versions_after_as_of_do_not_install() -> None:
+    late = payload(("1.0.4", AS_OF + timedelta(minutes=5), "stranger", {}))
+    (found,) = missing(wrapper(), late)
+    assert "(no version published by this run's as-of time)" in found.explanation
+    stub_then_late = payload(
+        ("0.0.0-stage", STAGED, CAMPAIGN, STUB_MANIFEST),
+        ("1.0.4", AS_OF + timedelta(minutes=5), CAMPAIGN, {}),
+    )
+    (found,) = missing(wrapper(), stub_then_late)
+    assert "(only registry placeholders: 0.0.0-stage)" in found.explanation
+
+
+def test_a_dependency_unpublished_by_as_of_fires() -> None:
+    """npm unpublished the whole package (`time.unpublished`): nothing to install. When that
+    happened after `as_of` (a DataDog evaluation looks it up months later), its versions
+    still count."""
+    versions: list[tuple[str, datetime, str | None, Mapping[str, Any]]] = [
+        ("1.0.4", FRESH, "stranger", {})
+    ]
+    gone = registry("postcss-animated-css-plugin", versions, unpublished=STAGED)
+    assert gone.unpublished_at == STAGED and not any(v.placeholder for v in gone.versions)
+    context = ctx(**{"postcss-animated-css-plugin": gone})
+    (found,) = missing(wrapper(), context)
+    assert found.severity is Severity.MEDIUM
+    assert f"(unpublished at {STAGED.isoformat()})" in found.explanation
+    assert not fresh_foreign(wrapper(), context)  # `missing` reports it
+    later = registry("postcss-animated-css-plugin", versions, unpublished=AS_OF + timedelta(1))
+    context = ctx(**{"postcss-animated-css-plugin": later})
+    assert not missing(wrapper(), context)
+    assert [f.severity for f in fresh_foreign(wrapper(), context)] == [Severity.INFO]
+
+
+def test_a_security_holder_only_dependency_fires() -> None:
+    """npm took the dependency down and left `0.0.1-security`: nothing to install. Anyone can
+    publish that version string, so it counts whoever published it."""
+    for who in ("npm", CAMPAIGN):
+        holder = ("0.0.1-security", FRESH, who, {"description": "security holding package"})
+        (found,) = missing(wrapper(), payload(holder))
+        assert found.severity is Severity.MEDIUM
+        assert "(only registry placeholders: 0.0.1-security)" in found.explanation
+    # The holder plus taken-down versions that would fit: they still count (see above).
+    taken = registry(
+        "postcss-animated-css-plugin",
+        [("1.0.4", OLD, "stranger", {}), ("0.0.1-security", FRESH, "npm", {})],
+        removed=("1.0.4",),
+    )
+    assert not missing(wrapper(), ctx(**{"postcss-animated-css-plugin": taken}))
+
+
+def test_a_stub_with_install_code_is_not_a_placeholder() -> None:
+    """`stub` is the publisher's to set: a "stub" with scripts or dependencies is a release of
+    its own (read in the feed), not a registry placeholder."""
+    armed = ("0.0.0-stage", STAGED, CAMPAIGN, {**STUB_MANIFEST, "scripts": {"install": "x"}})
+    context = payload(armed)
+    (found,) = missing(wrapper("^1.0.4"), context)
+    assert "(no version satisfies `^1.0.4`; it has 0.0.0-stage)" in found.explanation
+    assert not missing(wrapper("*"), context)
+
+
+def test_siblings_and_exemptions_are_info_for_any_state() -> None:
+    """The 28 sibling edges of the 24 live runs: `oxstyle@0.0.1` asked for its own version of
+    platform builds that were still stubs, `com.hydrocraft.*` for `com.unity.*` versions the
+    registry has only as holders or not in the range."""
+    stubs = {
+        f"oslint-napi-{arch}": registry(
+            f"oslint-napi-{arch}", [("0.0.0-stage", OLD, None, STUB_MANIFEST)]
+        )
+        for arch in ("darwin-arm64", "linux-x64-gnu")
+    }
+    candidate = new_package("oxstyle", "0.0.1", dict.fromkeys(stubs, "0.0.1"))
+    (found,) = missing(candidate, ctx(**stubs))
+    assert (found.severity, found.weight) == (Severity.INFO, 0.0)
+    assert (
+        "`oslint-napi-darwin-arm64` (only registry placeholders: 0.0.0-stage): its specifier is "
+        "this release's own version (0.0.1)"
+    ) in found.explanation
+    assert not decide([found]).forwarded
+    # As the run saw them: the stub and 0.0.1 published, then the whole package unpublished.
+    gone = registry(
+        "oslint-napi-darwin-arm64",
+        [("0.0.0-stage", OLD, None, STUB_MANIFEST), ("0.0.1", FRESH, None, {})],
+        unpublished=FRESH + timedelta(minutes=2),
+    )
+    single = new_package("oxstyle", "0.0.1", {"oslint-napi-darwin-arm64": "0.0.1"})
+    (found,) = missing(single, ctx(**{"oslint-napi-darwin-arm64": gone}))
+    assert found.severity is Severity.INFO and "(unpublished at " in found.explanation
+    unity = {
+        "com.unity.inputsystem": registry(
+            "com.unity.inputsystem", [("1.0.0", OLD, "baljeetkumawat1.3", {})]
+        ),
+        "com.unity.burst": registry(
+            "com.unity.burst", [("0.0.1-security", OLD, "npm", {})], maintainers=("npm",)
+        ),
+    }
+    deps = {"com.unity.inputsystem": "1.7.0", "com.unity.burst": "1.8.0"}
+    (found,) = missing(new_package("com.hydrocraft.water", "1.2.2", deps), ctx(**unity))
+    assert found.severity is Severity.INFO
+    assert "`com.unity.burst` (only registry placeholders: 0.0.1-security): its name" in (
+        found.explanation
+    )
+    assert "`com.unity.inputsystem` (no version satisfies `1.7.0`; it has 1.0.0)" in (
+        found.explanation
+    )
+    # A bundled dependency is installed from the tarball, whatever the registry holds.
+    new = snap("kx-app", "0.1.0", {"stubbed": "^1"}, published_at=PUBLISHED)
+    manifest = {**new.manifest, "bundleDependencies": ["stubbed"]}
+    bundled = Candidate(change=Change(new=new.model_copy(update={"manifest": manifest})))
+    stub = registry("stubbed", [("0.0.0-stage", OLD, None, STUB_MANIFEST)])
+    (found,) = missing(bundled, ctx(stubbed=stub))
+    assert found.severity is Severity.INFO and "bundled in the tarball" in found.explanation
+
+
+def test_unrelated_and_siblings_split_and_404s_list_their_state() -> None:
+    stub = registry("postcss-animated-css", [("0.0.0-stage", STAGED, CAMPAIGN, STUB_MANIFEST)])
+    deps = {
+        "postcss-animated-css": "^2.0.3",  # tailwind-animated-css@3.2.7's payload
+        "gone-dep": "^1",  # 404
+        "tailwind-animated-css-darwin-x64": "3.2.7",  # 404, a platform build
+    }
+    candidate = new_package("tailwind-animated-css", "3.2.7", deps)
+    unrelated, siblings = missing(candidate, ctx(**{"postcss-animated-css": stub}))
+    assert unrelated.severity is Severity.MEDIUM
+    assert unrelated.explanation.startswith(
+        "Depends on `gone-dep` (HTTP 404), `postcss-animated-css` (only registry "
+        "placeholders: 0.0.0-stage), which npm could not install"
+    )
+    assert [e.path for e in unrelated.evidence] == [
+        "package.json:dependencies.gone-dep",
+        "package.json:dependencies.postcss-animated-css",
+    ]
+    assert siblings.severity is Severity.INFO
+    assert "`tailwind-animated-css-darwin-x64` (HTTP 404): its specifier" in siblings.explanation
+
+
+def test_fresh_foreign_does_not_count_a_placeholder_as_the_author() -> None:
+    """v5: the stub's creator published nothing in it. A dependency whose stub the dependent's
+    account created, then published by a stranger, is from unrelated accounts."""
+    record = registry(
+        "helper",
+        [("0.0.0-stage", FRESH, "ehindero", STUB_MANIFEST), ("1.0.0", FRESH, "stranger", {})],
+        maintainers=("ehindero", "stranger"),
+    )
+    (found,) = fresh_foreign(update({"helper": "^1"}), ctx(helper=record))
+    assert found.severity is Severity.MEDIUM and found.rule_version == 5
+    assert "(stranger; this package: ehindero)" in found.explanation
+    # Its age counts from its first version, the stub included.
+    assert "0.0.0-stage published" in (found.evidence[1].snippet or "")
+    # The real version by the dependent's own account is the same author, as before.
+    own = registry(
+        "helper",
+        [("0.0.0-stage", FRESH, "stranger", STUB_MANIFEST), ("1.0.0", FRESH, "ehindero", {})],
+    )
+    assert not fresh_foreign(update({"helper": "^1"}), ctx(helper=own))
+    # Only placeholders by `as_of`: `npm.dependency.missing` reports it, whoever made them.
+    for who in ("stranger", "ehindero"):
+        stub = registry("helper", [("0.0.0-stage", FRESH, who, STUB_MANIFEST)])
+        assert not fresh_foreign(update({"helper": "^1"}), ctx(helper=stub))
+        assert missing(update({"helper": "^1"}, name="wrapper"), ctx(helper=stub))
+    # `name-embeds-popular` keeps its account check as it was (placeholders included).
+    stub = registry("easy-day-js", [("0.0.0-stage", FRESH, "ehindero", STUB_MANIFEST)])
+    assert not list(
+        NameEmbedsPopular().evaluate_candidate(
+            update({"easy-day-js": "^1"}), ctx(**{"easy-day-js": stub})
+        )
+    )
+
+
+def test_dependency_record_flags_placeholders() -> None:
+    record = registry(
+        "dep",
+        [
+            ("0.0.0-stage", OLD, "someone", STUB_MANIFEST),
+            ("0.0.0-stage-armed", OLD, "someone", {"stub": True}),  # not the stub's version
+            ("0.0.1-security", FRESH, "npm", {}),
+            ("1.0.0", OLD, "someone", {}),
+            ("2.0.0", OLD, "npm", {"stub": True, "scripts": {"x": "y"}}),  # npm's own stub
+        ],
+        removed=("0.0.1-security",),
+    )
+    flags = {v.version: v.placeholder for v in record.versions}
+    assert flags == {
+        "0.0.0-stage": True,
+        "0.0.0-stage-armed": False,
+        "0.0.1-security": True,  # by its version, listed or not
+        "1.0.0": False,
+        "2.0.0": True,
+    }
+
+
+def test_missing_stays_a_declared_only_follow_on_rule() -> None:
+    assert "npm.dependency.missing" in FOLLOW_ON_ALONE
+    assert "npm.dependency.missing" in DECLARED_ONLY
 
 
 def with_undeclared(candidate: Candidate, *names: str) -> Candidate:
