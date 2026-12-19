@@ -259,7 +259,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 
 | Rule | Looks for | Severity |
 |---|---|---|
-| `static.exfil-endpoint` (v11) | Discord webhooks with a 17-20-digit id, Slack webhooks with `T…/B…` ids (not placeholders such as `123/abc`, `xxx/xxx` or `T00000000`), Telegram bot API, pastebins, request bins, OAST and tunnelling hosts; not a written Telegram placeholder (v4) or a deny list of 3+ services (v5); LOW (weight 1) for a tunnel host with a placeholder label or a host in a list of domains (v6), and for core-js's cited paste `pastebin.com/N21QzeQA`, a host pattern `*.host`, an entry of a newline/tab/comma-separated domain list and an OAST host with a placeholder label (v7); in a file that collects nothing to send (no machine identity, environment dump, directory walk or upload, process, credential store or token literal), also for a Telegram bot API URL with a handed token (`bot${config.token}`), a `webhook.site` mention with no bin id near it and a tunnel's bare suffix or `api.trycloudflare.com` (v8); a `trycloudflare.com` host that is not a quick tunnel's name (`demo.`, `api.`, `a.b.`, `abc-def.`), `pastebin.com/` with no paste or API after it, an ellipsis label, a `/bot,` list entry, a list of three services' names, and a URL written as a UI placeholder or example (`placeholder:`, `example:`, `e.g.`), anywhere (v9); a bare tunnel suffix in a host check or allowed-hosts setting (`endsWith(".trycloudflare.com")`, `allowedHosts: [".ngrok.app"]`), a service named in a parenthesised prose list (`collectors (webhook.site, interact.sh)`) and a host in a JSON catalog with URLs on 20+ hosts, anywhere (v10); a host inside an `example(s)` field's value, anywhere, and the Telegram API prefix assigned to a name on its own in a file that collects nothing (v11) | HIGH |
+| `static.exfil-endpoint` (v12) | Discord webhooks with a 17-20-digit id, Slack webhooks with `T…/B…` ids (not placeholders such as `123/abc`, `xxx/xxx` or `T00000000`), Telegram bot API, pastebins, request bins, OAST and tunnelling hosts; not a written Telegram placeholder (v4) or a deny list of 3+ services (v5); LOW (weight 1) for a tunnel host with a placeholder label or a host in a list of domains (v6), and for core-js's cited paste `pastebin.com/N21QzeQA`, a host pattern `*.host`, an entry of a newline/tab/comma-separated domain list and an OAST host with a placeholder label (v7); in a file that collects nothing to send (no machine identity, environment dump, directory walk or upload, process, credential store or token literal), also for a Telegram bot API URL with a handed token (`bot${config.token}`), a `webhook.site` mention with no bin id near it and a tunnel's bare suffix or `api.trycloudflare.com` (v8); a `trycloudflare.com` host that is not a quick tunnel's name (`demo.`, `api.`, `a.b.`, `abc-def.`), `pastebin.com/` with no paste or API after it, an ellipsis label, a `/bot,` list entry, a list of three services' names, and a URL written as a UI placeholder or example (`placeholder:`, `example:`, `e.g.`), anywhere (v9); a bare tunnel suffix in a host check or allowed-hosts setting (`endsWith(".trycloudflare.com")`, `allowedHosts: [".ngrok.app"]`), a service named in a parenthesised prose list (`collectors (webhook.site, interact.sh)`) and a host in a JSON catalog with URLs on 20+ hosts, anywhere (v10); a host inside an `example(s)` field's value, anywhere, and the Telegram API prefix assigned to a name on its own in a file that collects nothing (v11); a URL in an escaped template with an escaped substitution after it, `\`…\${…}\``, anywhere (v12) | HIGH |
 | `static.webhook-placeholder` | Discord/Slack webhook URLs whose id is a placeholder (`/services/xxx/xxx`, `/webhooks/123/abc`, `T00000000`): what v2 matched and v3 doesn't call an endpoint | MEDIUM (weight 3) |
 | `static.encoded-url` | a whole string literal that is an `http(s)://` or `ws(s)://` URL in base64 (standard or URL-safe) or hex, e.g. `"aHR0cHM6Ly9..."`; the finding shows the decoded URL | MEDIUM (weight 3) |
 | `static.function-require` (v2) | a function compiled from a string with `require` as its first parameter: `new Function("require", body)`, also via `Function.constructor`; LOW (weight 1) for a module wrapper (`"require", "module", "exports", code`) in a file that neither fetches nor decodes anything (v2) | MEDIUM (weight 3) |
@@ -1668,6 +1668,22 @@ Measured (full replay, today's verdicts): 1,469 → 1,461 reported, the 8 remove
 (X3 2, X2 2, X1 2, X5 1, X4 1), no positive or unverified version changes; precision
 46.42% → 46.68%. `vm-day1`: none of the 1,881 cluster-rule matches in the 1,202 malicious
 samples where either rule fires changes.
+
+### `exfil-endpoint` v12: a URL in an escaped template (step 4 W13h, 2026-12-19)
+
+`@eggysh/cli` and `@eggysh/core` 0.0.1 (live, 2026-12-18) were HIGH for four lines like
+``fetch(\`https://api.telegram.org/bot\${tgBotToken}/getMe\`, …)`` in
+`dist/blueprints/*.js`: a provisioning script the CLI writes out, held as text in a template
+literal, so its own backticks and substitutions are escaped. The file reads the environment,
+so v8's "collects nothing" path did not apply. v12 adds a LOW (weight 1) path beside v9's
+`_example_value`, not on an install hook's line: the URL's template is opened by an escaped
+backtick (at most 200 characters before it on its line, no unescaped backtick between) and an
+escaped substitution `\${` follows it before any backtick (`_escaped_template`). The same
+call in an unescaped template, an escaped template with a literal token and no substitution,
+and a plain string holding `\${` stay HIGH (`tests/rules/test_static_rules.py`). `@eggysh/core`
+still has its two `static.webhook-placeholder` matches (MEDIUM), which this does not touch.
+Known limit: a package that writes such a script and then runs it (`node -e`, a hook) is
+LOW here; the running is what Stage 3's install and load rules see.
 
 ### `exfil-endpoint` forms checked against the first live day (2026-10-30; no change)
 
