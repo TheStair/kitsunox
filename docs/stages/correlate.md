@@ -646,7 +646,13 @@ downloaded and started a payload; only `npm.dependency.non-registry` fired. Sinc
 - **Analysis** (`stages/gitdeps.analyse`): Stage 1's `npm.install-hook`, Stage 2's file rules
   on those files, and Stage 3's code rules, the dependency taken as a new package; for a
   commit bump in the same repository (the previous release pinned a full commit id), as an
-  update of that commit, so unchanged install code is not new. The explanations (`EXPLAINED`:
+  update of that commit, so unchanged install code is not new. The same full commit as the
+  previous release's is compared with itself (v3, step 4 W13b, 2026-12-19): nothing in it is
+  new, so `npm.install-hook` and the other change-based install findings fire only when the
+  repository or the commit changes. `@dimm-city/dc-solo-rpg` 0.5.0 and 0.5.1 kept 0.4.0's pin of
+  `dimm-city/ui` and were each reported for its `prepare` as a new package's hook (MEDIUM 5). A
+  branch, tag or short id is still read as new on every release: the commit it resolved to for
+  the previous release is not recorded. The explanations (`EXPLAINED`:
   build tool, explained shapes, inert hooks, ...) are applied within the dependency.
 - **The rule** `npm.git-dependency` (v1) shows those findings with their own rule ids,
   severities and weights (they score like the release's own install findings), the dependency
