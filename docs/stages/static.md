@@ -124,11 +124,12 @@ unavailable: ...` with its notes). In order:
    `unchanged` when its `funnel.install_fingerprint` equals the previous release's (option A,
    measured only; the one definition Stage 3's `CodeChange.install_unchanged` uses too, step
    4 W10, [below](#install-code-unchanged-step-4-w10)). A hook that is only a shell command
-   (`curl ... | sh`, `npx ...`, `echo ... >> ~/.bashrc`) names no file, yet
-   `npm.install-download`, the always-on forms of `npm.install-persistence` and
-   `npm.install-script-loader` read its command line on every release; until the step-3
-   review it was not counted, and gate 2 dropped such releases although full analysis
-   reported them.
+   (`curl ... | sh`, `npx ...`, `echo ... >> ~/.bashrc`) names no file, yet the always-on
+   forms of `npm.install-persistence` and `npm.install-script-loader` read its command line on
+   every release, and `npm.install-download` whenever it is new or changed (since v7, step 4
+   W11, [decision 0035](../decisions/0035-install-code-change-not-state.md); before, on every
+   release); until the step-3 review it was not counted, and gate 2 dropped such releases
+   although full analysis reported them.
 4. `g2:pass:no-base`: a new package, a previous release unavailable or read partially, or the
    version read partially.
 5. `g2:pass:manifest-entry`: a manifest entry point (`main`, `module`, `exports`, `imports`,
@@ -176,6 +177,10 @@ a release whose install code loads such a file the two can differ, and only Stag
 file; the install rules read Stage 3's. Gate 2's answer is only a stratum (`install-code`
 passes either way). A property test checks that the two agree on random small trees without
 such files (`tests/stages/test_install_fingerprint.py`).
+
+The first reader is `npm.install-download` v7 (step 4 W11,
+[decision 0035](../decisions/0035-install-code-change-not-state.md)): no finding when Stage
+3's flag is True.
 
 ## Partial reads of large hooked versions (decision 0021)
 

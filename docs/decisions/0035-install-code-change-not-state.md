@@ -1,0 +1,112 @@
+# 0035: Install-time downloads are reported when the install code changes, not as a state
+
+**Date:** 2026-12-19
+**Status:** Accepted (step 4 brief, item W11: the noise cut "option A"; the owner said to build
+the brief's defaults).
+**Code:** `ecosystems/npm/rules/install_download.py` (`npm.install-download` v7;
+`ONLY_WHEN_CHANGED` deleted). It reads `CodeChange.install_unchanged` (step 4 W10,
+`stages/funnel.install_fingerprint`). Stage 3 only.
+
+## Context
+
+`npm.install-download` (MEDIUM, weight 3) reports install code that downloads code from
+outside the npm registry: `curl ... | sh`, a release binary, `playwright install`, `npx` of a
+package that is no dependency, `npx only-allow pnpm`. It came from the owner's strict ruling
+of 2026-11-10 (decision 0015), under which every such version was "unwanted", so it fired on
+every version whose install code downloads, changed or not (`ONLY_WHEN_CHANGED = False`).
+Decision 0031 retired "unwanted": a report on software that is not malware is now a false
+positive.
+
+Measured on the 24-run window `20261217T051806Z` … `20261218T042534Z` (23.25 feed-hours,
+re-decided at Stage 4 version 31):
+
+- 1,033 unique releases reported, 1,066 a day;
+- 72.1% decided by `npm.install-download` alone, and in 96.8% of those the install code was
+  byte-identical to the previous release's;
+- one burst alone, `Quenty/NevermoreEngine`, gave 316 reports, all an unchanged
+  `npx only-allow pnpm` hook.
+
+A report says "look at this release". When the release's install code is exactly its previous
+release's, the reviewer learns nothing new from it: the same command downloads from the same
+place as last time.
+
+## Options
+
+1. **Keep reporting every version** (v6). Rejected: about 700 reports a day that repeat an
+   earlier one, the largest single source of noise.
+2. **Compare only the install files** (`ONLY_WHEN_CHANGED = True` as coded in v1-v6).
+   Rejected: a hook that is only a command line (`npx only-allow pnpm` becoming
+   `npx evil-pkg`) names no file, so a changed command read as "unchanged"; the registry's
+   hooks and `binding.gyp` commands weren't compared either.
+3. **Only new or changed install code, by W10's single definition** (chosen, option A).
+4. **Demote unchanged install code to LOW** instead of dropping it. Not chosen: a LOW with
+   weight 1 still adds to the generic LOW score and to the queue, and the evidence is already
+   on the earlier report.
+
+## Decision
+
+`npm.install-download` v7 gives no finding when `CodeChange.install_unchanged is True`: the
+version's `funnel.install_fingerprint` (the install files' hashes, the tarball's hook
+commands, `binding.gyp`'s commands and the registry's install hooks) equals its previous
+release's. Everything else is read as before:
+
+- a new package (no previous release);
+- an update whose previous release couldn't be compared (`None`: its files unavailable, read
+  partially for a version read whole, or install code a partial read may have left out);
+- changed install code (`False`), including a changed hook command with the same files.
+
+The finding's text: "Install code that changed (or is new) downloads code from outside the npm
+registry; the payload is not in the tarball.", then the forms, then why it counts (a new
+package; "installing it no longer runs exactly what X ran"; or "could not be compared with
+X's"). The "unwanted" and decision 0015 wording is gone. Severity stays MEDIUM, weight 3.
+
+The same applies to a GitHub dependency's install code (decision 0020): pinned to the same
+commit as the previous release pinned, its fingerprint is unchanged and the rule is silent.
+
+## Blind spot
+
+**A payload swapped on the server behind an unchanged URL is not seen.** If an attacker
+controls the host that unchanged install code downloads from (a compromised release asset, a
+CDN, a `curl | sh` installer), the package's next release, or no release at all, delivers new
+code with byte-identical install code. v6 didn't see it either: it only repeated the earlier
+report, it never fetched or read the payload. The report on the version that first added the
+download (or changed it) is where a reviewer judges the host. Reading downloaded payloads
+would need fetching them at analysis time, which the pipeline doesn't do (the network is used
+only through recorded, replayable requests).
+
+The fingerprint covers what the install follower reads (`install_sources`: the files the hooks
+name, what those load up to its limits of 20 files and two levels, W8's files run as code under
+other names). Install code reached only through a computed path, or beyond those limits, is
+outside it: a change there reads as "unchanged". The rule never read such files either, so
+this loses no download the rule could see; it only stops a repeat when the visible part is
+the same.
+
+Also not seen any more: a release whose only reason to be reported was an unchanged download
+while something else changed that no rule flags. Other rules still read the rest of the
+release; only this rule's repetition stops.
+
+## Consequences
+
+Measured (`notes/step4/w11.md` on the VM):
+
+- **24-run window**: 1,033 → **314** reported releases (−719, −69.6%; 324 a day). Computed by
+  re-deciding the window's reports with Stage 3's flag for every release (W10's measurement
+  on the replay copy's blobs) and the follow-on cascade; the brief's blob comparison gives the
+  same 719, release for release (the two flags agree on every release carrying the rule).
+- **DataDog `baseline-1217`**: the v7 code on the 461 tuning-half samples that carry the rule
+  loses **14**, all `esoftplay` releases whose install code is their previous release's (the
+  brief's "esoftplay follow-ons"), **0 OSV-labelled** (all 429 OSV-labelled samples of the
+  subset are still caught). `eval redecide --remove npm.install-download:unchanged` counts 10:
+  it keeps a repository comparison that Stage 4 only makes for a flagged version
+  (`correlate.wants_repo`), whose LOW findings held the other 4 at the report score. Held-out
+  half (loss counts only, no look): 0 samples carry the rule on unchanged install code under
+  step 3's gate-2 definition, so `redecide` drops 0; 3 are partial reads that W10's
+  definition may now compare, checked at the next held-out look. 2 benign samples cleared.
+- **Offline replay** of the four step-3 runs (4.03 feed-hours): M1 99 → 42 releases (590 →
+  250 a day), M2 71 → 37 items (423 → 221 a day), 57 removed, 0 added.
+- **The brief's judged sample** (120 window reports): 39 benign no longer reported; the likely
+  malicious `@numkeys/rp-sdk@0.2.4` (a new package) and the two Baileys forks still are.
+- `npm.install-persistence` still has `ALWAYS_FORMS` (W12 changes it the same way).
+- Gate 2 is unchanged: it still passes install code, changed or not, and labels the unchanged
+  ones (`g2:pass:install-code:unchanged`); `npm.install-script-loader` and the always-on
+  forms of `npm.install-persistence` still read unchanged hook lines.

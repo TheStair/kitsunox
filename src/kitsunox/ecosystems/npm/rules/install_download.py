@@ -1,21 +1,32 @@
-"""Install code that downloads code from outside the npm registry (Stage 3).
+"""Install code that changed (or is new) downloads code from outside the npm registry (Stage 3).
 
-The owner's ruling of 2026-11-10 (decision 0015, strict and final): install code (a hook or a
-file it runs; never a command the user starts) that fetches files, scripts or binaries that
-are not in the registry tarball is **unwanted**, whoever hosts them. A vendor's `curl ... |
-bash` installer of another product, a third-party runtime (python-build-standalone, CPython),
-browsers (`playwright install`, `@puppeteer/browsers install` started by the package's own
-hook), models or data from another project, another project's release binary (a wrapper that
-installs Caddy, cloudflared or Mutagen), `pip`, `cargo`, `go` or `gem install`, `npx <package>`
-of a package that isn't a dependency, and **the package's own binary from its own GitHub
-release or CDN** (cargo-dist, goreleaser and similar downloaders), checksum or not. The
-payload is outside the tarball: neither the static rules nor the tarball-vs-repo comparison
-see it. Still benign: the binary in the tarball, the package's own platform packages on the
+Install code (a hook or a file it runs; never a command the user starts) that fetches files,
+scripts or binaries that are not in the registry tarball, whoever hosts them: a vendor's `curl
+... | bash` installer of another product, a third-party runtime (python-build-standalone,
+CPython), browsers (`playwright install`, `@puppeteer/browsers install` started by the
+package's own hook), models or data from another project, another project's release binary (a
+wrapper that installs Caddy, cloudflared or Mutagen), `pip`, `cargo`, `go` or `gem install`,
+`npx <package>` of a package that isn't a dependency, and **the package's own binary from its
+own GitHub release or CDN** (cargo-dist, goreleaser and similar downloaders), checksum or not.
+The payload is outside the tarball: neither the static rules nor the tarball-vs-repo comparison
+see it. Not a download: the binary in the tarball, the package's own platform packages on the
 npm registry (`optionalDependencies`, esbuild-style, also a fallback that fetches such a
 package's tarball from the registry), and a declared dependency's own install script, which
 npm runs by itself and this rule never reads.
 
-The forms (`FORM_TEXT`), each its own so the owner can weigh them apart:
+**Only new or changed install code** (v7, step 4 W11, decision 0035): no finding when
+installing the version runs exactly what installing its previous release ran
+(`CodeChange.install_unchanged is True`: the same `funnel.install_fingerprint` over the install
+files, hook commands, `binding.gyp` commands and the registry's hooks). A new package, a
+version whose previous release couldn't be compared (None) and changed install code (False)
+are read as before. The rule reports a change in what installing the package does, not a state
+it has been in since an earlier release: an unchanged `npx only-allow pnpm` hook was reported
+on every release (72% of the 24-run window's reports were decided by this rule alone, and in
+96.8% of those the install code was the previous release's). Blind spot, recorded in decision
+0035: a payload swapped on the server behind an unchanged URL is not seen (the rule only
+repeated the report before; it never read the payload).
+
+The forms (`FORM_TEXT`), each its own so they can be weighed apart:
 
 - **`fetch`**: a download from a third-party host: a `curl`/`wget`/PowerShell command (in a
   shell script, not one captured into a variable that stays data, v5), or a download URL
@@ -35,8 +46,8 @@ The forms (`FORM_TEXT`), each its own so the owner can weigh them apart:
 - **`npx`**: `npx`, `pnpx`, `bunx`, `pnpm dlx`, `yarn dlx` or `npm exec` of a package that is
   neither the package itself nor a dependency installed with it (`dependencies`,
   `optionalDependencies`, `peerDependencies`, bundled): npx downloads and runs it;
-- **`guard`**: the same for a package-manager guard (`npx only-allow pnpm`), apart because
-  the owner may rule it benign (`GUARDS_COUNT`);
+- **`guard`**: the same for a package-manager guard (`npx only-allow pnpm`), apart so it can
+  be dropped on its own (`GUARDS_COUNT`);
 - **`npm`**: `npm install <name>` of packages that are not dependencies (`98router`'s runtime
   under `~/.9router`).
 
@@ -53,9 +64,8 @@ network; a command word in a JavaScript string that is only shown or kept as dat
 that it does (v2).
 
 MEDIUM, weight 3, and never explained away: `npm.install-explained` explains the install
-rules only, and since v5 no download shape at all (S2, S6 removed). Only new or changed install
-code counts (`ONLY_WHEN_CHANGED`), as for the other install rules. Measured in
-`docs/stages/ast.md` and `docs/proposals/precision-round6-R.md`."""
+rules only, and since v5 no download shape at all (S2, S6 removed). Measured in
+`docs/stages/ast.md`, `docs/proposals/precision-round6-R.md` and decision 0035."""
 
 from __future__ import annotations
 
@@ -77,10 +87,6 @@ MAX_SHOWN: Final = 3
 # POSIX shell scripts, where `lang.shell.fetched_as_data` reads a `curl`/`wget` capture (v5).
 SHELL_SUFFIXES: Final = (".sh", ".bash", ".zsh")
 SNIPPET_RADIUS: Final = 70
-# Every version whose install code downloads counts, changed or not: under the strict ruling
-# each such version is unwanted (measured: +10 unwanted versions, 0 benign more than with
-# only changed install code, `docs/proposals/precision-round6-R.md`).
-ONLY_WHEN_CHANGED: Final = False
 
 # Where a command starts: the start of a string or a line, or after `&&`, `||`, `;`, `|`, `(`,
 # `$(`; a sentence naming one ("Install it with: pip install x") doesn't start a command.
@@ -102,7 +108,7 @@ FETCH_ARGV: Final = re.compile(
 )  # fmt: skip
 # Commands that fetch third-party code themselves. `webdriver-manager update` (v2, round 8 R):
 # Protractor's driver manager downloads chromedriver, geckodriver and the Selenium server
-# from their projects' hosts (`@percy/protractor@2.0.4-beta.0`'s `install` hook, unwanted).
+# from their projects' hosts (`@percy/protractor@2.0.4-beta.0`'s `install` hook).
 _TOOLS: Final = (
     r"(?:(?:npx|pnpx|bunx|pnpm\s+(?:exec|dlx)|yarn(?:\s+dlx)?|npm\s+exec)\s+(?:-\S+\s+)*)?"
     r"(?:(?:@playwright/test|playwright(?:-core|-chromium)?|patchright)\s+install"
@@ -151,9 +157,9 @@ NETWORK_TEXT: Final = re.compile(
 # A template expression in a URL (`https://github.com/${repo()}/releases`): read as one
 # placeholder, so the URL isn't cut at its parenthesis.
 _EXPRESSION: Final = re.compile(r"\$\{[^{}\n]{1,80}\}")
-# A Windows executable or installer started at install (decision 0015, 2026-11-10: "malicious
-# at worst, and unwanted at best"): a `.exe`/`.msi` run by the hook line or a script, `msiexec`,
-# PowerShell's `Start-Process` of one; the shells and `node` that run install code are not.
+# A Windows executable or installer started at install: a `.exe`/`.msi` run by the hook line or
+# a script, `msiexec`, PowerShell's `Start-Process` of one; the shells and `node` that run
+# install code are not.
 # Windows' own tools and the toolchains a build calls are not an installer
 # (`where.exe` to find a binary, `7z.exe` in a `case`, `icacls.exe`, `cargo.exe`).
 _SHELLS: Final = (
@@ -208,7 +214,7 @@ BIN_PACKAGES: Final = {
     "browsers": "@puppeteer/browsers",
 }
 # Package-manager guards (`npx only-allow pnpm`): the same download, reported as their own form
-# (`guard`) so the owner can drop it on its own (`GUARDS_COUNT`).
+# (`guard`) so it can be dropped on its own (`GUARDS_COUNT`).
 GUARDS: Final = frozenset({"only-allow"})
 GUARDS_COUNT: Final = True
 # Packages npm brings with it: `npx node-gyp` needs no download.
@@ -575,9 +581,9 @@ def _runs(path: str, data: bytes | None, text: str) -> Callable[[int], bool]:
 
 
 class InstallDownload(BaseRule):
-    """Install code downloads files, scripts or binaries from outside the npm registry (module
-    docstring). Added 2026-11-10 (round 6, `docs/proposals/precision-round6-R.md`), for the
-    owner's strict ruling of that day. v2 (2026-11-11, recall round 8 R): the `tool` form
+    """Install code that changed (or is new) downloads files, scripts or binaries from outside
+    the npm registry (module docstring). Added 2026-11-10 (round 6,
+    `docs/proposals/precision-round6-R.md`). v2 (2026-11-11, recall round 8 R): the `tool` form
     takes `webdriver-manager update`.
 
     v3 (2026-11-12, `docs/proposals/precision-round8-P.md` P2): in JavaScript, a `curl`,
@@ -605,17 +611,24 @@ class InstallDownload(BaseRule):
     win ? \\`irm ${INSTALL_PS1_URL} | iex\\` : \\`curl -fsSL ${INSTALL_SH_URL} | sh\\`` and only
     returns it in the lines of a notice; v3 stopped at the assignment, so the `curl` word made
     the code "reach the network" and the raw installer URLs it exports read as downloads. A
-    variable a runner is given, that is exported, or handed on further still counts."""
+    variable a runner is given, that is exported, or handed on further still counts.
+
+    v7 (2026-12-19, step 4 W11, decision 0035): only new or changed install code. No finding
+    when `CodeChange.install_unchanged is True` (W10's `funnel.install_fingerprint`: install
+    files, hook commands, `binding.gyp` commands and registry hooks all the previous
+    release's). v1-v6 reported every version whose install code downloads, changed or not
+    (`ONLY_WHEN_CHANGED` off, and when on it compared the install files only, so a changed
+    hook command with the same files read as unchanged). The text no longer cites the
+    retired "unwanted" ruling (decision 0031)."""
 
     id = "npm.install-download"
-    version = 6
+    version = 7
     severity = Severity.MEDIUM
     weight = 3.0
-    title = "Install code downloads code from outside the npm registry"
+    title = "Install code that changed (or is new) downloads code from outside the npm registry"
 
     def evaluate_code(self, change: CodeChange) -> Sequence[Finding]:
-        before = change.install_files_before
-        if ONLY_WHEN_CHANGED and before is not None and before == change.install_files:
+        if change.install_unchanged is True:
             return ()
         install = change.install
         network = install is not None and Capability.NETWORK in install.capabilities
@@ -627,10 +640,9 @@ class InstallDownload(BaseRule):
         forms = sorted({form for form, _, _, _ in found}, key=list(FORM_TEXT).index)
         return (
             self.finding(
-                "`npm install` "
+                f"{TEXT} `npm install` "
                 + "; ".join(FORM_TEXT[form] for form in forms)
-                + ". The payload is not in the registry tarball, so no rule reads it: unwanted"
-                " when an install hook does it (decision 0015, 2026-11-10).",
+                + f". {_why(change)}",
                 *(
                     Evidence(
                         kind=EvidenceKind.FILE_SPAN,
@@ -645,6 +657,21 @@ class InstallDownload(BaseRule):
         )
 
 
+TEXT: Final = (
+    "Install code that changed (or is new) downloads code from outside the npm registry; the "
+    "payload is not in the tarball."
+)
+
+
+def _why(change: CodeChange) -> str:
+    """Why the install code counts as new or changed."""
+    if change.previous_version is None:
+        return "A new package: no earlier release to compare with."
+    if change.install_unchanged is False:
+        return f"Installing it no longer runs exactly what {change.previous_version} ran."
+    return f"Its install code could not be compared with {change.previous_version}'s."
+
+
 FORM_TEXT: Final = {
     "fetch": "downloads from a third-party host (not the package's repository, its owner's "
     "repositories, its homepage or its vendor)",
@@ -657,7 +684,7 @@ FORM_TEXT: Final = {
     "downloader": "downloads a file from a host it builds at run time and unpacks it or makes "
     "it executable",
     "prebuilt": "downloads a native prebuilt (`prebuild-install`, `node-pre-gyp install`)",
-    "exe": "runs a Windows executable or installer (decision 0015: unwanted at best)",
+    "exe": "runs a Windows executable or installer",
     "guard": "has npx download and run a package-manager guard (`only-allow`) that is not one "
     "of its dependencies",
 }

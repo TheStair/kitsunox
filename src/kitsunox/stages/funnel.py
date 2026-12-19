@@ -440,8 +440,9 @@ def install_code(facts: CodeFacts, manifest: Mapping[str, Any]) -> tuple[str, ..
     (`registry:scripts.<hook>`), and `binding.gyp` when it makes the install run commands.
     Empty: installing it runs nothing. A hook that is only a shell command (`curl ... | sh`,
     `npx ...`, `echo ... >> ~/.bashrc`) names no file, yet Stage 3's install rules read its
-    command line every time (`npm.install-download`, the `ALWAYS_FORMS` of
-    `npm.install-persistence`, `npm.install-script-loader`), changed or not."""
+    command line: `npm.install-download` (since v7, step 4 W11) when the install code is new
+    or changed (`install_fingerprint`), the `ALWAYS_FORMS` of `npm.install-persistence` and
+    `npm.install-script-loader` changed or not."""
     names = dict.fromkeys(facts.install)
     names.update(
         (f"package.json:scripts.{hook}", None)

@@ -124,7 +124,7 @@ damaged database is a miss, never an error).
   the definition gate 2 uses ([static.md](static.md#install-code-unchanged-step-4-w10)), over
   the install files Stage 3 reads (with the files run as code under another name).
   `code_change` takes the base's registry metadata as `previous_manifest` (default: the base's
-  own `package.json`). No rule reads it yet; `npm.install-download` (W11) and
+  own `package.json`). `npm.install-download` v7 (W11) reads it: no finding when it is True;
   `npm.install-persistence` (W12) will.
 - **Rules** implement `CodeRule.evaluate_code(CodeChange)`. A version is flagged at MEDIUM
   or above.
@@ -158,7 +158,7 @@ is the malicious set.
 | `npm.install-explained` (v6) | the install code is a platform-binary launcher (S1), inert (S5, v3); v6 (round 6 R, the owner's strict download ruling): no download shape any more (S2, an own-release download with a checksum, and S6, an own-binary download that runs nothing it fetched, v4, [below](#v4-s6-own-binary-downloads-that-run-nothing-they-fetch-2026-11-10-round-5), removed); since v5 an update whose hook is new is judged like a new package for S1, S3 and S5 ([below](#v5-an-update-whose-install-hook-is-new-2026-11-11-round-6)), or an agent-skill copier whose copied configuration passes the three guards (S3); since v2 (2026-11-09) S3 only for copies into the project: no home-directory reference in the install code or hook line, no package loaded by name; [below](#explained-install-s1-s3-and-agent-configuration). An explanation for Stage 4, which makes the three install rules LOW | INFO | live (with Stage 4, 3,244 reported verdicts): 85 fewer reports (S1 36, S2 34, S3 15; 70 packages), all benign, 0 positives; v2: S3 keeps 23 of the 69 live versions it explained (5.6 days), +7 reports, 16 reviewed benign (14 user-wide copiers) reported again | `vm-day1`: 0 of the 433 malicious samples reported only through install rules |
 | `npm.install-inert` (v1) | a new package whose every install hook only runs package code (`node <file>`, `node -e`, chained with `&&`/`\|\|`/`;`) or a constant `echo`, that Stage 3 read in full and that reaches nothing outside the package; carries agent E's S5 guards (no Baileys `engine-requirements.js`, no `require.resolve`, no placeholder, no risky text, no deleting, readable UTF-8) and refuses probes (`PROBE_TEXT`). An explanation for Stage 4, which makes `npm.install-hook` LOW; [below](#inert-install-hooks-npminstall-inert-round-4) | INFO (weight 0) | live: see below | `vm-day1`: fires on none |
 | `npm.install-agent-user-wide` (v1) | install code that names an agent directory refers to the user's home directory (`os.homedir()`, `process.env.HOME`, `~/`, `$HOME` in the hook line, ...): it may write skills or agent settings user-wide, which the owner rules unwanted (decision 0015, addendum 2026-11-09). A reviewer's note: such code is never S3; [below](#s3-v2-copies-into-the-project-only-2026-11-09) | INFO (weight 0) | live: 311 of 479 versions whose install code names an agent directory (5.6 days), most unreported; reviewed: 148 of 202 | `vm-day1`: 1 of the 433 reported only through install rules (`aicp-tracker@1.0.7`, reported as before) |
-| `npm.install-download` (v6) | install code (or a hook command line), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included (the owner's strict ruling, 2026-11-10), in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install); never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3) | live: see the round-6 R proposal | `vm-day1`: adds findings only |
+| `npm.install-download` (v7) | new or changed install code (or a hook command line; since v7, step 4 W11, nothing when `CodeChange.install_unchanged` is True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included, in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install); never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3) | live: see the round-6 R proposal; v7: 1,033 → 314 reports in the 24-run window | `vm-day1`: adds findings only; v7: `baseline-1217` −10 (`esoftplay` follow-ons), 0 OSV-labelled |
 | `npm.install-persistence` (v7) | new or changed install code (or a hook command line; v6, round 8 R: for the `agent` form any install code, changed or not; v7, round 9 Q4: also for `shell-rc`), comments and messages aside, writes an AI agent's configuration user-wide, a shell start-up file or the persistent PATH, or installs system packages; v2 (round 5): a system-package command that JavaScript only prints, returns or keeps in a table doesn't count, an argument list (`spawnSync("sudo", ["apt-get", "install", ...])`) does; v3 (round 5 M): changing the global or system git configuration for a key that runs code or redirects data in every repository (`git config --global core.hooksPath`, `credential.helper`, `url.*.insteadOf`, ...), or writing `~/.gitconfig`; v5 (round 6 S): in JavaScript an agent path or shell start-up file counts only when its value reaches a write (`lang/flow.py`), or the install code runs an installer it cannot read; an agent CLI command kept as data does not count; [below](#install-code-that-changes-the-machine-beyond-the-project-npminstall-persistence-2026-11-09) | MEDIUM (weight 3) | live (reviewed versions with install code): see the round-4 proposal | `vm-day1`: adds findings only |
 | `npm.install-script-loader` (v2) | a shell, PowerShell or batch install script (run by a hook or started by install code) or a hook command line, comments and messages aside, fetches or decodes code and runs it, or hides it: `curl ... \| sh`, `bash -c "$(curl ...)"`, `base64 -d \| sh`, `/dev/tcp/`, `-EncodedCommand`, `irm ... \| iex`, `iex` of decoded text, `[char]` chains, `-join` reversals, `certutil -urlcache`/`-decode`, `bitsadmin /transfer`, `mshta`, `regsvr32 /i:http`, batch substring chains, code behind 100+ spaces that the hidden-code check skips; only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3); LOW (weight 1) for a download piped into a shell from the package's own site | live: 0 of the 3,716 verdicted versions change (64 have install scripts); 0 fires in a day of 2,044 hooked versions | `vm-day1`: fires on 8 malicious samples, all reported already (one, `@optimystic99/dev-utils@1.0.17`, otherwise only by `npm.install-hook`); 0 of 1,452 benign |
 | `npm.install-script-exfil` (v2) | the same scripts and hook lines pipe command output into an upload, upload a file, read the cloud metadata service, or name a credential file (SSH private key, `~/.npmrc`, `.aws/credentials`, ...); only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3) | live: as above, 0 | `vm-day1`: fires on 81; **3 newly reported** (`justgetit@1.2.4`, `ts-form-helpers` 1.0.3 and 1.0.12), 0 lost; 0 of 1,452 benign |
@@ -1627,10 +1627,12 @@ version and no `vm-day1` malicious sample changes.
 
 ### Install-time downloads: `npm.install-download` (round 6)
 
-The owner's ruling of 2026-11-10 (decision 0015, strict and final): install code (a hook or a
-file it runs, never a command the user starts) that fetches files, scripts or binaries that
-are not in the registry tarball is **unwanted**, whoever hosts them: another project's tool,
-a runtime, browsers, models, and the package's **own** binary from its own release or CDN.
+Install code (a hook or a file it runs, never a command the user starts) that fetches files,
+scripts or binaries that are not in the registry tarball, whoever hosts them: another
+project's tool, a runtime, browsers, models, and the package's **own** binary from its own
+release or CDN. (The rule came from the owner's strict ruling of 2026-11-10, decision 0015,
+that called every such version "unwanted"; decision 0031 retired that verdict, and since v7
+only new or changed install code counts, [below](#v7-only-new-or-changed-install-code-step-4-w11-2026-12-19).)
 The payload is outside the tarball, so neither the static rules nor the tarball-vs-repo
 comparison read it. Benign: the binary in the tarball, the package's own platform packages on
 the registry (S1, also a fallback that fetches one from the registry), a declared dependency's
@@ -1642,8 +1644,8 @@ own install script that npm runs by itself.
 lines blanked; in a hook line, multi-line `echo` messages blanked and a fallback that runs
 only when a shipped file is missing, `test -f dist/x || ...`, cut). It is never explained
 away: `npm.install-explained` v6 has no download shape (S2 and S6 removed). Each form is
-its own, named in the finding's explanation and evidence (`[form] snippet`), so the owner can
-weigh them apart:
+its own, named in the finding's explanation and evidence (`[form] snippet`), so they can be
+weighed apart:
 
 | Form | Fires on |
 |---|---|
@@ -1653,9 +1655,9 @@ weigh them apart:
 | `prebuilt` | `prebuild-install` or `node-pre-gyp install` (a native prebuilt from the release host) |
 | `tool` | `playwright install`, `@puppeteer/browsers install`, `camoufox fetch`, `pip`/`pipx`/`uv pip`/`cargo`/`go`/`gem install`, `skills add`, `huggingface-cli download`, `webdriver-manager update` (v2, round 8 R: Protractor's manager fetches chromedriver, geckodriver and the Selenium server; `@percy/protractor@2.0.4-beta.0`), as a command or argument list; Playwright's `cli.js install chromium` run by path |
 | `npx` | `npx`/`pnpx`/`bunx`/`pnpm dlx`/`yarn dlx`/`npm exec` of a package that is neither the package, nor one npm brings (`node-gyp`), nor a dependency installed with it (`dependencies`, `optionalDependencies`, `peerDependencies`, bundled; a few bin names mapped: `tsc` → `typescript`) |
-| `guard` | the same for `only-allow` (`npx only-allow pnpm`), apart because the owner may rule it benign (`GUARDS_COUNT`) |
+| `guard` | the same for `only-allow` (`npx only-allow pnpm`), apart so it can be dropped on its own (`GUARDS_COUNT`) |
 | `npm` | `npm install <names>` of packages that are not dependencies (`98router`'s runtime in `~/.9router`) |
-| `exe` | a Windows executable or installer started at install (decision 0015: "unwanted at best"): a `.exe`/`.msi` run by the hook line or a script, `msiexec /i`, `Start-Process` of one, or in JavaScript a variable given a `.exe` path that a runner is given; `powershell.exe`, `node.exe` and the other shells are not |
+| `exe` | a Windows executable or installer started at install: a `.exe`/`.msi` run by the hook line or a script, `msiexec /i`, `Start-Process` of one, or in JavaScript a variable given a `.exe` path that a runner is given; `powershell.exe`, `node.exe` and the other shells are not |
 
 In JavaScript a **command** string (`fetch`/`own` commands, `tool`, `npx`, `npm`) counts only
 when it is handed to a runner (`lang.javascript.handed_to_runner`, new: as an argument or in
@@ -1663,8 +1665,8 @@ an argument list of `exec*`/`spawn*`/`execa*`/`run*`/`fork`/`sh`/`shell`, throug
 templates and ternaries, or held in a variable such a call is given), never when it is
 printed, kept in a table or written into a file (`pkg.scripts.test = "npx vitest"`). A **URL**
 the code keeps counts when the install code reaches the network: a table of release assets is
-what a downloader downloads. Every version whose install code downloads counts, changed or
-not (`ONLY_WHEN_CHANGED` off): under the strict ruling each one is unwanted.
+what a downloader downloads. Until v7 every version whose install code downloads counted,
+changed or not (`ONLY_WHEN_CHANGED` off); since v7 only new or changed install code does.
 
 Measured in [the proposal](../proposals/precision-round6-R.md) (live replay with today's
 verdicts, and `vm-day1`).
@@ -1745,6 +1747,44 @@ reference handed to a runner, assigned on to another variable, used as a value (
 (cmd.length)`) or passed under its own name (`{ cmd }`) keeps the old answer. It does not
 cover P2's gloom pair any further: `@gloom-sh/terminal@0.20.9` and `gloomberb@0.20.9` were
 already cleared by v3 (see the proposal). Measured in the proposal.
+
+#### v7: only new or changed install code (step 4 W11, 2026-12-19)
+
+[Decision 0035](../decisions/0035-install-code-change-not-state.md). No finding when
+`CodeChange.install_unchanged` is True (step 4 W10: the version's install files, hook commands,
+`binding.gyp` commands and registry hooks have the previous release's
+`funnel.install_fingerprint`). A new package, an update whose previous release couldn't be
+compared (None) and changed install code (False) are read as before, and the explanation says
+which: "A new package", "Installing it no longer runs exactly what X ran", or "Its install code
+could not be compared with X's". `ONLY_WHEN_CHANGED` and its file-only comparison are gone (a
+changed hook command with the same files read as unchanged there). The text no longer cites the
+retired "unwanted" ruling. MEDIUM, weight 3, as before.
+
+Measured (`notes/step4/w11.md` on the VM):
+
+- **24-run window** (`20261217T051806Z` … `20261218T042534Z`, re-decided at Stage 4 v31 with
+  Stage 3's flag from W10's measurement on the replay copy and the follow-on cascade): 1,033 →
+  **314** releases (−719, 324 a day). The blob comparison the brief used gives the same 719
+  releases; the two flags agree on every release that carries the rule.
+- **DataDog `baseline-1217`**: with the v7 code on the 461 tuning-half samples that carry the
+  rule, **−14**, all `esoftplay` releases whose install code is their previous release's, none
+  OSV-labelled (the subset's 429 OSV-labelled samples are all still caught). `eval redecide
+  --remove npm.install-download:unchanged` counts 10 of them: it keeps the repository
+  comparison Stage 4 made only because the removed MEDIUM flagged the version
+  (`correlate.wants_repo`), and for the other 4 that comparison's LOW findings kept the score
+  at 6. Held-out half: no sample carries the rule on unchanged install code under step 3's
+  gate-2 definition (0 dropped by `redecide`; 3 are partial reads, which W10 may now compare).
+- **Offline replay** of the four step-3 runs (`ws-w11` against `ws-w10`): M1 99 → **42**
+  releases (590.1 → 250.4 a day), M2 71 → **37** items (423.2 → 220.5 a day); 57 removed, each
+  reported by this rule alone on unchanged install code (`@dubusoft/toodo` ×17,
+  `@xudesheng/conflu` ×4, `pwnterm` ×3, `@railway/cli` ×2, ...), 0 added, no labelled release
+  in the runs. The rule still fires on 7 releases (5 alone).
+- **The brief's judged sample** of 120 window reports: 39 of the 117 benign are no longer
+  reported; the likely malicious `@numkeys/rp-sdk@0.2.4` (a new package) and the two Baileys
+  forks still are.
+
+Blind spot: a payload swapped on the server behind an unchanged URL (v6 only repeated the
+report; neither version reads the payload).
 
 ### Inert install hooks: `npm.install-inert` (round 4)
 

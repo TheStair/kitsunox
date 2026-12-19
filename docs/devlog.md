@@ -2,6 +2,51 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W11: `npm.install-download` reports a change, not a state
+
+**Stage(s):** Stage 3 (`ecosystems/npm/rules/install_download.py`, v7).
+**Context:** `npm.install-download` fired on every version whose install code downloads, changed
+or not, under the retired "unwanted" ruling (decision 0015, retired by 0031). In the 24-run
+window it alone decided 72% of reports, and in 96.8% of those the install code was the
+previous release's (316 reports from one `npx only-allow pnpm` burst). Option A of the brief:
+fire only on new or changed install code, by W10's single definition.
+
+### Decisions
+- **No finding when `CodeChange.install_unchanged is True`** ([decision
+  0035](decisions/0035-install-code-change-not-state.md)). None (no base, a partial base, install
+  code not read whole) and False read as before; a new package too. The explanation says which.
+- **`ONLY_WHEN_CHANGED` deleted** with its file-only comparison: it would have read a hook whose
+  command changed (`npx only-allow pnpm` → `npx evil-pkg`) with the same files as unchanged.
+  W10's fingerprint covers hook commands, registry hooks and gyp commands.
+- **Dropped, not demoted to LOW**: the evidence is on the report of the release that added or
+  changed the download; a LOW would still feed the generic LOW score and the queue.
+- **Text rewritten** without "unwanted" or the 0015 ruling (module, `exe` form, title).
+
+### Challenges
+- **`eval redecide` undercounts this cut (10 vs 14 on DataDog).** It re-decides with the
+  stored repository comparison, but Stage 4 compares the repository only for a flagged version
+  (`correlate.wants_repo`); without the install-download MEDIUM, four more `esoftplay` releases
+  lose their `repo.*` LOW findings and drop to score 4.
+  - **Resolution:** measured with the real code on the tuning half (`eval run --subset tune`
+    on the 461 samples carrying the rule): −14, all `esoftplay`, 0 OSV-labelled. Noted for
+    W12/W13, which plan to use redecide for removals.
+- **The 24-run baseline replay was never run** (W2 open issue), so the 24-run acceptance is a
+  re-decision of the window's reports with Stage 3's flag, not a replay.
+
+### Evaluation snapshot
+- 24-run window: 1,033 → 314 reported releases (−719, 1,066 → 324 a day); identical to the
+  brief's blob-comparison estimate, release for release.
+- Offline replay of the four step-3 runs against W10: M1 99 → 42 (590 → 250 a day), M2 71 →
+  37 (423 → 221 a day), 57 removed, 0 added.
+- DataDog: tuning half −14 (`esoftplay`), 0 OSV-labelled; held-out: no sample carries the rule
+  on unchanged install code under step 3's gate-2 definition (3 partial reads unknown; no look).
+  Details: `notes/step4/w11.md` on the VM.
+
+### Open questions / next steps
+- Blind spot (decision 0035): a payload swapped behind an unchanged URL is not seen; v6 only
+  repeated the report and never read the payload either.
+- W12 does the same for `npm.install-persistence`'s `ALWAYS_FORMS`.
+
 ## 2026-12-19: step 4 W10: one definition of "install code unchanged"
 
 **Stage(s):** the funnel (`stages/funnel.py`: `install_fingerprint`, gate 2's `CodeDiff`),
