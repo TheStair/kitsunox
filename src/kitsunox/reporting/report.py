@@ -227,12 +227,13 @@ def write_report(run_dir: Path, report: Report) -> Path:
 def score_rule(entry: ReportEntry) -> str:
     """How `entry.score` adds up, in words: the cap on LOW findings is named when it applied.
     A report written before the cap (Stage 4 version 7) has the plain sum; one written from
-    version 7 to 28 capped every rule with only LOW findings, not just the generic ones."""
+    version 7 to 28 capped every rule with only LOW findings, not just the generic ones, as
+    `scoring.LOW_ONLY_MODE` `J` does (and `K2` without two account signals)."""
     plain = "Each rule counts once, at its largest weight"
     if sum(t.weight for t in entry.score_terms) <= entry.score:
         return f"{plain}."
-    terms = ((t.rule_id, t.severity == Severity.LOW, t.weight) for t in entry.score_terms)
-    if math.isclose(combine(terms), entry.score):
+    terms = [(t.rule_id, t.severity == Severity.LOW, t.weight) for t in entry.score_terms]
+    if math.isclose(combine(terms, mode="0028"), entry.score):
         generic = ", ".join(sorted(GENERIC_LOW))
         return (
             f"{plain}; the generic Stage 2 rules ({generic}) with only LOW findings together "

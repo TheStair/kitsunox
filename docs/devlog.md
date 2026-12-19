@@ -2,6 +2,54 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W14: the LOW-only path (`npm.publisher.unfamiliar` v3, owner question 2)
+
+**Stage(s):** Stage 1 (`npm.publisher.unfamiliar` v3), Stage 4 scoring (`LOW_ONLY_MODE`).
+**Context:** Decision 0028 (step 3, the owner's request) lets LOW findings outside the generic
+Stage 2 regexes count in full, so a takeover's metadata signals can report together. In the
+24-run window those LOW-only reports were mostly CI releases: 13 of the 14 reports carrying
+`npm.publisher.unfamiliar` were published by `GitHub Actions` through trusted publishing,
+whose publisher is never a listed maintainer. The design offered two wider levers, J (cap
+every LOW-only rule, as before 0028) and K2 (keep 0028 only with two account signals), for the
+owner to choose.
+
+### Decisions
+- **v3: no finding on trusted publishing with provenance.** Both are the registry's record; a
+  stolen token can make neither. Trusted publishing without provenance (`@agentgates/cli`)
+  still fires, as the brief asks. The previous release's publisher doesn't matter.
+- **0028 stays; J and K2 are one constant, `scoring.LOW_ONLY_MODE`, not switched.** `score`
+  and `combine` take the mode (the old `cap_every_low` flag became mode `J`), `eval redecide
+  --low-only-mode` measures it, and a hypothesis property holds `J <= mode <= 0028`. K2 counts
+  an account rule at any severity above INFO, so a MEDIUM downgrade is a signal too.
+- **Measured with real replays per mode**, not only re-decisions: the mode also moves gate 1
+  and the funnel's signal bar, which a re-decision of Stage 4 alone would miss. The replay
+  used frozen copies of the tree with the constant set to each mode, and warm Stage 2/3
+  caches from `ws-w13` (W14 changes neither stage).
+
+### Challenges
+- **DataDog has hijacked-CI samples.** 6 malicious samples (2 tuning, 4 held out) were
+  published by trusted publishing with provenance and carry this rule. None changes outcome:
+  removing the rule everywhere drops 0 samples, and gate 1 re-run without it loses none.
+  Provenance stays a baseline signal, not an all-clear (threat model).
+- **Float order.** The new properties compare scores summed in different orders (weights such
+  as 0.3); the explore profile found a last-bit difference in the existing 0028 property too.
+  Comparisons now allow 1e-9.
+
+### Evaluation snapshot
+- 24-run window on top of W13 (201 releases, 207.5 a day): v3 **190 (-11)**; then J 149
+  (-41), K2 168 (-22). Without v3, J -52 and K2 -22 (the brief: about -45 and -22). None of
+  the removed releases carries an OSV label.
+- Replay of the four step-3 runs: v3 removes `byrote@0.2.1`, **M1 184.8 -> 178.8, M2 155 ->
+  149 a day**; the rule fires on 79 versions instead of 282. J and K2 change no further report there (the runs' one LOW-only report is
+  v3's), but move the shadow gates of 81 and 63 unreported versions.
+- DataDog (step 3's dump, W11/W12 cuts): v3 0 lost; J and K2 each 4 tuning-half `esoftplay`
+  follow-ons, 0 held out, 0 OSV-labelled.
+
+### Open questions / next steps
+- Owner question 2: switch to K2 (-22 window releases, about -23 a day; keeps the takeover
+  shape) or J (-41, about -42 a day; drops it), or keep 0028. A switch should also bump
+  `correlate.STAGE_VERSION` and the gates' fingerprint: both decide with `score`. Notes: `/srv/kitsunox/notes/step4/w14-low-only.md` (VM).
+
 ## 2026-12-19: step 4 W13: misfire fixes, one rule at a time
 
 **Stage(s):** Stages 1-4 (one rule per commit: `npm.dependency.missing` v4,

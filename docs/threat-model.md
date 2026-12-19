@@ -36,7 +36,11 @@ separately for each shape, because a dataset dominated by shape B can hide poor 
 - Can produce **valid provenance**. A hijacked CI workflow that uses trusted publishing yields a
   legitimate Sigstore attestation; provenance proves *which pipeline* built the package, not that
   the code is benign. Provenance is therefore a *baseline* signal (did it change?), never an
-  all-clear.
+  all-clear. One narrow use (step 4 W14): `npm.publisher.unfamiliar` v3 doesn't call the CI
+  identity (`GitHub Actions`) an unfamiliar publisher when the registry records trusted
+  publishing *and* provenance. That rule never separated a hijacked workflow from an ordinary
+  move to CI; such a release still meets every code rule and the repository comparison (6
+  DataDog malicious samples have this shape, and none changes outcome without the rule).
 - Knows common static detections and may obfuscate, split payloads, fetch a second stage at
   runtime, or delay execution.
 

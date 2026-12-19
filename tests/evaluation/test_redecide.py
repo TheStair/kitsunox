@@ -78,9 +78,19 @@ def test_reports_follows_decide_unless_weak_or_capped() -> None:
     assert not weak.reports(medium)
     assert weak.reports([finding(weak_rule, Severity.HIGH, 5.0)])
     assert weak.reports(medium + lows[:2])  # 3 + 2 + 2 >= 6
-    capped = Cuts(low_cap_all=True)
+    capped = Cuts(low_only_mode="J")
     assert none.reports(lows) and not capped.reports(lows)  # 6 -> min(6, 3)
-    assert capped.labels == ("low-cap-all",)
+    assert capped.labels == ("low-only-mode J",) and not capped.empty
+    assert Cuts(low_only_mode="0028").empty  # the mode as built
+    k2 = Cuts(low_only_mode="K2")
+    assert not k2.reports(lows)  # no account rule: as J
+    account = [
+        finding("npm.publisher.unfamiliar", Severity.LOW, 1.0),
+        finding("npm.maintainer.added", Severity.LOW, 1.0),
+        finding("npm.provenance.githead-dropped", Severity.LOW, 2.0),
+        finding("npm.dependency.added", Severity.LOW, 2.0),
+    ]
+    assert k2.reports(account) and not capped.reports(account)  # two account rules: as 0028
     assert Cuts(cuts=(Cut.parse("demote", "a"),), weak=frozenset({"b"})).labels == (
         "demote a",
         "weak b",
@@ -234,6 +244,13 @@ def test_cli_redecide(data: DataDir, tmp_path: Path) -> None:
     args = ["eval", "redecide", "d", "--data-dir", str(data.root)]
     ran = runner.invoke(app, [*args, "--remove", f"{DOWNLOAD}:unchanged", "--low-cap-all"])
     assert ran.exit_code == 0, ran.output
+    assert "low-only-mode J" in ran.output
+    k2 = runner.invoke(app, [*args, "--low-only-mode", "K2"])
+    assert k2.exit_code == 0 and "low-only-mode K2" in k2.output
+    same = runner.invoke(app, [*args, "--low-only-mode", "J", "--low-cap-all"])
+    assert same.exit_code == 0 and "low-only-mode J" in same.output
+    clash = runner.invoke(app, [*args, "--low-only-mode", "K2", "--low-cap-all"])
+    assert clash.exit_code == 2 and "--low-cap-all is --low-only-mode J" in clash.output
     assert "| tune/malicious | 1 | 1 (20261201T000000Z) | 0 |" in ran.output
     assert "| held/malicious | 1 |" in ran.output
     assert f"datadog:npm:{HELD_NAMES[0]}" not in ran.output

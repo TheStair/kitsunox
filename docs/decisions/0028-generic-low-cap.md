@@ -117,3 +117,66 @@ isn't counted.
 - Stage 4 `STAGE_VERSION` 29. `kitsunox rescore` applies it to earlier runs.
 - The step 3 funnel's gates (W3 on) are to use the same `score` for their `signal` bar, so
   the gates and the report decision agree on what a LOW sum is worth.
+
+## Addendum (2026-12-19, step 4 W14): the LOW-only path, built as a switch
+
+**Status:** decision 0028 stays switched on, as the owner asked in step 3. Owner question 2 of
+step 4 asks whether to switch to one of two alternatives, built and measured here.
+**Code:** `core/scoring.py` (`LOW_ONLY_MODE`, `LOW_ONLY_MODES`, `ACCOUNT_RULES`,
+`K2_ACCOUNT_SIGNALS`, `caps_every_low`; `score` and `combine` take a `mode`),
+`evaluation/redecide.py` and `eval redecide --low-only-mode`, `reporting/report.py`
+(`score_rule` names the 0028 cap only when the 0028 formula explains the score). No stage
+version changes: the mode switched on is unchanged.
+
+**The modes.** One constant, `LOW_ONLY_MODE`:
+
+- `"0028"` (on): only the generic Stage 2 regexes share the cap of 3.
+- `"J"`: every LOW-only rule shares it, as stage versions 7-28 did. LOW findings alone never
+  report a version.
+- `"K2"`: as `"J"`, unless at least two account rules fired (`ACCOUNT_RULES`:
+  `npm.publisher.unfamiliar`, `npm.maintainer.added`, `npm.dormant-revived`,
+  `npm.provenance.githead-dropped`, `npm.publish-method.downgrade`; any finding above INFO,
+  so a MEDIUM downgrade counts too), when it is `"0028"`. The takeover shape above still
+  reports; a LOW sum without two account signals doesn't.
+
+A hypothesis property holds `J <= mode <= 0028` for every mode, so either alternative only
+takes reports away. `score` is also gate 1's and the funnel's signal bar (`GATE_SCORE`), so a
+switch moves the gates with Stage 4.
+
+**`npm.publisher.unfamiliar` v3 first** (the cheaper fix the design chose instead of J): no
+finding when the release was published by trusted publishing with provenance. 13 of the 14
+reports carrying the rule in the 24-run window were `GitHub Actions` through trusted
+publishing ([stages/triage.md](../stages/triage.md)).
+
+**Measured** (the 24-run window re-decided on top of W13's 201 releases; the offline replay of
+the four step-3 runs against W13's; DataDog `baseline-1217` re-decided from step 3's `full`
+dump with W11/W12's cuts, `--remove npm.install-download:unchanged --remove
+npm.install-persistence:unchanged`):
+
+| | 24 runs: releases (a day) | removed (packages) | replay M1 / M2 a day | DataDog lost beyond W11/W12 | of them OSV-labelled |
+|---|---|---|---|---|---|
+| W13 (before W14) | 201 (207.5) | - | 184.8 / 155 | - | - |
+| v3, `"0028"` (shipped) | 190 (196.1) | -11 (11) | 178.8 / 149 | 0 | 0 |
+| v3, `"J"` | 149 (153.8) | -52 (39) | 178.8 / 149 | 4 (tune: `esoftplay` x4) | 0 |
+| v3, `"K2"` | 168 (173.4) | -33 (31) | 178.8 / 149 | 4 (tune: the same `esoftplay` x4) | 0 |
+
+- On top of v3 as shipped: **J -41, K2 -22** (190 -> 149 and 168). Without v3, J removes the
+  same 52 releases and K2 22 (the brief expected about -45 and about -22). With v3, K2's 33
+  are v3's 11, K2's own 22 (3 in both) and 3 whose second account signal was the CI
+  publisher that v3 no longer counts (`rfe-mcp@0.4.0`, `usabl@0.3.0-rc.1`,
+  `@hewntools/cli@0.4.16`).
+- None of the 52 releases J removes carries an OSV label (newest label set,
+  `20261218T213033Z`).
+- The four replayed runs hold one LOW-only report (`byrote@0.2.1`, score 6 with
+  `GitHub Actions` as the unfamiliar publisher); v3 removes it, so J and K2 change no report
+  there. Both move the shadow gates: on 81 (J) and 63 (K2) of the 16,187 versions the score
+  or a gate code changes (J: 1 gate-1 drop and 6 gate-3 drops in enforce mode; K2: 6 gate-3
+  drops), none of them reported.
+- DataDog: J and K2 alone drop nothing; on top of W11/W12's cuts they drop the same 4
+  `esoftplay` follow-on releases on the tuning half (0 held-out, 0 OSV-labelled), whose score
+  after cut A rests on non-generic LOW findings. Gate 1 re-run on every sample's Stage 1
+  findings under each mode (and with v3) loses no sample. Removing
+  `npm.publisher.unfamiliar` everywhere (an upper bound for v3) drops 0 samples.
+
+**Not switched.** The owner decides. J undoes what 0028 was for (the takeover shape can't report
+on LOW signals); K2 keeps that shape and costs about half of J's cut.

@@ -31,6 +31,7 @@ from kitsunox.ecosystems.npm.rules.metadata import (
     dependency_repository,
     dependency_source,
     npm_local_path,
+    trusted_ci,
 )
 from kitsunox.stages.triage import (
     MIN_GROWTH_BYTES,
@@ -634,6 +635,68 @@ def test_unfamiliar_publisher() -> None:
     assert finding.evidence[0].after == "mallory"
     no_list = snap("1", publisher="alice")
     assert UnfamiliarPublisher().evaluate(change(snap("2", publisher="eve"), no_list), CTX) == []
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        # 9router-katca1, mircc, rysk (24-run window): a person published the previous
+        # release, the repository's CI this one
+        {"publisher": "lunachan12"},
+        # ... or another CI identity published it
+        {"publisher": "ci-bot", "trusted_publisher": "gitlab", "has_provenance": True},
+    ],
+)
+def test_trusted_publishing_with_provenance_is_familiar(before: dict[str, Any]) -> None:
+    """v3 (step 4 W14): the registry records trusted publishing and provenance; moving to CI
+    through OIDC is the opposite of a takeover, whoever published the previous release."""
+    old = snap("0.6.3-katca1.3", maintainers=("lunachan12",), **before)
+    new = snap(
+        "0.6.3-katca1.4",
+        publisher="GitHub Actions",
+        trusted_publisher="github",
+        has_provenance=True,
+        maintainers=("lunachan12",),
+    )
+    assert trusted_ci(new.publish)
+    assert UnfamiliarPublisher().evaluate(change(new, old), CTX) == []
+
+
+@pytest.mark.parametrize(
+    "publish",
+    [
+        # @agentgates/cli@0.194.0: trusted publishing without provenance (a private repository)
+        {"trusted_publisher": "github"},
+        # provenance from CI running `npm publish --provenance` with an account's own token
+        {"has_provenance": True},
+        {},
+    ],
+)
+def test_a_new_publisher_without_trusted_publishing_and_provenance_fires(
+    publish: dict[str, Any],
+) -> None:
+    """v3 needs both records: either alone, or neither, is still an unfamiliar publisher."""
+    old = snap("1.0.0", publisher="alice", maintainers=("alice",))
+    new = snap("1.0.1", publisher="GitHub Actions", maintainers=("alice",), **publish)
+    assert not trusted_ci(new.publish)
+    (finding,) = UnfamiliarPublisher().evaluate(change(new, old), CTX)
+    assert (finding.severity, finding.weight, finding.rule_version) == (Severity.LOW, 1.0, 3)
+
+
+def test_the_takeover_shape_still_has_an_unfamiliar_publisher() -> None:
+    """Decision 0028's shape: a dormant package revived by a publisher new to it, by hand. The
+    v3 exemption needs the registry's trusted-publishing record, which a stolen token can't
+    give."""
+    old = snap("1.0.0", publisher="alice", maintainers=("alice",), git_head="46bee3dea75e")
+    new = snap(
+        "1.1.0",
+        {"dependencies": {"kx-new": "^1.0.0"}},
+        publisher="mallory",
+        maintainers=("alice", "mallory"),
+        published_at=T0 + timedelta(days=400),
+    )
+    rules = {f.rule_id for r in RULES for f in r.evaluate(change(new, old), CTX)}
+    assert {"npm.publisher.unfamiliar", "npm.maintainer.added", "npm.dormant-revived"} <= rules
 
 
 def test_maintainer_added() -> None:

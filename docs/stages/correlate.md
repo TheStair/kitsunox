@@ -921,6 +921,17 @@ its truth: never in the OSV matrices, and not in the headline when there is no v
   entirely would add 86 ([decision 0028](../decisions/0028-generic-low-cap.md)). A
   `WEAK_ALONE` MEDIUM (weight 3) with three generic LOWs still reaches 6. Reports say when the
   cap applied. The CLI lists reported versions by score.
+- **Which LOW-only rules share the cap** (`core/scoring.LOW_ONLY_MODE`, step 4 W14, owner
+  question 2): `"0028"`, the generic regexes only (above), is the mode switched on. Two
+  others are built, measured and left for the owner: `"J"` caps every LOW-only rule together
+  (stage versions 7-28: LOW findings alone never report), and `"K2"` does the same unless at
+  least two account rules fired (`ACCOUNT_RULES`: `npm.publisher.unfamiliar`,
+  `npm.maintainer.added`, `npm.dormant-revived`, `npm.provenance.githead-dropped`,
+  `npm.publish-method.downgrade`; any finding above INFO), when it is `"0028"`. So a
+  takeover's metadata signals still report under K2, and a LOW sum without them doesn't. No
+  mode scores above `"0028"` (a hypothesis property), so either only removes reports. Gate 1
+  and the funnel's signal bar use the same `score`, so a switch moves them together. Measured
+  costs and gains: [decision 0028, addendum](../decisions/0028-generic-low-cap.md#addendum-2026-12-19-step-4-w14-the-low-only-path-built-as-a-switch).
 
 ## Repository comparison (`stages/repo.py`)
 
