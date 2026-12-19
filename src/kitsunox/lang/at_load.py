@@ -32,6 +32,7 @@ its `main`, in a loop started at load.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from functools import cache
 from typing import Final
@@ -295,3 +296,64 @@ def _literal(node: ts.Node) -> str:
         parts = (node.child_by_field_name("left"), node.child_by_field_name("right"))
         return "".join(_literal(p) or "…" if p is not None else "" for p in parts)
     return ""
+
+
+# Calls that reach the network (step 4 W13f, `npm.canary-callback` v2): `fetch(...)`,
+# `axios(...)`, `got(...)`, `needle(...)`; a DNS lookup or socket (`dns.lookup`,
+# `dns.resolve4`, `net.connect`, `tls.connect`, `createConnection`, `sendBeacon`); and
+# `get`/`post`/`put`/`request` on something named like an HTTP client (`https.get`,
+# `require("http").request`, `axios.post`). `new WebSocket(...)` and `new XMLHttpRequest()` too.
+NETWORK_FUNCTIONS: Final = frozenset({"fetch", "axios", "got", "needle", "request"})
+NETWORK_METHODS: Final = frozenset(
+    {
+        "lookup",
+        "resolve4",
+        "resolve6",
+        "resolveTxt",
+        "resolveAny",
+        "resolveCname",
+        "connect",
+        "createConnection",
+        "sendBeacon",
+    }
+)
+HTTP_METHODS: Final = frozenset({"get", "post", "put", "request"})
+_HTTP_CLIENT: Final = re.compile(
+    r"\bhttps?\b|http2|axios|\bgot\b|needle|superagent|undici|\brequest\b", re.IGNORECASE
+)
+_NETWORK_QUERY: Final = """
+(call_expression function: (identifier) @name) @call
+(call_expression
+  function: (member_expression object: (_) @object property: (property_identifier) @name)) @call
+(new_expression constructor: (identifier) @name) @call
+"""
+
+
+@cache
+def _network_query(language: ts.Language) -> ts.Query:
+    return ts.Query(language, _NETWORK_QUERY)
+
+
+def network_calls(root: ts.Node, language: ts.Language) -> Iterator[ts.Node]:
+    """Each call that reaches the network (`NETWORK_FUNCTIONS`, `NETWORK_METHODS`, an HTTP
+    client's `HTTP_METHODS`, `new WebSocket`/`XMLHttpRequest`) and runs at load, in source
+    order."""
+    reach = _Reach(root, _queries(language)[1])
+    for _, match in sorted(
+        ts.QueryCursor(_network_query(language)).matches(root),
+        key=lambda m: m[1]["call"][0].start_byte,
+    ):
+        call, name = match["call"][0], _text(match["name"][0])
+        target = match.get("object")
+        if call.type == "new_expression":
+            network = name in ("WebSocket", "XMLHttpRequest")
+        elif target is None:
+            network = name in NETWORK_FUNCTIONS
+        else:
+            network = (
+                name in NETWORK_METHODS
+                or name in NETWORK_FUNCTIONS
+                or (name in HTTP_METHODS and bool(_HTTP_CLIENT.search(_text(target[0]))))
+            )
+        if network and reach.runs(call):
+            yield call

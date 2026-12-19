@@ -20,10 +20,10 @@ a whole quoted host, or a lookup command's argument, and that code uses the netw
 (`NETWORK_USE`). Hosts `static.exfil-endpoint` already reports (the public OAST services)
 are left to it.
 
-MEDIUM, weight 3. A canary that only sends "it ran" is a marker-only probe, unwanted with the
-`probe` tag by the owner's ruling (decision 0015 addendum of 2026-11-08); one that also sends
-the user, host name or files is malicious. The finding says which host and where; the
-reviewer decides which. Measured in `docs/proposals/gap-fixes-round11-N2.md` (P7).
+MEDIUM, weight 3. A canary that only sends "it ran" is a marker-only probe; one that also
+sends the user, host name or files is malicious. The finding says which host and where; the
+reviewer decides which. Measured in `docs/proposals/gap-fixes-round11-N2.md` (P7). Since v2
+(step 4 W13f) the call must run at load or install (`CanaryCallback`).
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity, Vers
 from kitsunox.core.rules import BaseRule
 from kitsunox.ecosystems.npm.entry import load_sources
 from kitsunox.ecosystems.npm.install import install_commands, install_sources
+from kitsunox.lang.javascript import in_comment, language_for, network_at_load
 from kitsunox.rules.static import ExfilEndpoint
 
 MAX_FILES: Final = 6
@@ -97,10 +98,21 @@ def _host(match: re.Match[str]) -> str:
 
 class CanaryCallback(BaseRule):
     """A tiny package's loaded or installed code calls a random-id callback host (module
-    docstring)."""
+    docstring).
+
+    v2 (step 4 W13f, 2026-12-19): in JavaScript the call must run when the file is loaded or
+    run (`lang.javascript.network_at_load`: a network call, or a command that reaches the
+    network, that `lang.at_load` finds running at load), and the host must not sit in a
+    comment. A probe phones home on import or install; an SDK's host is called inside a
+    function the user calls. `magpie-blueregion` 0.1.1/0.1.2 and `magpie-volcano-gateway`
+    0.1.3/0.2.0 keep a Volcano Engine API gateway host (`<id>.apigateway-cn-beijing.
+    volceapi.com`) as a constant; `@messagebird/sdk` names a SIP trunk host in a doc comment.
+    Hook command lines and shell scripts run at install, as before. Known limit: a call that
+    runs at load only through another file's call to one of this file's functions is not
+    seen."""
 
     id = "npm.canary-callback"
-    version = 1
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Tiny package that calls a random-id callback host (a probe's canary)"
@@ -118,7 +130,15 @@ class CanaryCallback(BaseRule):
         for path, text in texts.items():
             if not NETWORK_USE.search(text):
                 continue
+            language = language_for(path) if path in sources else None
+            data = sources.get(path, b"")
+            if language is not None and not network_at_load(data, language):
+                continue  # v2: no network call runs when the file is loaded or run
             for match in canary_hosts(text):
+                if language is not None and in_comment(
+                    data, language, len(text[: match.start()].encode("utf-8"))
+                ):
+                    continue  # v2: a host in a comment is called by nothing
                 line = text.count("\n", 0, match.start()) + 1
                 start = max(0, match.start() - SNIPPET_RADIUS)
                 snippet = " ".join(text[start : match.end() + SNIPPET_RADIUS].split())
@@ -134,9 +154,8 @@ class CanaryCallback(BaseRule):
                 + ", ".join(f"`{h}`" for h in hosts[:MAX_EVIDENCE])
                 + f" from code that loading or installing it runs ({where}): a host named by a "
                 "random id, the callback canary that dependency-confusion and SSRF probes use "
-                "to learn that their package ran. A marker-only callback is unwanted (a "
-                "research probe); one that also sends the user, host name or files is "
-                "malicious (decision 0015).",
+                "to learn that their package ran. A marker-only callback is a research "
+                "probe; one that also sends the user, host name or files is malicious.",
                 *(
                     Evidence(
                         kind=EvidenceKind.MANIFEST_FIELD

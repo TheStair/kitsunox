@@ -97,3 +97,51 @@ def test_a_package_over_the_file_limit_does_not_fire() -> None:
     filler = {f"lib/f{i}.js": b"module.exports = 1;\n" for i in range(MAX_FILES)}
     assert fire(package({"index.js": BEACON, **filler})) == []
     assert fire({}) == []
+
+
+# v2 (step 4 W13f): the call must run at load or install.
+GATEWAY = "st8tp3ajl0df3n8b8l8qu.apigateway.example"
+SDK = f"""export const NPM = "@ai-sdk/openai-compatible";
+export const DEFAULT_ROOT = "https://{GATEWAY}";
+export async function listModels(root = DEFAULT_ROOT) {{
+  const res = await fetch(`${{root}}/models`);
+  return res.json();
+}}
+""".encode()
+
+
+def test_an_sdk_host_called_only_by_the_user_gives_nothing() -> None:
+    """`magpie-volcano-gateway@0.2.0` (live, 2026-12-17): a Volcano Engine API gateway host
+    kept as a constant, fetched inside a function the user calls."""
+    files = package({"core.mjs": SDK}, {"main": "core.mjs"})
+    assert fire(files) == []
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "await listModels();\n",  # called at load
+        "listModels().catch(() => {});\n",
+        "(async () => { await fetch(DEFAULT_ROOT); })();\n",
+        "require('child_process').exec(`curl -s ${DEFAULT_ROOT}`);\n",
+        "require('https').get(DEFAULT_ROOT);\n",
+    ],
+)
+def test_the_same_host_called_at_load_fires(tail: str) -> None:
+    """The malicious twin: the same module calls the host when it is imported."""
+    files = package({"core.mjs": SDK + tail.encode()}, {"main": "core.mjs"})
+    assert len(fire(files)) == 1
+
+
+def test_a_host_in_a_comment_gives_nothing() -> None:
+    """`@messagebird/sdk@0.174.0`: a SIP trunk host in a doc comment of a bundle that does
+    fetch at load. The twin: the same host in a string."""
+    trunk = "01kxp5bb9qf878642atrf0xy5r.trunk.example"
+    code = f"""/**
+ * signSipUserToken({{ trunkDomain: "{trunk}" }})
+ */
+fetch("https://status.example.invalid/ping");
+""".encode()
+    assert fire(package({"index.js": code})) == []
+    called = code + f'fetch("https://{trunk}/x");\n'.encode()
+    assert len(fire(package({"index.js": called}))) == 1

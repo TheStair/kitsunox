@@ -35,7 +35,7 @@ import tree_sitter_javascript as tsjs
 import tree_sitter_typescript as tsts
 
 from kitsunox.core.models import Record
-from kitsunox.lang.at_load import commands, identity_reads
+from kitsunox.lang.at_load import commands, identity_reads, network_calls
 from kitsunox.lang.fold import (
     BROWSER_GLOBALS,
     CANONICAL_NAMES,
@@ -1295,6 +1295,44 @@ _STATEMENT_PARENTS: Final = frozenset(
         "switch_case",
     }
 )
+
+
+def network_at_load(content: bytes, language: str) -> bool:
+    """Whether loading (or running) the file reaches the network: a network call
+    (`lang.at_load.network_calls`) or a command (`lang.at_load.commands`) that runs at load
+    (step 4 W13f)."""
+    if len(content) > MAX_SOURCE_BYTES:
+        return True  # not parsed: as if it did
+    parser, _ = _parser(language)
+    root = parser.parse(content).root_node
+    lang = _language(language)[0]
+    if next(network_calls(root, lang), None) is not None:
+        return True
+    return any(not text or _NETWORK_COMMAND.search(text) for text, _ in commands(root, lang))
+
+
+# A command that reaches the network (`network_at_load`); a command whose text can't be read
+# (`""`) counts too.
+_NETWORK_COMMAND: Final = re.compile(
+    r"\b(?:curl|wget|nslookup|dig|ping|host|nc|ncat|Invoke-WebRequest|Invoke-RestMethod|iwr"
+    r"|irm)\b",
+    re.IGNORECASE,
+)
+
+
+def in_comment(content: bytes, language: str, offset: int) -> bool:
+    """Whether the byte at `offset` is inside a comment."""
+    if len(content) > MAX_SOURCE_BYTES:
+        return False
+    parser, _ = _parser(language)
+    node: ts.Node | None = parser.parse(content).root_node.descendant_for_byte_range(
+        offset, offset + 1
+    )
+    while node is not None:
+        if node.type in ("comment", "html_comment"):
+            return True
+        node = node.parent
+    return False
 
 
 def shown_not_run(content: bytes, language: str, offset: int) -> bool:
