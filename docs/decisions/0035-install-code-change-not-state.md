@@ -150,3 +150,38 @@ Measured (`notes/step4/w12.md` on the VM):
   a day), M2 37 → **30** items (221 → 179 a day); 7 removed, each reported by this rule alone,
   0 added. Across all 16,187 versions only this rule's findings (21 → 2) and the INFO
   `repo.compared` of a no-longer-flagged version change.
+
+## Addendum 2026-12-19: form continuity, `npm.install-download` v9 (step 4 W15, option P)
+
+**Code:** `ecosystems/npm/rules/install_download.py` (`continued`, `identity`, `tool_word`,
+`CONTINUED_FORMS`); `stages/ast.py` (`CodeChange.manifest_before`, the previous release's
+registry metadata, given with its install files).
+
+v7 stops the report when the install code is unchanged. A changed release whose install code
+still downloads the package's own binary from the same repository is reported again, though
+how and from whose host it downloads is what the previous release did (`@everme/cli`,
+`@onreza/nrz`, `@controlisai/recall-mcp-gateway`: a new version string in the download URL,
+or a refactored downloader).
+
+v9, on an update with a base: a finding whose forms are only `own`, `prebuilt`, `tool` or
+`guard` is LOW, weight 1 (outside `GENERIC_LOW`), when the previous release's install code,
+read the same way (`downloads()` on its install files and hook commands), had every one of
+those forms; for `own` the identity is the previous release's (declared repository, homepage
+host, author and maintainer names); for `tool` every tool word was there. Everything else
+stays MEDIUM: `fetch`, `downloader`, `npx`, `npm`, `exe`, a new package, a base not read, a
+form the previous release didn't have, and any change of identity, including a repository or
+homepage declared for the first time.
+
+**Not an allowlist.** Whoever publishes a release sets `repository` and `homepage`; they
+can't rewrite the releases before it. Continuity with the previous release is the check.
+**Blind spot, one step wider than the one above:** an attacker who controls both the
+repository (or host) the package already downloads from and the npm release gets LOW, weight 1,
+for a changed downloader that keeps the same form and identity. It still adds 1 to the score,
+and every other rule reads the release.
+
+Measured (`notes/step4/w15.md` on the VM): the offline replay of the four step-3 runs, M2 149.0
+→ 131.1 items a day (−3 releases, 0 added); the 24-run window on top of W14's cut, 158 → 148
+package-day items (−10.3 a day; −7 with only the rule's recorded findings replaced), 0 removed
+releases OSV-labelled; DataDog, 0 tuning-half samples lost with the real code (4 carry only
+these forms; none lowered), and an upper bound of 1 held-out OSV-labelled update sample
+(loss count, no look), left to the next held-out look.

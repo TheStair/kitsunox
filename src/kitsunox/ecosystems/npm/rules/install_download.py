@@ -26,6 +26,17 @@ on every release (72% of the 24-run window's reports were decided by this rule a
 0035: a payload swapped on the server behind an unchanged URL is not seen (the rule only
 repeated the report before; it never read the payload).
 
+**Form continuity** (v9, step 4 W15, option P): on an update with a base, a finding whose
+forms are only `own`, `prebuilt`, `tool` or `guard` (`CONTINUED_FORMS`) is LOW, weight 1 (not
+in `GENERIC_LOW`), when the previous release's install code already downloaded the same way
+(`continued`): `downloads()` run on the base's install files and manifest finds every one of
+those forms; for `own`, the package's identity (`identity`: its repository URL, its homepage's
+host and the author's and maintainers' names that make a GitHub account `own`) is the previous
+release's; for `tool`, every tool word (`tool_word`: `playwright`, `pip`, `cargo`, ...) was
+there. Not a list of trusted hosts: whoever controls a release sets its `repository`, but not
+the history before it. `fetch`, `downloader`, `npx`, `npm` and `exe`, a new package, a base
+whose install code is unknown and a changed identity stay MEDIUM.
+
 The forms (`FORM_TEXT`), each its own so they can be weighed apart:
 
 - **`fetch`**: a download from a third-party host: a `curl`/`wget`/PowerShell command (in a
@@ -63,9 +74,10 @@ keeps (a constant, a table of release assets) counts when the install code reach
 network; a command word in a JavaScript string that is only shown or kept as data is no sign
 that it does (v2).
 
-MEDIUM, weight 3, and never explained away: `npm.install-explained` explains the install
-rules only, and since v5 no download shape at all (S2, S6 removed). Measured in
-`docs/stages/ast.md`, `docs/proposals/precision-round6-R.md` and decision 0035."""
+MEDIUM, weight 3 (LOW, weight 1 for form continuity), and never explained away:
+`npm.install-explained` explains the install rules only, and since v5 no download shape at all
+(S2, S6 removed). Measured in `docs/stages/ast.md`, `docs/proposals/precision-round6-R.md` and
+decision 0035."""
 
 from __future__ import annotations
 
@@ -413,7 +425,9 @@ def hook_text(command: str) -> str:
     return FILE_FALLBACK.sub("", mask_script_messages(text))
 
 
-Found = tuple[str, str, int, str]
+# (form, path, 1-based line, text around it, key): the key is the tool word (`tool_word`) of
+# a `tool` match, empty for the other forms.
+Found = tuple[str, str, int, str, str]
 
 
 def downloads(
@@ -426,8 +440,8 @@ def downloads(
     at_load: Mapping[str, Sequence[tuple[int, str]]] | None = None,
 ) -> list[Found]:
     """What the install code and hook command lines download from outside the npm registry,
-    as (form, path, 1-based line, text around it). `network` is whether the install code
-    reaches the network (URLs it keeps count only then).
+    as (form, path, 1-based line, text around it, tool word; `Found`). `network` is whether
+    the install code reaches the network (URLs it keeps count only then).
 
     `shipped` (the package's file paths) and `at_load` (per install file, the (line, text) of
     each command that runs when the file is loaded, `Profile.commands`) narrow two forms (v8);
@@ -474,7 +488,9 @@ def downloads(
     if network and isinstance(urls, list):
         for url in urls:
             if isinstance(url, str) and download_source(url, manifest, name) is not None:
-                found.append(("own", "package.json:artifactDownloadUrls", 1, snippet(url) or url))
+                found.append(
+                    ("own", "package.json:artifactDownloadUrls", 1, snippet(url) or url, "")
+                )
                 break
     if network and not any(f[0] in ("fetch", "own") for f in found):
         found += _downloader(texts, install_files)
@@ -529,7 +545,7 @@ def _downloader(texts: Mapping[str, str], install_files: Mapping[str, bytes]) ->
         return []
     for path, text in code.items():
         if match := SINK.search(text):
-            return [("downloader", path, *_where(text, match.start(), match.end()))]
+            return [("downloader", path, *_where(text, match.start(), match.end()), "")]
     return []
 
 
@@ -577,8 +593,8 @@ def _text_downloads(
     runs = _runs(path, data, text)
     found: list[Found] = []
 
-    def add(form: str, match: re.Match[str]) -> None:
-        found.append((form, path, *_where(text, match.start(), match.end())))
+    def add(form: str, match: re.Match[str], key: str = "") -> None:
+        found.append((form, path, *_where(text, match.start(), match.end()), key))
 
     shell = path.lower().endswith(SHELL_SUFFIXES)
     for match in FETCH_COMMAND.finditer(text):
@@ -601,13 +617,13 @@ def _text_downloads(
                 add("exe", match)
     for match in BROWSER_ARGV.finditer(text):
         if runs(match.start()):
-            add("tool", match)
+            add("tool", match, "playwright")  # Playwright's CLI run by path
     for match in PREBUILT.finditer(text):
         if runs(match.end() - 1):
             add("prebuilt", match)
     for match in (*TOOL.finditer(text), *TOOL_ARGV.finditer(text)):
         if runs(match.end() - 1):
-            add("tool", match)
+            add("tool", match, tool_word(match.group(0)))
     for match in (*NPX.finditer(text), *NPX_ARGV.finditer(text)):
         package = match.group(1)
         if at_load is not None and not _npx_at_load(
@@ -655,6 +671,101 @@ def _runs(path: str, data: bytes | None, text: str) -> Callable[[int], bool]:
         return handed_to_runner(data, language, len(text[:offset].encode("utf-8")))
 
     return runs
+
+
+# The tool a `tool` match runs, by its word (v9): the first tool name in the match, aliases
+# joined (`@playwright/test`, `playwright-core` -> `playwright`; `pip3`, `python -m pip` ->
+# `pip`; `browsers`, `@puppeteer/browsers` -> `puppeteer`).
+_TOOL_WORD: Final = re.compile(
+    r"(?<![\w.-])(@playwright/test|playwright(?:-core|-chromium)?|patchright"
+    r"|@puppeteer/browsers|puppeteer|browsers|camoufox(?:-js)?|pipx|pip[\d.]*|uv|cargo|go|gem"
+    r"|skills|huggingface-cli|hf|webdriver-manager)(?![\w-])",
+    re.IGNORECASE,
+)
+_TOOL_ALIASES: Final = {
+    "@playwright/test": "playwright",
+    "playwright-core": "playwright",
+    "playwright-chromium": "playwright",
+    "@puppeteer/browsers": "puppeteer",
+    "browsers": "puppeteer",
+    "camoufox-js": "camoufox",
+    "hf": "huggingface-cli",
+}
+
+
+def tool_word(text: str) -> str:
+    """The tool a `TOOL` or `TOOL_ARGV` match runs (`playwright`, `pip`, `cargo`, ...), its
+    aliases joined; the whole match, lower-cased and spaces joined, when no word is found."""
+    match = _TOOL_WORD.search(text)
+    if match is None:
+        return " ".join(text.lower().split())
+    word = match.group(1).lower()
+    if re.fullmatch(r"pip[\d.]*", word):
+        return "pip"
+    return _TOOL_ALIASES.get(word, word)
+
+
+# Forms that a release may keep from its previous release at LOW (v9, option P): downloads of
+# the package's own files, its native prebuilt, a named tool, a package-manager guard. Never
+# `fetch` (a third-party host), `downloader` (a host built at run time), `npx`, `npm` or `exe`.
+CONTINUED_FORMS: Final = frozenset({"own", "prebuilt", "tool", "guard"})
+CONTINUED_WEIGHT: Final = 1.0
+
+
+def repository_url(manifest: Mapping[str, Any]) -> str | None:
+    """The `repository` the manifest declares, as one string to compare: `github:owner/name`
+    for a GitHub repository however it is written (`git+https://...git`, `git@github.com:`,
+    `owner/name` shorthand), otherwise the URL lower-cased without `git+`, its scheme, `.git`
+    and a trailing slash."""
+    repository = manifest.get("repository")
+    url = repository.get("url") if isinstance(repository, dict) else repository
+    if not isinstance(url, str) or not url.strip():
+        return None
+    if (repo := own_repo(manifest)) is not None:
+        return f"github:{repo[0]}/{repo[1]}"
+    text = url.strip().lower()
+    if re.fullmatch(r"(?:github:)?[\w.-]+/[\w.-]+", text):
+        owner, name = text.removeprefix("github:").split("/")
+        return f"github:{owner}/{name.removesuffix('.git')}"
+    text = re.sub(r"^git\+", "", text)
+    text = re.sub(r"^[a-z+]+://(?:[^@/]+@)?", "", text)
+    return text.removesuffix("/").removesuffix(".git")
+
+
+def identity(manifest: Mapping[str, Any]) -> tuple[str | None, str | None, frozenset[str]]:
+    """What makes a download `own` (`download_source`) that a release can change: its declared
+    repository (`repository_url`), its homepage's host, and the author's and maintainers'
+    names (an author's GitHub account is `own`). The scope or name can't change between
+    releases."""
+    return repository_url(manifest), _home_host(manifest), frozenset(_author_names(manifest))
+
+
+def continued(change: CodeChange, found: Sequence[Found]) -> bool:
+    """Whether `found` (the version's downloads) only continues what its previous release's
+    install code already did (v9, option P): every form is one of `CONTINUED_FORMS`; the
+    version has a base (`install_files_before` and `manifest_before`); `downloads()` on the
+    base's install files, manifest and install profile finds every one of the forms; for
+    `own`, the identity (`identity`) is the base's; for `tool`, every tool word was the base's
+    too. Anything else (a new package, no base, another form, a changed identity) is not."""
+    forms = {f[0] for f in found}
+    before = change.install_files_before
+    manifest = change.manifest_before
+    if not forms or not forms <= CONTINUED_FORMS or before is None or manifest is None:
+        return False
+    if "own" in forms and identity(change.snapshot.manifest) != identity(manifest):
+        return False
+    install = change.install_before
+    base = downloads(
+        before,
+        manifest,
+        change.snapshot.ref.name,
+        install is not None and Capability.NETWORK in install.capabilities,
+        at_load=_commands(install),
+    )
+    if not forms <= {f[0] for f in base}:
+        return False
+    tools = {f[4] for f in found if f[0] == "tool"}
+    return tools <= {f[4] for f in base if f[0] == "tool"}
 
 
 class InstallDownload(BaseRule):
@@ -708,10 +819,20 @@ class InstallDownload(BaseRule):
     install code only loads counts only when it runs at load (`Profile.commands`,
     `lang.at_load`): `@jlongo78/agent-spaces`'s postinstall loads `bin/spaces.js`, whose
     `npx next start` runs only in the CLI's `start` command. Known limit: a function of a loaded
-    file that the hook's file calls is not followed across files."""
+    file that the hook's file calls is not followed across files.
+
+    v9 (2026-12-19, step 4 W15, option P): form continuity. On an update with a base, a
+    finding whose forms are only `own`, `prebuilt`, `tool` or `guard` is LOW, weight 1, when
+    the previous release's install code already had every one of them (`continued`: the same
+    `downloads()` on `install_files_before` and `manifest_before`), with the same identity for
+    `own` (repository, homepage host, author names) and the same tool words for `tool`. The
+    install code changed, but not how or from whose host it downloads: `@ekravo/cli`,
+    `@newtjs/newt` and other own-release downloaders were reported on every changed release.
+    `fetch`, `downloader`, `npx`, `npm`, `exe`, a new package and a changed identity stay
+    MEDIUM."""
 
     id = "npm.install-download"
-    version = 8
+    version = 9
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"
@@ -731,12 +852,18 @@ class InstallDownload(BaseRule):
         )
         if not found:
             return ()
-        forms = sorted({form for form, _, _, _ in found}, key=list(FORM_TEXT).index)
+        forms = sorted({f[0] for f in found}, key=list(FORM_TEXT).index)
+        explanation = (
+            f"{TEXT} `npm install` "
+            + "; ".join(FORM_TEXT[form] for form in forms)
+            + f". {install_change(change)}"
+        )
+        low = continued(change, found)
+        if low:
+            explanation += CONTINUED_TEXT.format(previous=change.previous_version)
         return (
             self.finding(
-                f"{TEXT} `npm install` "
-                + "; ".join(FORM_TEXT[form] for form in forms)
-                + f". {install_change(change)}",
+                explanation,
                 *(
                     Evidence(
                         kind=EvidenceKind.FILE_SPAN,
@@ -745,8 +872,10 @@ class InstallDownload(BaseRule):
                         line_end=line,
                         snippet=f"[{form}] {text}",
                     )
-                    for form, path, line, text in _first_per_form(found)[:MAX_SHOWN]
+                    for form, path, line, text, _ in _first_per_form(found)[:MAX_SHOWN]
                 ),
+                severity=Severity.LOW if low else None,
+                weight=CONTINUED_WEIGHT if low else None,
             ),
         )
 
@@ -762,6 +891,13 @@ def _commands(install: Profile | None) -> dict[str, list[tuple[int, str]]]:
 TEXT: Final = (
     "Install code that changed (or is new) downloads code from outside the npm registry; the "
     "payload is not in the tarball."
+)
+
+
+CONTINUED_TEXT: Final = (
+    " Its previous release {previous}'s install code already downloaded the same way (the same "
+    "forms, from the same repository and homepage, with the same tools), so this is LOW: the "
+    "install code changed, not how or from whose host it downloads."
 )
 
 

@@ -90,6 +90,20 @@ def stage3(
 ) -> bool | None:
     """`CodeChange.install_unchanged` as Stage 3's `analyse_batch` works it out, with npm's
     install entries and the files run as code under another name (W8)."""
+    return stage3_change(
+        new, base, release, previous, partial_versions=partial_versions
+    ).install_unchanged
+
+
+def stage3_change(
+    new: Mapping[str, bytes] | Unavailable,
+    base: Mapping[str, bytes] | Unavailable | None,
+    release: VersionSnapshot,
+    previous: VersionSnapshot | None,
+    *,
+    partial_versions: frozenset[str] = frozenset(),
+) -> CodeChange:
+    """The `CodeChange` Stage 3's `analyse_batch` gives its rules for `release`."""
     files = {release.ref.version: new}
     if previous is not None and base is not None:
         files[previous.ref.version] = base
@@ -119,7 +133,7 @@ def stage3(
         code_files=code_files,
     )
     (change,) = recorder.seen
-    return change.install_unchanged
+    return change
 
 
 def gate(
@@ -275,6 +289,27 @@ def test_code_change_reads_the_base_manifest_from_its_package_json_by_default() 
     )
     assert other.install_unchanged is False
     assert code_change(release, files, None, CACHE, install_sources).install_unchanged is None
+
+
+def test_the_previous_manifest_comes_with_the_base() -> None:
+    """`CodeChange.manifest_before` (step 4 W15): the previous release's registry metadata
+    when its files were read, None without a base (unavailable files, a new package)."""
+    files = tree({"postinstall": "node a.js"}, a=b"1")
+    release, previous = snap("1.0.1", {"postinstall": "node a.js"}), snap("1.0.0")
+    change = stage3_change(files, files, release, previous)
+    assert change.manifest_before == previous.manifest
+    assert change.install_files_before is not None
+    unread = stage3_change(files, Unavailable(reason="gone"), release, previous)
+    assert unread.manifest_before is None and unread.install_files_before is None
+    assert stage3_change(files, None, release, None).manifest_before is None
+    # Evaluation's `code_change`: the given previous manifest, or the base's package.json.
+    given = code_change(
+        release, files, files, CACHE, install_sources, "1.0.0", previous_manifest=previous.manifest
+    )
+    assert given.manifest_before == previous.manifest
+    read = code_change(release, files, files, CACHE, install_sources, "1.0.0")
+    assert read.manifest_before == json.loads(files["package.json"])
+    assert code_change(release, files, None, CACHE, install_sources).manifest_before is None
 
 
 # The property: gate 2 and Stage 3 agree on random small trees -----------------------------

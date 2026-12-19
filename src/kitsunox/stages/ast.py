@@ -282,6 +282,11 @@ class CodeChange(Record):
     # The version's file paths (the tree's keys; step 4 W13d): whether the package ships a
     # file a rule sees named (`npm.install-download`'s `[exe]`). None: not given.
     shipped: frozenset[str] | None = None
+    # The previous release's registry metadata (`change.previous`'s manifest; step 4 W15),
+    # given with its install files: its hook commands and identity (`repository`, `homepage`),
+    # for a rule that compares what the previous release's install code did
+    # (`npm.install-download`'s form continuity). None when there is no base.
+    manifest_before: dict[str, Any] | None = None
 
     @property
     def added(self) -> frozenset[Capability]:
@@ -465,6 +470,7 @@ def analyse_batch(
             base,
             previous.ref.version if previous else None,
             build_commands,
+            previous.manifest if previous else None,
         )
         findings = tuple(f for rule in rules for f in rule.evaluate_code(change))
         flagged = sorted({f.rule_id for f in findings if at_least(f.severity, threshold)})
@@ -486,6 +492,7 @@ def _change(
     base: Reading | None,
     previous_version: str | None,
     build_commands: BuildCommands | None,
+    previous_manifest: Mapping[str, Any] | None = None,
 ) -> CodeChange:
     return CodeChange(
         snapshot=snapshot,
@@ -500,6 +507,9 @@ def _change(
         agent_files=agent_files(tree, reading.install_files),
         load=reading.load,
         shipped=frozenset(tree),
+        manifest_before=(
+            dict(previous_manifest) if base is not None and previous_manifest is not None else None
+        ),
         install_unchanged=(
             unchanged(reading.fingerprint, base.fingerprint)
             if base is not None and previous_version is not None
@@ -537,6 +547,7 @@ def code_change(
         base,
         previous_version,
         build_commands,
+        previous_manifest,
     )
 
 
