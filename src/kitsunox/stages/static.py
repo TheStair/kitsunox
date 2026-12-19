@@ -841,8 +841,8 @@ def analyse_batch(
 
     def batch_base(ecosystem: str) -> CodeFacts | Unavailable | None:
         if not base_facts:
-            if base_tree is not None:
-                base_facts.append(_facts(base_tree, ecosystem)[0])
+            if base_tree is not None and batch.base is not None:
+                base_facts.append(_facts(base_tree, ecosystem, batch.base.manifest)[0])
             else:
                 base_facts.append(base if isinstance(base, Unavailable) else None)
         return base_facts[0]
@@ -867,7 +867,7 @@ def analyse_batch(
             note = f"; previous {previous.ref.version} {_unavailable(tree)}"
             previous_notes[candidate.change.new.ref.version] = note
             return base_files, tree
-        return BaseFiles(tree), _facts(tree, ecosystem)[0]
+        return BaseFiles(tree), _facts(tree, ecosystem, previous.manifest)[0]
 
     def versions() -> Iterator[tuple[str, Tree]]:
         for candidate in batch.versions:
@@ -882,7 +882,7 @@ def analyse_batch(
             )
             if omitted := omitted_files(tree):
                 partial_notes[version] = f"{PARTIAL_NOTE}{partial_summary(omitted)}"
-            facts, install = _facts(tree, snapshot.ref.ecosystem)
+            facts, install = _facts(tree, snapshot.ref.ecosystem, snapshot.manifest)
             loaded[version] = LoadedFiles(snapshot.ref.ecosystem, tree, install)
             compared[0], previous = own_previous(candidate)
             if facts is not None:
@@ -918,14 +918,17 @@ def analyse_batch(
     return batch.model_copy(update={"versions": tuple(updated)})
 
 
-def _facts(tree: Tree, ecosystem: str) -> tuple[CodeFacts | None, Mapping[str, bytes] | None]:
-    """Gate 2's facts of a tree (`funnel.code_facts`) and what its install runs, worked out
-    once; (None, None) for an ecosystem gate 2 doesn't know."""
+def _facts(
+    tree: Tree, ecosystem: str, manifest: Mapping[str, Any]
+) -> tuple[CodeFacts | None, Mapping[str, bytes] | None]:
+    """Gate 2's facts of a tree (`funnel.code_facts`; `manifest`: the release's registry
+    metadata) and what its install runs, worked out once; (None, None) for an ecosystem gate 2
+    doesn't know."""
     install_of = INSTALL_BY_ECOSYSTEM.get(ecosystem)
     if install_of is None:
         return None, None
     install = install_of(tree)
-    return code_facts(tree, install), install
+    return code_facts(tree, manifest, install), install
 
 
 def _unavailable(missing: Unavailable) -> str:

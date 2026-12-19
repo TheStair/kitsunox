@@ -93,7 +93,12 @@ class GateInputs(Record):
     missing: str | None = Field(default=None, description="Why its files were not read.")
     missing_transient: bool = False
     install: tuple[str, ...] = Field(default=(), description="Its install sources' paths.")
-    install_unchanged: bool = False
+    install_unchanged: bool | None = Field(
+        default=None,
+        description="Its install code equals its previous release's "
+        "(`funnel.install_fingerprint`); None: unknown (no base, or not read whole). Dumps "
+        "written before step 4 W10 say False for both.",
+    )
     no_base: str | None = Field(default=None, description="Why there is no usable base.")
     manifest_entry: bool = False
     changed: int = Field(default=0, description="Runnable files changed, added or removed.")

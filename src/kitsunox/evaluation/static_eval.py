@@ -435,11 +435,16 @@ def _gate_inputs(read: Candidate, new: Tree | Unavailable, base: Tree | Unavaila
     against its previous release's (`funnel.code_diff`), or why its files are missing."""
     if isinstance(new, Unavailable):
         return GateInputs.of(new, None, None)
-    facts = code_facts(new)
+    facts = code_facts(new, read.change.new.manifest)
     base_facts: CodeFacts | None = None
     side: CodeFacts | Unavailable | None = None
-    if read.change.previous is not None:
-        side = base if isinstance(base, Unavailable) else (base_facts := code_facts(base))
+    previous = read.change.previous
+    if previous is not None:
+        side = (
+            base
+            if isinstance(base, Unavailable)
+            else (base_facts := code_facts(base, previous.manifest))
+        )
     diff = code_diff(read, facts, side)
     return GateInputs.of(diff, facts, base_facts if diff.no_base is None else None)
 

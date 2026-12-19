@@ -2,6 +2,63 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W10: one definition of "install code unchanged"
+
+**Stage(s):** the funnel (`stages/funnel.py`: `install_fingerprint`, gate 2's `CodeDiff`),
+Stage 2's gate wiring (`stages/static.py`), Stage 3 (`stages/ast.py`:
+`CodeChange.install_unchanged`), the evaluation's gate inputs (`funnel_eval`, `redecide`).
+**Context:** W11 and W12 cut `npm.install-download` and `npm.install-persistence` to new or
+changed install code. They need one answer to "is this release's install code its previous
+release's?", computed where the rules run. Gate 2's `install-code:unchanged` stratum can't be
+read for it: gate 2 returns `signal` first, so the stratum is missing on exactly the releases
+that have other signals. No rule reads the new field yet; no finding changes.
+
+### Decisions
+- **`funnel.install_fingerprint(tree, manifest, install_entries)`**: the SHA-256 of the install
+  sources' hashes, the tarball's hook commands, the gyp commands and the registry's hooks.
+  Gate 2's `code_diff` and Stage 3 both compare fingerprints; Stage 3 works the base's out once
+  and keeps it in its `Reading` next to the profiles. None: a new package, no base (unavailable,
+  or read partially for a version read whole: decision 0021 unchanged), or install code not
+  read whole.
+- **A partial read has a fingerprint when its install code was all kept** (changed from the
+  brief, which said a partial base gives None). The trace of the brief's no-base cases showed
+  every one (`@exla/rudder` 5.19.2 and 5.19.3, `@strvmarv/total-recall` 4.12.0,
+  `@zogien/native-sdk` 0.11.1-fork.11) was a hooked package over 32 MB read partially, version
+  and base both, not a missing base: nothing to fetch. Decision 0021 keeps hook-named files
+  first, so the install code is usually there. The test that it all is: no omitted gyp file, and
+  the install sources don't change when the omitted files are put back as empty files. The
+  gates' version goes to 2, since such a release can now carry `install-code:unchanged`.
+- **Stage 3's install sources, not gate 2's, are the rules'.** Stage 3 also follows files run as
+  code under another name (W8); gate 2 can't (it parses no package code beyond the install
+  files). They agree on every one of the 1,174 live releases measured, and a property test
+  checks them on random trees without such files; a test pins the one way they differ.
+
+### Challenges
+- **Partial re-packs can't be served offline any more** (`PARTIAL_POLICY` 4 since W6). The
+  measurement served the copied runs' policy-1 re-packs by setting the policy version to 1 in
+  the measuring script only.
+- **Two disagreements with the blob comparison**, both explained: `@zhuan-ai/zhuanspec` 2.21.1
+  added a `prepare` script, which an install from the registry doesn't run (the blob comparison
+  counted it); `elanous` 0.4.18 is a partial read whose install script loads two files the read
+  left out, so it is None rather than "unchanged".
+
+### Evaluation snapshot
+- Against `fp/codediff.jsonl` (1,020 rows, 991 releases of the 24-run reports): Stage 3 agrees
+  on 1,014 (99.41%), 971 of the 973 with a base (99.79%); the other 4 have no recorded files.
+- No-base among install-code updates: 1 of 210 in the four step-3 runs (0.48%;
+  `mta-gtfs-static`, whose hook names zips the partial read omitted), 0 of the 76 reported
+  (was 4 of 71), 6 of 925 among the 24-run reports (0.65%). Partial reads: 108 of 113
+  install-code updates now get an answer (104 of them "unchanged").
+- Offline replay of the four step-3 runs against W9: M1 99 -> 99, M2 71 -> 71, 0 added, 0
+  removed; findings, decisions and gate codes identical on all 16,187 versions (the partial
+  reads whose stratum can change are refused offline since W6, so the replay can't show them).
+  Details: `notes/step4/w10.md` on the VM.
+
+### Open questions / next steps
+- W11 and W12 read `CodeChange.install_unchanged`. Its blind spot is decision 0035's: a payload
+  swapped on the server behind an unchanged URL, and install code beyond the follower's limits
+  (20 files, two levels) or reached through a computed path.
+
 ## 2026-12-19: step 4 W9: encoded volume (`static.encoded-blob` v3)
 
 **Stage(s):** Stage 2 (`util/encoded.py` new: segments and the shared decoder;

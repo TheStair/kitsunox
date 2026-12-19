@@ -114,6 +114,18 @@ damaged database is a miss, never an error).
   and the package scripts their hook commands name, each cut at 256 KiB, at most 301 (more
   is "too many to check"). Empty otherwise. Ecosystem-agnostic: computed from the tree and
   the install files.
+- **Install code unchanged** (step 4 W10): `CodeChange.install_unchanged` is True when the
+  version's install code (install files, the tarball's hook commands, gyp commands and the
+  registry's hooks) has the same `funnel.install_fingerprint` as its `change.previous`'s,
+  False when it differs, and None when there is nothing to compare: a new package, a previous
+  release whose files are unavailable or read partially for a version read whole, or install
+  code that a partial read may have left out. The fingerprint is worked out once per tree, in
+  `read`, and kept in the `Reading` next to the profiles, so a base is not read twice. It is
+  the definition gate 2 uses ([static.md](static.md#install-code-unchanged-step-4-w10)), over
+  the install files Stage 3 reads (with the files run as code under another name).
+  `code_change` takes the base's registry metadata as `previous_manifest` (default: the base's
+  own `package.json`). No rule reads it yet; `npm.install-download` (W11) and
+  `npm.install-persistence` (W12) will.
 - **Rules** implement `CodeRule.evaluate_code(CodeChange)`. A version is flagged at MEDIUM
   or above.
 - **Output:** `ast.jsonl`, with the same batches in the same order, plus Stage 3 findings and a

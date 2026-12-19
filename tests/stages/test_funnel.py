@@ -51,6 +51,7 @@ from kitsunox.stages.funnel import (
 )
 from kitsunox.stages.static import Unavailable
 from kitsunox.stages.triage import MIN_GROWTH_BYTES, triage
+from kitsunox.util.archive import OmittedFile
 
 T0 = datetime(2026, 12, 1, tzinfo=UTC)
 BIG = 10 * 1024 * 1024
@@ -183,7 +184,7 @@ def test_gate2_passes_without_a_usable_base() -> None:
     )
 
     class Partial(dict[str, bytes]):
-        omitted = (object(),)
+        omitted = (OmittedFile("x.bin", 1, "0" * 64, 0o644, "binary"),)
 
     assert g2(Partial(BASE)) == "g2:pass:no-base"  # this version read partially
     assert g2(dict(BASE), Partial(BASE)) == "g2:pass:no-base"
@@ -679,8 +680,8 @@ def test_code_diff_keeps_what_gate2_needs_from_two_trees() -> None:
     update = candidate(UPDATE, PREVIOUS)
     hooked = BASE | {"package.json": package_json("1.0.1", scripts={"postinstall": "node x.js"})}
     hooked |= {"x.js": b"1"}
-    facts = funnel.code_facts(hooked)
-    base_facts = funnel.code_facts(BASE)
+    facts = funnel.code_facts(hooked, UPDATE.manifest)
+    base_facts = funnel.code_facts(BASE, PREVIOUS.manifest)
     diff = funnel.code_diff(update, facts, base_facts)
     assert diff.install == ("x.js", "package.json:scripts.postinstall")
     assert not diff.install_unchanged and diff.no_base is None

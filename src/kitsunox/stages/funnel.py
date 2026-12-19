@@ -35,13 +35,23 @@ nothing.
 
 The install-code parts are npm's (`install_sources`, `install_commands`, `gyp_commands`): npm
 is the only ecosystem the tarball stages read.
+
+**One definition of "install code unchanged"** (step 4 W10): `install_fingerprint`, a hash of
+what installing a release runs (its install files' contents, the tarball's hook commands, the
+gyp commands and the registry's hook commands). Gate 2 (`code_diff`) and Stage 3
+(`CodeChange.install_unchanged`) both compare a release's fingerprint with its previous
+release's; the install rules read Stage 3's. Gate 2 finds the install files by their names
+(`install_sources`); Stage 3 also follows files that run as code under another name (step 4
+W8, `code_files`), so on a release whose install code loads such a file the two can differ,
+and Stage 3's is the one that sees the file.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-from collections.abc import Iterable, Mapping
+import json
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol, cast, get_args
 
@@ -129,8 +139,9 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 }
 
 # The gate definitions' version, in the `gates` fingerprint (`gates_fingerprint`): 1 is step 3's
-# shadow funnel (W5).
-GATES_VERSION: Final = 1
+# shadow funnel (W5); 2 (step 4 W10): gate 2's `install-code:unchanged` is `install_fingerprint`'s,
+# so a release read partially whose install code was read whole can carry it.
+GATES_VERSION: Final = 2
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -303,12 +314,77 @@ def _exit_stratum(missing: Missing) -> str:
     return "fetch-failed"
 
 
+# What installing a tree runs, as path -> code (npm: `install_sources`, or Stage 3's
+# `InstallEntries` with the files it runs as code under another name).
+InstallSources = Callable[[Tree], Mapping[str, bytes]]
+FINGERPRINT_VERSION: Final = 1  # hashed into every `install_fingerprint`
+
+
+def install_fingerprint(
+    tree: Tree,
+    manifest: Mapping[str, Any],
+    install_entries: InstallSources,
+    sources: Mapping[str, bytes] | None = None,
+) -> str | None:
+    """The SHA-256 of what installing the release runs (step 4 W10): the SHA-256 of each
+    file `install_entries` gives for `tree` (its install sources, inline hook code included),
+    the hook commands of the tarball's `package.json` (`install_commands`), the commands
+    `binding.gyp` runs (`gyp_commands`), and the install hooks of `manifest`, the registry's
+    metadata for the release (`_registry_hooks`). Two releases whose fingerprints are equal
+    install the same code; "install code unchanged" means exactly that.
+
+    `sources`: `install_entries(tree)`, when the caller has it. None: the install code can't be
+    known whole. That is a partial read (decision 0021) whose install code may sit in a file it
+    didn't keep: one of the omitted files is a gyp file, or the install sources differ when the
+    omitted files are put back as empty files (an omitted file is named by a hook, or loaded or
+    started by install code). A partial read whose install code was all kept has a
+    fingerprint."""
+    found = install_entries(tree) if sources is None else sources
+    if omitted := omitted_files(tree):
+        paths = [o.path for o in omitted]
+        if any(p.lower().endswith(GYP_SUFFIXES) for p in paths):
+            return None
+        restored = dict(tree) | {p: b"" for p in paths if p not in tree}
+        if install_entries(restored).keys() != found.keys():
+            return None
+    return _fingerprint(
+        {path: sha256_hex(content) for path, content in found.items()},
+        install_commands(tree),
+        tuple(gyp_commands(tree)),
+        _registry_hooks(manifest),
+    )
+
+
+def _fingerprint(
+    files: Mapping[str, str],
+    commands: Mapping[str, str],
+    gyp: tuple[str, ...],
+    registry: Mapping[str, str],
+) -> str:
+    parts = {
+        "version": FINGERPRINT_VERSION,
+        "files": dict(sorted(files.items())),
+        "commands": dict(sorted(commands.items())),
+        "gyp": list(gyp),
+        "registry": dict(sorted(registry.items())),
+    }
+    return sha256_hex(json.dumps(parts, sort_keys=True, ensure_ascii=True).encode())
+
+
+def unchanged(new: str | None, old: str | None) -> bool | None:
+    """Whether two releases' install fingerprints say their install code is the same; None
+    when either is unknown (no base, or install code not read whole)."""
+    if new is None or old is None:
+        return None
+    return new == old
+
+
 @dataclass(frozen=True, slots=True)
 class CodeFacts:
     """What gate 2 needs of one release's files, worked out once per tree (`code_facts`): its
     runnable files (`runnable_index`), the code its install runs (`install_sources`, hashed),
-    its hook commands and gyp commands, the entry points its own `package.json` names, and
-    whether it was read partially (decision 0021)."""
+    its hook commands and gyp commands, the entry points its own `package.json` names, whether
+    it was read partially (decision 0021), and its `install_fingerprint`."""
 
     runnable: Mapping[str, str]
     install: Mapping[str, str]
@@ -316,10 +392,14 @@ class CodeFacts:
     gyp: tuple[str, ...]
     entries: Mapping[str, Any]
     partial: bool
+    fingerprint: str | None
 
 
-def code_facts(tree: Tree, install: Mapping[str, bytes] | None = None) -> CodeFacts:
-    """`tree`'s `CodeFacts`. `install`: `install_sources(tree)`, when the caller has it."""
+def code_facts(
+    tree: Tree, manifest: Mapping[str, Any], install: Mapping[str, bytes] | None = None
+) -> CodeFacts:
+    """`tree`'s `CodeFacts`, with `manifest` the release's registry metadata (its hooks are part
+    of the fingerprint). `install`: `install_sources(tree)`, when the caller has it."""
     sources = install_sources(tree) if install is None else install
     return CodeFacts(
         runnable=runnable_index(tree, sources),
@@ -328,6 +408,7 @@ def code_facts(tree: Tree, install: Mapping[str, bytes] | None = None) -> CodeFa
         gyp=tuple(gyp_commands(tree)),
         entries=_tarball_entries(tree),
         partial=bool(omitted_files(tree)),
+        fingerprint=install_fingerprint(tree, manifest, install_sources, sources),
     )
 
 
@@ -335,13 +416,13 @@ def code_facts(tree: Tree, install: Mapping[str, bytes] | None = None) -> CodeFa
 class CodeDiff:
     """Gate 2's view of a release's files against its previous release's (`code_diff`), small
     enough to keep for every version of a batch until its findings are known: its install
-    code (`install_code`), whether it (sources, hook and gyp commands) equals the previous
-    release's, why
-    there is no usable base (None: there is one), whether a manifest entry point changed and
-    how many runnable files did."""
+    code (`install_code`), whether it equals the previous release's (`install_fingerprint`;
+    None: no previous release, its files weren't read, or either install code wasn't read
+    whole), why there is no usable base (None: there is one), whether a manifest entry point
+    changed and how many runnable files did."""
 
     install: tuple[str, ...]
-    install_unchanged: bool
+    install_unchanged: bool | None
     no_base: str | None
     manifest_entry: bool
     changed: int
@@ -391,21 +472,17 @@ def code_diff(candidate: Candidate, facts: CodeFacts, base: CodeFacts | Missing 
     elif usable.partial:
         no_base = "previous release read partially"
     install = install_code(facts, change.new.manifest)
+    # Install code is compared whenever both fingerprints are known, a partial read's too.
+    same = unchanged(facts.fingerprint, usable.fingerprint) if usable and previous else None
     if no_base is not None or usable is None or previous is None:
-        return CodeDiff(install, False, no_base or "no base", False, 0)
-    unchanged = (
-        facts.install == usable.install
-        and facts.commands == usable.commands
-        and facts.gyp == usable.gyp
-        and _registry_hooks(change.new.manifest) == _registry_hooks(previous.manifest)
-    )
+        return CodeDiff(install, same, no_base or "no base", False, 0)
     entry = (
         entry_manifest(change.new.manifest) != entry_manifest(previous.manifest)
         or facts.entries != usable.entries
     )
     new, old = facts.runnable, usable.runnable
     changed = sum(new.get(p) != old.get(p) for p in new.keys() | old.keys())
-    return CodeDiff(install, unchanged, None, entry, changed)
+    return CodeDiff(install, same, None, entry, changed)
 
 
 def gate2(
@@ -418,15 +495,21 @@ def gate2(
     Stage 2's batch base). `base_tree` None: no previous release, or none was read."""
     if not isinstance(tree, Mapping):
         return gate2_diff(candidate, tree)
-    base = code_facts(base_tree) if isinstance(base_tree, Mapping) else base_tree
-    return gate2_diff(candidate, code_diff(candidate, code_facts(tree), base))
+    previous = candidate.change.previous
+    base = (
+        code_facts(base_tree, previous.manifest if previous else {})
+        if isinstance(base_tree, Mapping)
+        else base_tree
+    )
+    facts = code_facts(tree, candidate.change.new.manifest)
+    return gate2_diff(candidate, code_diff(candidate, facts, base))
 
 
 def gate2_diff(candidate: Candidate, diff: CodeDiff | Missing) -> GateDecision:
     """Gate 2 from the version's `CodeDiff` (or why its files are missing): the bar over
     Stages 1-2's findings, then a missing version exits, then install code (changed or not:
-    owner option B; stratum `unchanged` when it and the hook and gyp commands equal the
-    previous release's), no usable base, a changed manifest entry point, a changed runnable
+    owner option B; stratum `unchanged` when its `install_fingerprint` equals the previous
+    release's), no usable base, a changed manifest entry point, a changed runnable
     file; anything else drops."""
     findings = candidate.findings
     if signal(findings):

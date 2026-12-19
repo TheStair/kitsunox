@@ -156,7 +156,8 @@ class Cuts:
 
 def install_unchanged(row: SampleRow) -> bool:
     """Gate 2 read the sample and its base, and their install code is the same."""
-    return row.gate2 is not None and row.gate2.missing is None and row.gate2.install_unchanged
+    gate2 = row.gate2
+    return gate2 is not None and gate2.missing is None and gate2.install_unchanged is True
 
 
 class Redecider:

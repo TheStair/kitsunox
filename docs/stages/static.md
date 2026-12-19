@@ -121,8 +121,9 @@ unavailable: ...` with its notes). In order:
 3. `g2:pass:install-code`: the version has install code (`funnel.install_code`: the files its
    install runs, `install_sources`; a hook command in the tarball's `package.json` or in the
    registry's metadata; `binding.gyp` commands), changed or not (owner option B); stratum
-   `unchanged` when the sources, the hook commands (both) and the gyp commands equal the
-   previous release's (option A, measured only). A hook that is only a shell command
+   `unchanged` when its `funnel.install_fingerprint` equals the previous release's (option A,
+   measured only; the one definition Stage 3's `CodeChange.install_unchanged` uses too, step
+   4 W10, [below](#install-code-unchanged-step-4-w10)). A hook that is only a shell command
    (`curl ... | sh`, `npx ...`, `echo ... >> ~/.bashrc`) names no file, yet
    `npm.install-download`, the always-on forms of `npm.install-persistence` and
    `npm.install-script-loader` read its command line on every release; until the step-3
@@ -147,6 +148,34 @@ gate 2 drops nothing: Stage 3 still reads every version Stage 2 wrote. In enforc
 Stage 3 analyses only gate 2's survivors and the drops an audit draw carries on, and Stage 2's
 input also holds the audited gate-1 drops, in batches of their own
 ([triage.md](triage.md#gate-1-decision-0030)).
+
+### Install code unchanged (step 4 W10)
+
+"Install code unchanged" has one definition, `funnel.install_fingerprint(tree, manifest,
+install_entries)`: the SHA-256 of a canonical JSON of the SHA-256 of every install source (the
+files the hooks name, inline `node -e` code, the files those load and the scripts they start),
+the tarball's hook commands (`install_commands`), the commands `binding.gyp` runs
+(`gyp_commands`) and the registry's install hooks for the release. Gate 2's `CodeDiff` and
+Stage 3's `CodeChange.install_unchanged` both compare the fingerprint of a version with its
+`change.previous`'s, and are None when there is nothing to compare: a new package, a previous
+release whose files are unavailable (or read partially for a version read whole, decision
+0021), or install code not read whole.
+
+A partial read keeps its install code first (decision 0021), so it has a fingerprint when the
+install code was all kept: none of the omitted files is a gyp file, and the install sources are
+the same when every omitted file is put back as an empty file (an omitted file named by a hook,
+or loaded or started by install code, changes them). Before W10 every partial read was "no base"
+for this, so the four releases of the step-3 runs whose hooked tarballs are over 32 MB
+(`@exla/rudder` 5.19.2 and 5.19.3, `@strvmarv/total-recall` 4.12.0, `@zogien/native-sdk`
+0.11.1-fork.11) could never be "unchanged" although their install code was. That is why the
+gates' version is 2 (`GATES_VERSION`): such a release can now carry `install-code:unchanged`.
+
+Gate 2 finds the install sources by their names; Stage 3 also follows the files a package runs
+as code under another name (step 4 W8: `require("./payload.css")` from an install script). On
+a release whose install code loads such a file the two can differ, and only Stage 3's sees the
+file; the install rules read Stage 3's. Gate 2's answer is only a stratum (`install-code`
+passes either way). A property test checks that the two agree on random small trees without
+such files (`tests/stages/test_install_fingerprint.py`).
 
 ## Partial reads of large hooked versions (decision 0021)
 

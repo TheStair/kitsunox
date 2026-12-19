@@ -39,7 +39,7 @@ at least `GATE_SCORE` = 4. Within a gate the first match wins.
 | Gate | Where | Pass | Drop / exit |
 |---|---|---|---|
 | g1 | `triage_run`, after the intel, before `triage.jsonl` and the batches | `signal`; Stage 1's route (`watched`, `new`, `hook`, `grown`, `size-unknown`, `small`); `intel-incomplete`; `batch-sibling` | `no-signal:low`, `no-signal:clean` |
-| g2 | Stage 2, per version against its `change.previous` | `signal`; `install-code` (install sources, hook commands in the tarball or the registry, or gyp commands; stratum `unchanged` when they equal the previous release's); `no-base`; `manifest-entry`; `code-changed` | `no-code-change:low`, `no-code-change:clean`; exit `no-files:{size-cap,fetch-failed,transient,no-artifact}` |
+| g2 | Stage 2, per version against its `change.previous` | `signal`; `install-code` (install sources, hook commands in the tarball or the registry, or gyp commands; stratum `unchanged` when they equal the previous release's; since step 4 W10, gates version 2, `funnel.install_fingerprint`, which a partial read whose install code was kept has too); `no-base`; `manifest-entry`; `code-changed` | `no-code-change:low`, `no-code-change:clean`; exit `no-files:{size-cap,fetch-failed,transient,no-artifact}` |
 | g3 | Stage 3's decision | `signal` (raw Stages 1-3 findings), `lookup` (`npm.undeclared-package`) | `no-finding`, `below-gate:low` |
 | g4 | Stage 4's entry | `gates`, `git-dependency`, `follow-on`, `audit` | the stopping gate's code |
 

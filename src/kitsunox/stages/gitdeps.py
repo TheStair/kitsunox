@@ -300,6 +300,7 @@ def analyse(
         install_sources,
         before.ref.version if before is not None else None,
         build_commands=gyp_commands,
+        previous_manifest=before.manifest if before is not None else None,
     )
     findings += [f for rule in CODE_RULES for f in rule.evaluate_code(code)]
     declared = scripts(snapshot.manifest)

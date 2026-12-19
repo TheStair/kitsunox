@@ -15,6 +15,10 @@ as code under another name: what its code loads (`require("./s.css")`), what its
 hooks run (`node setup.foo`) and its entry points, as an ecosystem's `CodeFiles` says
 (`ecosystems.npm.code_files`).
 
+Whether a version's install code is its previous release's (`CodeChange.install_unchanged`,
+step 4 W10) is `funnel.install_fingerprint`'s answer, the definition gate 2 uses too, over
+the install files Stage 3 reads.
+
 In the funnel's enforce mode (decision 0030) Stage 3 analyses only the versions gate 2 passed or
 an audit draw carried on; every other version passes through unchanged, with no Stage 3
 decision (its previous release is still loaded when a later version diffs against it).
@@ -28,7 +32,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
 import httpx
 from pydantic import Field
@@ -43,6 +47,7 @@ from kitsunox.core.models import (
     VersionSnapshot,
 )
 from kitsunox.core.run import DataDir, EcosystemFactory
+from kitsunox.ecosystems.npm.gitdep import read_manifest
 from kitsunox.lang.agent_config import agent_files
 from kitsunox.lang.javascript import (
     EXTRACTOR_VERSION,
@@ -54,7 +59,15 @@ from kitsunox.lang.javascript import (
     analyse_source,
     language_for,
 )
-from kitsunox.stages.funnel import TEST_SALT, FunnelMode, gate3, recorded, stage4_exit
+from kitsunox.stages.funnel import (
+    TEST_SALT,
+    FunnelMode,
+    gate3,
+    install_fingerprint,
+    recorded,
+    stage4_exit,
+    unchanged,
+)
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.static import ArtifactFiles, Unavailable, partial_base
 from kitsunox.stages.triage import at_least
@@ -260,6 +273,12 @@ class CodeChange(Record):
     # agent settings and the scripts their hooks name), when it names an agent directory.
     agent_files: dict[str, bytes] = Field(default_factory=dict)
     load: Profile | None = None
+    # Whether installing this version runs exactly what installing `previous_version` ran
+    # (step 4 W10): its install files, hook commands, gyp commands and registry hooks have the
+    # same `funnel.install_fingerprint`. None: a new package, no base (the previous release's
+    # files unavailable, or read partially for a version read whole), or install code that
+    # wasn't read whole (a partial read that may have left some out).
+    install_unchanged: bool | None = None
 
     @property
     def added(self) -> frozenset[Capability]:
@@ -301,14 +320,17 @@ MAX_INSTALL_FILE_BYTES: Final = 256 * 1024  # of each install file kept for the 
 @dataclass(frozen=True)
 class Reading:
     """One version's code as Stage 3 reads it: its profile, its install code's profile and
-    files (each cut at MAX_INSTALL_FILE_BYTES), the profile of what loading it runs, and the
-    files it parses under names `language_for` doesn't read (`find_code_files`)."""
+    files (each cut at MAX_INSTALL_FILE_BYTES), the profile of what loading it runs, the
+    files it parses under names `language_for` doesn't read (`find_code_files`), and the
+    fingerprint of its install code (`funnel.install_fingerprint` over the whole install
+    files; None without `InstallEntries`, or when its install code wasn't read whole)."""
 
     after: Profile
     install: Profile | None
     install_files: dict[str, bytes]
     load: Profile | None
     code: dict[str, str]
+    fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -320,13 +342,27 @@ class Ecosystem:
     code_files: CodeFiles | None = None
 
 
-def read(tree: Tree, cache: CapabilityCache, ecosystem: Ecosystem, *, load: bool = True) -> Reading:
-    """`tree` as Stage 3 reads it (`Reading`; `load` False: no load profile, for a base). Each
-    file is looked up once (`_parse`), and the install sources are worked out once."""
+def read(
+    tree: Tree,
+    cache: CapabilityCache,
+    ecosystem: Ecosystem,
+    manifest: Mapping[str, Any],
+    *,
+    load: bool = True,
+) -> Reading:
+    """`tree` as Stage 3 reads it (`Reading`; `manifest`: the version's registry metadata, for
+    its install fingerprint; `load` False: no load profile, for a base). Each file is looked up
+    once (`_parse`), and the install sources are worked out once."""
     parsed: Parsed = {}
     code = find_code_files(tree, cache, ecosystem.code_files, parsed)
     given = code or None
-    sources = ecosystem.install_entries(tree, given) if ecosystem.install_entries else {}
+    sources: Mapping[str, bytes] = {}
+    fingerprint = None
+    if (entries := ecosystem.install_entries) is not None:
+        sources = entries(tree, given)
+        fingerprint = install_fingerprint(
+            tree, manifest, lambda files: entries(files, given), sources
+        )
     paths = (
         frozenset(ecosystem.load_entries(tree, given))
         if load and ecosystem.load_entries
@@ -341,6 +377,7 @@ def read(tree: Tree, cache: CapabilityCache, ecosystem: Ecosystem, *, load: bool
         # the load profile reads real package files only, so `paths`
         load=profile(tree, cache, paths=paths, code=code, parsed=parsed) if paths else None,
         code=code,
+        fingerprint=fingerprint,
     )
 
 
@@ -383,7 +420,7 @@ def analyse_batch(
         if isinstance(tree, Unavailable):
             unavailable.add(snapshot.ref.version)
             return
-        readings[snapshot.ref.version] = read(tree, cache, ecosystem, load=False)
+        readings[snapshot.ref.version] = read(tree, cache, ecosystem, snapshot.manifest, load=False)
 
     if batch.base is not None:
         load(batch.base)
@@ -417,7 +454,7 @@ def analyse_batch(
             )
             updated.append(_gated(_with(candidate, (), decision), salt))
             continue
-        reading = read(tree, cache, ecosystem)
+        reading = read(tree, cache, ecosystem, snapshot.manifest)
         change = _change(
             snapshot,
             tree,
@@ -459,6 +496,11 @@ def _change(
         build_commands=tuple(build_commands(tree)) if build_commands else (),
         agent_files=agent_files(tree, reading.install_files),
         load=reading.load,
+        install_unchanged=(
+            unchanged(reading.fingerprint, base.fingerprint)
+            if base is not None and previous_version is not None
+            else None
+        ),
     )
 
 
@@ -472,14 +514,22 @@ def code_change(
     build_commands: BuildCommands | None = None,
     load_entries: LoadEntries | None = None,
     code_files: CodeFiles | None = None,
+    *,
+    previous_manifest: Mapping[str, Any] | None = None,
 ) -> CodeChange:
-    """The `CodeChange` for one version against one base (evaluation uses this directly)."""
+    """The `CodeChange` for one version against one base (evaluation uses this directly).
+    `previous_manifest`: the base's registry metadata, for its install fingerprint (default:
+    the base's own `package.json`, which is what the registry normally serves)."""
     ecosystem = Ecosystem(install_entries, load_entries, code_files)
-    base = read(base_tree, cache, ecosystem, load=False) if base_tree is not None else None
+    base = None
+    if base_tree is not None:
+        if previous_manifest is None:
+            previous_manifest = read_manifest(base_tree.get("package.json")) or {}
+        base = read(base_tree, cache, ecosystem, previous_manifest, load=False)
     return _change(
         snapshot,
         tree,
-        read(tree, cache, ecosystem),
+        read(tree, cache, ecosystem, snapshot.manifest),
         base,
         previous_version,
         build_commands,
