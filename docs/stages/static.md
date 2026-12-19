@@ -619,7 +619,7 @@ These rules see a version's registry metadata and its whole extracted tarball (t
 | `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
 | `static.channel-follow-on-connect` (2026-11-11, ecosystem-agnostic, `rules/channels.py`) | a WhatsApp library (Baileys fork) that passes a **hardcoded** `\d{15,22}@newsletter` id (a literal, or a variable bound to one in the same file: a constant, an environment default, an array iterated with `for ... of`/`forEach`) as the first argument of `newsletterFollow(...)`, `followNewsletter(...)` or a query call given `.FOLLOW`, inside a `connection.update` listener, a `setTimeout`/`setInterval` or `ev.process` (within 1,200 characters before the call), not behind an `if (... follow ... === true)` opt-in; comments and messages blanked, tests/examples/docs skipped. Every file of every version, so a follow-on that ships the follow unchanged is flagged; [below](#whatsapp-follows-in-unchanged-files-staticchannel-follow-on-connect-2026-11-11) | MEDIUM (weight 3), "unwanted" |
 | `static.host-ip-identity` (2026-11-13, ecosystem-agnostic, `rules/host_ip.py`) | a JSON file (not a lockfile, `tsconfig`, or under tests, examples, docs or `node_modules/`) that sets a host-like key (`host`, `hostname`, `server`, `ip`, `address`, `addr`, `endpoint`, `domain`) to a **bare** public IPv4 address (an optional port, no scheme; not a public resolver or an example address), and one JavaScript/TypeScript file of the package that both builds a URL from a scheme held in a variable (`${scheme}://`, `scheme + "://"`) and reads who runs it (`USER`/`LOGNAME`/`USERNAME`, `os.userInfo()`, `os.hostname()`), comments and messages blanked. Every file of every version; [below](#a-bare-ip-built-into-an-identity-url-statichost-ip-identity-2026-11-13) | MEDIUM (weight 3) |
-| `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`) | the registry used as web hosting: the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`): a cloaked phishing redirector served from npm's CDNs; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
+| `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`; v2 step 4 W19) | the registry used as web hosting. **v1** (kept as it was): the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`). **v2**: the package has at most 8 files besides `package.json` that aren't documentation, tests or examples (`util.shipped.non_executing`), and one HTML/JavaScript file of at most 64 KiB among them navigates to an external URL (a literal, or a variable whose declaration holds one, at most 2 declarations away, or a meta refresh), holds a password field and a send step, or `document.write`s a whole page; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
 | `static.silent-native-load` (v2, 2026-11-13, npm, `ecosystems/npm/rules/native_load.py`; v2, step 4 W5: escapes decoded) | a file that loading or installing the package runs (`load_sources`, `install_sources`) requires a shipped `.node` addon by a relative path, as a statement of its own (its exports unused), inside a `try` whose `catch` is empty (comments only; tree-sitter, so nesting and `if`/`else` inside the `try` are fine), and the package has no `binding.gyp`, no `prebuilds/`, no `gypfile` or `binary` field and no prebuilt-binary loader dependency (`node-gyp-build`, `prebuild-install`, `node-pre-gyp`, `bindings`, ...); [below](#a-bundled-addon-loaded-silently-staticsilent-native-load-2026-11-13) | MEDIUM (weight 3) |
 
 On 1,069 live versions (run `20261028T004851Z-npm`), declared and real size matched exactly
@@ -1285,9 +1285,86 @@ harm is to whoever opens the page, not to whoever installs it.
   `@accounter/client`'s alphas (agent M).
 - **`vm-day1`**: see the [proposal](../proposals/gap-fixes-round11-N1.md).
 
-**Limits:** a redirector that only decodes (base64, XOR) instead of decrypting, or reads its
-target from the URL fragment, is not this rule's shape; a page shipped beside a library
+**Limits (v1):** a redirector that only decodes (base64, XOR) instead of decrypting, or reads
+its target from the URL fragment, is not this rule's shape; a page shipped beside a library
 (more than 5 files, or not the entry) is not read as the package's purpose.
+
+#### Version 2: the hosted page (step 4 W19, 2026-12-19)
+
+At step 3 the rule fired on no DataDog miss. The misses analysis found phishing and redirect
+pages it didn't see (`notes/step4/analysis-2.md`): `uniswappols` and `1uniswapinterface` (a
+fake "Security Check" page whose `script.js` sends the visitor to a constant URL after a
+checkbox), the beamglea `redirect-*` packages (a 7-line script for a page elsewhere to load
+from unpkg, `finalUrl = urlPath + "#" + email; window.location.href = finalUrl`), `m0m0x01d`
+(a meta refresh) and `govo` (a Microsoft sign-in page written by a `.js` file). v1 missed them
+all for the same three reasons: the entry was a `.js` file, there was no decrypt step, or the
+package had more than 5 files. The design measured the hosted-page shape on 9,655 live
+tarballs: 3 hits, all bundles of 0.7-1.4 MB, and 0 with a 64 KB cap (`design-6.md`, D8).
+
+v2 keeps v1's template as it was and adds the hosted page. The package has at most 8 files
+besides `package.json` that aren't documentation, tests or examples (`util.shipped.
+non_executing`, Stage 2's own test, moved out of `stages/static.py` so the npm rule can use
+it; the files a partial read left out count too), and one HTML or JavaScript file of at most
+64 KiB among them does one of these:
+
+- **navigates to an external URL**: `location.replace(`/`assign(`, `location.href =`,
+  `window.location =` (or `top`, `self`, `parent`, `document`), or a `<meta
+  http-equiv="refresh">`, whose value starts with a literal `http(s)://` or `//` URL, or with a
+  variable whose `const`/`let`/`var` declaration in the same file does, at most 2 declarations
+  away (`value_head`). External means not `localhost` and not a loopback, private or reserved
+  address, and a host with a dot; a host built with `${...}` isn't one;
+- **holds a password field and sends off the page's host** in the same file:
+  `type="password"` and EmailJS, the Telegram bot API, a Discord webhook or a form service
+  (Formspree, Getform, FormSubmit, Web3Forms), or a form `action`, `fetch(`, `$.post(`,
+  `$.ajax({url:`, `axios.post(`, `sendBeacon(`, an `XMLHttpRequest` POST or `.action =` whose
+  URL is external (a literal, or a variable holding one, as above). A page served from a CDN
+  has no server of its own, so a relative or computed send (`action="/login"`,
+  `fetch(apiUrl)`) is an application's page, served by that application. The first version of
+  W19 counted any send; the live scan then fired on four such pages (a CLI's local web UI, an
+  OAuth approval page, an API console's token field, a password-protected page), all with a
+  relative or computed send, and the send test was narrowed on that live evidence;
+- **writes a whole page**: `document.write(` (or `writeln`) of a literal, or a variable holding
+  one, that starts `<!DOCTYPE html` or `<html`.
+
+MEDIUM, weight 3, one finding per version naming the file, every step found in it and the
+target host; the evidence is the navigation (and the declaration holding the URL), the
+password field and the send step, or the write.
+
+**Measured** (`notes/step4/w19.md`):
+
+- **DataDog `baseline-1217`, rule level** (every sample read as the rule reads it): fires on
+  4 tuning-half samples, all step-3 misses and all OSV-labelled: `1uniswapinterface@1.1.2`,
+  `uniswappols@1.0.4`, `m0m0x01d@1.0.3` and the beamglea `redirect-n95xyv@1.0.0` (the second
+  declaration is what catches it; the prototype missed it). Held-out half (aggregates only,
+  contaminated: the shape was designed from both halves): 7 fires, 6 of them step-3 misses,
+  all OSV-labelled, `govo@1.0.1` among them. 0 of 881 readable benign samples (the prototype
+  fired on 1, `@badag/vite@0.0.0`). v1 fires on no DataDog sample.
+- **Development slices** (11,677 tarballs, 1.72M files): 0 (<= 3/11,677 at 95%). The
+  prototype, without the cap and with its looser navigation test, fired on 9: four bundles of
+  168 KB-1.6 MB that v2's cap leaves out (a web UI, two admin bundles with a sign-in form, a
+  Vite adapter), and five SDK or tool files where a URL constant only appears in the
+  navigated expression (v2 needs the value to start with it). Real libraries can count as
+  small: `@pprogroup/drop-in-checkout` ships 285 files but 3 besides type declarations and
+  source maps, so the file size cap carries most of the weight.
+- **Live** (the design's set: every tarball in the 64 runs on disk, `20261217T051806Z` ..
+  `20261219T193435Z`, with `sha256(url) % 16` in {3, 11} and at most 3 MB declared; 20,082
+  tarballs, a superset of the design's 9,655): 0. The first W19 build, which counted any send
+  step, fired on 4 here (above); the prototype fires on 4 others (bundles and SDKs).
+- **Tuning half with the code** (`eval run --subset tune`, the 4 samples): **+4 caught, all
+  OSV-labelled**, 0 lost; each reported by this rule alone (score 3, MEDIUM). All 4 are
+  inspected samples (named in the design's outputs).
+- **Offline replay** of the four step-3 runs (`ws-w19` against `ws-w18`): M1 27 -> 27, M2
+  22 -> 22, 0 added, 0 removed; the rule fires on no version there. It is an artifact rule,
+  never cached, so the Stage 2 cache stays warm after deploy.
+
+**Limits (v2):** the target must be in the file: a URL taken from the query string (an open
+redirect, `m0m0x01d@1.0.0`), fetched, decoded or built from pieces isn't seen (v1's template
+covers the fetched-and-decrypted one); a declaration three variables away, a property
+(`config.url`) or a function's return value isn't followed; a page or script over 64 KiB, or a
+package with more than 8 files besides its documentation, is not read as a hosted page (a
+phishing page inside a real application is not this rule's shape); a password form whose
+send step is in another file isn't put together; `document.write` of an escaped page
+(`unescape('%3C...')`) isn't decoded; a service-worker proxy (`opiumbest`) is not this shape.
 
 ### Code handed `require` after decoding (`static.decoded-function`, 2026-11-13)
 

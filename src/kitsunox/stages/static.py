@@ -74,6 +74,7 @@ from kitsunox.util.binary import SOURCE_EXTENSIONS, looks_binary, source_file
 from kitsunox.util.binary import extension as file_extension
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.http import FetchError, FetchMode, HttpFetcher, Snapshot, TransientFetchError
+from kitsunox.util.shipped import CODE_EXTENSIONS, non_executing
 from kitsunox.util.sqlite_cache import SqliteCache
 
 STAGE_ID: Final = "static"
@@ -218,31 +219,8 @@ class ContentCache:
             self.store.close()
 
 
-# Files npm ships that never run: documentation, type declarations, source maps, tests, by
-# their extension or directory (`non_executing`).
-NON_EXECUTING: Final = re.compile(
-    r"\.(?:md|markdown|mdx|txt|rst|d\.ts|d\.mts|d\.cts|map)$"
-    r"|(?:^|/)(?:docs?|examples?|test|tests|__tests__|fixtures?)/",
-    re.IGNORECASE,
-)
-# Documentation by its name (`README`, `CHANGELOG.md`, `LICENSE`, `HISTORY`, `SECURITY.md`).
-# Step 4 W4: a name counts only for a file that isn't code (`CODE_EXTENSIONS`). Until then
-# `lib/history.js` or `security.js` was documentation, so an exfiltration URL in it was LOW.
-DOC_NAMES: Final = re.compile(
-    r"(?:^|/)(?:readme|changelog|license|contributing|history|security)[^/]*$",
-    re.IGNORECASE,
-)
-# Extensions of code that runs: the source and script extensions but JSON, which is data.
-CODE_EXTENSIONS: Final = SOURCE_EXTENSIONS - {"json", "json5"}
-
-
-def non_executing(path: str) -> bool:
-    """Whether `path` is a file npm ships that never runs: a documentation, type declaration
-    or source-map extension, a documentation, example or test directory (`NON_EXECUTING`), or
-    a documentation name on a file that isn't code (`DOC_NAMES`, `CODE_EXTENSIONS`)."""
-    if NON_EXECUTING.search(path):
-        return True
-    return DOC_NAMES.search(path) is not None and file_extension(path) not in CODE_EXTENSIONS
+# `NON_EXECUTING`, `DOC_NAMES`, `CODE_EXTENSIONS` and `non_executing` (the files npm ships that
+# never run) are in `util.shipped` since step 4 W19, shared with `static.html-redirector`.
 
 
 class FileDemotion:

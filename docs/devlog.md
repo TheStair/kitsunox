@@ -2,6 +2,59 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W19: the hosted page (`static.html-redirector` v2)
+
+**Stage(s):** Stage 2 (an npm artifact rule, `ecosystems/npm/rules/hosted_page.py`).
+**Context:** npm's CDNs serve a package's files as web pages, so a package can be a phishing
+page that never runs on a developer's machine. v1 (2026-11-13) caught one template (fetch,
+decrypt, redirect, HTML entry, at most 5 files) and fired on no DataDog miss. The misses
+analysis found the others: fake "Security Check" pages whose `script.js` redirects to a
+constant (`uniswappols`, `1uniswapinterface`), the beamglea `redirect-*` one-line scripts, a
+meta refresh (`m0m0x01d`) and a sign-in page written by a `.js` file (`govo`). The design's
+prototype (`r10.py`) fired on 4 misses and on 3 live bundles, 0 with a 64 KB cap.
+
+### Decisions
+- **v1's template kept exactly; the hosted page added** under the same id (version 2), MEDIUM
+  3: at most 8 files besides `package.json` that aren't documentation, tests or examples, and
+  one HTML/JS file of at most 64 KiB that navigates to an external URL, holds a password field
+  and sends it off the page's host, or `document.write`s a whole page.
+- **"One variable hop" read as at most two declarations.** The beamglea scripts build
+  `finalUrl = urlPath + "#" + email` and navigate to `finalUrl`: one hop never reaches the
+  literal, and the design note says the hop was meant for them. With two, the tuning-half
+  `redirect-n95xyv@1.0.0` is caught (the prototype missed it); the dev slices stay at 0.
+- **The navigated value must start with the URL** (a literal or a variable holding one),
+  not merely contain a URL constant somewhere: the prototype's looser test fired on 5 benign
+  SDK and tool files in the dev slices.
+- **Documentation is `stages/static.non_executing`, moved to `util/shipped.py`** so the npm
+  rule shares Stage 2's own definition without importing Stage 2 (no behaviour change).
+- **A credential send has to leave the page's host.** The first build counted any send step
+  (the brief's list: a form `action`, `fetch`, ...). The live scan (the design's set, 20,082
+  tarballs) then fired on 4 benign pages: a CLI's local web UI, an OAuth approval page, an API
+  console's bearer-token field, a password-protected page, all with a relative or computed
+  send. A page served from a CDN has no server of its own, so only a send to an external URL
+  (or to EmailJS, a Telegram bot, a Discord webhook, a form service) counts. The change was
+  made on live benign evidence alone; every measurement was then repeated with the final code.
+
+### Challenges
+- **Real libraries look small.** `@pprogroup/drop-in-checkout` ships 285 files, 3 of them not
+  type declarations or source maps, so the 8-file test alone doesn't separate a library from a
+  page; the 64 KiB file cap does most of the work (the prototype's 9 dev-slice fires include 4
+  bundles of 168 KB-1.6 MB).
+
+### Evaluation snapshot
+- DataDog, rule level: 4 tuning-half step-3 misses, all OSV-labelled; held-out (aggregates,
+  look 3, not one of the three; contaminated) 7 fires, 6 misses, all OSV-labelled, `govo`
+  among them. 0 of 881 readable benign samples. The brief's ">= 4": met (10 misses in all).
+- Tuning half with the code: +4, 0 lost (OSV-labelled missed 156 → 152 against step 3).
+- Dev slices 0 of 11,677; live 0 of 20,082 (the brief's "0 of 9,655": met); replay of the
+  four step-3 runs: M1 27 → 27, M2 22 → 22, no fire (<= 1 item a day: met).
+
+### Open questions / next steps
+- Not seen: a target taken from the query string or fetched in plain text, a page over 64 KiB,
+  a form whose send is in another file, an escaped `document.write`, a service-worker proxy
+  (`opiumbest`). The 4 tuning-half gains are all inspected samples, so the tune gain without
+  them is 0.
+
 ## 2026-12-19: step 4 W18: self-publishing code, loaded or not (`static.self-publish`)
 
 **Stage(s):** Stage 2 (a new file rule, `rules/self_publish.py`).
