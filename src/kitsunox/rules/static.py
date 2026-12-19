@@ -20,6 +20,7 @@ from kitsunox.core.models import Severity
 from kitsunox.core.rules import FileMatch
 from kitsunox.rules.encoded import MANIFEST_NOTE, PLACED_NOTE, EncodedBlob
 from kitsunox.rules.padding import PaddedCode
+from kitsunox.rules.self_publish import SelfPublish
 from kitsunox.rules.signatures import KnownSignature, decoded_strings
 
 MAX_MATCHES_PER_RULE: Final = 3
@@ -1952,6 +1953,7 @@ RULES: Final = (
     DynamicCode(),
     Obfuscated(),
     NpmPublish(),
+    SelfPublish(),
     ProcessExec(),
     Network(),
     PaddedCode(),

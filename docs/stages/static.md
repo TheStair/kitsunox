@@ -271,6 +271,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 | `static.dynamic-code` | `eval(`, `new Function(`, `vm.runIn*` (excluding the common `Function("return this")` polyfill) | LOW (v2; was MEDIUM) |
 | `static.obfuscated` (v2) | many `_0x`-style identifiers (javascript-obfuscator output); LOW (weight 1) in Emscripten glue with fewer than 100 such names and no obfuscator string array (v2) | MEDIUM |
 | `static.npm-publish` | npm token use or `npm publish` from code (worm behaviour). Stage 3's `npm.publish-at-load` (MEDIUM) reports the command when it runs at load or install | LOW (v2; was MEDIUM) |
+| `static.self-publish` (step 4 W18, `rules/self_publish.py`) | in one JavaScript or TypeScript file: a command runner (`exec`, `execSync`, `spawn`, `spawnSync`, `execFile(Sync)`, `execa`, `execaSync`, `execaCommand(Sync)`) whose first argument publishes (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`, as a command string or a program with `publish` first in its argument array), a `package.json` write (`writeFile*`, `writeJson*`, `outputFile*`, `outputJson*` and the string), and a package's `.name =` set, or `.version =` set with a random value (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`) and a timer or endless loop; whether anything loads the file or not. One match per file; [below](#self-publishing-code-staticself-publish-step-4-w18-2026-12-19) | MEDIUM (weight 3) |
 | `static.process-exec` | `child_process` | LOW |
 | `static.nul-in-source` (step 4 W3) | a NUL byte in a source or script file's first 8 KB (the file is read anyway, NUL bytes as spaces); kept only for a source file; [below](#binary-or-text-and-nul-bytes-staticnul-in-source-step-4-w3-2026-12-18) | LOW (weight 1, in `GENERIC_LOW`) |
 | `static.network` | `http`, `https`, `net`, `dns`, `dgram` modules | LOW |
@@ -1149,6 +1150,64 @@ Known limits: custom alphabets, encryption and text decoded by code (XOR, lookup
 not decoded; 63-character pieces without a chain between them are not segments; E2 is a
 file-level proxy, not a flow (W20's flows are).
 
+### Self-publishing code (`static.self-publish`, step 4 W18, 2026-12-19)
+
+The largest family of DataDog misses at step 3 is self-publishing spam (the analysis' R1):
+next to an ordinary package sits an `auto.js` that, when its author runs it, picks a random
+name from a word list (`packageData.name = `${randomName}-riris``) or a random version,
+rewrites `package.json`, runs `exec("npm publish --access public")` and does it again on a
+timer. OSV labels every copy malicious. Nothing loads the file (no `main`, no hook, no `bin`),
+so Stage 3's `npm.publish-at-load`, which reads only code that runs when the package is loaded
+or installed ([stages/ast.md](ast.md#self-publishing-at-load-or-install-npmpublish-at-load-extractor-v9)),
+never sees it, and Stage 2's `static.npm-publish` and `static.process-exec` are LOW and share
+the generic cap: every such sample scored 2 and stopped at `g3:below-gate`.
+
+**Rule** (`rules/self_publish.py`, MEDIUM 3, one finding per file at the publish call). In one
+file, all three of the conjunction the design measured (`scratch-step4/design/r1_dd.py`):
+
+1. a command runner (`exec`, `execSync`, `spawn`, `spawnSync`, `execFile`, `execFileSync`,
+   `execa`, `execaSync`, `execaCommand`, `execaCommandSync`) whose first argument publishes:
+   a string literal holding the publish command (`PUBLISH_COMMAND`, shared with
+   `npm.publish-at-load`: `npm`/`pnpm`/`bun [flags] publish`, `yarn [npm] publish`; not `npm
+   run publish`; `cd dir && npm publish` counts), or the program `npm` (`pnpm`, `bun`,
+   `yarn`) with `publish` first in its argument array after at most three flags;
+2. the file writes `package.json`: a `writeFile*`, `writeJson*`, `outputFile*` or
+   `outputJson*` call, and the string `package.json`;
+3. it sets a package's `.name` (or `["name"]`), or it sets `.version` and also draws a random
+   value (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`) and runs
+   on a timer or in an endless loop (`setInterval`, `setTimeout`, `while (true)`, `for (;;)`).
+
+Release scripts publish too, but they publish the version they are given (argv, CI) once. The
+one live file the design found with the first two parts and a version write
+(`@ohos-ports/ali-dedicated`'s `script/publish.cjs`) has neither a name write nor a random
+value in a loop. Only JavaScript and TypeScript files count (`SelfPublish.EXTENSIONS`):
+Stage 2's path step drops the match in any other file (`stages.static._scoped`, with
+`static.nul-in-source`'s source-file scope), so a changelog or README quoting the whole shape
+gives nothing. The rest is as for every file rule: "not new" when the previous release's file
+matched too (the line numbers in the explanation are masked), LOW in a documentation or test
+path nothing loads. The rule reports a version on its own (not `WEAK_ALONE`).
+
+**Measured** (`notes/step4/w18.md`; each tarball or sample read as a new package, through
+Stage 2's path step):
+
+| Set | Fires |
+|---|---|
+| DataDog `baseline-1217`, step 3's 125 misses holding `npm publish` | **117** (tune 23, held-out 94; 109 OSV-labelled): every one of the prototype's 117, the same counts as its conjunction in every half |
+| DataDog, all 3,444 malicious samples | 178 (tune 50, held-out 128); 61 of them caught by step 3 already |
+| DataDog benign samples (879 of 1,306 readable offline) | 0 |
+| development slices (11,677 tarballs, 1,722,730 files) | **0** (at most 3 in 11,677 at 95%) |
+| live, the brief's 1,953 versions with `static.npm-publish` (25 runs) | **0** |
+| live, every run on disk (60 runs, 58.6 feed-hours, 4,314 such versions) | 2: `@glittering0717/ai-browser@3.5.0` and `@glittering0717/bface@3.5.0` |
+
+The two live fires are one release script (`scripts/release.cjs`, run as `npm run release`):
+after publishing, it packs the package, sets the copy's `name` to the package's old name (a
+constant) and publishes it again, so that old documentation's `npx` lines still work. A
+benign shape the conjunction can't tell from a renaming worm; one review item (same
+repository, same evidence, same day), 0.4 items a day. DataDog tuning half with the code
+(`eval run --subset tune`, 57 samples): 23 of step 3's misses caught (22 OSV-labelled), none
+lost. The held-out half is in `notes/step4/w18.md` (aggregates only). Offline replay of the
+four step-3 runs: no fire, M1 and M2 unchanged (27 releases, 22 items).
+
 ### A bare IP built into an identity URL (`static.host-ip-identity`, 2026-11-13)
 
 `@atedone/workspace-context` 0.0.23-0.0.25 (live, malicious) keep their server out of every
@@ -1839,6 +1898,11 @@ the blob. Evaluation tarballs live in their own store and are not pruned.
   files in `kiokuko-dsh`'s partial reads) reads under 70% printable and is skipped too, unless
   named as code. On the development slices 9 files that were read became binary (PDF.js
   cmaps, Kotlin build caches, signatures), none of them with a finding.
+- `static.self-publish` reads one file with regular expressions: a publisher split over two
+  files (the runner in one, the `package.json` rewrite in another), a command built from
+  pieces (`"npm " + "publish"`, a variable), a registry `PUT` or `libnpmpublish`, or a name
+  set by `Object.assign` is not seen. A release script that republishes the package under a
+  fixed second name fires (live: `@glittering0717/*`' legacy alias, step 4 W18).
 - File rules see one file: an opt-in set in another file (`lexzymods-baileys`) or a start-up
   file named in one file and written in another (`@atedone` 0.0.13 on) isn't put together.
 - Regular expressions don't understand code: a URL in a comment and one in a `fetch` look the

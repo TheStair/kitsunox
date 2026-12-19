@@ -46,6 +46,7 @@ from kitsunox.lang.effects import IMPORTABLE, UnnamedLoad, unnamed_load
 from kitsunox.rules.disguised import CLAIMS
 from kitsunox.rules.encoded import VOLUME_TIERS, EncodedBlob
 from kitsunox.rules.partial import omitted_files, partial_summary
+from kitsunox.rules.self_publish import SelfPublish
 from kitsunox.rules.signatures import KnownSignature
 from kitsunox.rules.static import (
     CONTEXT_NOTES,
@@ -509,12 +510,24 @@ class BaseFiles:
 
 def _path_matches(cache: ContentCache, path: str, content: bytes) -> tuple[FileMatch, ...]:
     """The file rules' matches of the file at `path`: read as text when it is a source file
-    or doesn't look binary, and `static.nul-in-source` kept only for a source file."""
+    or doesn't look binary, and kept only where their rule applies (`_scoped`)."""
     source = source_file(path)
-    matches = cache.matches(sha256_hex(content), content, source=source)
-    if source or not any(m.rule_id == NulInSource.id for m in matches):
+    return _scoped(cache.matches(sha256_hex(content), content, source=source), path, source)
+
+
+def _scoped(matches: tuple[FileMatch, ...], path: str, source: bool) -> tuple[FileMatch, ...]:
+    """`matches` without those of rules that don't apply to the file at `path` (`source`: it
+    is a source or script file): `static.nul-in-source` is kept only for a source file, and
+    `static.self-publish` only for a JavaScript or TypeScript one (`SelfPublish.EXTENSIONS`;
+    step 4 W18)."""
+    drop = set()
+    if not source:
+        drop.add(NulInSource.id)
+    if file_extension(path) not in SelfPublish.EXTENSIONS:
+        drop.add(SelfPublish.id)
+    if not any(m.rule_id in drop for m in matches):
         return matches
-    return tuple(m for m in matches if m.rule_id != NulInSource.id)
+    return tuple(m for m in matches if m.rule_id not in drop)
 
 
 def _base_keys(base: BaseFiles, path: str, cache: ContentCache) -> frozenset[tuple[str, str]]:
@@ -532,9 +545,7 @@ def content_matches(
     """A new content's matches as Stage 2 reports them (`_demoted` against the base).
     `loaded`: what the version's install hooks and entry points load (`LoadedFiles`)."""
     source = source_file(item.path)
-    matches = cache.matches(item.sha256, content, source=source)
-    if not source:
-        matches = tuple(m for m in matches if m.rule_id != NulInSource.id)
+    matches = _scoped(cache.matches(item.sha256, content, source=source), item.path, source)
     matches = tuple(_oversized_loaded(m, item.path, loaded) for m in matches)
     matches = tuple(r for m in matches if (r := _encoded_by_path(m, item.path)) is not None)
     before = _base_keys(base, item.path, cache) if matches else frozenset()

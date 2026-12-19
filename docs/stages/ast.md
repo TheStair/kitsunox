@@ -763,7 +763,10 @@ only if no file of the previous version did. Measured with the built code:
 | live reviewed benign (1,434 with a tarball) | 0 | 0 |
 
 The `bin` guard removed nothing in any set; it is kept for the shape it guards (a CLI whose
-`main` is its `bin`, as for `npm.load-fingerprint`). Not built: the token-and-PUT form
+`main` is its `bin`, as for `npm.load-fingerprint`). Code that nothing loads (the DataDog
+spam family's `auto.js`, run by its author) is Stage 2's `static.self-publish` (step 4 W18,
+[stages/static.md](static.md#self-publishing-code-staticself-publish-step-4-w18-2026-12-19)),
+which shares this rule's publish command (`rules.self_publish.PUBLISH_COMMAND`). Not built: the token-and-PUT form
 (fires on nothing), any publish string at load (help text), and the hook command line itself
 (`"postinstall": "npm publish"`: none in any set).
 

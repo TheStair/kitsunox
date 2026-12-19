@@ -2,6 +2,62 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W18: self-publishing code, loaded or not (`static.self-publish`)
+
+**Stage(s):** Stage 2 (a new file rule, `rules/self_publish.py`).
+**Context:** The largest family of DataDog misses at step 3 is self-publishing spam: an
+`auto.js` next to an ordinary package picks a random name from a word list (or a random
+version), rewrites `package.json`, runs `npm publish` and does it again on a timer. Nothing
+loads the file, so `npm.publish-at-load` (Stage 3, load and install code only) can't see it,
+and Stage 2's `npm-publish` + `process-exec` are capped LOWs: 125 step-3 misses hold `npm
+publish`, all at `g3:below-gate` with score 2. The design measured a three-part conjunction
+on them (`r1_dd.py`): 117 hits, 0 of the 1,953 live versions with `static.npm-publish`.
+
+### Decisions
+- **The brief's conjunction, as a Stage 2 file rule on every JavaScript or TypeScript file**
+  (MEDIUM 3, one finding per file, reports on its own): a runner whose first argument
+  publishes, a `package.json` write, and a `.name` set, or a `.version` set with a random
+  value and a timer or loop. Stage 2 reads every new file, loaded or not, which is the point.
+- **The publish command is the one `npm.publish-at-load` already used**, moved to
+  `rules/self_publish.PUBLISH_COMMAND` and imported by Stage 3 (no behaviour change there):
+  `pnpm`/`bun`/`yarn` publishes count too, `npm run publish` doesn't, and a command string
+  counts wherever the publish sits in it (`cd dir && npm publish`), not only at its start as
+  in the prototype. Also counted: `spawn("npm", ["publish", ...])`, `["name"] =`, fs-extra's
+  `outputJson*`. On every set measured this gives exactly the prototype's counts.
+- **JavaScript and TypeScript only, applied by Stage 2's path step** (`stages.static._scoped`,
+  beside `nul-in-source`'s source-file scope): the rule sees text, not paths, and its cached
+  results are by content; a changelog quoting the whole shape is dropped there.
+- **Usual demotions kept:** "not new" when the previous release's file matched (line numbers
+  masked), LOW in a documentation or test path nothing loads. Not `ALWAYS_NEW`: the spam picks
+  a new name each time, so a previous release rarely exists.
+- **The live false positive kept, not tuned away.** Outside the brief's window, the rule fires
+  on `@glittering0717/ai-browser@3.5.0` and `bface@3.5.0`: a release script that republishes
+  the packed package under its old name (a constant) so old `npx` lines still work. Requiring
+  a generated name (the design's earlier Stage 3 idea) would clear it, but a regex can't tell
+  a constant from a generated value, and the cost is one item in 58.6 feed-hours.
+
+### Evaluation snapshot
+- DataDog, rule level (each sample as a new package): **117 of the 117** prototype hits
+  (109 OSV-labelled), 178 malicious samples in all (61 caught already), 0 of 879 readable
+  benign samples.
+- Tuning half with the code (`eval run --subset tune`, 57 samples): **+23 caught, 22
+  OSV-labelled, 0 lost** (19 without inspected samples): recall 87.13% → 88.46%, OSV-labelled
+  missed 156 → 134 (10.08% → 8.66%).
+- Held-out half, rule level, aggregates only (logged as look 2, not one of the three; the
+  rule was designed from both halves, so this is contaminated): 94 of step 3's 359 held misses,
+  87 OSV-labelled; 76 (70) without inspected samples. If they report as the tuning half's
+  did, held OSV-labelled missed 260 → 173 (16.93% → 11.26%).
+- Development slices: 0 of 11,677 tarballs. Live: 0 of the brief's 1,953; 2 of 4,314 in all
+  60 runs on disk (1 item, 0.4 a day). Replay of the four step-3 runs (`ws-w18` against `ws-w15`): M1 27 → 27, M2 22 → 22,
+  0 added, 0 removed; no fire there. Stage 2 runs cold once after deploy (4.64 min per
+  feed-hour on the replay, warm 0.55).
+
+### Open questions / next steps
+- The worm family that publishes the user's *other* packages (CanisterWorm, Shai-Hulud) runs
+  from install or load code and is `npm.publish-at-load`'s or the install rules'; this rule
+  is for a publisher nothing runs. A publisher split over two files, or built from pieces, is
+  not seen.
+
 ## 2026-12-19: step 4 W17: a dependency npm can't install is missing, stub or not
 
 **Stage(s):** Stage 1 intel (`npm.dependency.missing` v5, `npm.dependency.fresh-foreign` v5,

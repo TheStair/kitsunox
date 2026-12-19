@@ -33,13 +33,13 @@ reports in 33.2 h that nothing else made (~3 a day).
 from __future__ import annotations
 
 import posixpath
-import re
 from collections.abc import Mapping, Sequence
 from typing import Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
 from kitsunox.lang.javascript import Capability
+from kitsunox.rules.self_publish import PUBLISH_COMMAND
 from kitsunox.stages.ast import CodeChange, PathUse, Profile
 
 MIN_IDENTITY_READS: Final = 2  # distinct identity reads (`hostname`, `userInfo`, ...) in one file
@@ -129,12 +129,9 @@ class LoadFingerprint(BaseRule):
 # 46 newly reported (the `*_z3n`), 0 of 1,452 benign; live 0 of 37,154 versions in 33.7 h;
 # reviewed benign 0 of 1,434 with a tarball.
 #
-# `npm publish`, `pnpm publish`, `bun publish` (flags may come first: `npm --userconfig=x
-# publish`), `yarn publish`, `yarn npm publish`. `npm run publish` runs a script, not this.
-PUBLISH_COMMAND: Final = re.compile(
-    r"\b(?:npm|pnpm|bun)(?:\.cmd)?\s+(?:--?[\w-]+(?:=\S+)?\s+){0,3}publish\b"
-    r"|\byarn\s+(?:npm\s+)?publish\b"
-)
+# The publish command (`PUBLISH_COMMAND`) is shared with Stage 2's `static.self-publish`
+# (step 4 W18), which reads every JavaScript file for code that renames or re-versions its own
+# package and publishes it, loaded or not.
 
 
 def publishes(where: Profile | None, skip: frozenset[str] = frozenset()) -> tuple[PathUse, ...]:
