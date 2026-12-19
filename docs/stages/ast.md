@@ -1401,6 +1401,29 @@ an ELF) is still "binary code". Versions: `npm.install-script-code` v5, `-change
 `-loader` v2, `-exfil` v2. `install_shapes.plain_text` (S5, "the install code does nothing")
 still refuses text with a NUL byte: that only keeps a finding.
 
+#### Re-hashed bundle chunks (`npm.install-script-changed` v8, step 4 W13i, 2026-12-19)
+
+`@malmhq/malm` 0.4.7-0.4.12 (live, 2026-12-17/18) were MEDIUM six releases running: esbuild
+names its chunks by content hash (`chunk-7TFTN4FI.js`), so each release the postinstall's
+imports changed (`+4 -4 lines`, only names) and a chunk importing another re-hashed chunk was
+"newly run"; the install code names an agent directory and the home directory, so an inert
+change kept the MEDIUM (`AGENT_USER_WIDE`). v8:
+
+- content-hash file names are volatile strings (`VOLATILE`): esbuild's `chunk-` plus 8
+  upper-case letters and digits, and Rollup and Vite's `[name]-[hash].js` (a hyphen, then 8
+  or more letters, digits, `_` or `-` with a letter and a digit, before `.js`, `.mjs`, `.cjs`
+  or `.css`);
+- a newly run file that is a file the previous install code ran and no longer runs, renamed
+  (`_renamed_from`: same folder, same extension, the same bytes or the same but for volatile
+  strings), is compared with that file: the same bytes is no change, volatile strings only is
+  LOW and says "renamed from …".
+
+All six malm releases become LOW (checked on their tarballs from the replay copy). A renamed
+chunk that gains a line (`exec(cmd)`) and a new chunk with no counterpart stay MEDIUM
+(`tests/rules/test_capability_rules.py`). A name swap in an import can now point at another
+file the previous release already ran without counting; the file itself is compared as
+before.
+
 #### Shell, PowerShell and batch loaders in install code (`npm.install-script-loader`, `npm.install-script-exfil`, 2026-11-10)
 #### Shell, PowerShell and batch loaders in install code (`npm.install-script-loader`, 2026-11-10)
 
