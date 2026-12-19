@@ -75,7 +75,7 @@ from typing import Any, Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
-from kitsunox.ecosystems.npm.install import inline_blanked
+from kitsunox.ecosystems.npm.install import hook_paths, inline_blanked, virtual_path
 from kitsunox.ecosystems.npm.rules.install_persistence import (
     SCRIPT_SUFFIXES,
     code_text,
@@ -85,7 +85,7 @@ from kitsunox.ecosystems.npm.rules.install_shapes import URL, _home_host, _own_k
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts, snippet
 from kitsunox.lang.javascript import Capability, handed_to_runner, language_for, shown_or_kept
 from kitsunox.lang.shell import fetched_as_data, mask_script_messages
-from kitsunox.stages.ast import CodeChange
+from kitsunox.stages.ast import CodeChange, Profile
 
 MAX_SHOWN: Final = 3
 # POSIX shell scripts, where `lang.shell.fetched_as_data` reads a `curl`/`wget` capture (v5).
@@ -188,6 +188,13 @@ FILE_FALLBACK: Final = re.compile(
 )
 # An `echo` whose quoted message spans lines in a hook command.
 HOOK_ECHO: Final = re.compile(r"""\becho\s+(?:-\w+\s+)*(?:'[^']*'|"(?:[^"\\]|\\.)*")""")
+# A `#` comment (YAML, TOML, shell, PowerShell): `#` at the start of a line or after a space,
+# then a space, to the end of the line. Blanked before the URL form (v8): a `$schema` URL in a
+# YAML comment kept in a JavaScript template is no download. A JavaScript private name (`#x`)
+# has no space after its `#`.
+HASH_COMMENT: Final = re.compile(r"(?:^|(?<=\s))#[ \t][^\n]*", re.MULTILINE)
+# A bare executable name in an `[exe]` match (no directory part).
+_EXE_NAME: Final = re.compile(r"([\w.-]+\.(?:exe|msi))\b", re.IGNORECASE)
 # A runner of a package from the registry, and the package it runs.
 _NPX: Final = r"(?:npx|pnpx|bunx|pnpm\s+dlx|yarn\s+dlx|npm\s+exec|bun\s+x)"
 _PACKAGE: Final = r"(@?[a-z0-9][\w.-]*(?:/[\w.-]+)?)"
@@ -226,7 +233,7 @@ NPM_BUNDLED: Final = frozenset({"node-gyp", "npm", "npx", "corepack"})
 # What a download URL looks like: a release asset or the release API, a raw repository file,
 # an archive, binary or script, a `/dist/` path, a Hugging Face file.
 DOWNLOAD_URL: Final = re.compile(
-    r"/releases/(?:download|latest)\b|/releases\b|//raw\.githubusercontent\.com/"
+    r"/releases/(?:download|latest)\b|/releases\b(?!/tag/)|//raw\.githubusercontent\.com/"
     r"|//codeload\.github\.com/|/archive/|/resolve/"
     r"|\.(?:tar\.gz|tgz|tar\.xz|txz|tar\.bz2|tar|zip|7z|gz|xz|bz2|zst|exe|msi|dmg|pkg|deb|rpm"
     r"|appimage|jar|whl|sh|ps1|bin|node|so|dylib|dll|gguf|onnx|safetensors|wasm|sql)(?:[?#]|$)"
@@ -414,10 +421,20 @@ def downloads(
     manifest: Mapping[str, Any],
     name: str,
     network: bool,
+    *,
+    shipped: frozenset[str] | None = None,
+    at_load: Mapping[str, Sequence[tuple[int, str]]] | None = None,
 ) -> list[Found]:
     """What the install code and hook command lines download from outside the npm registry,
     as (form, path, 1-based line, text around it). `network` is whether the install code
-    reaches the network (URLs it keeps count only then)."""
+    reaches the network (URLs it keeps count only then).
+
+    `shipped` (the package's file paths) and `at_load` (per install file, the (line, text) of
+    each command that runs when the file is loaded, `Profile.commands`) narrow two forms (v8);
+    None reads as v7 did. An `[exe]` with no directory part (`codex.exe`, found on PATH) counts
+    only when the package ships a file of that name or the install code downloads one. An
+    `[npx]` in a file the install code only loads (not one a hook runs) counts only when it
+    runs at load."""
     texts = {
         path: code_text(path, data)
         for path, data in sorted(install_files.items())
@@ -433,8 +450,26 @@ def downloads(
     network = network or any(
         _network_text(path, text, install_files.get(path)) for path, text in texts.items()
     )
+    entries = hook_paths(manifest)
     for path, text in texts.items():
-        found += _text_downloads(path, text, install_files.get(path), manifest, name, network)
+        loaded_only = (
+            at_load is not None
+            and path in install_files
+            and language_for(path) is not None
+            and not virtual_path(path)
+            and path not in entries
+        )
+        found += _text_downloads(
+            path,
+            text,
+            install_files.get(path),
+            manifest,
+            name,
+            network,
+            at_load=at_load.get(path, ()) if at_load is not None and loaded_only else None,
+            exe=lambda word: exe_runs(word, shipped, texts),
+        )
+
     urls = manifest.get("artifactDownloadUrls")  # cargo-dist's installer downloads these
     if network and isinstance(urls, list):
         for url in urls:
@@ -498,6 +533,36 @@ def _downloader(texts: Mapping[str, str], install_files: Mapping[str, bytes]) ->
     return []
 
 
+def exe_runs(word: str, shipped: frozenset[str] | None, texts: Mapping[str, str]) -> bool:
+    """Whether an `[exe]` match (`EXE_COMMAND`'s text) runs a shipped or downloaded program
+    (v8): `msiexec /i` and `Start-Process` always count, so does a name with a directory part
+    (`./setup.exe`, `bin\\x.exe`, `%TEMP%\\x.exe`). A bare name (`codex.exe`, looked up on
+    PATH) counts only when the package ships a file of that name or the install code downloads
+    to one (in a URL path, after `-o`/`--output`/`-OutFile`, in a `createWriteStream` call).
+    Unknown `shipped` (None) counts every name, as v7 did."""
+    word = word.strip().lstrip("\"'`&|;($ \t").strip()
+    if shipped is None or not _EXE_NAME.fullmatch(word) or re.search(r"[/\\]", word):
+        return True
+    bare = word.lower()
+    if any(p.rsplit("/", 1)[-1].lower() == bare for p in shipped):
+        return True
+    named = re.escape(bare)
+    downloaded = re.compile(
+        rf"/{named}\b|(?:-o|-O|--output|-OutFile)\s+[\"']?[^\s\"']*?{named}\b"
+        rf"|createWriteStream\([^)]{{0,200}}{named}",
+        re.IGNORECASE,
+    )
+    return any(downloaded.search(t) for t in texts.values())
+
+
+def _npx_at_load(line: int, package: str, at_load: Sequence[tuple[int, str]]) -> bool:
+    """Whether an `npx` match at `line` is one of the commands that run when its file is loaded
+    (`lang.at_load.commands`): the call starts on that line or up to 3 lines before it, or its
+    text runs the same package with a registry runner."""
+    runner = re.compile(_NPX + r"\b[^\n]*\b" + re.escape(package) + r"\b", re.IGNORECASE)
+    return any(0 <= line - start <= 3 or runner.search(text) for start, text in at_load)
+
+
 def _text_downloads(
     path: str,
     text: str,
@@ -505,6 +570,9 @@ def _text_downloads(
     manifest: Mapping[str, Any],
     name: str,
     network: bool,
+    *,
+    at_load: Sequence[tuple[int, str]] | None = None,
+    exe: Callable[[str], bool] = lambda _: True,
 ) -> list[Found]:
     runs = _runs(path, data, text)
     found: list[Found] = []
@@ -525,7 +593,7 @@ def _text_downloads(
         if source is not None and runs(match.start()):
             add("fetch" if source == "third-party" else "own", match)
     for match in EXE_COMMAND.finditer(text):
-        if language_for(path) is None or runs(match.start()):
+        if (language_for(path) is None or runs(match.start())) and exe(match.group(0)):
             add("exe", match)
     if language_for(path) is not None:
         for match in EXE_VARIABLE.finditer(text):
@@ -542,6 +610,10 @@ def _text_downloads(
             add("tool", match)
     for match in (*NPX.finditer(text), *NPX_ARGV.finditer(text)):
         package = match.group(1)
+        if at_load is not None and not _npx_at_load(
+            text.count("\n", 0, match.start()) + 1, package, at_load
+        ):
+            continue  # v8: in a file the install code only loads, not run at load
         if _foreign_package(package, manifest, name) and runs(match.start(1)):
             form = "guard" if package.lower().split("@")[0] in GUARDS else "npx"
             if form == "npx" or GUARDS_COUNT:
@@ -551,7 +623,8 @@ def _text_downloads(
         if foreign and runs(match.start(1)):
             add("npm", match)
     if network or path.lower().endswith(SCRIPT_SUFFIXES):
-        plain = _EXPRESSION.sub(lambda m: "${" + "x" * (len(m.group(0)) - 3) + "}", text)
+        plain = HASH_COMMENT.sub(lambda m: " " * len(m.group(0)), text)
+        plain = _EXPRESSION.sub(lambda m: "${" + "x" * (len(m.group(0)) - 3) + "}", plain)
         for match in URL.finditer(plain):
             url = match.group(0).rstrip(".,;")
             if DOWNLOAD_URL.search(url):
@@ -623,10 +696,22 @@ class InstallDownload(BaseRule):
     release's). v1-v6 reported every version whose install code downloads, changed or not
     (`ONLY_WHEN_CHANGED` off, and when on it compared the install files only, so a changed
     hook command with the same files read as unchanged). The text no longer cites the
-    retired "unwanted" ruling (decision 0031)."""
+    retired "unwanted" ruling (decision 0031).
+
+    v8 (2026-12-19, step 4 W13d): three narrowings from the live false positives, each with a
+    malicious twin that still fires. (1) The URL form skips `#` comments (`HASH_COMMENT`: YAML,
+    TOML, shell) and GitHub release *pages* (`/releases/tag/`, HTML, not an asset):
+    `@phnx-labs/agents-cli` keeps a YAML template whose `# yaml-language-server: $schema=` URL
+    is raw.githubusercontent.com; `lean-ctx-bin` and `phantom-secrets` keep a release page URL
+    for their messages. (2) `[exe]` only for a shipped or downloaded program (`_exe_counts`):
+    `openyida` spawns `codex.exe`, another product's CLI found on PATH. (3) `[npx]` in a file the
+    install code only loads counts only when it runs at load (`Profile.commands`,
+    `lang.at_load`): `@jlongo78/agent-spaces`'s postinstall loads `bin/spaces.js`, whose
+    `npx next start` runs only in the CLI's `start` command. Known limit: a function of a loaded
+    file that the hook's file calls is not followed across files."""
 
     id = "npm.install-download"
-    version = 7
+    version = 8
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"
@@ -637,7 +722,12 @@ class InstallDownload(BaseRule):
         install = change.install
         network = install is not None and Capability.NETWORK in install.capabilities
         found = downloads(
-            change.install_files, change.snapshot.manifest, change.snapshot.ref.name, network
+            change.install_files,
+            change.snapshot.manifest,
+            change.snapshot.ref.name,
+            network,
+            shipped=change.shipped,
+            at_load=_commands(change.install),
         )
         if not found:
             return ()
@@ -659,6 +749,14 @@ class InstallDownload(BaseRule):
                 ),
             ),
         )
+
+
+def _commands(install: Profile | None) -> dict[str, list[tuple[int, str]]]:
+    """Per install file, the (line, text) of the commands that run when it is loaded."""
+    out: dict[str, list[tuple[int, str]]] = {}
+    for found in install.commands if install is not None else ():
+        out.setdefault(found.path, []).append((found.use.line or 0, found.use.detail or ""))
+    return out
 
 
 TEXT: Final = (

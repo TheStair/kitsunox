@@ -279,6 +279,9 @@ class CodeChange(Record):
     # files unavailable, or read partially for a version read whole), or install code that
     # wasn't read whole (a partial read that may have left some out).
     install_unchanged: bool | None = None
+    # The version's file paths (the tree's keys; step 4 W13d): whether the package ships a
+    # file a rule sees named (`npm.install-download`'s `[exe]`). None: not given.
+    shipped: frozenset[str] | None = None
 
     @property
     def added(self) -> frozenset[Capability]:
@@ -496,6 +499,7 @@ def _change(
         build_commands=tuple(build_commands(tree)) if build_commands else (),
         agent_files=agent_files(tree, reading.install_files),
         load=reading.load,
+        shipped=frozenset(tree),
         install_unchanged=(
             unchanged(reading.fingerprint, base.fingerprint)
             if base is not None and previous_version is not None
