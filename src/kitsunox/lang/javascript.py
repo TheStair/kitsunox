@@ -80,7 +80,14 @@ from kitsunox.lang.fold import fold_string as fold_string
 #    constant; and the strings that exist only after folding (`folded_strings`).
 # 11 (step 4 W8): the relative specifiers a file loads (`local_loads`), so that Stage 3 parses
 #    the package files they name whatever their extension (`require("./x.css")` holding code).
-EXTRACTOR_VERSION: Final = 11
+# 12 (step 4 W13g): the Function constructor reached through `constructor` counts only where
+#    the constructed body may be code that isn't in the file: a use of a variable holding it
+#    that calls it with short constant code doesn't count (as the direct call didn't), and a
+#    reference inside a function that declares the same name (a parameter, or `let`/`const`/
+#    `var` of its own) is that function's own variable, not the constructor
+#    (`@little-stack/workflow`'s sandbox takes `AsyncFunction` only to block it, and a later
+#    `({ violationType: n }) => n` returned another `n`).
+EXTRACTOR_VERSION: Final = 12
 
 
 class Extractor:
@@ -764,8 +771,8 @@ def _function_constructors(
             detail = FUNCTION_CONSTRUCTOR
         else:
             continue
-        sites = _function_uses(node, content)
-        if sites and not _called_with_constant_code(node):
+        sites = [s for s in _function_uses(node, content) if not _called_with_constant_code(s)]
+        if sites:
             if passes_loader or any(_given_loader_names(site) for site in sites):
                 detail += GIVEN_LOADER
             yield Capability.DYNAMIC_CODE, detail, node
@@ -864,7 +871,12 @@ def _function_uses(node: ts.Node, content: bytes) -> list[ts.Node]:
     `function () {}.constructor` only to read its `.prototype`). References are found by
     searching the scope's text for the name (a query over every identifier of a 7 MB bundle
     took 0.4 s); at most MAX_REFERENCES are examined, and the search stops at a use that is
-    given Node's loader (a minified bundle can name thousands of things `t`)."""
+    given Node's loader (a minified bundle can name thousands of things `t`).
+
+    Since extractor v12 (step 4 W13g) a `let` or `const` is looked for only in its block, and a
+    reference is skipped where it names something else: another declaration's name, or a
+    variable of a nested function, block or `catch` that declares the same name
+    (`_shadowed`)."""
     name = _declared_name(node)
     scope = _scope_node(node)
     if name is None or scope is None:
@@ -872,22 +884,108 @@ def _function_uses(node: ts.Node, content: bytes) -> list[ts.Node]:
     if not _IDENTIFIER.fullmatch(name):
         return [node]
     word = re.compile(rb"(?<![\w$])" + re.escape(name.encode()) + rb"(?![\w$])")
-    declarator_name = node.parent.child_by_field_name("name") if node.parent else None
+    declaration = node.parent.parent if node.parent else None
+    block = (
+        declaration.parent
+        if declaration is not None
+        and declaration.type == "lexical_declaration"
+        and declaration.parent is not None
+        else scope
+    )
     sites = []
-    for count, found in enumerate(word.finditer(content, scope.start_byte, scope.end_byte)):
+    for count, found in enumerate(word.finditer(content, block.start_byte, block.end_byte)):
         if count >= MAX_REFERENCES:
             break
-        ref = scope.descendant_for_byte_range(found.start(), found.end())
+        ref = block.descendant_for_byte_range(found.start(), found.end())
         if (
             ref is not None
             and ref.type in _REFERENCE_TYPES
-            and ref != declarator_name
+            and not _declarator_name(ref)
+            and not _shadowed(ref, name, block)
             and _used_as_function(ref)
         ):
             sites.append(ref)
             if _given_loader_names(ref):
                 break
     return sites
+
+
+_BINDING_TYPES: Final = frozenset(
+    {"identifier", "shorthand_property_identifier_pattern", "shorthand_property_identifier"}
+)
+
+
+def _declares(function: ts.Node, name: str) -> bool:
+    """Whether `function` declares `name` itself: as a parameter (also inside a destructuring
+    pattern or a default), or with `let`/`const`/`var` in its own body (not a nested
+    function's)."""
+    parameters = function.child_by_field_name("parameters") or function.child_by_field_name(
+        "parameter"
+    )
+    stack = [parameters] if parameters is not None else []
+    while stack:
+        node = stack.pop()
+        if node.type in _BINDING_TYPES and _text(node) == name:
+            parent = node.parent
+            # `{ a: n }` binds `n`, not `a`; `x = default` binds `x` only.
+            if parent is not None and parent.type == "pair_pattern":
+                if parent.child_by_field_name("value") == node:
+                    return True
+            elif parent is not None and parent.type == "assignment_pattern":
+                if parent.child_by_field_name("left") == node:
+                    return True
+            else:
+                return True
+        if node.type not in _SCOPES:
+            stack.extend(node.named_children)
+    body = function.child_by_field_name("body")
+    stack = [body] if body is not None else []
+    while stack:
+        node = stack.pop()
+        if node.type == "variable_declarator":
+            declared = node.child_by_field_name("name")
+            if declared is not None and declared.type == "identifier" and _text(declared) == name:
+                return True
+        stack.extend(c for c in node.named_children if c.type not in _SCOPES)
+    return False
+
+
+def _declarator_name(ref: ts.Node) -> bool:
+    """`ref` is the name a declaration declares (`let n = ...`), not a use of it."""
+    parent = ref.parent
+    return parent is not None and (
+        (parent.type == "variable_declarator" and parent.child_by_field_name("name") == ref)
+        or (parent.type == "catch_clause" and parent.child_by_field_name("parameter") == ref)
+    )
+
+
+def _block_declares(block: ts.Node, name: str) -> bool:
+    """`block` (`{ ... }`) declares `name` with `let` or `const` of its own."""
+    for statement in block.named_children:
+        if statement.type == "lexical_declaration":
+            for declarator in statement.named_children:
+                declared = declarator.child_by_field_name("name")
+                if declared is not None and _text(declared) == name:
+                    return True
+    return False
+
+
+def _shadowed(ref: ts.Node, name: str, scope: ts.Node) -> bool:
+    """Whether `ref` (a reference to `name` inside `scope`) names another variable: one of a
+    nested function that declares `name` itself (`_declares`), of a nested block's own `let`
+    or `const`, or a nested `catch (name)`."""
+    node = ref.parent
+    while node is not None and node != scope:
+        if node.type in _SCOPES and _declares(node, name):
+            return True
+        if node.type == "statement_block" and _block_declares(node, name):
+            return True
+        if node.type == "catch_clause":
+            parameter = node.child_by_field_name("parameter")
+            if parameter is not None and _text(parameter) == name:
+                return True
+        node = node.parent
+    return False
 
 
 def _given_loader_names(site: ts.Node) -> bool:

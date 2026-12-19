@@ -851,6 +851,26 @@ def test_a_function_literals_constructor_given_the_loader_is_medium() -> None:
     assert "hands Node's" in finding.explanation
 
 
+def test_a_sandbox_that_blocks_the_constructor_gives_nothing() -> None:
+    """Step 4 W13g: `@little-stack/workflow@0.2.0-alpha.9` (live, 2026-12-18) takes each
+    function literal's constructor only to block it; the twin calls it with a built body."""
+    guard = (
+        b"function Fc() {\n"
+        b"  try { let n = Object.getPrototypeOf(async () => {}).constructor;"
+        b" n && n !== Function && out.push(n.name); } catch {}\n"
+        b"  try { let n = Object.getPrototypeOf(function* () {}).constructor;"
+        b" n && n !== Function && out.push(n.name); } catch {}\n"
+        b"  return out.map(({ type: n }) => n);\n"
+        b"}\nf(require);\n"
+    )
+    rule = FunctionConstructor()
+    assert rule.version == 2
+    assert rule.evaluate_code(change(pkg(files={"dist/workerd.js": guard}), PLAIN)) == ()
+    twin = guard.replace(b"n && n !== Function && out.push(n.name);", b"n(body)();", 1)
+    (finding,) = rule.evaluate_code(change(pkg(files={"dist/workerd.js": twin}), PLAIN))
+    assert finding.severity is Severity.MEDIUM  # the file hands `require` to a call
+
+
 @pytest.mark.parametrize(
     "prefix", [b"/*\x00*/", b"/*" + b" " * 8187 + b"\x00*/", b'const nul = "\x00";']
 )

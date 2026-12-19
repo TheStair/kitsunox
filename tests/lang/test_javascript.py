@@ -223,6 +223,66 @@ def test_function_constructor_given_the_loader(code: str, detail: str) -> None:
     assert (C.DYNAMIC_CODE, detail) not in caps(code)
 
 
+# `@little-stack/workflow@0.2.0-alpha.9`'s sandbox (live, 2026-12-18; trimmed): it takes each
+# function literal's constructor only to block it, in sibling `try` blocks reusing `n` (or
+# `t`, shadowed by `catch (t)`), and a later arrow returns another `n`.
+SANDBOX_GUARD = """function Fc() {
+  let e10 = [];
+  try {
+    let n = Object.getPrototypeOf(async () => {}).constructor;
+    n && n !== Function && e10.push({ prop: "constructor", type: "async_function_constructor" });
+  } catch {}
+  try {
+    let n = Object.getPrototypeOf(function* () {}).constructor;
+    n && n !== Function && e10.push({ prop: "constructor", type: "generator_constructor" });
+  } catch {}
+  try {
+    let t = Object.getPrototypeOf(async function* () {}).constructor;
+    t.prototype.constructor = blocked;
+  } catch (t) {
+    failures.push(t instanceof Error ? t.message : t);
+  }
+  let t = e10.filter((n) => n.prop !== undefined);
+  return new Set(t.map(({ type: n }) => n)), t;
+}
+f(require);
+"""
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        SANDBOX_GUARD,
+        # v12: a variable holding it, called only with short constant code
+        "const AF = (async () => {}).constructor; const g = AF('return this'); g();",
+        "{ let F = (() => {}).constructor; } run(F)",  # another `F`, outside the block
+        "const F = (() => {}).constructor; function h(F) { return F }",
+        "const F = (() => {}).constructor; function h() { const F = 1; return F }",
+        "const F = (() => {}).constructor; try { x() } catch (F) { log(F) }",
+    ],
+)
+def test_constructor_uses_that_name_another_variable(code: str) -> None:
+    """Step 4 W13g (extractor v12): a reference that names another variable, or a call with
+    only short constant code, is not a use of the constructor."""
+    assert not {d for c, d in caps(code) if c is C.DYNAMIC_CODE} & FUNCTION_ALIASES
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # the malicious twins: the same guard's variable called with a body that isn't literal
+        SANDBOX_GUARD.replace("n && n !== Function &&", "n(payload)();", 1),
+        SANDBOX_GUARD.replace("t.prototype.constructor = blocked;", "return t(body);", 1),
+        "const AF = (async () => {}).constructor; const g = AF(atob(blob)); g();",
+        "const AF = (async () => {}).constructor; const g = AF('a', src); g(x);",
+        "const F = (() => {}).constructor; function h(G) { return F(G) }",
+        "const F = (() => {}).constructor; { let G = 1; F(G) }",
+    ],
+)
+def test_the_twins_still_reach_the_constructor(code: str) -> None:
+    assert {d for c, d in caps(code) if c is C.DYNAMIC_CODE} & FUNCTION_ALIASES
+
+
 def test_references_examined_are_capped() -> None:
     """A minified bundle can name thousands of things `t`: only the first MAX_REFERENCES are
     looked at."""
