@@ -12,12 +12,12 @@ from urllib.parse import urlencode
 import pytest
 
 from conftest import REPORT_AS_OF, make_report, report_entry, run_manifest
-from kitsunox.core.models import Severity
+from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.run import DataDir
 from kitsunox.evaluation.confirmations import Confirmations, Takedown
 from kitsunox.evaluation.labels import LabelSet, MalwareLabel
 from kitsunox.reporting.queue import build_queue, write_queue
-from kitsunox.reporting.report import write_report
+from kitsunox.reporting.report import ReportEntry, write_report
 from kitsunox.reporting.verdicts import REASONS, read_verdicts, verdicts_path
 from kitsunox.web import pages
 from kitsunox.web.library import Library
@@ -225,7 +225,47 @@ def test_one_verdict_covers_every_listed_version_of_a_package(tmp_path: Path) ->
     assert read_verdicts(tmp_path, "npm") == []
     assert send([f"{RUN}:1", f"{RUN}:2"]) == 303
     assert sorted(r.version for r in read_verdicts(tmp_path, "npm")) == ["1.0.1", "1.0.2"]
-    assert "kx" not in pages.queue_page(library, TOKEN).html.split("Packages to review")[1]
+    assert "kx" not in pages.queue_page(library, TOKEN).html.split("Review items</caption>")[1]
+
+
+def test_an_item_of_two_packages_has_one_verdict_form_per_package(tmp_path: Path) -> None:
+    """A review item joins two packages of one repository with identical evidence (decision
+    0036); a package-wide verdict still covers one package, as the server requires."""
+    evidence = Finding(
+        rule_id="npm.install-download",
+        rule_version=9,
+        severity=Severity.MEDIUM,
+        weight=3.0,
+        title="t",
+        explanation="e",
+        evidence=(Evidence(kind=EvidenceKind.MANIFEST_FIELD, path="scripts.preinstall"),),
+    )
+
+    def entry(rank: int, name: str, version: str) -> ReportEntry:
+        return report_entry(rank, name, version, 6, Severity.MEDIUM, "x").model_copy(
+            update={"findings": (evidence,), "repository": "https://github.com/o/mono"}
+        )
+
+    data = DataDir(tmp_path)
+    run_dir = data.run_dir(RUN)
+    run_dir.mkdir(parents=True)
+    (run_dir / "manifest.json").write_text(run_manifest(RUN).model_dump_json())
+    report = make_report(
+        RUN, entry(1, "@o/a", "1.0.0"), entry(2, "@o/a", "1.0.1"), entry(3, "@o/b", "1.0.0")
+    )
+    write_report(run_dir, report)
+    queue = build_queue(data, "npm", days=7)
+    assert queue is not None and queue.items == 1 and queue.entries[0].packages == ("@o/a", "@o/b")
+    write_queue(data, queue)
+    library = Library(tmp_path)
+    document = pages.queue_page(library, TOKEN).html
+    assert "All 2 versions of @o/a:" in document and "of @o/b:" not in document  # one version
+    assert "@o/b@1.0.0" in document and "same deciding evidence" in document
+    body = urlencode([("token", TOKEN), ("verdict", "benign"), ("entry", f"{RUN}:3")])
+    route(library, "POST", "/verdict", token=TOKEN, form=Form(body.encode(), True))
+    left = pages.unreviewed(queue, library.verdicts("npm"))
+    assert (left.items, left.packages, left.versions) == (1, 1, 2)
+    assert left.entries[0].packages == ("@o/a",) and left.entries[0].repository is None
 
 
 def test_versions_confirmed_since_are_flagged_on_every_page(library: Library) -> None:

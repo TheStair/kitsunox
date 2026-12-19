@@ -179,16 +179,18 @@ def every_page(library: Library) -> list[str]:
 # ----------------------------------------------------------------------------- content
 
 
-def test_queue_page_ranks_packages_and_links_each_version(data: DataDir) -> None:
+def test_queue_page_ranks_items_and_links_each_version(data: DataDir) -> None:
     document = html_of(pages.queue_page(Library(data.root)))
     check_html(document)
-    assert "2 packages to review" in document
+    # left-pad's 1.0.1 and 1.0.2 were first reported on one day: one item.
+    assert "<strong>2 review items</strong> (2 packages, 3 versions)" in document
     assert f'href="/runs/{RUN_NEW}/entries/1"' in document  # the crafted version
     assert f'href="/runs/{RUN_NEW}/entries/2"' in document  # left-pad 1.0.2
     assert f'href="/runs/{RUN_OLD}/entries/1"' in document  # left-pad 1.0.1
     assert document.index("&lt;script&gt;") < document.index("left-pad")  # score 8 before 4
     assert "<code>static.entropy</code> (2)" in document
-    assert "Packages by highest severity: 1 high, 1 medium." in document
+    assert "Items by highest severity: 1 high, 1 medium." in document
+    assert "<td>2026-10-29</td>" in document
 
 
 def test_runs_page_lists_reported_runs_newest_first(data: DataDir) -> None:
@@ -261,12 +263,13 @@ def test_queue_with_nothing_to_review_and_skipped_reports(tmp_path: Path) -> Non
     data = DataDir(tmp_path)
     save(data, make_report(RUN_NEW))
     queue = {
-        "schema_version": 1,
+        "schema_version": 2,
         "ecosystem": "npm",
         "as_of": REPORT_AS_OF.isoformat(),
         "since": REPORT_AS_OF.isoformat(),
         "runs": [RUN_NEW],
         "skipped": [RUN_OLD, "../x<y>"],
+        "items": 0,
         "packages": 0,
         "versions": 0,
         "by_severity": {},
@@ -448,10 +451,18 @@ def test_newer_report_fields_show_an_error_box_without_quoting_input(tmp_path: P
 
 
 def test_unreadable_queue_shows_an_error_box(data: DataDir) -> None:
-    (data.root / "queue" / "queue.json").write_text('{"schema_version": 1, "entries": 3}')
+    (data.root / "queue" / "queue.json").write_text('{"schema_version": 2, "entries": 3}')
     document = html_of(pages.queue_page(Library(data.root)))
     check_html(document)
     assert 'class="error"' in document and "Queue format" in document
+
+
+def test_a_queue_from_before_review_items_names_its_schema(data: DataDir) -> None:
+    """A per-package queue (schema 1, before step 4 W16) is refused by its schema version,
+    not parsed as items; the next `collect` tick rebuilds it."""
+    (data.root / "queue" / "queue.json").write_text('{"schema_version": 1, "entries": []}')
+    document = html_of(pages.queue_page(Library(data.root)))
+    assert 'class="error"' in document and "schema_version 1" in document
 
 
 def test_a_report_that_cannot_be_opened(data: DataDir, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -654,8 +654,8 @@ def queue_cmd(
     days: Annotated[int, typer.Option(min=1)] = DEFAULT_KEEP_DAYS,
 ) -> None:
     """Write the review queue: every run's report over the last DAYS before the newest one,
-    one entry per package (queue/queue.json and queue/index.md). `collect` does this after
-    each tick."""
+    one entry per review item (queue/queue.json and queue/index.md; decision 0036). `collect`
+    does this after each tick."""
     data = DataDir(data_dir)
     with data.lock():
         queue = build_queue(data, NPM, days=days)
@@ -664,7 +664,8 @@ def queue_cmd(
             raise typer.Exit(code=2)
         directory = write_queue(data, queue)
     typer.echo(
-        f"{queue.packages} packages ({queue.versions} versions) to review from "
+        f"{queue.items} review items ({queue.packages} packages, {queue.versions} versions) "
+        "to review from "
         f"{len(queue.runs)} runs; by highest severity: {queue.by_severity}"
     )
     if queue.skipped:

@@ -640,7 +640,8 @@ def _queue(data: DataDir, days: int) -> str:
     write_queue(data, queue)
     skipped = f", {len(queue.skipped)} unreadable reports left out" if queue.skipped else ""
     return (
-        f"{queue.packages} packages ({queue.versions} versions) from {len(queue.runs)} runs"
+        f"{queue.items} review items ({queue.packages} packages, {queue.versions} versions) "
+        f"from {len(queue.runs)} runs"
         f"{skipped} (queue/index.md)"
     )
 

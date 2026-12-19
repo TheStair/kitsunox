@@ -154,19 +154,23 @@ def verdict_tags(record: VerdictRecord) -> str:
     return "".join(f' <span class="tag">{label}</span>' for label in labels)
 
 
-def package_form(token: str, entry: QueueEntry) -> str:
-    """One verdict on every listed version of a queue entry's package (each `entry` field is
-    `run:rank`; the server checks they are all this package)."""
+def package_form(token: str, entry: QueueEntry, name: str | None = None) -> str:
+    """One verdict on every listed version of one package of a queue entry (`name`, by
+    default the entry's own; each `entry` field is `run:rank`; the server checks they are all
+    one package). An item holding several packages gets one form per package."""
+    package = entry.name if name is None else name
+    versions = [v for v in entry.versions if v.name == package][:MAX_PACKAGE_VERSIONS]
     fields = [("token", token), ("back", QUEUE)] + [
-        ("entry", f"{v.run_id}:{v.rank}") for v in entry.versions[:MAX_PACKAGE_VERSIONS]
+        ("entry", f"{v.run_id}:{v.rank}") for v in versions
     ]
     hidden = "".join(
         f'<input type="hidden" name="{name}" value="{plain(value)}">' for name, value in fields
     )
-    count = min(len(entry.versions), MAX_PACKAGE_VERSIONS)
+    whose = f" of {esc(package)}" if len(entry.packages) > 1 else ""
     return (
         f'<form method="post" action="/verdict" class="verdict package">{hidden}'
-        f'<span class="note">All {count} versions:</span>{_tag_boxes()}{_buttons()}</form>'
+        f'<span class="note">All {len(versions)} versions{whose}:</span>{_tag_boxes()}'
+        f"{_buttons()}</form>"
     )
 
 
@@ -231,16 +235,30 @@ def queue_page(library: Library, token: str | None = None) -> Page:
 
 def unreviewed(queue: Queue, verdicts: Verdicts) -> Queue:
     """The queue without versions that have a verdict now (recorded since `collect` built
-    it); a package with none left is dropped. Ranks stay the queue's."""
+    it); an item with none left is dropped, and an item's packages are those left. Ranks and
+    the items' ids stay the queue's."""
     entries = []
     for entry in queue.entries:
-        left = tuple(v for v in entry.versions if (entry.name, v.version) not in verdicts.now)
-        if left:
-            entries.append(entry.model_copy(update={"versions": left}))
+        left = tuple(v for v in entry.versions if (v.name, v.version) not in verdicts.now)
+        if not left:
+            continue
+        names = {v.name for v in left}
+        packages = tuple(p for p in entry.packages if p in names)
+        entries.append(
+            entry.model_copy(
+                update={
+                    "versions": left,
+                    "packages": packages,
+                    "name": entry.name if entry.name in names else packages[0],
+                    "repository": entry.repository if len(packages) > 1 else None,
+                }
+            )
+        )
     return queue.model_copy(
         update={
             "entries": tuple(entries),
-            "packages": len(entries),
+            "items": len(entries),
+            "packages": len({p for e in entries for p in e.packages}),
             "versions": sum(len(e.versions) for e in entries),
         }
     )
@@ -253,7 +271,7 @@ def _confirmed(library: Library) -> dict[tuple[str, str], tuple[Confirmation, ..
         return {}
     found = {(c.name, c.version): c.confirmed for c in queue.confirmed}
     for entry in queue.entries:
-        found.update({(entry.name, v.version): v.confirmed for v in entry.versions if v.confirmed})
+        found.update({(v.name, v.version): v.confirmed for v in entry.versions if v.confirmed})
     return found
 
 
@@ -300,12 +318,14 @@ def _queue_body(queue: Queue, verdicts: Verdicts, token: str | None, confirmed: 
         tally(verdicts),
         *([confirmed] if confirmed else []),
         f"<p>Reports from {when(queue.since)} to {when(queue.as_of)} ({len(queue.runs)} runs): "
-        f"<strong>{queue.packages} packages to review</strong> ({queue.versions} versions), "
-        "highest score first. Each version links to its entry in the run that reported it "
-        "most strongly.</p>",
+        f"<strong>{queue.items} review items</strong> ({queue.packages} packages, "
+        f"{queue.versions} versions), highest score first. An item is one package's versions "
+        "first reported on one UTC day, with its follow-ons, and the versions of one "
+        "repository that day with identical deciding evidence. Each version links to its "
+        "entry in the run that reported it most strongly.</p>",
     ]
     if queue.by_severity:
-        parts.append(f"<p>Packages by highest severity: {_severity_counts(queue.by_severity)}.</p>")
+        parts.append(f"<p>Items by highest severity: {_severity_counts(queue.by_severity)}.</p>")
     if queue.skipped:
         runs = ", ".join(run_link(r) for r in queue.skipped)
         parts.append(warning_box(f"Unreadable reports, left out of the queue: {runs}."))
@@ -314,8 +334,9 @@ def _queue_body(queue: Queue, verdicts: Verdicts, token: str | None, confirmed: 
         return "\n".join(parts)
     rows = "\n".join(_queue_row(e, token) for e in queue.entries)
     parts.append(
-        "<table>\n<caption>Packages to review</caption>\n<thead><tr>"
-        '<th scope="col">#</th><th scope="col">Package</th><th scope="col">Score</th>'
+        "<table>\n<caption>Review items</caption>\n<thead><tr>"
+        '<th scope="col">#</th><th scope="col">Day</th><th scope="col">Packages</th>'
+        '<th scope="col">Score</th>'
         '<th scope="col">Severity</th><th scope="col">Versions (newest first)</th>'
         '<th scope="col">Rules (versions)</th><th scope="col">Watched</th>'
         '<th scope="col">Last published</th>'
@@ -325,20 +346,41 @@ def _queue_body(queue: Queue, verdicts: Verdicts, token: str | None, confirmed: 
 
 
 def _queue_row(entry: QueueEntry, token: str | None = None) -> str:
+    several = len(entry.packages) > 1
     versions = []
     for v in entry.versions:
-        label = esc(v.version)
+        label = esc(f"{v.name}@{v.version}" if several else v.version)
         href = entry_href(v.run_id, v.rank)
         shown = internal(href, label) if href else label
         form = verdict_form(token, v.run_id, v.rank, QUEUE, note=False) if token and href else ""
-        flag = _confirmation(v.confirmed) + (
-            f' <span class="note">like {esc(v.like)}, which you cleared</span>' if v.like else ""
+        flag = (
+            (
+                f' <span class="note">follow-on of {esc(v.follow_on_of)}</span>'
+                if v.follow_on_of
+                else ""
+            )
+            + _confirmation(v.confirmed)
+            + (
+                f' <span class="note">like {esc(v.like)}, which you cleared</span>'
+                if v.like
+                else ""
+            )
         )
         versions.append(f'<li>{shown} <span class="note">{v.score:g}</span>{flag}{form}</li>')
     rules = "".join(f"<li><code>{esc(r.rule_id)}</code> ({r.versions})</li>" for r in entry.rules)
-    whole = package_form(token, entry) if token and len(entry.versions) > 1 else ""
+    packages = []
+    for name in entry.packages:
+        count = sum(1 for v in entry.versions if v.name == name)
+        whole = package_form(token, entry, name) if token and count > 1 else ""
+        packages.append(f"<li>{esc(name)}{whole}</li>")
+    joined = (
+        f'<span class="note">same deciding evidence, repository {esc(entry.repository)}</span>'
+        if entry.repository
+        else ""
+    )
     return (
-        f'<tr><td class="num">{entry.rank}</td><td>{esc(entry.name)}{whole}</td>'
+        f'<tr><td class="num">{entry.rank}</td><td>{entry.day:%Y-%m-%d}</td>'
+        f'<td><ul class="flat">{"".join(packages)}</ul>{joined}</td>'
         f'<td class="num">{entry.score:g}</td><td>{_severity(entry.severity)}</td>'
         f'<td><ul class="flat">{"".join(versions)}</ul></td>'
         f'<td><ul class="flat">{rules}</ul></td><td>{_yes(entry.watched)}</td>'

@@ -6,7 +6,12 @@ A day's summary is built from three things the data directory already holds:
 - the tick records in `data/state/ticks.jsonl` (`notify.TickRecord`): ticks run, crashed or
   with failed steps, releases seen, disk free;
 - the reports (`report/report.json`) of the runs recorded that day (by run id, which is the
-  run's `as_of`): every reported version, once, at its highest score;
+  run's `as_of`): every reported version, once, at its highest score, counted as releases (M1)
+  and joined into review items (M2, `reporting.items`, decision 0036). A follow-on of a
+  release reported on an earlier day belongs to that day's item: it counts in M1, not in M2,
+  and is listed apart. Releases only an audit draw reported (decision 0030) count in neither;
+  a release the last run of the day before already reported is counted again (the runs
+  overlap by 15 minutes);
 - the newest live evaluation built by the end of the day (`data/eval/live/log.jsonl` and its
   report): OSV-labelled versions that were not reported, the new ones first. A miss whose
   tarball was captured says whether it is still kept: in the label hold
@@ -16,9 +21,9 @@ A day's summary is built from three things the data directory already holds:
 All package text is untrusted. Each piece is cut to a short length, stripped of hidden
 characters (flagged, as in the report pages), defanged (`util.text.defang`: `hxxps://`,
 `[.]`, `[@]`) so no renderer makes it a link, and then either Markdown-escaped (titles, paths,
-OSV ids) or put in an inline code span it cannot close (names, versions, snippets). The list of
-versions is capped (`MAX_VERSIONS`, `MAX_MISSES`), saying how many were left out, so a file
-stays a few tens of KB whatever the day held.
+OSV ids) or put in an inline code span it cannot close (names, versions, snippets). The lists
+are capped (`MAX_ITEMS`, `MAX_ITEM_RELEASES`, `MAX_MISSES`), saying how many were left out, so
+a file stays a few tens of KB whatever the day held.
 
 A complete day renders the same bytes from the same files: no clock is read. The summary of
 today so far (`latest.md`) names the time it was written (`as_of`)."""
@@ -47,11 +52,13 @@ from kitsunox.notify import (
     read_ticks,
     spans_text,
 )
+from kitsunox.reporting.items import Reported, ReviewItem, reported
 from kitsunox.reporting.markdown import code_span, hidden_flag, text
 from kitsunox.reporting.report import REPORT_DIR, Report, ReportEntry
 from kitsunox.util.text import defang, strip_hidden
 
-MAX_VERSIONS: Final = 50  # reported versions listed
+MAX_ITEMS: Final = 50  # review items listed
+MAX_ITEM_RELEASES: Final = 10  # releases named per item
 MAX_MISSES: Final = 30  # OSV-labelled versions not reported, listed
 MAX_RULES: Final = 5  # rule ids per version
 MAX_NAME: Final = 120  # name@version
@@ -313,12 +320,7 @@ def _collection(inputs: DayInputs) -> list[str]:
         f"- Releases seen: {seen:,}"
         + (f" ({skipped:,} packages skipped on the network, retried later)" if skipped else "")
     )
-    best = _best(inputs.reports)
-    packages = len({e.name for e, _ in best})
-    out.append(
-        f"- Reported: {len(best):,} {_plural(len(best), 'version')} in {packages:,} "
-        f"{_plural(packages, 'package')}"
-    )
+    out += reported_lines(reported(inputs.reports))
     measured = [t for t in ticks if t.disk_free_gb is not None]
     if measured:
         last = measured[-1].disk_free_gb or 0.0
@@ -353,34 +355,89 @@ def _without_ticks(inputs: DayInputs) -> list[str]:
         why = f"the tick log starts {start.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
     if not inputs.runs:
         return [f"- {head[0].upper()}{head[1:]} ({why}), and no run of it is kept."]
-    best = _best(inputs.reports)
-    packages = len({e.name for e, _ in best})
     return [
         f"- Ticks: not known: {head} ({why})",
         f"- Runs: {len(inputs.runs):,}, {len(inputs.reports):,} with a report",
         f"- Releases seen: {sum(r.versions for r in inputs.reports):,} (in the reports kept)",
-        f"- Reported: {len(best):,} {_plural(len(best), 'version')} in {packages:,} "
-        f"{_plural(packages, 'package')}",
+        *reported_lines(reported(inputs.reports)),
         "- Disk free: not recorded",
     ]
 
 
+def reported_lines(found: Reported) -> list[str]:
+    """M1 and M2 side by side, and what each leaves out."""
+    out = [
+        f"- Reported: {found.m1:,} {_plural(found.m1, 'release')} (M1) in {found.m2:,} review "
+        f"{_plural(found.m2, 'item')} (M2), {found.packages:,} {_plural(found.packages, 'package')}"
+    ]
+    joined = sum(len(i.releases) for i in found.joined)
+    if joined:
+        out.append(
+            f"  - {joined:,} of the releases belong to items of earlier days (follow-ons of an "
+            "earlier report): counted in M1, not in M2"
+        )
+    if found.audit:
+        out.append(
+            f"  - plus {len(found.audit):,} only an audit draw reported (decision 0030), "
+            "counted in neither"
+        )
+    return out
+
+
 def _reported(inputs: DayInputs) -> list[str]:
-    best = _best(inputs.reports)
-    out = ["## Reported versions", ""]
-    if not best:
+    found = reported(inputs.reports)
+    items = sorted(
+        (*found.items, *found.joined),
+        key=lambda i: (-i.score, i.earlier, i.key),
+    )
+    out = ["## Review items", ""]
+    if not items and not found.audit:
         return [*out, "None."]
-    shown = best[:MAX_VERSIONS]
-    left = len(best) - len(shown)
+    shown = items[:MAX_ITEMS]
+    left = len(items) - len(shown)
     out += [
-        f"Highest score first{f'; the first {len(shown)} of {len(best):,}' if left else ''}. "
-        "A version two runs reported is listed once, at its higher score.",
+        f"Highest score first{f'; the first {len(shown)} of {len(items):,}' if left else ''}. "
+        "An item is one package's releases of the day, with its follow-ons, and the releases "
+        "of one repository with identical deciding evidence; each is shown by its "
+        "highest-scoring release. A version two runs reported is listed once, at its higher "
+        "score.",
         "",
     ]
-    for entry, run_id in shown:
-        out += _entry_lines(entry, run_id)
+    for item in shown:
+        out += _item_lines(item)
     if left:
-        out += ["", f"... and {left:,} more {_plural(left, 'version')} left out of this list."]
+        out += ["", f"... and {left:,} more {_plural(left, 'item')} left out of this list."]
+    if found.audit:
+        out += ["", "Reported only by an audit draw (decision 0030; not counted in M1 or M2):", ""]
+        for sighting in found.audit[:MAX_ITEM_RELEASES]:
+            out += _entry_lines(sighting.entry, sighting.run_id)
+        more = len(found.audit) - MAX_ITEM_RELEASES
+        if more > 0:
+            out.append(f"- ... and {more:,} more")
+    return out
+
+
+def _item_lines(item: ReviewItem) -> list[str]:
+    lead = item.lead
+    out = _entry_lines(lead.entry, lead.run_id)
+    if item.earlier:
+        out.insert(1, "  - part of an item of an earlier day (a follow-on of an earlier report)")
+    others = item.releases[1:]
+    if others:
+        named = [
+            _code(f"{s.entry.name}@{s.entry.version}", MAX_NAME, defang_at=False)
+            + (" (follow-on)" if s.release.follow_on else "")
+            for s in others[:MAX_ITEM_RELEASES]
+        ]
+        more = len(others) - len(named)
+        packages = len(item.packages)
+        out.append(
+            f"  - with {len(others):,} more {_plural(len(others), 'release')}"
+            + (f" of {packages:,} packages" if packages > 1 else "")
+            + ": "
+            + ", ".join(named)
+            + (f" (+{more:,})" if more > 0 else "")
+        )
     return out
 
 
@@ -497,18 +554,6 @@ def _tarball(m: Missed, kept: frozenset[str]) -> str:
     if f"{m.run_id} {m.name}@{m.version}" in kept:
         return "; tarball kept (label hold)"
     return "; tarball captured but not in the label hold (it may be deleted)"
-
-
-def _best(reports: Sequence[Report]) -> list[tuple[ReportEntry, str]]:
-    """Each reported version once, at its highest score (the first run on a tie), highest
-    score first."""
-    best: dict[tuple[str, str], tuple[ReportEntry, str]] = {}
-    for report in reports:
-        for entry in report.entries:
-            key = (entry.name, entry.version)
-            if key not in best or entry.score > best[key][0].score:
-                best[key] = (entry, report.run_id)
-    return sorted(best.values(), key=lambda b: (-b[0].score, b[0].name, b[0].version))
 
 
 def _clean(value: object, limit: int) -> tuple[str, int]:

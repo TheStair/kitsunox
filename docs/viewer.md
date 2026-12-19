@@ -26,8 +26,10 @@ no script) one button per reason: *code gone*, *remote payload*, *obfuscated*, *
 payload*. An unverified verdict can't be sent without its reason. The entry page has the same
 buttons with a note, the version's verdict and its history, and **Back to
 the queue** once it has one. A verdict takes the version out of the queue at once (and out of
-`queue.json` and `index.md` on the next tick); a package with no version left disappears from
-it. The header links each verdict's page (`/verdicts/malicious`, `/verdicts/benign`,
+`queue.json` and `index.md` on the next tick); a review item with no version left disappears
+from it. An item holding several packages (one repository's releases with identical deciding
+evidence, [decision 0036](decisions/0036-review-item-unit.md)) has one "All N versions of
+<package>" form per package with more than one version: a form covers one package. The header links each verdict's page (`/verdicts/malicious`, `/verdicts/benign`,
 `/verdicts/unverified`): every version with that verdict now, most recent first, with its score,
 severity, rules, publisher, the reviewer, the time and the note, and a link to the entry while
 its run is kept; an unverified version shows its reason as a tag. The queue page opens with the
@@ -136,8 +138,8 @@ can read every report, so prefer the SSH tunnel.
 
 | Path | What |
 |---|---|
-| `/` | The dashboard: the newest live report's headline (malicious recall and precision of window `all`, strict truth, with their Wilson intervals and k of n) with the behaviour-truth and OSV-truth matrices beside it, the number of misses, the verdict tally, the queue's size, the newest sample day's progress, and the newest run (as of, versions, reported). How old the labels and the queue are is measured against the newest run's `as_of`, not the clock. Until 2026-11-09 `/` was the queue; old bookmarks land here, one click from it. |
-| `/queue` | The review queue (`data/queue/queue.json`, without versions that have a verdict now): the verdict tally, then packages ranked by score, then severity, then name. Each row has the score, severity, every reported version (newest first, each linking to its entry in the run that reported it most strongly, with verdict buttons), the rules with the number of versions they fired on, watched, and last publish time. Unreadable reports the queue left out are listed with links to their runs. |
+| `/` | The dashboard: the newest live report's headline (malicious recall and precision of window `all`, strict truth, with their Wilson intervals and k of n) with the behaviour-truth and OSV-truth matrices beside it, the number of misses, the verdict tally, the queue's size (review items, packages, versions), the newest sample day's progress, and the newest run (as of, versions, reported). How old the labels and the queue are is measured against the newest run's `as_of`, not the clock. Until 2026-11-09 `/` was the queue; old bookmarks land here, one click from it. |
+| `/queue` | The review queue (`data/queue/queue.json`, without versions that have a verdict now): the verdict tally, then **review items** (step 4 W16, [decision 0036](decisions/0036-review-item-unit.md): one package's releases first reported on one UTC day, with its follow-ons, and one repository's releases that day with identical deciding evidence) ranked by score, then severity, then name. Each row has the day, the packages (and the repository when there are several), the score, severity, every reported version (newest first, each linking to its entry in the run that reported it most strongly, with verdict buttons; a follow-on says which version it repeats), the rules with the number of versions they fired on, watched, and last publish time. Unreadable reports the queue left out are listed with links to their runs. |
 | `/results` | The newest live report (`data/eval/live/reports/live-*.json`); see [Results](#results). |
 | `/results/<dataset>` | Any live report on disk, by its dataset id (`live-YYYYMMDDTHHMMSSZ`, the label set's id). |
 | `/results/sample` | The newest day's label-blind review sample (`data/eval/live/sample/<day>.json`); see [Results](#results). |

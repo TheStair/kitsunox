@@ -35,6 +35,7 @@ from kitsunox.core.models import (
 )
 from kitsunox.core.run import RunManifest
 from kitsunox.core.scoring import GENERIC_LOW, GENERIC_LOW_CAP, combine, score
+from kitsunox.reporting.items import manifest_repository
 from kitsunox.stages.correlate import CORRELATE_INFO, CandidateFile
 from kitsunox.stages.correlate import STAGE_ID as CORRELATE_STAGE
 from kitsunox.stages.repo import ReleaseSource
@@ -125,6 +126,14 @@ class ReportEntry(Record):
         description="How enforce mode would reach this report (`StageDecision.via`, decision "
         "0030): through the funnel, the follow-on pass, or only an audit draw. None: Stage 4 "
         "ran before the funnel.",
+    )
+    repository: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The repository the release's own manifest names, normalised "
+        "(`reporting.items.manifest_repository`): review items join releases of one "
+        "repository with identical deciding evidence (decision 0036). None: none named, or a "
+        "report written before step 4 W16.",
     )
 
 
@@ -298,6 +307,7 @@ def _entry(rank: int, candidate: Candidate) -> ReportEntry:
         stages=tuple(stage_of(f.rule_id) for f in findings),
         links=_links(candidate),
         via=_stage4(candidate).via,
+        repository=manifest_repository(new.manifest),
     )
 
 

@@ -105,9 +105,10 @@ it must never log to a file it can write, since systemd opens that file as root.
 
 **Run updates.** If `KITSUNOX_DISCORD_WEBHOOK` is set (in `.env` or the environment), the first
 tick of each UTC day posts a summary of the day before to that Discord channel: ticks (crashed,
-with failed steps, offline), runs and versions, how many versions and packages to review by
-severity (a version two overlapping runs reported counts once), the top packages, chain gaps and
-network skips. Each tick appends a line to `data/state/ticks.jsonl` for it;
+with failed steps, offline), runs and versions, what was reported as review items (M2) and
+releases (M1) with the items by severity (a version two overlapping runs reported counts once;
+step 4 W16, [decision 0036](../decisions/0036-review-item-unit.md)), the top items, chain gaps
+and network skips. Each tick appends a line to `data/state/ticks.jsonl` for it;
 `data/state/notify.json` remembers the last day posted. A crash is posted right away, at most
 once a day. `--notify-each-tick` also posts the old brief update after every tick;
 `--no-notify` turns posting off. A skipped tick posts nothing. Package names are escaped and

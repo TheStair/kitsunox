@@ -147,7 +147,7 @@ uv run kitsunox static <run_id>                    # Stage 2 on a triaged run (f
 uv run kitsunox ast <run_id>                       # Stage 3 on a run Stage 2 processed
 uv run kitsunox correlate <run_id>                 # Stage 4: correlation, repo comparison, score
 uv run kitsunox report <run_id>                    # report.json + Markdown queue (data/runs/<id>/report/)
-uv run kitsunox queue                              # review queue across runs, by package (data/queue/)
+uv run kitsunox queue                              # review queue across runs, one entry per review item (decision 0036; data/queue/)
 uv run kitsunox report daily 2026-12-17            # one UTC day's summary to stdout (collect pushes them, decision 0026)
 uv run kitsunox takedowns                          # npm takedowns seen in the feed (flags only, decision 0016)
 uv run kitsunox view                               # local web viewer on 127.0.0.1:8000: queue, runs, verdicts (docs/viewer.md)

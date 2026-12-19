@@ -1,14 +1,22 @@
-"""The review queue: every run's report over the last few days, one entry per package.
+"""The review queue: every run's report over the last few days, one entry per review item.
 
 A run's `report.json` lists reported *versions*. Across runs that has two problems:
 
 - **Packages that release often** fill the list: 27 `@lightdash/cli` versions in one day were 27
-  entries. The queue groups them: one entry per package, with every reported version and how
-  many versions each rule fired on.
+  entries. The queue groups them into **review items** (`reporting.items`, decision 0036):
+  the releases of one package on one UTC day, a follow-on nested in its parent's item, and
+  the releases of one repository on one day with identical deciding evidence. One entry per
+  item, with every reported version (and its package) and how many versions each rule fired
+  on. The queue counts items, the replay's M2 unit. (It also lists the releases only an audit
+  draw reported, decision 0030, which M2 counts apart.)
 - **Chained runs overlap** (15 minutes, `CHAIN_OVERLAP`), so the same version can be reported
   twice. Each version counts once, from its strongest sighting (severity, then score; the
   earliest run on a tie): a later run may have known more, and a missed attack costs more than
   a false positive. (Evaluation datasets keep the earliest sighting; that is about labels.)
+
+An item's day is the day of the run that first reported its first release; a version's page
+is its strongest sighting's. A follow-on whose parent is not in the queue (outside the window,
+or already given a verdict) is an item of its own, marked as a follow-on.
 
 Versions a reviewer has given a verdict (`reporting.verdicts`: malicious, benign or unverified;
 a legacy `unwanted` one counts as benign, decision 0031) are left out; the counts say how many,
@@ -35,15 +43,16 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Final
+from typing import ClassVar, Final
 
 from pydantic import Field
 
 from kitsunox.core.models import Persisted, Record, Severity
 from kitsunox.core.run import DataDir, RunManifest
 from kitsunox.evaluation.confirmations import Confirmation, Confirmations, load_confirmations
+from kitsunox.reporting.items import ItemRelease, is_follow_on, review_items
 from kitsunox.reporting.markdown import page_name, text
 from kitsunox.reporting.report import REPORT_DIR, Report, ReportEntry
 from kitsunox.reporting.verdicts import (
@@ -64,6 +73,7 @@ _ORDER: Final = list(Severity)
 
 
 class QueueVersion(Record):
+    name: str = Field(description="The package (an item may hold several).")
     version: str
     run_id: str
     rank: int = Field(description="Rank in that run's report.")
@@ -79,6 +89,11 @@ class QueueVersion(Record):
         description="A version of the package reviewed benign with the same publisher and "
         "the same rules (a hint, not a verdict).",
     )
+    follow_on_of: str | None = Field(
+        default=None,
+        description="The previous version of the package, when this one carries a MEDIUM "
+        "`correlate.follow-on`: it repeats that version's flagged code.",
+    )
 
 
 class RuleCount(Record):
@@ -87,8 +102,17 @@ class RuleCount(Record):
 
 
 class QueueEntry(Record):
+    """One review item (`reporting.items`)."""
+
     rank: int
-    name: str
+    item: str = Field(description="The item's id: its first release, `name@version`.")
+    day: date = Field(description="The UTC day of the run that first reported the item.")
+    name: str = Field(description="The package of its highest-scoring version.")
+    packages: tuple[str, ...] = Field(description="Its packages, `name` first, then by name.")
+    repository: str | None = Field(
+        description="With several packages: the repository whose releases share identical "
+        "deciding evidence that day."
+    )
     score: float  # the highest among its versions
     severity: Severity  # the highest among its versions
     watched: bool
@@ -114,14 +138,19 @@ class ConfirmedVerdict(Record):
 
 
 class Queue(Persisted):
+    """Schema 2 (step 4 W16): one entry per review item, not per package."""
+
+    SCHEMA_VERSION: ClassVar[int] = 2
+    schema_version: int = 2
     ecosystem: str
     as_of: datetime = Field(description="The newest report's `as_of`.")
     since: datetime = Field(description="Reports with an `as_of` after this are included.")
     runs: tuple[str, ...]
     skipped: tuple[str, ...] = Field(description="Reports that could not be read.")
-    packages: int
+    items: int = Field(description="Review items (entries).")
+    packages: int = Field(description="Packages over all items.")
     versions: int
-    by_severity: dict[str, int] = Field(description="Packages by their highest severity.")
+    by_severity: dict[str, int] = Field(description="Items by their highest severity.")
     entries: tuple[QueueEntry, ...]
     reviewed: int = Field(default=0, description="Versions left out: a verdict was recorded.")
     verdicts: dict[str, int] = Field(
@@ -157,6 +186,7 @@ def build_queue(
         confirmations = load_confirmations(data, ecosystem, as_of)
     left_out: set[tuple[str, str]] = set()
     best: dict[tuple[str, str], _Sighting] = {}
+    first: dict[str, ItemRelease] = {}  # name@version -> its first sighting, for joining
     read, skipped = [], []
     for _, run_id in window:  # earliest first: a tie keeps the earliest sighting
         try:
@@ -167,6 +197,7 @@ def build_queue(
             skipped.append(run_id)
             continue
         read.append(run_id)
+        day = report.as_of.astimezone(UTC).date()
         for entry in report.entries:
             key = (entry.name, entry.version)
             if key in verdicts:
@@ -175,9 +206,12 @@ def build_queue(
             sighting = _Sighting.of(report.run_id, entry, confirmations)
             if key not in best or sighting.strength > best[key].strength:
                 best[key] = sighting
+            first.setdefault(
+                f"{entry.name}@{entry.version}", ItemRelease.of_entry(entry, report.run_id, day)
+            )
     cleared = _cleared(verdicts)
-    by_package: dict[str, list[_Sighting]] = {}
-    for sighting in best.values():
+    sightings: dict[str, _Sighting] = {}
+    for (name, version), sighting in best.items():
         like = (
             cleared.get((sighting.name, sighting.publisher, sighting.fired))
             if sighting.publisher is not None
@@ -185,10 +219,13 @@ def build_queue(
         )
         if like is not None:
             sighting = sighting.with_like(like)
-        by_package.setdefault(sighting.name, []).append(sighting)
+        sightings[f"{name}@{version}"] = sighting
 
-    unranked = [_package(name, sightings) for name, sightings in by_package.items()]
-    unranked.sort(key=lambda e: (-e.score, -_ORDER.index(e.severity), e.name))
+    unranked = [
+        _item(key, [sightings[k] for k in members], first)
+        for key, members in review_items(first).items()
+    ]
+    unranked.sort(key=lambda e: (-e.score, -_ORDER.index(e.severity), e.name, e.day, e.item))
     entries = tuple(e.model_copy(update={"rank": i}) for i, e in enumerate(unranked, start=1))
     by_severity: dict[str, int] = {}
     for queued in entries:
@@ -199,7 +236,8 @@ def build_queue(
         since=since,
         runs=tuple(read),
         skipped=tuple(skipped),
-        packages=len(entries),
+        items=len(entries),
+        packages=len({p for e in entries for p in e.packages}),
         versions=sum(len(e.versions) for e in entries),
         by_severity=dict(sorted(by_severity.items())),
         entries=entries,
@@ -258,8 +296,11 @@ def render_queue(queue: Queue) -> str:
         f"# Kitsunox review queue ({text(queue.ecosystem)})",
         "",
         f"Reports from {_when(queue.since)} to {_when(queue.as_of)} ({len(queue.runs)} runs): "
-        f"**{queue.packages} packages to review** ({queue.versions} versions), highest score "
-        "first. Each version links to its page in the run that reported it first.",
+        f"**{queue.items} review items** ({queue.packages} packages, {queue.versions} "
+        "versions), highest score first. An item is one package's versions first reported on "
+        "one UTC day, with its follow-ons, and the versions of one repository that day with "
+        "identical deciding evidence (decision 0036). Each version links to its page in the "
+        "run that reported it most strongly.",
         "",
     ]
     if queue.by_severity:
@@ -267,7 +308,7 @@ def render_queue(queue: Queue) -> str:
             f"{n} {text(s)}"
             for s, n in sorted(queue.by_severity.items(), key=lambda kv: _desc(kv[0]))
         )
-        lines += [f"Packages by highest severity: {counts}.", ""]
+        lines += [f"Items by highest severity: {counts}.", ""]
     if queue.reviewed or any(queue.verdicts.values()):
         counts = ", ".join(f"{n} {kind}" for kind, n in queue.verdicts.items())
         lines += [
@@ -281,13 +322,15 @@ def render_queue(queue: Queue) -> str:
     if not queue.entries:
         return "\n".join([*lines, "Nothing to review.", ""])
     lines += [
-        "| # | Package | Score | Severity | Versions | Rules (versions) | Watched "
+        "| # | Day | Packages | Score | Severity | Versions | Rules (versions) | Watched "
         "| Confirmed since |",
-        "|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for entry in queue.entries:
+        several = len(entry.packages) > 1
         shown = ", ".join(
-            f"[{text(v.version)}]({v.page})"
+            f"[{text(f'{v.name}@{v.version}' if several else v.version)}]({v.page})"
+            + (f" (follow-on of {text(v.follow_on_of)})" if v.follow_on_of else "")
             + (f" (like {text(v.like)}, cleared)" if v.like else "")
             for v in entry.versions[:VERSIONS_SHOWN]
         )
@@ -297,8 +340,12 @@ def render_queue(queue: Queue) -> str:
         rules = ", ".join(  # our rule ids, not input
             f"`{r.rule_id}` ({r.versions})" for r in entry.rules[:RULES_SHOWN]
         )
+        packages = ", ".join(text(p) for p in entry.packages) + (
+            f" (same evidence, {text(entry.repository)})" if entry.repository else ""
+        )
         lines.append(
-            f"| {entry.rank} | {text(entry.name)} | {entry.score:g} | {entry.severity.value} "
+            f"| {entry.rank} | {entry.day:%Y-%m-%d} | {packages} | {entry.score:g} "
+            f"| {entry.severity.value} "
             f"| {shown} | {rules} | {'yes' if entry.watched else ''} "
             f"| {confirmed_text(c for v in entry.versions for c in v.confirmed)} |"
         )
@@ -348,6 +395,7 @@ class _Sighting:
     @classmethod
     def of(cls, run_id: str, entry: ReportEntry, confirmations: Confirmations) -> _Sighting:
         version = QueueVersion(
+            name=entry.name,
             version=entry.version,
             run_id=run_id,
             rank=entry.rank,
@@ -356,6 +404,7 @@ class _Sighting:
             published_at=entry.published_at,
             page=f"../runs/{run_id}/{REPORT_DIR}/entries/{page_name(entry)}",
             confirmed=confirmations.of(entry.name, entry.version, entry.published_at),
+            follow_on_of=entry.previous_version if is_follow_on(entry.findings) else None,
         )
         rules = tuple(t.rule_id for t in entry.score_terms)
         return cls(
@@ -394,10 +443,11 @@ def _reported_runs(data: DataDir, ecosystem: str) -> list[tuple[datetime, str]]:
     return sorted(found)
 
 
-def _package(name: str, sightings: list[_Sighting]) -> QueueEntry:
+def _item(key: str, sightings: list[_Sighting], first: Mapping[str, ItemRelease]) -> QueueEntry:
+    """The queue entry of item `key` (its first release) from its versions' sightings."""
     versions = sorted(
         (s.version for s in sightings),
-        key=lambda v: (v.published_at is not None, v.published_at, v.version),
+        key=lambda v: (v.published_at is not None, v.published_at, v.version, v.name),
         reverse=True,
     )
     rules: dict[str, int] = {}
@@ -405,9 +455,20 @@ def _package(name: str, sightings: list[_Sighting]) -> QueueEntry:
         for rule_id in sighting.rules:
             rules[rule_id] = rules.get(rule_id, 0) + 1
     published = [v.published_at for v in versions if v.published_at is not None]
+    lead = min(sightings, key=lambda s: (-s.version.score, s.name, s.version.version)).name
+    packages = (lead, *sorted({s.name for s in sightings} - {lead}))
+    repositories = {first[f"{s.name}@{s.version.version}"].repository for s in sightings} - {None}
     return QueueEntry(
         rank=0,
-        name=name,
+        item=key,
+        day=first[key].day,
+        name=lead,
+        packages=packages,
+        repository=(
+            min(r for r in repositories if r is not None)
+            if len(packages) > 1 and repositories
+            else None
+        ),
         score=max(v.score for v in versions),
         severity=max((v.severity for v in versions), key=_ORDER.index),
         watched=any(s.watched for s in sightings),

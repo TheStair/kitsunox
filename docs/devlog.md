@@ -2,6 +2,52 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W16: the review item is what the reviewer counts
+
+**Stage(s):** Report (queue, daily summary, notifications, viewer); no detection change.
+**Context:** Step 4 measures noise as M2, review items a day, and the replay counted it since
+W2, but the queue grouped by package over 7 days, the daily summary listed versions, and
+Discord said "N versions to review". The brief's item W16 makes the review item the unit
+everyone sees ([decision 0036](decisions/0036-review-item-unit.md)).
+
+### Decisions
+- **One joining module.** `reporting/items.py` holds the fingerprint, the repository and the
+  union-find the replay already used (moved out of `replay_summary.py`, which now calls it),
+  plus `reported()`, which counts a set of reports as M1 and M2. The queue, the daily
+  summary, the tick and daily notifications and the viewer use it, so an item in the queue is
+  an item in M2.
+- **The repository comes from the release's own manifest** (`ReportEntry.repository`, new and
+  optional), not `links.repository`, which falls back on the packument's top-level value.
+  Older reports have none and join by package, day and follow-on only.
+- **The queue is schema 2:** one entry per item, with its day, packages and (when it spans
+  packages) repository; each version names its package and, for a follow-on, the version it
+  repeats. Verdict forms stay per version, and the package-wide form becomes one form per
+  package: the server's "one form, one package" check stays as it was.
+- **A day's summary counts a follow-on of an earlier day's report on that day** (it is in M1,
+  not M2, and said so). A MEDIUM follow-on is only ever given when its parent was reported, so
+  a parent missing from the day's reports was reported earlier.
+
+### Challenges
+- **Two honest counts on the same runs.** The four step-3 runs at W15 give 22 items in the
+  replay (131.1 a day), and the queue over the same reports gives 22 too. Read as one day's
+  summary they give 14 new items: 13 of their 27 releases are follow-ons of releases reported
+  before the first of the four runs. The replay counts what its window can see (an upper bound
+  at its first run); the daily summary attributes it to the parent's day. Both are written down
+  so the numbers aren't compared with each other.
+
+### Evaluation snapshot
+- No finding, score or decision changed: `replay summary ws-w15 --against ws-w14` with the W16
+  code is identical to W15's, field by field (timings aside).
+- M1 and M2 side by side, replay of the four step-3 runs: **160.9 releases and 131.1 items a
+  day** (brief: about 150-200 and 105-135 without J: met).
+- 24-run window at W15's cut: 180 releases (185.8 a day) -> 148 package-day items -> 145 with
+  follow-ons -> **140 items, 144.5 a day** with the repository fold (fingerprints from the live
+  evidence of the rules the cut kept: an approximation). Above the brief's 105-135 by 9.5 a day.
+
+### Open questions / next steps
+- Checkpoint 2 (full replay, full DataDog run): if M2 stays over 100, the levers (J, K2, W)
+  and their measured costs go to the owner. Notes: `/srv/kitsunox/notes/step4/w16.md` (VM).
+
 ## 2026-12-19: step 4 W14: the LOW-only path (`npm.publisher.unfamiliar` v3, owner question 2)
 
 **Stage(s):** Stage 1 (`npm.publisher.unfamiliar` v3), Stage 4 scoring (`LOW_ONLY_MODE`).
