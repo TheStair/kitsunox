@@ -28,6 +28,7 @@ from kitsunox.core.rules import BaseRule
 from kitsunox.core.watchlist import Watchlist
 from kitsunox.ecosystems.npm import semver
 from kitsunox.ecosystems.npm.packument import is_registry_placeholder
+from kitsunox.ecosystems.npm.ranges import valid_range
 from kitsunox.ecosystems.npm.rules.metadata import (
     declared_only_for_development,
     is_registry_spec,
@@ -658,6 +659,23 @@ BUNDLED_REASON: Final = (
     "registry"
 )
 
+MALFORMED_ALIAS_REASON: Final = (
+    "a malformed alias (publish bug): `npm:` names a version or range, not a package"
+)
+
+
+def malformed_alias(spec: str) -> bool:
+    """True for an `npm:` alias whose target is a version or range with no package name
+    (`"@graphql-mesh/utils": "npm:0.108.5"`, a publish tool's bug): `_dependency_name` reads
+    the version as the package name, which the registry doesn't have. A target with a name
+    (`npm:pkg@1.0.0`, `npm:@scope/pkg`) or without a digit (`npm:x`) is not one."""
+    if not spec.startswith("npm:"):
+        return False
+    target = spec.removeprefix("npm:").strip()
+    if target.rfind("@") > 0 or not any(c.isdigit() for c in target):
+        return False
+    return valid_range(target) is not None
+
 
 def bundled_dependencies(manifest: Mapping[str, object]) -> frozenset[str]:
     """The dependency names the manifest bundles (`bundleDependencies`, or the older spelling
@@ -710,10 +728,17 @@ class MissingDependency(BaseRule):
     all) is INFO with the reason (`BUNDLED_REASON`): npm installs it from the tarball, never
     from the registry (`faberloom@0.1.8-alpha.1`, `badbot@0.1.0`, both benign: every 404 was
     bundled). Since round 11 P9 a reported release's missing dependency is also carried to its
-    follow-ons (`correlate.FOLLOW_ON_ALONE`), so such a release would have been reported again."""
+    follow-ons (`correlate.FOLLOW_ON_ALONE`), so such a release would have been reported again.
+
+    v4 (2026-12-19, step 4 W13a): an `npm:` alias whose target is a version or range with no
+    package name (`malformed_alias`: `"@graphql-mesh/utils": "npm:0.108.5"`) is INFO with
+    `MALFORMED_ALIAS_REASON`. It is a publish tool's bug: the target is read as a package named
+    `0.108.5`, which is 404. One `@graphql-hive` / `@graphql-mesh` publish on 2026-12-17 made
+    12 reports plus 4 follow-ons. The rule itself keeps MEDIUM for every other unrelated name:
+    it is the Tailwind-campaign rule."""
 
     id = "npm.dependency.missing"
-    version = 3
+    version = 4
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Depends on a package the registry doesn't have"
@@ -730,7 +755,8 @@ class MissingDependency(BaseRule):
         for dep in foreign_added_dependencies(change, ctx.watchlist):
             if ctx.dependencies(dep.target).status is not DependencyStatus.MISSING:
                 continue
-            why = JSR_REASON if dep.target.startswith(JSR_SCOPE) else None
+            why = MALFORMED_ALIAS_REASON if malformed_alias(dep.spec) else None
+            why = why or (JSR_REASON if dep.target.startswith(JSR_SCOPE) else None)
             why = why or (BUNDLED_REASON if dep.key in bundled else None)
             why = why or sibling_reason(dep, change, ctx.watchlist)
             if why is None:
@@ -755,8 +781,8 @@ class MissingDependency(BaseRule):
             more = f" (+{len(siblings) - 10} more)" if len(siblings) > 10 else ""
             finding = self.finding(
                 f"Depends on {len(siblings)} package(s) the registry did not have when this "
-                f"run looked (HTTP 404) that look like this package's own (or are JSR's, or "
-                f"bundled): {listed}{more}.",
+                f"run looked (HTTP 404) that look like this package's own (or are JSR's, "
+                f"bundled, or malformed aliases): {listed}{more}.",
                 *(_dependency_evidence(d) for d, _ in siblings[:5]),
                 severity=Severity.INFO,
             )

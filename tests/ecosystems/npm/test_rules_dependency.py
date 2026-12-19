@@ -30,6 +30,7 @@ from kitsunox.ecosystems.npm.rules.correlate import (
     bundled_dependencies,
     embedded_popular_name,
     foreign_added_dependencies,
+    malformed_alias,
     sibling_reason,
     undeclared_lookups,
 )
@@ -465,7 +466,7 @@ def test_a_missing_unrelated_dependency_reports_alone() -> None:
         {"@utilitycraft/tailwindcss-motion-atelier": "^1.0.4", "kept": "^1"},
     )
     (found,) = missing(candidate, ctx(kept=packument("kept", OLD)))  # unknown names are 404
-    assert found.rule_id == "npm.dependency.missing" and found.rule_version == 3
+    assert found.rule_id == "npm.dependency.missing" and found.rule_version == 4
     assert found.severity is Severity.MEDIUM and found.weight == 3.0
     assert "`@utilitycraft/tailwindcss-motion-atelier`" in found.explanation
     assert "HTTP 404" in found.explanation and "`kept`" not in found.explanation
@@ -491,6 +492,60 @@ def test_a_jsr_alias_is_info() -> None:
     for target in ("@jsrx/sevenc-nanashi__utaformatix-ts", "jsr"):
         (other,) = missing(new_package("ichikara", "0.1.0", {"x": f"npm:{target}@^0.4.0"}), ctx())
         assert other.severity is Severity.MEDIUM, target
+
+
+def test_a_malformed_alias_is_info() -> None:
+    """v4 (step 4 W13a): `@graphql-hive/gateway-runtime@3.1.2-alpha-...` (2026-12-17) declared
+    `"@graphql-mesh/utils": "npm:0.108.5"` and three more like it, a publish tool's bug: the
+    version is read as a package named `0.108.5`, which is 404. INFO, never forwarded."""
+    deps = {
+        "@graphql-mesh/fusion-runtime": "npm:3.0.15",
+        "@graphql-mesh/utils": "npm:0.108.5",
+        "@graphql-tools/utils": "npm:^12.0.14",
+    }
+    candidate = update(deps, name="@graphql-hive/gateway-runtime")
+    (found,) = missing(candidate, ctx())
+    assert found.severity is Severity.INFO and found.weight == 0.0
+    assert found.rule_version == 4
+    assert "`0.108.5`: a malformed alias (publish bug)" in found.explanation
+    assert not decide([found]).forwarded
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "npm:@nexlayerlabs/postcss-keyframe-utils@^1.0.4",
+        "npm:@nexlayerlabs/postcss-keyframe-utils",
+        "npm:postcss-keyframe-utils@1.0.4",
+        "npm:postcss-keyframe-utils",
+    ],
+)
+def test_an_alias_to_a_missing_package_still_fires(spec: str) -> None:
+    """The malicious twin of W13a: the Tailwind wrapper aliasing its payload (a name, with or
+    without a range) stays MEDIUM."""
+    candidate = new_package("tailwindcss-visual-kit", "1.3.7", {"tailwind-keyframes": spec})
+    (found,) = missing(candidate, ctx())
+    assert found.severity is Severity.MEDIUM and decide([found]).forwarded
+
+
+@pytest.mark.parametrize(
+    ("spec", "malformed"),
+    [
+        ("npm:0.108.5", True),
+        ("npm:^12.0.14", True),
+        ("npm:1.x", True),
+        ("npm:>=2 <3", True),
+        ("npm:x", False),
+        ("npm:lodash", False),
+        ("npm:lodash@1.0.0", False),
+        ("npm:@scope/pkg2@^1", False),
+        ("npm:@scope/1.0.0", False),
+        ("0.108.5", False),
+        ("npm:", False),
+    ],
+)
+def test_malformed_alias(spec: str, malformed: bool) -> None:
+    assert malformed_alias(spec) is malformed
 
 
 @pytest.mark.parametrize(
