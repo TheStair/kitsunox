@@ -1,4 +1,5 @@
-"""Stage 3 wiring for npm: the rule set and install-entry finder `kitsunox ast` and `collect`
+"""Stage 3 wiring for npm: the rule set, the install-entry and load-entry finders and the files
+run as code under other names (`code_files`, step 4 W8) that `kitsunox ast` and `collect`
 use. Kept apart from `stages/ast.py`, which is ecosystem-agnostic."""
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ import httpx
 
 from kitsunox.core.models import PackageBatch
 from kitsunox.core.run import DataDir
+from kitsunox.ecosystems.npm.code_files import code_files
 from kitsunox.ecosystems.npm.entry import load_sources
 from kitsunox.ecosystems.npm.install import gyp_commands, install_sources
 from kitsunox.ecosystems.npm.registry import NpmEcosystem
@@ -57,6 +59,7 @@ def run_code_stage(
         install_entries=install_sources,
         build_commands=gyp_commands,
         load_entries=load_sources,
+        code_files=code_files,
         workers=workers,
         client=client,
         mode=funnel,

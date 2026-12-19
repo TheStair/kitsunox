@@ -2,6 +2,70 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W8: files run as code under other names (extractor v11)
+
+**Stage(s):** Stage 3 (`lang/javascript.py`: `FileCapabilities.local_loads`,
+`EXTRACTOR_VERSION` 11; `ecosystems/npm/code_files.py` new; `ecosystems/npm/install.py` and
+`entry.py`: an optional `code` map; `stages/ast.py`: `CodeFiles`, `read()`; wiring in
+`stages/code.py` and `evaluation/static_eval.py`).
+**Context:** Stage 3 parsed a file by its name. Node runs `require("./s.css")` as
+JavaScript, `node setup.foo` runs `setup.foo`, and `require("pkg")` runs `main` whatever it
+is called. Two of the 20 polyglot probes (JavaScript named `.css` and `.foo`) passed every
+rule, and W7's file-type check can't see them: they are text under text names. See
+[stages/ast.md](stages/ast.md#files-run-as-code-under-other-names-extractor-v11-step-4-w8).
+
+### Decisions
+- **Find the files from what runs them, not from their contents.** A file is code when a
+  hook or gyp command runs it with `node` (or names it with a `node` shebang), when it is the
+  package's root entry, or when parsed code loads it by a relative specifier that names
+  exactly that file (followed in turn). Flagging JavaScript-looking text by extension was
+  rejected in the brief (37 of 1,454 tarballs have such text under other extensions).
+- **Stage 3 only.** `language_for` stays a name test: Stage 2, the funnel's install-code hash
+  and many npm rules use it. The code files are worked out per version and passed to the npm
+  install and load finders as an optional `code` map, which only Stage 3 gives.
+- **No second parse.** The loads come from each file's cached result (a new extractor field),
+  and `stages.ast.read` looks each file of a version up once for all its profiles; the load
+  profile used to look every entry file up a second time.
+- **Data stays data.** JSON, `.node`, WebAssembly, binary content, `?raw`-style queries,
+  type-only imports and imports with import attributes are not code; nor are subpath
+  exports or stylesheet conditions (see Challenges).
+
+### Challenges
+- **Exports of data.** The first build took every `exports` target as an entry; the
+  replay's first two runs then parsed `llms.txt`, `AI_AGENT_GUIDE.md`, a `cleanup.sh` and a
+  `.d.ts` that packages export for consumers to read (378 tarballs with code files).
+  - **Resolution:** only what `require("pkg")` runs: `main`, `module`, `browser` and the root
+    of `exports`, without `style`/`sass`/`less`/`stylus` conditions (158 tarballs).
+- **Text imports.** `axstack` imports a shell script and a Markdown file
+  `with { type: 'text' }` (Bun).
+  - **Resolution:** an import with import attributes is data (149 tarballs). Both fixes
+    came before the final measurements; the replay cache was deleted so every number below
+    is from the final extractor.
+
+### Evaluation snapshot
+- Probes: JavaScript named `.css` / `.foo` loaded, imported, hook-run or added in an update
+  now gives exactly what its `.js` twin gives.
+- 1,454 sample (new packages, cold): 69 tarballs (4.8%) have such files (stylesheets,
+  Svelte and Vue components), none with a capability, **0 findings added or removed**;
+  parse +1.9%.
+- Both development slices (11,677 tarballs as new packages): 467 tarballs (4.0%) with
+  such files, 19 files with a capability (components calling `fetch`, extension-less
+  `bin/rollup` and `bin/tns` that other files require); **0 MEDIUM+ and 0 LOW added**, 3
+  INFO `npm.undeclared-package`; parse +1.7%.
+- Offline replay of the four step-3 runs (`ws-w8` against `ws-w7`): **M1 98 → 98, M2 70 →
+  70, 0 added, 0 removed**; 1 of 9,180 Stage 3 versions moves (`@meistrari/tela-build@2.8.0`,
+  LOW `capability-gained` for `fetch` in a new Vue component). Stage 3 cold 9.26 minutes per
+  feed-hour against 9.40 at W5.
+- DataDog: not run (checkpoint 1).
+
+### Open questions / next steps
+- W10's `install_fingerprint`: Stage 3's install files now include a file a hook runs as
+  `node setup.foo`; the funnel's do not. W10 should pick one definition.
+- Not followed: a file a shell script runs with `node` under another name, `bin` targets,
+  `createRequire`/`Module._load`/computed specifiers. React Native asset requires, imported
+  stylesheets and Svelte/Vue components are parsed as JavaScript (they are real loads for
+  Node or webpack's default rule); they cost parse time and give parse errors.
+
 ## 2026-12-18: step 4 W7: file type against contents (`static.disguised-file` v3, `static.format-mismatch`)
 
 **Stage(s):** Stage 2 (`util/formats.py` new; `rules/disguised.py`: `static.disguised-file`

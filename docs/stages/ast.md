@@ -55,6 +55,12 @@ What the parse adds over Stage 2's regular expressions:
 Modules are matched by `require`, `import`, `export ... from` and dynamic `import()`, with or
 without the `node:` prefix. `.d.ts` files are skipped, since no code runs.
 
+Which files are parsed: every JavaScript or TypeScript file by its name (`language_for`), and
+since extractor v11 (step 4 W8) every file the package runs as code under another name: what
+its code loads (`require("./s.css")`), what its install hooks run with `node`
+(`node setup.foo`) and its entry points
+([below](#files-run-as-code-under-other-names-extractor-v11-step-4-w8)).
+
 **Performance.** Name filters run inside the tree-sitter query, in C. One hourly run (about
 760 MB of distinct JS/TS, base versions included) parses in 81 s on 8 threads. Per-file
 results are cached by (content hash, language, `EXTRACTOR_VERSION`) in one SQLite database,
@@ -76,6 +82,10 @@ damaged database is a miss, never an error).
   exist only after folding, with the spans of each written as they are in one literal
   ([folded strings](#folded-strings-codefolded-indicator-extractor-v10-step-4-w5)). The
   extractor is versioned in the ledger's `stage3` fingerprint (`ast.extractor`).
+  Since v11 (step 4 W8) the profile, the install profile, the install files and the load
+  profile also cover the files the package runs as code under another name (an ecosystem's
+  `CodeFiles`, passed as `code_files=`; npm: `ecosystems/npm/code_files.py`), and each
+  version's files are looked up once for all its profiles (`stages.ast.read`).
   The **install profile** covers only the files its install hooks run (`node setup.js` →
   `setup.js`; `ecosystems/npm/install.py`), and since 2026-10-30 the package files those
   load or run by a constant path (`require("./lib/x")`, `import`, `export ... from`,
@@ -432,6 +442,67 @@ is not counted) v2 fires on 3 of the 1,046 routed benign samples (`react`, `expo
 `ember-*`, `rc-logger-abstract-transport` from `rc-logger`), and the other 2
 (`react-tmedia@2.1.4`, `tailwind-state@1.0.3` -> `bingo-logger-abstract-transport`, the
 wrapper-and-payload shape again) are reported already.
+
+### Files run as code under other names (extractor v11, step 4 W8)
+
+**Why.** Stage 3 parsed a file by its name. Node doesn't ask: `require("./s.css")` runs
+`s.css` as CommonJS (an extension Node has no loader for is JavaScript), `node setup.foo` runs
+`setup.foo`, a bundler parses an import it has no loader for as JavaScript, and
+`require("pkg")` runs `main` whatever it is called. Two of step 4's 20 polyglot probes (JS
+named `.css`, JS named `.foo`) passed every rule: they are text under text names, so no
+file-type check (W7) can see them.
+
+**What is parsed now** (`ecosystems/npm/code_files.py`, Stage 3's `CodeFiles` for npm):
+
+- a file an install hook or a `binding.gyp` command runs with `node` (the script, and the
+  `-r`/`--require`/`--import`/`--loader` preloads), or names as the command itself when its
+  first line is a `node` shebang (`./scripts/setup`);
+- the package's root entry (`main`, `module`, `browser`, the root of `exports`), not a subpath
+  export (`"./llms.txt"`, `"./styles.css"`: a consumer asks for those by path, as data) or a
+  stylesheet condition (`style`, `sass`, `less`, `stylus`);
+- a file any code of the package loads by a constant relative specifier that names exactly
+  that file: `require`, `import()`, `import`, `export ... from`, through the same folds and
+  `require` aliases as package loads (`FileCapabilities.local_loads`, extractor v11). Loads are
+  followed from the files found in turn.
+
+Not code: JSON, native addons (`.node`), WebAssembly, binary content (`util.binary`), a
+specifier with a query (`./x.css?raw`), type-only imports, and imports with import
+attributes (`with { type: "text" }`: `axstack` imports a shell script as text). Type
+declarations loaded by name are parsed as TypeScript, everything else as JavaScript. At most
+`MAX_CODE_FILES` (300) a version. Flagging by extension alone was rejected: in the 1,454
+sample 37 tarballs have JavaScript markers under other extensions and 12 in files without one.
+
+**Where it counts.** The files join the version's profile, the install profile and install
+files (`install_sources(files, code)`) and the load profile (`load_sources(files, code)`):
+`resolve` returns the very file named when it runs as code, as Node does (an existing file is
+loaded before extensions are tried). The base is read the same way, so a stylesheet that was
+always there gains nothing. Finding them parses nothing twice: the loads come from each file's
+cached result, and `stages.ast.read` looks each file of a version up once for all its
+profiles (before W8 the load profile looked every entry file up a second time). Stage 2's
+"loaded" tests and the funnel's install-code hash still go by names.
+
+**Measured** (`notes/step4/w8.md`):
+
+- Probes: JavaScript named `.css` and `.foo`, loaded by `require`, by `import`, run by a
+  hook, and added in an update, now give exactly what their `.js` twin gives
+  (`npm.install-script-code` MEDIUM for the hook, `code.capability-gained` for the update;
+  nothing for a new package that only loads it, as for the twin).
+- The 1,454-tarball sample, each as a new package: 69 tarballs (4.8%) have such files, 948
+  files (stylesheets, Svelte and Vue components), none with a capability; **0 findings
+  added or removed**. Their parse is +1.9% of Stage 3's (3.5 s against 180 s).
+- Both development slices (`sha256(url) % 16` in {3, 11}; 11,677 tarballs as new
+  packages): 467 tarballs (4.0%), 12,060 files (37.4 MB; Svelte 7,549, CSS 2,865, Vue 658,
+  SVG 391, SCSS 302), 19 with a capability (Vue and `.tsrx` components calling `fetch`, the
+  extension-less `bin/rollup` of `@rollup/wasm-node` and `bin/tns` of `nativescript`, which
+  other files require); findings: **0 MEDIUM+, 0 LOW**, 3 INFO `npm.undeclared-package`
+  added; parse +1.7% (23 s against 1,383 s). One tarball reaches the 300-file cap (a Svelte
+  site).
+- Offline replay of the four step-3 runs (`ws-w8` against `ws-w7`): **M1 98 → 98, M2 70 →
+  70, 0 added, 0 removed**; of 9,180 Stage 3 versions one finding moves
+  (`@meistrari/tela-build@2.8.0`: `code.capability-gained` LOW for a `fetch` in a new Vue
+  component). 2.7% of the tarballs fetched hold such files (17.9 MB in two runs). Stage 3
+  cold: 9.26 minutes per feed-hour against 9.40 at W5 (also cold): the extra parse doesn't
+  show, since each file is now looked up once.
 
 ### Folded strings: `code.folded-indicator` (extractor v10, step 4 W5)
 
@@ -1794,6 +1865,14 @@ fires on no malicious sample
   binding.
 - Install-entry detection reads command lines. `node -e "<code>"` and shell scripts are not
   parsed.
+- Files run as code under other names (extractor v11, step 4 W8) are found from constant
+  relative specifiers that name the very file, hook and gyp command lines, and the entry
+  fields. Not found: a file a shell script runs with `node` (`script_started` follows only
+  `.js`, `.cjs` and `.mjs` names), a `bin` target (it runs when someone types the command),
+  a load through `createRequire`, `Module._load` or a computed specifier, a specifier with a
+  query (`./x.css?raw`), and anything past `MAX_CODE_FILES` (300) a version. Stage 2's
+  "loaded" tests and the funnel's install-code hash (gate 2) still go by names, so a `.css`
+  payload a hook loads is Stage 3 install code but not gate 2's.
 - **tree-sitter 0.26.0 is excluded** (`pyproject.toml`). Using nodes from query matches
   corrupted the heap and crashed the process (segfault in GC) on a real TypeScript file;
   0.25.2 is fine. Found while measuring cost on a live run, and reproduced with a minimal

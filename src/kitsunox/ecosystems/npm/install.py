@@ -73,7 +73,7 @@ def install_commands(files: Mapping[str, bytes]) -> dict[str, str]:
     return {k: v for k, v in scripts(manifest).items() if k in INSTALL_HOOKS}
 
 
-def _inline_code(command: str) -> list[str]:
+def inline_code(command: str) -> list[str]:
     """Code a command passes inline to `node -e` / `--eval` / `-p` / `--print`."""
     return [
         m.group("double").replace('\\"', '"')
@@ -89,7 +89,7 @@ def inline_blanked(command: str, files: Mapping[str, bytes], hook: str) -> str:
     (`package.json#scripts.<hook>.js` in `files`) to be read as JavaScript; otherwise the
     command line as it is (a registry manifest whose hook differs from the tarball's)."""
     inline = files.get(f"{INLINE_PREFIX}{hook}.js")
-    if inline is None or inline != "\n".join(_inline_code(command)).encode():
+    if inline is None or inline != "\n".join(inline_code(command)).encode():
         return command
 
     def blank(m: re.Match[str]) -> str:
@@ -107,22 +107,27 @@ MAX_FOLLOWED_BYTES: Final = 256 * 1024
 _RESOLVED: Final = ("", ".js", ".cjs", ".mjs", ".ts", "/index.js", "/index.cjs", "/index.mjs")
 
 
-def install_sources(files: Mapping[str, bytes]) -> dict[str, bytes]:
+def install_sources(
+    files: Mapping[str, bytes], code: Mapping[str, str] | None = None
+) -> dict[str, bytes]:
     """What `npm install` runs: the package files its hooks name, the code its hooks pass
     inline to `node` (as `package.json#scripts.<hook>.js`), the package files those load
     (`followed_files`), the scripts install code starts (`spawned_scripts`), and what those
-    scripts start (`script_started`, and the files that JavaScript loads)."""
+    scripts start (`script_started`, and the files that JavaScript loads). `code`: package
+    files without a JavaScript or TypeScript name that run as code, with their grammar
+    (`code_files.code_files`, step 4 W8; Stage 3 only): they are read and followed as code."""
     sources = {path: files[path] for path in install_entry_files(files)}
     for hook, command in sorted(install_commands(files).items()):
-        if inline := _inline_code(command):
+        if inline := inline_code(command):
             sources[f"{INLINE_PREFIX}{hook}.js"] = "\n".join(inline).encode()
-    if inline := [code for command in gyp_commands(files) for code in _inline_code(command)]:
+    if inline := [text for command in gyp_commands(files) for text in inline_code(command)]:
         sources[GYP_INLINE] = "\n".join(inline).encode()
-    sources |= followed_files(sources, files)
-    sources |= spawned_scripts(sources, files)
+    sources |= followed_files(sources, files, code=code)
+    sources |= spawned_scripts(sources, files, code=code)
     if chained := script_started(sources, files):
         sources |= chained
-        sources |= followed_files(chained, files)  # the JavaScript a script runs loads more
+        # the JavaScript a script runs loads more
+        sources |= followed_files(chained, files, code=code)
     return sources
 
 
@@ -137,14 +142,19 @@ _QUOTED: Final = re.compile(r"""["'`]([^"'`\s$]{1,200})["'`]""")
 _JOIN: Final = re.compile(r"""\b(?:join|resolve)\s*\(([^()]{0,400})\)""")
 
 
-def spawned_scripts(sources: Mapping[str, bytes], files: Mapping[str, bytes]) -> dict[str, bytes]:
+def spawned_scripts(
+    sources: Mapping[str, bytes],
+    files: Mapping[str, bytes],
+    *,
+    code: Mapping[str, str] | None = None,
+) -> dict[str, bytes]:
     """Shell, PowerShell and batch scripts of the package that install code names, read as
     data: a constant relative path (`local_paths`, as `followed_files`), the trailing constant
     arguments of a `join`/`resolve` call (`join(adapterDir, "claude-code", "scripts",
     "install.sh")` names the package file ending in `claude-code/scripts/install.sh`), or a
     script's bare name used anywhere (`"setup-ziniao-cli.sh"`) when at most `MAX_SAME_NAME`
     package files have it. At most `MAX_SPAWNED` scripts of at most `MAX_FOLLOWED_BYTES` each;
-    scripts are not followed further."""
+    scripts are not followed further. `code`: as `install_sources`."""
     scripts_in = sorted(p for p in files if p.lower().endswith(SCRIPT_SUFFIXES))
     if not scripts_in:
         return {}
@@ -156,10 +166,10 @@ def spawned_scripts(sources: Mapping[str, bytes], files: Mapping[str, bytes]) ->
                 found.setdefault(path, files[path])
 
     for path, content in sorted(sources.items()):
-        language = "javascript" if _virtual(path) else language_for(path)
+        language = code_language(path, code)
         if language is None:
             continue
-        directory = "" if _virtual(path) else posixpath.dirname(path)
+        directory = "" if virtual_path(path) else posixpath.dirname(path)
         for specifier in local_paths(content, language):
             joined = posixpath.normpath(posixpath.join(directory, specifier))
             if joined in files and joined.lower().endswith(SCRIPT_SUFFIXES):
@@ -273,21 +283,23 @@ def followed_files(
     depth: int = FOLLOW_DEPTH,
     max_files: int = MAX_FOLLOWED,
     max_bytes: int = MAX_FOLLOWED_BYTES,
+    code: Mapping[str, str] | None = None,
 ) -> dict[str, bytes]:
     """Package files that `sources` load or run by a constant relative path, and those they
     load in turn, up to `depth` levels (default `FOLLOW_DEPTH`): at most `max_files` files,
-    each at most `max_bytes` (a larger one is skipped, not cut)."""
+    each at most `max_bytes` (a larger one is skipped, not cut). `code`: as
+    `install_sources` (such a file is followed, and its own loads read)."""
     seen = set(sources)
     found: dict[str, bytes] = {}
     level: Iterable[tuple[str, bytes]] = sorted(sources.items())
     for _ in range(depth):
         following: list[tuple[str, bytes]] = []
         for path, content in level:
-            language = "javascript" if _virtual(path) else language_for(path)
+            language = code_language(path, code)
             if language is None:
                 continue
             for specifier in local_paths(content, language):
-                target = resolve(path, specifier, files)
+                target = resolve(path, specifier, files, code)
                 if target is None or target in seen:
                     continue
                 seen.add(target)
@@ -306,7 +318,7 @@ def loaded_files(sources: Mapping[str, bytes]) -> frozenset[str]:
     `install_sources`' result, the followed files (and a named file another one imports)."""
     loaded = set()
     for path, content in sources.items():
-        language = "javascript" if _virtual(path) else language_for(path)
+        language = "javascript" if virtual_path(path) else language_for(path)
         if language is None:
             continue
         for specifier in local_paths(content, language):
@@ -316,18 +328,36 @@ def loaded_files(sources: Mapping[str, bytes]) -> frozenset[str]:
     return frozenset(loaded)
 
 
-def resolve(importer: str, specifier: str, files: Mapping[str, bytes]) -> str | None:
+def resolve(
+    importer: str,
+    specifier: str,
+    files: Mapping[str, bytes],
+    code: Mapping[str, str] | None = None,
+) -> str | None:
     """The package file `specifier` names from `importer` (Node's extension and `index`
-    lookup), if it is JavaScript or TypeScript in the package."""
-    directory = "" if _virtual(importer) else posixpath.dirname(importer)
+    lookup), if it is JavaScript or TypeScript in the package, or (step 4 W8) the very file
+    named when `code` has it: Node loads an existing file before trying extensions, and a
+    file with another extension as JavaScript."""
+    directory = "" if virtual_path(importer) else posixpath.dirname(importer)
     joined = posixpath.normpath(posixpath.join(directory, specifier.split("?")[0]))
     if joined.startswith("..") or joined.startswith("/"):
         return None
+    if code and joined in code and joined in files:
+        return joined
     for suffix in _RESOLVED:
         candidate = joined + suffix
         if candidate in files and language_for(candidate) is not None:
             return candidate
     return None
+
+
+def code_language(path: str, code: Mapping[str, str] | None = None) -> str | None:
+    """The grammar a source of `install_sources` is read with: JavaScript for inline code, the
+    name's (`language_for`), or the one `code` gives a file that runs as code under another
+    name (step 4 W8); None for what isn't code (a shell script)."""
+    if virtual_path(path):
+        return "javascript"
+    return language_for(path) or (code.get(path) if code else None)
 
 
 def install_entry_files(files: Mapping[str, bytes]) -> frozenset[str]:
@@ -346,11 +376,11 @@ def hook_paths(manifest: Mapping[str, object]) -> frozenset[str]:
         path
         for command in commands
         for token in _TOKEN.split(command)
-        if (path := _package_path(token.strip("'\"")))
+        if (path := package_path(token.strip("'\"")))
     )
 
 
-def _virtual(path: str) -> bool:
+def virtual_path(path: str) -> bool:
     """Inline code given a path of its own (`package.json#scripts.<hook>.js`, `GYP_INLINE`)."""
     return path.startswith(INLINE_PREFIX) or path == GYP_INLINE
 
@@ -359,13 +389,13 @@ def files_named(command: str, files: Mapping[str, bytes]) -> frozenset[str]:
     """Files of `files` named on one command line."""
     found = set()
     for token in _TOKEN.split(command):
-        path = _package_path(token.strip("'\""))
+        path = package_path(token.strip("'\""))
         if path in files:
             found.add(path)
     return frozenset(found)
 
 
-def _package_path(token: str) -> str:
+def package_path(token: str) -> str:
     """A command-line path as a package path: Windows separators as `/` (`.\\scripts\\x.ps1`,
     `lib\\index.js`; 2026-11-10, round 4 G: `company-ts@1.0.3`'s hook is `node lib\\index.js`),
     without a leading `./`."""

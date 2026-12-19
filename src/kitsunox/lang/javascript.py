@@ -78,7 +78,9 @@ from kitsunox.lang.fold import fold_string as fold_string
 #    where a module, a key or a specifier is read; `const` names for `process`, `require`,
 #    `module` and the global object followed; constant code with a hiding escape is not
 #    constant; and the strings that exist only after folding (`folded_strings`).
-EXTRACTOR_VERSION: Final = 10
+# 11 (step 4 W8): the relative specifiers a file loads (`local_loads`), so that Stage 3 parses
+#    the package files they name whatever their extension (`require("./x.css")` holding code).
+EXTRACTOR_VERSION: Final = 11
 
 
 class Extractor:
@@ -99,6 +101,7 @@ MAX_FOLDED_STRINGS: Final = 256  # folded strings kept per file (distinct values
 MAX_FOLDED_CHARS: Final = 4096  # of each folded value kept
 MAX_FOLDED_TOTAL: Final = 64 * 1024  # characters of folded values kept per file
 MAX_FOLD_ROOTS: Final = 20_000  # expressions tried as folds per file
+MAX_LOCAL_LOADS: Final = 256  # relative specifiers kept per file (distinct, in source order)
 
 
 class Capability(StrEnum):
@@ -171,6 +174,13 @@ class FileCapabilities(Record):
     # from escapes that write ordinary characters another way, or by a decoder. Each distinct
     # value once, in source order, at most MAX_FOLDED_STRINGS and MAX_FOLDED_TOTAL characters.
     folded_strings: tuple[FoldedString, ...] = ()
+    # The relative specifiers the file loads (step 4 W8): `require("./x")`, `import("./x")`,
+    # `import ... from "./x"`, `export ... from "./x"`, through the same folds and `require`
+    # aliases as package loads; type-only imports and imports with import attributes (data:
+    # `with { type: "text" }`) left out. Each distinct value once, in
+    # source order, at most MAX_LOCAL_LOADS. Stage 3 parses the package files they name
+    # whatever their extension (an ecosystem's `CodeFiles`).
+    local_loads: tuple[str, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -448,7 +458,45 @@ def analyse_source(content: bytes, language: str) -> FileCapabilities:
         identity_at_load=_identity_at_load(tree.root_node, language, content),
         commands_at_load=_commands_at_load(tree.root_node, language, content),
         folded_strings=_folded_strings(folds, content, folder),
+        local_loads=_local_loads(loads, content),
     )
+
+
+def _local_loads(loads: list[tuple[str, ts.Node]], content: bytes) -> tuple[str, ...]:
+    """The distinct relative specifiers (`./x`, `../x`) of `loads`, in source order, without
+    imports that carry import attributes (`with { type: "text" }`, `assert { type: "json" }`):
+    those load the file as data."""
+    found: dict[str, None] = {}
+    for specifier, node in sorted(loads, key=lambda load: load[1].start_byte):
+        if not specifier.startswith(("./", "../")) and specifier not in (".", ".."):
+            continue
+        if _with_attributes(node, content):
+            continue
+        found.setdefault(specifier, None)
+        if len(found) >= MAX_LOCAL_LOADS:
+            break
+    return tuple(found)
+
+
+_ATTRIBUTES: Final = re.compile(rb"\s*(?:with|assert)\s*\{")
+
+
+def _with_attributes(node: ts.Node, content: bytes) -> bool:
+    """Whether an `import`/`export ... from` statement or an `import()` call passes import
+    attributes (the statement's text after its source, or a second argument)."""
+    if node.type in ("import_statement", "export_statement"):
+        source = node.child_by_field_name("source")
+        return source is not None and bool(
+            _ATTRIBUTES.match(content, source.end_byte, node.end_byte)
+        )
+    if node.type == "call_expression" and (function := node.child_by_field_name("function")):
+        arguments = node.child_by_field_name("arguments")
+        return (
+            function.type == "import"
+            and arguments is not None
+            and len([c for c in arguments.named_children if c.type != "comment"]) > 1
+        )
+    return False
 
 
 def _identity_at_load(root: ts.Node, language: str, content: bytes) -> tuple[Use, ...]:
