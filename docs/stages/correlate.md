@@ -488,6 +488,17 @@ loads at module load, from its entry points and the files they load, without dec
 declared dependencies (`NpmDependencyLookup`, its request, its snapshot and its 404 semantics),
 and a 404 is **`npm.undeclared.missing`**, MEDIUM, weight 3, like `npm.dependency.missing`.
 
+Known limit (traced in step 4 W13j, 2026-12-19; not changed): which files "loading" reaches
+comes from `lang.javascript.local_paths`, which counts every `path.join(__dirname, …)` or
+`path.resolve(__dirname, …)` naming a package file as loaded, even when the path is only
+handed to another tool. `@ohos-ports/modern-js-doc-plugin-preview@2.32.1-beta.0` passes
+`dist/virtual-demo.js` to a doc builder that resolves its `import … from "virtual-meta"` as a
+bundler virtual module; it was reported as loading an unpublished `virtual-meta`. Counting a
+joined path only where it reaches `require`, `import` or a process call would change what
+Stage 3 reads for every load- and install-following rule, so it needs its own measurement.
+The other residual report of the 24-run window, `pimbuddy-log@1.0.0` (`require("mt-abstract")`
+at load, a name the registry lacked), is the shape the rule is for.
+
 - **Which names** (`undeclared_lookups`): the finding's (at most 10 per release), minus names in
   the release's own scope (only its members can publish there), watched names (they exist) and
   names `sibling_reason` relates to the release (a monorepo package published on its own).

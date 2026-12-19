@@ -1896,6 +1896,13 @@ chained with `&&`/`||`/`;`, and echo-only hooks. All of these must hold:
   update, so on an update the hook may be what still points at a payload in an unchanged file
   (`kevinx-baileys@1.2.2`, unwanted, follows channels from an unchanged
   `lib/Socket/newsletter.js`).
+  Not adopted (step 4 W13c, 2026-12-19): an update whose every hook only prints string
+  literals (`node -e "console.log('…')"`), for `@anjishnusengupta/ny-cli@8.0.0`, whose
+  changed welcome message was its only MEDIUM+ finding. It was built and measured, then
+  dropped: on DataDog's tuning half it loses `shoal-cli@0.4.5`, whose only report-making
+  finding in step 3 is the HIGH `npm.install-hook` for exactly such a message change (its
+  payload is elsewhere), and W13's acceptance is no DataDog loss. A print-only hook change
+  on an update stays HIGH.
 - **Hook lines that only run package code** (`hook_runs`, split with `shlex`): each segment is
   `node [harmless option] <file> [args]`, `node -e|-p <code>`, a constant `echo`, `true`, `:`
   or `exit N`. Not another program, a pipe or redirect, `$(` or a backtick anywhere, an

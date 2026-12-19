@@ -2,6 +2,75 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W13: misfire fixes, one rule at a time
+
+**Stage(s):** Stages 1-4 (one rule per commit: `npm.dependency.missing` v4,
+`npm.git-dependency` v3, `npm.install-download` v8, `agent.hostile-instructions` v2,
+`npm.canary-callback` v2, `code.function-constructor` v2 with extractor v12,
+`static.exfil-endpoint` v12, `npm.install-script-changed` v8).
+**Context:** After W11/W12 the remaining repeat reports were single rules misfiring on one
+shape each (a publish bug, an unchanged git pin, a documentation comment, an SDK constant,
+a sandbox that blocks `AsyncFunction`, a script template, re-hashed bundle chunks). Each fix
+has a fixture from the live false positive and an inert malicious twin that still fires.
+
+### Decisions
+- **a**: an `npm:` alias whose target parses as a version or range (`npm:^0.108.5`) is INFO
+  "malformed alias (publish bug)"; the Tailwind-campaign rule itself is not demoted.
+- **b**: a git dependency pinned to the commit the previous release pinned is compared with
+  itself (no second fetch), so its hook is not "new".
+- **d**: `# ` comments masked, `/releases/tag/` pages are not downloads, `[exe]` only for a
+  shipped or downloaded path (`CodeChange.shipped`), `[npx]` only on the install path.
+- **e**: concealment needs a harmful object (credentials, safeguards, sending, deleting);
+  plain "don't tell the user X" is LOW, weight 1.
+- **f**: in JavaScript the callback must be reached by a network call that runs at load
+  (`lang.at_load.network_calls`), and the host must not be in a comment.
+- **g**: the live cause was not a literal body but misattributed references: a `let` in
+  sibling `try` blocks, a destructured arrow parameter and a `catch` parameter with the same
+  name all counted as uses of the constructor. Block scope and shadowing now apply, and a
+  variable called only with short constant code is exempt like the direct call.
+- **h**: a URL inside an escaped template with an escaped `\${` (code the package writes out
+  as text) takes the LOW path beside `_example_value`.
+- **i**: content-hash chunk names are volatile, and a renamed newly run file is compared with
+  the file it replaced.
+- **j**: traced both residual `npm.undeclared.missing` reports. `pimbuddy-log@1.0.0` is the
+  shape the rule is for (an unpublished name required at load): no change.
+  `@ohos-ports/modern-js-doc-plugin-preview` has a cause (`local_paths` counts a
+  `path.join(__dirname, …)` handed to a doc builder as a load), but the fix changes what
+  Stage 3 reads for every load- and install-following rule; left as an open issue.
+
+### Challenges
+- **c lost a DataDog sample.** Making `npm.install-hook` LOW for an update whose hooks only
+  print (`ny-cli@8.0.0`) dropped `shoal-cli@0.4.5` on the tuning half: its only report-making
+  finding is the HIGH hook for exactly such a message change. Found by the real-code run on
+  the 1,144 tuning samples that carry a W13 rule.
+  - **Resolution:** c dropped (kept on the local branch `w13-with-c`); a print-only hook
+    change on an update stays HIGH. Re-run without c, `shoal-cli@0.4.5` is caught again.
+  - **Why it worked:** c's gain was one release in 24 runs; the acceptance is no DataDog loss.
+- **Offline measurement gaps.** Six window releases had no tarball or git archive in the
+  replay copy; @plannotator/opencode ×4 (e) and dc-solo-rpg 0.5.0/0.5.1 (b) are modelled from
+  their recorded evidence (the plannotator sentence checked against the v2 function).
+- **A malicious sample lost a finding (not a report).** `os-ulid-void@3.0.2` (DataDog) lost
+  its `[exe]` install-download finding: `wscript.exe` run by a logon scheduled task is a PATH
+  program, as the brief asked. It stays caught (install-script-code, repo HIGH); the line is
+  logon persistence, which `npm.install-persistence` does not cover yet.
+
+### Removed / abandoned
+- **W13c (`npm.install-inert` v2, print-only update hooks)**: built, tested, measured, then
+  dropped for the DataDog loss above.
+
+### Evaluation snapshot
+- 24-run window, on top of W12's cut (247 releases): **−46 releases (255.0 → 207.5 a day),
+  14 packages**; by part a −25, b −2, d 0, e −5, f −6, g −1, h −1, i −6; 0 added.
+- Offline replay of the four step-3 runs against W12: M1 35 → 31 (209 → 185 a day), M2 30 →
+  26 (179 → 155 a day), 4 removed (g, e, i, h), 0 added, no labelled release.
+- DataDog: tuning half **0 lost** to W13 (1,128 of 1,144 carriers caught; the 15 others are
+  W11's 14 esoftplay and c's `shoal-cli`, now restored); held-out **0** by a redecide bound
+  (no look); 0 OSV-labelled. Details: `notes/step4/w13.md` on the VM.
+
+### Open questions / next steps
+- The `path.join` load-following cause behind j; logon persistence (`schtasks /sc ONLOGON`)
+  in `npm.install-persistence`; checkpoint 2 replays all copied runs.
+
 ## 2026-12-19: step 4 W12: `npm.install-persistence` reports a change too
 
 **Stage(s):** Stage 3 (`ecosystems/npm/rules/install_persistence.py`, v8).
