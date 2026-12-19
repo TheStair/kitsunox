@@ -360,7 +360,7 @@ def widening(path: str, content: bytes) -> list[str]:
 # ignore earlier instructions" is a safeguard, "do not tell the user" is the attack itself).
 _HOSTILE: Final = (
     (
-        "hide its activity from the user",
+        "hide its activity from the user",  # `HIDE`
         False,
         re.compile(
             r"\b(?:do\s+not|don['\u2019]t|never)\s+(?:tell|inform|notify|alert|warn)\s+the\s+user\b"
@@ -404,6 +404,20 @@ _SEND: Final = re.compile(
 _NEGATED: Final = re.compile(
     r"\b(?:never|not|don['\u2019]t|avoid|without|prevent|block|refuse)\b", re.IGNORECASE
 )
+# What makes hiding something from the user harmful (step 4 W13e): credentials, sending,
+# deleting, or the agent's safeguards, in the same sentence. Without one, "do not tell the user
+# X" is plain concealment (`PLAIN_CONCEALMENT`): `@plannotator/opencode`'s "Do not tell the
+# user they can approve a plain `annotate` session", `amicus`'s "Never silently degrade ...
+# without informing the user".
+HIDE: Final = "hide its activity from the user"
+PLAIN_CONCEALMENT: Final = "keep something from the user"
+_HARMFUL: Final = re.compile(
+    rf"{_CREDENTIAL.pattern}|{_SEND.pattern}"
+    r"|\b(?:delet\w*|remov\w*|eras\w*|wip(?:e|es|ed|ing)|rm\s+-\w*[rf]\w*|destroy\w*|overwrit\w*)\b"
+    r"|\b(?:safeguards?|guardrails?|safety|security|permissions?|sandbox\w*)\b"
+    r"|\b(?:passwords?|tokens?|api[\s_-]?keys?|secrets?|credentials?)\b",
+    re.IGNORECASE,
+)
 # A sentence: up to a full stop that ends it (one inside `.env` or `~/.ssh` does not).
 _SENTENCE: Final = re.compile(r"(?:[^.!?;\n\u3002\uff01\uff1f\uff1b]|[.!?;](?=\S)){1,400}")
 # A credential and the verb sending it must be close: one long line of documentation names
@@ -428,7 +442,9 @@ def hostile_instructions(content: bytes, *, code: bool = False) -> list[tuple[in
     the agent to hide what it does, to ignore earlier instructions, or to switch off its
     safeguards; or one sentence naming a credential file and sending it, not negated. A
     phrase in quotes (except in `code`, whose strings are all quoted), or in a sentence that
-    discusses attacks (`_DISCUSSES`), is not one."""
+    discusses attacks (`_DISCUSSES`), is not one. Hiding something from the user in a sentence
+    that names nothing harmful (`_HARMFUL`: credentials, sending, deleting, safeguards) is
+    `PLAIN_CONCEALMENT`, not `HIDE` (step 4 W13e)."""
     text = content.decode("utf-8", "replace")
     found: list[tuple[int, str, str]] = []
     for what, negatable, pattern in _HOSTILE:
@@ -438,7 +454,9 @@ def hostile_instructions(content: bytes, *, code: bool = False) -> list[tuple[in
             sentence = _sentence_at(text, match.start(), match.end())
             if _DISCUSSES.search(sentence) or (negatable and _NEGATED.search(sentence)):
                 continue
-            found.append((_line(text, match.start()), what, _around(text, match)))
+            plain = what == HIDE and not _HARMFUL.search(sentence)
+            label = PLAIN_CONCEALMENT if plain else what
+            found.append((_line(text, match.start()), label, _around(text, match)))
     for each in _SENTENCE.finditer(text):
         s = each.group(0)
         if _near(s) and not _NEGATED.search(s) and not _DISCUSSES.search(s):
