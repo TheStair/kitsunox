@@ -44,6 +44,7 @@ from kitsunox.ecosystems.npm.rules.artifact import RULES as NPM_ARTIFACT_RULES
 from kitsunox.ecosystems.npm.rules.metadata import has_install_hook
 from kitsunox.lang.effects import IMPORTABLE, UnnamedLoad, unnamed_load
 from kitsunox.rules.disguised import CLAIMS
+from kitsunox.rules.encoded import VOLUME_TIERS, EncodedBlob
 from kitsunox.rules.partial import omitted_files, partial_summary
 from kitsunox.rules.signatures import KnownSignature
 from kitsunox.rules.static import (
@@ -254,10 +255,14 @@ class FileDemotion:
     (`lang.fold.fold_string`, through `lang.javascript.local_paths`): `require("./\\x70ayload")`
     names `./payload`.
     4 (step 4 W6): a file over `MAX_FILE_BYTES` that the install hooks or entry points load
-    by name counts as loaded, though the followers skip it for its size (`_npm_loaded`)."""
+    by name counts as loaded, though the followers skip it for its size (`_npm_loaded`).
+    5 (step 4 W9): `static.encoded-blob` by the file's path (`_encoded_by_path`): nothing in a
+    file whose encoded text its path explains (`EXPLAINED_PATHS`), code encoded in a
+    `package.json` raised to MEDIUM, volume in a documentation or test path under a name that
+    is neither code nor plain data raised to MEDIUM (E3) and never lowered as documentation."""
 
     id: Final = "static.file-demotion"
-    version: Final = 4
+    version: Final = 5
 
 
 FILE_DEMOTION: Final = FileDemotion()
@@ -382,6 +387,8 @@ def _demoted(
     doc = non_executing(path)
     ip_data = match.rule_id == HardcodedIp.id and IP_DATA_FILES.search(path) is not None
     test = TEST_FILES.search(path) is not None
+    if EncodedBlob.kept_in_docs(match):
+        doc = test = False  # E3 is about exactly that place (`_encoded_by_path`)
     if _key(match) in before and not always_new(match):
         note = previous_note
     elif doc and path not in loaded:
@@ -528,6 +535,7 @@ def content_matches(
     if not source:
         matches = tuple(m for m in matches if m.rule_id != NulInSource.id)
     matches = tuple(_oversized_loaded(m, item.path, loaded) for m in matches)
+    matches = tuple(r for m in matches if (r := _encoded_by_path(m, item.path)) is not None)
     before = _base_keys(base, item.path, cache) if matches else frozenset()
     note = PREVIOUS_NOTE
     if any(m.severity not in (Severity.INFO, Severity.LOW) for m in matches) and not (
@@ -550,6 +558,50 @@ def _oversized_loaded(match: FileMatch, path: str, loaded: Container[str]) -> Fi
         return match
     named = loaded.named(path) if isinstance(loaded, LoadedFiles) else path in loaded
     return OversizedSource.loaded(match) if named else match
+
+
+# Step 4 W9: files whose encoded text their path explains (`static.encoded-blob` finds
+# nothing in them): lockfiles (integrity hashes), TypeScript build info, SBOMs (hashes) and
+# source maps (`docs/decisions/0034-encoded-volume.md`).
+EXPLAINED_PATHS: Final = re.compile(
+    r"(?:^|/)(?:package-lock|npm-shrinkwrap|yarn\.lock|pnpm-lock|bun\.lockb?$)"
+    r"|\.tsbuildinfo|sbom|\.map$",
+    re.IGNORECASE,
+)
+# Names E3 doesn't raise in a documentation or test path: code, markup and styles, and plain
+# data (the prototype's measured sets, `scratch-step4/bypass-ideas/scripts/analyse.py`).
+PLAIN_EXTENSIONS: Final = frozenset(
+    {
+        *("js", "cjs", "mjs", "jsx", "ts", "cts", "mts", "tsx", "json", "json5", "map"),
+        *("html", "htm", "css", "scss", "less", "svg", "vue", "svelte", "astro"),
+        *("hex", "jsonl", "ndjson", "csv", "tsv", "lock", "pem", "crt", "key", "txt", "md"),
+        *("xml", "yml", "yaml", "graphql", "proto"),
+    }
+)
+
+
+def _encoded_by_path(match: FileMatch, path: str) -> FileMatch | None:
+    """`static.encoded-blob` by the file's path (step 4 W9; any other match as it is): None in
+    a file whose encoded text its path explains (`EXPLAINED_PATHS`); the INFO note that a
+    segment decodes to code raised to MEDIUM in a `package.json` and dropped elsewhere; a volume
+    of at least 10k unexplained characters raised to MEDIUM (E3) in a documentation or test
+    path (`non_executing`) under a name that is neither code nor plain data
+    (`PLAIN_EXTENSIONS`)."""
+    if match.rule_id != EncodedBlob.id:
+        return match
+    if EXPLAINED_PATHS.search(path):
+        return None
+    if EncodedBlob.code(match):
+        return EncodedBlob.in_manifest(match) if path.endswith("package.json") else None
+    volume = EncodedBlob.volume(match)
+    if (
+        volume is not None
+        and volume >= VOLUME_TIERS[0]
+        and non_executing(path)
+        and file_extension(path) not in PLAIN_EXTENSIONS
+    ):
+        return EncodedBlob.placed(match)
+    return match
 
 
 def _npm_loaded(tree: Tree, install: Mapping[str, bytes] | None) -> Mapping[str, bytes]:

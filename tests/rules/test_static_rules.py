@@ -1,13 +1,17 @@
 """Stage 2 file rules on inert, hand-written snippets (patterns only, nothing runnable)."""
 
+import base64
+import hashlib
 import time
 
 import pytest
 
-from kitsunox.rules.static import RULES, EncodedBlob, EncodedUrl, FunctionRequire, Obfuscated
+from kitsunox.rules.static import RULES, EncodedUrl, FunctionRequire, Obfuscated
 from kitsunox.stages.static import analyse
 
 B64 = "QUJD" * 50 + "ZGVm0123XYZ" * 5  # >200 chars, mixed case and digits
+# Over 10k encoded characters that decode to no known format (`static.encoded-blob` v3).
+BLOB = base64.b64encode(hashlib.sha256(b"x").digest() * 400).decode()
 
 
 @pytest.mark.parametrize(
@@ -30,7 +34,7 @@ B64 = "QUJD" * 50 + "ZGVm0123XYZ" * 5  # >200 chars, mixed case and digits
         ("send(JSON.stringify(process.env))", "static.env-harvest"),
         ("for (k of Object.keys(process.env)) {}", "static.env-harvest"),
         ("get('http://45.33.32.156:8080/p')", "static.hardcoded-ip"),
-        (f'const p = "{B64}"', "static.encoded-blob"),
+        (f'const p = "{BLOB}"', "static.encoded-blob"),
         ("eval(atob(x))", "static.dynamic-code"),
         ("new Function('a', body)", "static.dynamic-code"),
         ("execSync('npm publish')", "static.npm-publish"),
@@ -80,8 +84,8 @@ def test_benign_lookalikes_do_not_fire(text: str) -> None:
 
 
 def test_matches_carry_line_and_truncated_snippet() -> None:
-    text = "line one\n" + "x = '" + "Ab1" * 400 + "'\n"
-    (match,) = EncodedBlob().evaluate_text(text)
+    text = "line one\n" + "x = '" + BLOB + "'\n"
+    (match,) = [m for m in analyse(text.encode()) if m.rule_id == "static.encoded-blob"]
     assert match.line == 2 and len(match.snippet) < 200
 
 
@@ -188,19 +192,6 @@ def test_function_require_is_linear_on_long_whitespace() -> None:
         assert not list(rule.pattern.finditer(text))
         assert time.perf_counter() - started < 1.0
     assert rule.pattern.search("Function \n ) ( 'require' , body")
-
-
-def test_encoded_blob_is_linear_on_runs_just_too_short() -> None:
-    # Before the lookbehind every position of a 199-character run rescanned it: 4M chars of
-    # such runs took 2.4 s (now 50 ms).
-    rule = EncodedBlob()
-    for run in ("A" * 199, "a1" * 99 + "f"):
-        text = (run + ".") * 20_000
-        started = time.perf_counter()
-        assert not list(rule.pattern.finditer(text))
-        assert time.perf_counter() - started < 1.0
-    text = "x." + "A" * 199 + "." + B64 + "==AAAA"
-    assert [m.span() for m in rule.pattern.finditer(text)] == [(202, 202 + len(B64) + 2)]
 
 
 def test_interact_sh_needs_a_boundary() -> None:

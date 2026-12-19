@@ -1349,7 +1349,7 @@ x.ps1`: `install.files_named`) or install code starts it by a constant name
 
 | Rule | Reads a `.sh`/`.ps1`/`.bat`/`.cmd` install script? |
 |---|---|
-| Stage 2 file rules (`exfil-endpoint`, `hardcoded-ip`, `encoded-url`, `sensitive-path`, `env-harvest`, `shell-startup`, `encoded-blob` LOW, `padded-code`) | yes: every new text file, whatever its suffix. `static.obfuscated` (`_0x` names), `dynamic-code` (`eval(`), `process-exec` and `network` (`require(...)`) are JavaScript forms and never match a script; `padded-code` needs `(` or `=` in the hidden tail, so `curl ... \| sh` behind spaces is not code to it |
+| Stage 2 file rules (`exfil-endpoint`, `hardcoded-ip`, `encoded-url`, `sensitive-path`, `env-harvest`, `shell-startup`, `encoded-blob` (its volume; its escalations decode the text), `padded-code`) | yes: every new text file, whatever its suffix. `static.obfuscated` (`_0x` names), `dynamic-code` (`eval(`), `process-exec` and `network` (`require(...)`) are JavaScript forms and never match a script; `padded-code` needs `(` or `=` in the hidden tail, so `curl ... \| sh` behind spaces is not code to it |
 | `npm.install-script-code` capabilities | no: tree-sitter profiles JavaScript only, so a script has no capability |
 | `npm.install-script-code` v3 hidden code | yes, on `code_text`, which blanked every `echo` line whole: code pushed off screen after an `echo` on the same line was missed (fixed by the script masking above, 2026-11-10) |
 | `npm.install-script-changed` v6 | updates only: its `TOUCHED` lexicon (`curl`, `iex`, `powershell`, `certutil`, `\| sh`, base64 runs) keeps the MEDIUM when a script's changed lines have them; a new package has no base, so nothing |

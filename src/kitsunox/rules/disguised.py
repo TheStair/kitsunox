@@ -181,19 +181,35 @@ _SHEBANG_LANGUAGE: Final = {
 }
 
 # What a script can do, for its severity. The JavaScript patterns are Stage 2's own file rules'.
+# Each capability's JavaScript forms come first (`JAVASCRIPT_CAPABILITIES`), then the forms of
+# the other script languages.
+_JS_PROCESS: Final = (
+    ProcessExec.pattern,
+    re.compile(r"\b(?:execSync|execFileSync|spawnSync|execFile|spawn)\s*\("),
+)
+_JS_NETWORK: Final = (
+    Network.pattern,
+    re.compile(r"\bfetch\s*\(|\bXMLHttpRequest\b|\bnew\s+WebSocket\s*\(|\baxios\b"),
+    re.compile(r"\b(?:https?|wss?|tcp|ftp)://[\w.-]"),
+)
+_JS_CREDENTIALS: Final = (
+    SensitivePath.pattern,
+    EnvHarvest.pattern,
+    NpmPublish.pattern,
+    re.compile(r"\.ssh/|\bid_(?:rsa|ed25519|ecdsa)\b|\.netrc\b|\.pypirc\b"),
+    re.compile(r"process\.env\.[\w$]*(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY)\b"),
+)
+_JS_DYNAMIC: Final = (DynamicCode.pattern,)
 CAPABILITIES: Final[Mapping[str, tuple[re.Pattern[str], ...]]] = {
     "process execution": (
-        ProcessExec.pattern,
-        re.compile(r"\b(?:execSync|execFileSync|spawnSync|execFile|spawn)\s*\("),
+        *_JS_PROCESS,
         re.compile(r"\|\s*(?:ba|z|da)?sh\b|\bcrontab\b|\bnohup\b"),
         re.compile(r"\bsubprocess\.|\bos\.(?:system|popen)\s*\("),
         re.compile(r"\bStart-Process\b|\bInvoke-Expression\b|\bIEX\b", re.IGNORECASE),
         re.compile(r"\bpowershell(?:\.exe)?\s+-|\bcmd(?:\.exe)?\s+/c\b", re.IGNORECASE),
     ),
     "network": (
-        Network.pattern,
-        re.compile(r"\bfetch\s*\(|\bXMLHttpRequest\b|\bnew\s+WebSocket\s*\(|\baxios\b"),
-        re.compile(r"\b(?:https?|wss?|tcp|ftp)://[\w.-]"),
+        *_JS_NETWORK,
         re.compile(r"\b(?:curl|wget)\s"),
         re.compile(
             r"\bInvoke-(?:WebRequest|RestMethod)\b|Net\.WebClient|\burllib\b|\brequests\.(?:get|post)\b"
@@ -202,14 +218,18 @@ CAPABILITIES: Final[Mapping[str, tuple[re.Pattern[str], ...]]] = {
         ),
     ),
     "credentials": (
-        SensitivePath.pattern,
-        EnvHarvest.pattern,
-        NpmPublish.pattern,
-        re.compile(r"\.ssh/|\bid_(?:rsa|ed25519|ecdsa)\b|\.netrc\b|\.pypirc\b"),
-        re.compile(r"process\.env\.[\w$]*(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY)\b"),
+        *_JS_CREDENTIALS,
         re.compile(r"\bos\.environ\b|\$env:\w*(?:TOKEN|SECRET|KEY)\b", re.IGNORECASE),
     ),
-    "dynamic code": (DynamicCode.pattern,),
+    "dynamic code": _JS_DYNAMIC,
+}
+# Only the JavaScript forms (step 4 W9, `static.encoded-blob`): in minified JavaScript the
+# shell forms match code (`e|sh` is `| sh` to them; `@next2d/core`'s inline web worker).
+JAVASCRIPT_CAPABILITIES: Final[Mapping[str, tuple[re.Pattern[str], ...]]] = {
+    "process execution": _JS_PROCESS,
+    "network": _JS_NETWORK,
+    "credentials": _JS_CREDENTIALS,
+    "dynamic code": _JS_DYNAMIC,
 }
 
 # Where a reference to the file means something loads it: code files and manifests, not
@@ -282,10 +302,13 @@ def script_language(text: str) -> str | None:
     return best[1] if best else None
 
 
-def capabilities(text: str) -> tuple[tuple[str, str], ...]:
-    """What `text` uses, each with the first match as evidence."""
+def capabilities(
+    text: str, patterns_by_name: Mapping[str, tuple[re.Pattern[str], ...]] = CAPABILITIES
+) -> tuple[tuple[str, str], ...]:
+    """What `text` uses (by `patterns_by_name`, every language's forms by default), each with
+    the first match as evidence."""
     out = []
-    for name, patterns in CAPABILITIES.items():
+    for name, patterns in patterns_by_name.items():
         found = [m for p in patterns if (m := p.search(text))]
         if found:
             first = min(found, key=lambda m: m.start())

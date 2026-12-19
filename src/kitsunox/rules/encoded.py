@@ -1,0 +1,484 @@
+"""Stage 2 file rule `static.encoded-blob` v3: encoded volume and what it decodes to.
+
+Owner idea 2, step 4 W9 (decision 0034). Until v3 the rule was one LOW finding, weight 1, for
+any base64 or hex run of 200 characters: a 2,936,660-character run (`pdf-html5-page-flip`
+2.0.2) weighed what a 200-character one did, and a payload split into short strings, or
+encoded in a byte array, wasn't seen at all.
+
+v3 reads a file's encoded segments (`util.encoded.segments`: quoted literals, chains of
+literals, bare runs and byte arrays), decodes the largest `MAX_DECODED_SEGMENTS` of them
+(`util.encoded.decode`, at most `MAX_DECODED_BYTES` a file, at most three layers), counts
+those of at least `MIN_COUNTED` characters, and subtracts what explains itself (`classify`):
+source maps and `data:application/json`, images, fonts, audio and video, WebAssembly, SVG and
+other markup. What is left is the file's *unexplained* volume. Lockfiles, `.tsbuildinfo`
+files, SBOMs and source-map files are explained by their path (`stages.static`,
+`EXPLAINED_PATHS`).
+
+- **Volume alone is LOW** and stays in `core.scoring.GENERIC_LOW`: weight 1 from
+  `VOLUME_TIERS[0]` (10k) unexplained characters, 2 from 100k, 3 from 1M, with the count in
+  the text. Size alone never reports a release: bundled WebAssembly and data are large too.
+- **MEDIUM 3 on an escalation:**
+  - **E1:** a segment decodes to JavaScript, shell, PowerShell or batch that runs commands,
+    reads credentials or builds code (`ESCALATING`, the capability patterns of
+    `rules.disguised`), or to a program (ELF, PE, Mach-O);
+  - **code in `package.json`:** a segment of the manifest decodes to code of any kind (Stage 2
+    raises the INFO `CODE_NOTE` match there, `stages.static`);
+  - **E2:** at least `RUN_VOLUME` (1M) unexplained characters in a file that also decodes text
+    and runs code (`DECODE_CALL`, `RUN_CALL`): a file-level proxy for decode-and-run;
+  - **E3:** at least `VOLUME_TIERS[0]` unexplained characters in a documentation or test path
+    under an extension that is neither code nor plain data (Stage 2 raises it by the path,
+    `stages.static`, and never lowers it as documentation or a test).
+
+Measured before it was built (`docs/decisions/0034-encoded-volume.md`): 0 of 11,856 live
+benign tarballs escalate; +6 DataDog misses.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import ClassVar, Final
+
+from kitsunox.core.models import Severity
+from kitsunox.core.rules import FileMatch
+from kitsunox.util.binary import looks_binary, without_nul
+from kitsunox.util.encoded import (
+    MAX_DECODED_BYTES,
+    PREFIX_BYTES,
+    Decoded,
+    Segment,
+    decode,
+    segments,
+)
+from kitsunox.util.formats import program_format
+
+# Segments shorter than this don't count in the volume (they are still decoded for E1):
+# hash-length literals (an integrity hash is 88 base64 characters, a SHA-512 128 hex) are
+# everywhere.
+MIN_COUNTED: Final = 256
+MAX_DECODED_SEGMENTS: Final = 64
+VOLUME_TIERS: Final = (10_000, 100_000, 1_000_000)
+RUN_VOLUME: Final = 1_000_000
+MAX_ESCALATIONS: Final = 3
+# What decoded code must do to escalate (`rules.disguised.CAPABILITIES` names); the network
+# alone is what inline web workers do.
+ESCALATING: Final = frozenset({"process execution", "credentials", "dynamic code"})
+RUNNABLE: Final = frozenset({"JavaScript", "shell", "PowerShell", "batch"})
+# Formats that explain their encoded text: media, fonts, WebAssembly, documents.
+MEDIA: Final = frozenset(
+    {
+        *("wasm", "woff", "woff2", "sfnt", "eot", "png", "jpeg", "gif", "riff", "ico", "bmp"),
+        *("tiff", "icns", "psd", "iso-bmff", "ogg", "mp3", "flac", "aac", "matroska", "midi"),
+        *("pdf", "gltf"),
+    }
+)
+# `data:` media types that explain a body (when it isn't decoded: past the segment cap or the
+# budget). A JSON one is explained whatever it holds: an inline source map.
+# Source in a language Node and the shells don't run: embedded crate sources, C headers, Go
+# templates. Their `let x =`, `=>`, `spawn(` read as JavaScript (step 4 W9: `purust@1.0.0`'s
+# Rust sources in base64, in the replay). Text with more of one language's markers than of
+# the script language's is that language's source, not a script.
+SOURCE_MARKERS: Final[dict[str, tuple[re.Pattern[str], ...]]] = {
+    "Rust": (
+        re.compile(r"^\s*use\s+(?:std|core|alloc|crate|super|self)::", re.MULTILINE),
+        re.compile(r"\bfn\s+\w+\s*[<(]"),
+        re.compile(r"\bimpl\b(?:\s*<[^>]*>)?\s+[\w:]+"),
+        re.compile(r"#!?\[(?:derive|cfg|inline|test|allow|repr)\b"),
+        re.compile(r"\bpub(?:\(crate\))?\s+(?:fn|struct|enum|mod|trait|type|use)\b"),
+        re.compile(r"\blet\s+mut\s+\w"),
+    ),
+    "Go": (
+        re.compile(r"^package\s+\w+\s*$", re.MULTILINE),
+        re.compile(r"\bfunc\s+(?:\([^)]*\)\s*)?\w+\s*\("),
+        re.compile(r"\w\s*:=\s*"),
+        re.compile(r"\bfmt\.(?:Println|Printf|Sprintf|Errorf)\("),
+    ),
+    "C or C++": (
+        re.compile(r"^\s*#\s*include\s*[<\"]", re.MULTILINE),
+        re.compile(r"^\s*#\s*(?:define|ifndef|ifdef|endif|pragma)\b", re.MULTILINE),
+        re.compile(r"\bint\s+main\s*\(|\bstd::\w+|\b(?:size_t|uint\d+_t|unsigned\s+int)\b"),
+        re.compile(r"\b(?:void|int|char|static)\s+\**\w+\s*\([^)]*\)\s*\{"),
+    ),
+    "Java or C#": (
+        re.compile(r"\bpublic\s+(?:static\s+)?(?:final\s+)?(?:class|void|interface)\b"),
+        re.compile(r"^\s*(?:using\s+System|import\s+java\.)", re.MULTILINE),
+        re.compile(r"\bSystem\.(?:out\.println|Console)|\bConsole\.WriteLine\("),
+        re.compile(r"\b(?:private|protected)\s+(?:static\s+)?\w+(?:<[^>]*>)?\s+\w+\s*[;=(]"),
+    ),
+}
+_EXPLAINING_MIME: Final = re.compile(
+    r"(?:image|font|audio|video)/|application/(?:json|wasm|font|x-font|vnd\.ms-fontobject)"
+)
+# E2's file-level proxy (the prototype's, `scratch-step4/bypass-ideas/scripts/feat.py`).
+DECODE_CALL: Final = re.compile(
+    r"""Buffer\s*\.\s*from\s*\([^)]{0,200}["'`](?:base64|hex)["'`]|(?<![\w$])atob\s*\("""
+    r"|base64[-_]?decode|fromCharCode"
+)
+RUN_CALL: Final = re.compile(
+    r"(?<![\w.$])eval\s*\(|new\s+Function\s*\(|(?<![\w$.])Function\s*\(|vm\.runIn\w*Context"
+    r"|vm\.Script|\._compile\s*\(|\bexecSync\s*\(|\bspawn\w*\s*\(|child_process"
+)
+# Notes Stage 2 adds by the file's path (`stages.static`); `stages.static._key` strips them,
+# so a raised match is "not new" when the previous release's file had the same one.
+PLACED_NOTE: Final = (
+    " In a documentation or test path, under a name that is neither code nor plain data:"
+    " encoded data nothing explains, where nothing should need it (E3)."
+)
+MANIFEST_NOTE: Final = (
+    " In `package.json`: a manifest holds metadata, and npm never runs encoded code from it."
+)
+CODE_NOTE: Final = "decodes to code"
+_KINDS: Final = {
+    "quoted": "a string",
+    "chain": "a chain of strings",
+    "bare": "a run",
+    "array": "an array",
+}
+_ZLIB_HEADS: Final = (b"\x1f\x8b", b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda")
+_VOLUME: Final = re.compile(r"\A([\d,]+) encoded characters")
+
+
+@dataclass(frozen=True)
+class Content:
+    """What decoded bytes are: `kind` is `explained`, `program`, `script`, `archive`,
+    `binary` or `text`; `what` names it; `capabilities` a script's (name, first match)."""
+
+    kind: str
+    what: str
+    capabilities: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def escalates(self) -> bool:
+        """E1: a program, or runnable code that runs commands, reads credentials or builds
+        code."""
+        if self.kind == "program":
+            return True
+        return (
+            self.kind == "script"
+            and self.what in RUNNABLE
+            and any(name in ESCALATING for name, _ in self.capabilities)
+        )
+
+
+def classify(data: bytes, mime: str = "", *, truncated: bool = False) -> Content:
+    """What decoded `data` is. `mime`: the `data:` URI's media type, when the segment is one's
+    body; `truncated`: `data` is only the decoded text's start (a binary format is told by it;
+    text is still classified on what there is)."""
+    from kitsunox.rules.disguised import (
+        ARCHIVES,
+        CAPABILITIES,
+        JAVASCRIPT_CAPABILITIES,
+        capabilities,
+        detect_format,
+        script_language,
+    )
+
+    if mime.startswith("application/json"):
+        return Content("explained", "JSON (a `data:application/json` URI: a source map)")
+    if (program := program_format(data, head=truncated)) is not None:
+        return Content("program", f"{program.upper() if program != 'macho' else 'Mach-O'} program")
+    fmt = detect_format(data)
+    if fmt in MEDIA:
+        return Content("explained", f"{fmt} data")
+    if fmt in ARCHIVES:
+        return Content("archive", f"{fmt} archive")
+    if looks_binary(data):
+        return Content("binary", "binary data")
+    text = without_nul(data).decode("utf-8", errors="replace")
+    if text.count("\ufffd") > max(8, len(text) // 100):
+        return Content("binary", "binary data")
+    head = text[:4096].lstrip("\ufeff \t\r\n")
+    if head.startswith("<"):
+        return Content("explained", "markup (SVG, HTML or XML)")
+    if head.startswith("{") and '"mappings"' in text[: 1 << 20]:
+        return Content("explained", "a source map")
+    if (language := script_language(text)) is not None:
+        if (source := _source_language(text, language)) is not None:
+            return Content("text", f"{source} source")
+        forms = JAVASCRIPT_CAPABILITIES if language == "JavaScript" else CAPABILITIES
+        return Content("script", language, capabilities(text, forms))
+    return Content("text", "text")
+
+
+def _source_language(text: str, script: str) -> str | None:
+    """The language Node and the shells don't run that `text` is written in, when its
+    markers outnumber those of `script` (what `script_language` read). A shebang decides."""
+    from kitsunox.rules.disguised import SCRIPT_MARKERS
+
+    if text.startswith("#!"):
+        return None
+    hits = sum(1 for marker in SCRIPT_MARKERS[script] if marker.search(text))
+    best: tuple[int, str] | None = None
+    for language, markers in SOURCE_MARKERS.items():
+        count = sum(1 for marker in markers if marker.search(text))
+        if count >= 2 and count > hits and (best is None or count > best[0]):
+            best = (count, language)
+    return best[1] if best else None
+
+
+def _explaining_mime(mime: str) -> bool:
+    return _EXPLAINING_MIME.match(mime) is not None
+
+
+@dataclass(frozen=True)
+class _Read:
+    """One counted segment, read: what it is (None: not decoded) and its layers."""
+
+    segment: Segment
+    content: Content | None
+    layers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Survey:
+    """A file's encoded segments, read (`survey`): the counted ones (`read`), and the
+    unexplained and explained volume in characters."""
+
+    read: tuple[_Read, ...]
+    unexplained: int
+    explained: int
+
+    @property
+    def largest_unexplained(self) -> _Read | None:
+        rest = [
+            r
+            for r in self.read
+            if r.segment.chars >= MIN_COUNTED
+            and (r.content is None or r.content.kind != "explained")
+        ]
+        return max(rest, key=lambda r: r.segment.chars, default=None)
+
+
+def _read(segment: Segment, budget: int) -> tuple[_Read, int]:
+    """`segment` decoded and classified within `budget` decoded bytes: (its reading, the bytes
+    spent). A binary format is told from a prefix (`util.encoded.PREFIX_BYTES`); text and
+    compressed data are decoded whole, as far as the budget goes."""
+    if budget <= 0:
+        return _Read(segment, None), 0
+    head = decode(segment, budget, prefix=True)
+    if head is None:
+        return _Read(segment, Content("binary", "undecodable text")), 0
+    if not _needs_whole(head.data):
+        content = classify(head.data, segment.mime, truncated=head.truncated)
+        return _Read(segment, content, head.layers), len(head.data)
+    whole: Decoded | None = decode(segment, budget)
+    if whole is None:
+        return _Read(segment, Content("binary", "undecodable text")), len(head.data)
+    content = classify(whole.data, segment.mime, truncated=whole.truncated)
+    return _Read(segment, content, whole.layers), len(whole.data)
+
+
+def _needs_whole(head: bytes) -> bool:
+    """Whether a decoded prefix can't tell what the whole is: compressed data (gzip, zlib),
+    or text, whose capabilities may be anywhere in it."""
+    return head[:2] in _ZLIB_HEADS or not looks_binary(head[:PREFIX_BYTES])
+
+
+def survey(text: str) -> Survey:
+    """`text`'s encoded segments read: the `MAX_DECODED_SEGMENTS` largest decoded (at most
+    `MAX_DECODED_BYTES` in all) and classified, for the escalations. The volume counts the
+    segments of at least `MIN_COUNTED` characters: those decoded by what they are, the rest as
+    unexplained unless their `data:` media type explains them."""
+    ordered = sorted(segments(text), key=lambda s: (-s.chars, s.start))
+    budget = MAX_DECODED_BYTES
+    read: list[_Read] = []
+    unexplained = explained = 0
+    for rank, segment in enumerate(ordered):
+        counted = segment.chars >= MIN_COUNTED
+        if rank < MAX_DECODED_SEGMENTS:
+            reading, spent = _read(segment, budget)
+            budget -= spent
+        elif counted:
+            reading = _Read(segment, None)
+        else:
+            break  # the rest are shorter still: neither decoded nor counted
+        read.append(reading)
+        if not counted:
+            continue
+        if reading.content is not None:
+            known = reading.content.kind == "explained"
+        else:
+            known = _explaining_mime(segment.mime)
+        if known:
+            explained += segment.chars
+        else:
+            unexplained += segment.chars
+    return Survey(tuple(read), unexplained, explained)
+
+
+def _line_and_snippet(text: str, start: int, end: int) -> tuple[int, str]:
+    from kitsunox.rules.static import _line_and_snippet as line_and_snippet
+
+    return line_and_snippet(text, start, end)
+
+
+class EncodedBlob:
+    """Encoded volume by file, and what it decodes to (module doc)."""
+
+    # v2: MEDIUM -> LOW. 2026-10-27, A/B first releases: benign 2.2%/2.6%, malicious 6.0%/2.7%.
+    # v3 (step 4 W9, decision 0034): volume tiers, explained data subtracted, escalations.
+
+    id: ClassVar[str] = "static.encoded-blob"
+    version: ClassVar[int] = 3
+    severity: ClassVar[Severity] = Severity.LOW
+    weight: ClassVar[float] = 1.0
+    escalated_weight: ClassVar[float] = 3.0
+    title: ClassVar[str] = "Encoded data"
+
+    def evaluate_text(self, text: str) -> Sequence[FileMatch]:
+        found = survey(text)
+        out: list[FileMatch] = []
+        escalations = 0
+        code_noted = False
+        for reading in found.read:
+            content = reading.content
+            if content is None:
+                continue
+            if content.escalates and escalations < MAX_ESCALATIONS:
+                out.append(self._escalation(text, reading, content))
+                escalations += 1
+            elif content.kind == "script" and not code_noted:
+                out.append(self._code(text, reading, content))
+                code_noted = True
+        largest = found.largest_unexplained
+        if largest is None or found.unexplained < VOLUME_TIERS[0]:
+            return out
+        if found.unexplained >= RUN_VOLUME and DECODE_CALL.search(text) and RUN_CALL.search(text):
+            out.append(self._runs(text, largest, found.unexplained))
+        out.append(self._volume(text, largest, found))
+        return out
+
+    def _match(
+        self,
+        text: str,
+        segment: Segment,
+        severity: Severity,
+        weight: float,
+        explanation: str,
+    ) -> FileMatch:
+        line, snippet = _line_and_snippet(text, segment.start, segment.end)
+        return FileMatch(
+            rule_id=self.id,
+            rule_version=self.version,
+            severity=severity,
+            weight=weight,
+            title=self.title,
+            explanation=explanation,
+            line=line,
+            snippet=snippet,
+        )
+
+    def _volume(self, text: str, largest: _Read, found: Survey) -> FileMatch:
+        weight = float(sum(found.unexplained >= tier for tier in VOLUME_TIERS))
+        explained = (
+            f" ({found.explained:,} more explain themselves: source maps, images, fonts,"
+            " WebAssembly, markup)"
+            if found.explained
+            else ""
+        )
+        segment = largest.segment
+        return self._match(
+            text,
+            segment,
+            Severity.LOW,
+            weight,
+            f"{found.unexplained:,} encoded characters that nothing explains{explained}; the"
+            f" largest is {_KINDS[segment.kind]} of {segment.chars:,}"
+            f"{_what(largest)}. Volume alone is LOW (weight 1 from 10k, 2 from 100k, 3 from 1M).",
+        )
+
+    def _escalation(self, text: str, reading: _Read, content: Content) -> FileMatch:
+        segment = reading.segment
+        uses = "; ".join(f"{name} (`{shown}`)" for name, shown in content.capabilities)
+        does = f" that uses {uses}" if content.kind == "script" else ""
+        what = f"{content.what}" if content.kind == "program" else _language(content.what)
+        return self._match(
+            text,
+            segment,
+            Severity.MEDIUM,
+            self.escalated_weight,
+            f"{_KINDS[segment.kind].capitalize()} of {segment.chars:,} encoded characters decodes"
+            f" ({', then '.join(reading.layers)}) to {what}{does} (E1).",
+        )
+
+    def _code(self, text: str, reading: _Read, content: Content) -> FileMatch:
+        segment = reading.segment
+        return self._match(
+            text,
+            segment,
+            Severity.INFO,
+            0.0,
+            f"{_KINDS[segment.kind].capitalize()} of {segment.chars:,} encoded characters"
+            f" {CODE_NOTE} ({', then '.join(reading.layers)}): {_language(content.what)}.",
+        )
+
+    def _runs(self, text: str, largest: _Read, volume: int) -> FileMatch:
+        return self._match(
+            text,
+            largest.segment,
+            Severity.MEDIUM,
+            self.escalated_weight,
+            f"{volume:,} encoded characters that nothing explains, in a file that also decodes"
+            " text and runs code (`eval`, `Function`, `vm`, `child_process`): decoded and run"
+            " (E2).",
+        )
+
+    # Stage 2's raises by path (`stages.static`).
+
+    @classmethod
+    def volume(cls, match: FileMatch) -> int | None:
+        """The unexplained characters a volume match counts, or None for another match."""
+        if match.rule_id != cls.id or match.severity != Severity.LOW:
+            return None
+        found = _VOLUME.match(match.explanation)
+        return int(found.group(1).replace(",", "")) if found else None
+
+    @classmethod
+    def code(cls, match: FileMatch) -> bool:
+        """Whether `match` is the INFO note that a segment decodes to code."""
+        return (
+            match.rule_id == cls.id
+            and match.severity == Severity.INFO
+            and CODE_NOTE in match.explanation
+        )
+
+    @classmethod
+    def placed(cls, match: FileMatch) -> FileMatch:
+        """A volume `match` raised to MEDIUM 3 by its path (E3)."""
+        return cls._raised(match, PLACED_NOTE)
+
+    @classmethod
+    def in_manifest(cls, match: FileMatch) -> FileMatch:
+        """The `code` note raised to MEDIUM 3: code encoded in `package.json`."""
+        return cls._raised(match, MANIFEST_NOTE)
+
+    @classmethod
+    def _raised(cls, match: FileMatch, note: str) -> FileMatch:
+        return match.model_copy(
+            update={
+                "severity": Severity.MEDIUM,
+                "weight": cls.escalated_weight,
+                "explanation": match.explanation + note,
+            }
+        )
+
+    @staticmethod
+    def kept_in_docs(match: FileMatch) -> bool:
+        """Whether `match` is never lowered as documentation or a test: E3 is about exactly
+        that place."""
+        return match.rule_id == EncodedBlob.id and PLACED_NOTE in match.explanation
+
+
+def _what(reading: _Read) -> str:
+    content = reading.content
+    if content is None:
+        return " (not decoded: past the segment or decoding cap)"
+    return f", which decodes ({', then '.join(reading.layers)}) to {_language(content.what)}"
+
+
+def _language(what: str) -> str:
+    """A script language's name as code (`JavaScript code`), other kinds as they are."""
+    from kitsunox.rules.disguised import SCRIPT_NAMES
+
+    return SCRIPT_NAMES.get(what, what)

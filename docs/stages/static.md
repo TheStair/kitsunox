@@ -232,7 +232,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 | `static.sensitive-path` | `.npmrc`, `.ssh/id_*`, `.aws/credentials`, `.git-credentials`, shell history, browser credential stores, crypto wallets | LOW (v2; was MEDIUM) |
 | `static.env-harvest` | the whole of `process.env` serialised or enumerated | LOW (v2; was MEDIUM) |
 | `static.hardcoded-ip` (v8) | URLs with a public IPv4 literal, other than well-known public DNS resolvers (`1.1.1.1`, `8.8.8.8`, ...: connectivity checks; 29 of 56 live MEDIUM findings, none of 159 malicious); LOW in markup, tables, lockfiles, notices and `*.test.js` files and in `package.json`'s own repository/homepage/bugs URLs (v3); AliDNS, DNSPod and 114DNS count as resolvers, and example addresses (`1.2.3.4`, `123.45.67.89`, `93.184.216.34`, ...) are LOW (v4); LOW on a comment line (`//`, `# `, a block comment, `<!--`; v5); LOW as a UI placeholder or example value (`placeholder: '…'`, `# e.g. http://…`; v6); LOW as an environment variable's fallback (`process.env.X || 'http://…'`), a literal compared or hashed (`=== 'http://…'`, `[…].includes(`, `.update(`) and in a JSON catalog with URLs on 20+ hosts (v7); LOW inside an `example(s)` field's value, as a declared option's default (`{ name, type, default: '…' }`, `.default('…')`), as a constant used only as an environment fallback, and in a set only asked `.has(` (v8) | MEDIUM |
-| `static.encoded-blob` | base64 or hex runs ≥ 200 characters (excluding image and font data URIs) | LOW (v2; was MEDIUM) |
+| `static.encoded-blob` (v3, step 4 W9, `rules/encoded.py`) | encoded volume a file holds that nothing explains (base64 and hex literals, chains of literals, bare runs, byte arrays; decoded up to three layers; source maps, `data:application/json`, images, fonts, WebAssembly and markup subtracted; nothing in lockfiles, `.tsbuildinfo`, SBOMs and `.map` files): LOW weight 1 from 10k characters, 2 from 100k, 3 from 1M. MEDIUM 3 when a segment decodes to JavaScript, shell, PowerShell or batch that runs commands, reads credentials or builds code, or to a program (E1); for code encoded in `package.json`; for 1M+ characters in a file that also decodes and runs code (E2); for 10k+ in a documentation or test path under a name that is neither code nor plain data (E3, never lowered as documentation); [below](#encoded-volume-staticencoded-blob-v3-step-4-w9-2026-12-19) | LOW (weight 1-3, in `GENERIC_LOW`); MEDIUM (weight 3) on an escalation |
 | `static.dynamic-code` | `eval(`, `new Function(`, `vm.runIn*` (excluding the common `Function("return this")` polyfill) | LOW (v2; was MEDIUM) |
 | `static.obfuscated` (v2) | many `_0x`-style identifiers (javascript-obfuscator output); LOW (weight 1) in Emscripten glue with fewer than 100 such names and no obfuscator string array (v2) | MEDIUM |
 | `static.npm-publish` | npm token use or `npm publish` from code (worm behaviour). Stage 3's `npm.publish-at-load` (MEDIUM) reports the command when it runs at load or install | LOW (v2; was MEDIUM) |
@@ -1038,6 +1038,79 @@ get the `.svg` severities.
 Known limits: formats without a walk (TIFF, MP4, Ogg, MP3, fonts in EOT) are not checked for
 what follows them; a script under a text name is text (Stage 3's question); a follow-on too
 small for Stage 2's routing isn't read, and this rule isn't in Stage 4's `FOLLOW_ON_ALONE`.
+
+### Encoded volume (`static.encoded-blob` v3, step 4 W9, 2026-12-19)
+
+The owner's idea 2 ([decision 0034](../decisions/0034-encoded-volume.md)). v2 was one LOW
+finding, weight 1, for any base64 or hex run of 200 characters, so a 2,936,660-character run
+(`pdf-html5-page-flip` 2.0.2) weighed what a 200-character one did, and a payload split into
+short strings or written as a byte array was not seen. v3 weighs the encoded text a file holds
+that nothing explains, and escalates on what it decodes to, where it is, and whether the file
+decodes and runs it.
+
+**Segments** (`util/encoded.py`, shared with Stage 3's decoded payloads): a string literal of
+64+ base64 or hex characters; a chain of literals joined by `+` or `,` (2+ pieces of 16+, or
+8+ of 4+); an unquoted run of 200+ (a `data:` URI's body, with its media type); an array of
+256+ integers 0-255. Base64 must mix upper case, lower case and digits. The 64 largest
+segments of a file are decoded (base64, hex or bytes, then gzip, zlib or nested base64/hex:
+three layers at most, 4 MiB decoded a file; a binary format is told from its first 64 KiB).
+
+**Explained, and subtracted:** source maps and `data:application/json` URIs; images, fonts,
+audio, video, WebAssembly, PDF and glTF (by magic number); SVG, HTML and XML. In lockfiles,
+`.tsbuildinfo` files, SBOMs and `.map` files the rule finds nothing (`EXPLAINED_PATHS`).
+Segments under 256 characters don't count (an integrity hash is 88); segments past the 64
+decoded count unless a `data:` media type explains them.
+
+| Shape | Severity |
+|---|---|
+| unexplained volume of 10k / 100k / 1M+ characters (the count in the text) | LOW 1 / 2 / 3, in `GENERIC_LOW` |
+| E1: a segment decodes to JavaScript, shell, PowerShell or batch that runs commands, reads credentials or builds code (JavaScript by its own forms, `rules.disguised.JAVASCRIPT_CAPABILITIES`), or to an ELF, PE or Mach-O program; at most 3 a file | MEDIUM 3 |
+| a segment of a `package.json` decodes to code of any kind (the rule's INFO note, raised by Stage 2 there and dropped elsewhere) | MEDIUM 3 |
+| E2: 1M+ unexplained characters in a file that also decodes text (`Buffer.from(.., "base64")`, `atob(`, `fromCharCode`) and runs code (`eval`, `Function`, `vm`, `_compile`, `child_process`, `spawn`) | MEDIUM 3 |
+| E3: 10k+ unexplained characters in a documentation or test path under a name that is neither code, markup, style nor plain data (`PLAIN_EXTENSIONS`); never lowered as documentation or a test | MEDIUM 3 |
+
+Python and network-only code don't escalate (a Python library's JSON, inline web workers),
+nor does text with more markers of Rust, Go, C/C++ or Java/C# than of the script language
+(`rules.encoded.SOURCE_MARKERS`: embedded crate sources read as JavaScript).
+A raised match keeps its key (`_key` strips the place notes), so the same E3 or manifest code
+in the previous release's file is LOW, "not new". Under 10k unexplained characters there is
+no volume finding (v2 gave weight 1 from 200). `static.file-demotion` is version 5.
+
+**Measured** (`notes/step4/w9.md`, scripts in `scratch-step4/w9/`):
+
+- **`pdf-html5-page-flip` 2.0.2's shape** (an inert fixture: a `.woff2` that is JavaScript
+  reading `.npmrc` and posting to `example.invalid`, plus a 2,936,660-character base64 run;
+  Stages 2-3): on `2537b30` the font is HIGH and the run LOW weight 1, score 7 as a new package
+  and 6 as 2.0.2 (the font unchanged from 2.0.1): reported, by the font. This settles the
+  disagreement between this page (score 3 → 8 with round 6 T) and `precision-round9-Q.md`
+  (LOW-only, score 3, a replay without the artifact rules): today's code reports it. With v3
+  the run is LOW weight 3 (score 8), and MEDIUM when it decodes to code that runs commands.
+- **Development slices** (11,677 tarballs as new packages, 1,722,730 files): **0 MEDIUM or
+  above** (bound 3/11,677); LOW on 203 tarballs (weight 1: 161, 2: 39, 3: 3), where v2 fired
+  on 544. 340 s of rule time over the slices; on 155 MB of live text the segment scan takes
+  7.9 s against 4.9 s for v2's one pattern.
+- **DataDog, tuning half** (step 3's 222 misses plus the 196 samples v2 fired on): **+7
+  caught, 0 lost**: `cbc97b7a@1.1788423886.0` (a shell script in `package.json`), `math-utils-
+  gava@1.0.0` (a 716-character literal decoding to a reverse shell), `rc-logger@3.4.2` and
+  `bingo-logger@7.11.2` (E3), `autotel-subscribers` 4.1.1 and 17.0.1 and `awaitly@1.33.3`
+  (E2: 4.3-4.5M-character byte arrays decoded and run). Of the six the design measured
+  (+6), the three in the tuning half are among these; `ltval`, `vjri` and `fbfu` are
+  held-out (checkpoint 1). Two more misses caught in this run carry no `encoded-blob`
+  finding (earlier step-4 items). Upper bound on losses, `eval redecide --remove
+  static.encoded-blob`: 0 tuning-half, 1 held-out sample.
+- **Offline replay** of the four step-3 runs (4.03 feed-hours, `ws-w9` against W8's `ws-w8`):
+  **M1 98 → 99, M2 70 → 71 (417.3 → 423.2 a day), 1 added, 0 removed**: the brief's
+  acceptance (≤ 3 items a day) is **missed** by one item. The item is
+  `@captify/desktop-mcp-setup@0.1.0-pilot.1` (score 4, E1 alone): a setup script holding
+  422,540 base64 characters that gunzip to a JSON map of files (a 1.98 MB bundled MCP bridge)
+  which it writes to the user's application data and runs. Probably a vendor's installer, but
+  code hidden from review and then written and run is what E1 is for, so it is kept. The
+  first pass also reported `purust@1.0.0` for Rust sources read as JavaScript; that is why
+  `SOURCE_MARKERS` exists. Stage 2 cold: 4.54 minutes per feed-hour (W6 cold 4.43).
+
+Known limits: custom alphabets, encryption and text decoded by code (XOR, lookup tables) are
+not decoded; 63-character pieces without a chain between them are not segments; E2 is a
+file-level proxy, not a flow (W20's flows are).
 
 ### A bare IP built into an identity URL (`static.host-ip-identity`, 2026-11-13)
 

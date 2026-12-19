@@ -269,7 +269,7 @@ def test_a_partial_read_keeps_code_named_like_documentation_as_code(path: str, r
 
 
 def test_the_demotion_is_versioned_in_the_ledger() -> None:
-    assert FILE_DEMOTION.version == 4  # step 4 W6: an oversized file loaded by name counts
+    assert FILE_DEMOTION.version == 5  # step 4 W9: `static.encoded-blob` by the path
     assert pipeline_fingerprints()["stage2"] == rules_fingerprint(
         [*RULES, *ARTIFACT_RULES_BY_ECOSYSTEM["npm"], TEXT_READING, FILE_DEMOTION]
     )

@@ -18,6 +18,7 @@ from typing import ClassVar, Final
 
 from kitsunox.core.models import Severity
 from kitsunox.core.rules import FileMatch
+from kitsunox.rules.encoded import MANIFEST_NOTE, PLACED_NOTE, EncodedBlob
 from kitsunox.rules.padding import PaddedCode
 from kitsunox.rules.signatures import KnownSignature, decoded_strings
 
@@ -1305,48 +1306,6 @@ def _on_comment_line(match: re.Match[str]) -> bool:
     return close is None or close not in text[lead.end() : start]
 
 
-class EncodedBlob(RegexRule):
-    """Long base64 or hex runs: packed payloads. Image and font data URIs are excluded."""
-
-    # v2: MEDIUM -> LOW. 2026-10-27, A/B first releases: benign 2.2%/2.6%, malicious 6.0%/2.7%.
-
-    id = "static.encoded-blob"
-    version = 2
-    severity = Severity.LOW
-    weight = 1.0
-    title = "Large encoded blob"
-    MIN_LENGTH: ClassVar[int] = 200
-    # A match starts where a run does (inside a run, a shorter run fails too): the lookbehind
-    # skips those starts, which scanned up to 199 characters each (1M chars of them: 0.6 s).
-    pattern = re.compile(
-        r"(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{200,}={0,2}|(?:[0-9a-fA-F]{2}){100,})"
-    )
-    _DATA_URI = re.compile(
-        r"data:(?:image|font|application/font|application/x-font)[^,]{0,60};base64,$"
-    )
-
-    def accept(self, match: re.Match[str]) -> bool:
-        before = match.string[max(0, match.start() - 80) : match.start()]
-        if self._DATA_URI.search(before):
-            return False
-        blob = match.group(0)
-        # Exclude runs of a single repeated character class, like long dashes or all-letter
-        # identifiers: real base64 mixes cases and digits.
-        return (any(c.isdigit() for c in blob) and any(c.isupper() for c in blob)) or _is_hex(blob)
-
-    def explain(self, match: re.Match[str]) -> str:
-        return f"Encoded run of {len(match.group(0))} characters."
-
-
-def _is_hex(blob: str) -> bool:
-    """Hex payloads mix digits and letters; a run like `aaaa...` is not one."""
-    return (
-        all(c in "0123456789abcdefABCDEF" for c in blob)
-        and any(c.isdigit() for c in blob)
-        and any(c.isalpha() for c in blob)
-    )
-
-
 class DynamicCode(RegexRule):
     """Code built and run at runtime, the usual way to hide a payload from static review."""
 
@@ -1886,6 +1845,10 @@ CONTEXT_NOTES: Final = (
     # Step 4 W6: whether the package loads an oversized file depends on the package, not the
     # file: the same 20 MB bundle loaded in the previous version is not new.
     OVERSIZED_LOADED_NOTE,
+    # Step 4 W9: `static.encoded-blob` raised by the file's path (a documentation or test path,
+    # `package.json`): the previous release's file with the same match had it raised too.
+    PLACED_NOTE,
+    MANIFEST_NOTE,
 )
 
 

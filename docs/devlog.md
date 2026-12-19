@@ -2,6 +2,82 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W9: encoded volume (`static.encoded-blob` v3)
+
+**Stage(s):** Stage 2 (`util/encoded.py` new: segments and the shared decoder;
+`rules/encoded.py` new: `static.encoded-blob` v3, replacing v2 in `rules/static.py`;
+`rules/disguised.py`: `JAVASCRIPT_CAPABILITIES`; `stages/static.py`: `_encoded_by_path`,
+`static.file-demotion` v5).
+**Context:** The owner's idea 2: weigh how much encoded text a file holds, not whether it has
+one 200-character run. v2 gave `pdf-html5-page-flip` 2.0.2's 2,936,660-character run the same
+LOW 1 as a 200-character one, and saw nothing split into short strings or written as bytes.
+See [decision 0034](decisions/0034-encoded-volume.md) and
+[stages/static.md](stages/static.md#encoded-volume-staticencoded-blob-v3-step-4-w9-2026-12-19).
+
+### Decisions
+- **Volume net of what explains itself, LOW.** Literals, chains of literals, bare runs and
+  byte arrays are decoded (three layers, 4 MiB); source maps, `data:application/json`, images,
+  fonts, WebAssembly and markup are subtracted, and lockfiles, `.tsbuildinfo`, SBOMs and
+  `.map` files give nothing. LOW 1/2/3 from 10k/100k/1M characters, in `GENERIC_LOW`, so
+  size alone never reports.
+- **MEDIUM on what it is, not how big:** decodes to command-running, credential-reading or
+  code-building script or to a program (E1); code encoded in `package.json`; 1M+ in a file
+  that decodes and runs (E2); 10k+ in a docs or test path under an odd name (E3, never
+  lowered as documentation).
+- **Same id, new version** (the brief), not the design notes' `static.encoded-volume`.
+- **A shared decoder** (`util/encoded.py`) so W20a decodes `eval`/`exec` arguments the same way.
+- **Changed from the brief/prototype:** E1 decodes segments from 64 characters (the volume
+  counts from 256), because the brief's own `eval(Buffer.from(b64))` case is 152; segments past
+  the 64 decoded still count (splitting a payload into 65 pieces must not hide it).
+
+### Challenges
+- **A minified `e|sh` read as a pipe to a shell.** The first slice iteration (697 tarballs)
+  had one MEDIUM: `@next2d/core`'s inline web worker, decoded base64 JavaScript matched by
+  the shell form `| sh`.
+  - **Resolution:** decoded JavaScript is judged by JavaScript's forms only
+    (`JAVASCRIPT_CAPABILITIES`, same union as before for other callers).
+  - **Why it worked:** 0 MEDIUM on the next 1,480 and on all 11,677.
+- **Scan time.** Three chain/literal patterns took 12.7 s on 155 MB of live text (v2's one
+  pattern 4.9 s).
+  - **Resolution:** possessive forms and one chain pattern whose matches are split into long
+    and short chains afterwards: 7.9 s, identical segments on all 20,052 files.
+- **Which score did 2.0.2 really get?** static.md said 3 → 8 with round 6's artifact rules,
+  `precision-round9-Q.md` said LOW-only 3. An inert fixture on `2537b30` gives 7 (new) and 6
+  (update), reported by the font's HIGH: the round-9 number was a replay without the artifact
+  rules. With v3 the run is LOW 3 (8), and MEDIUM when it decodes to command-running code.
+
+- **Rust read as JavaScript.** The first replay pass reported `purust@1.0.0`: a PureScript
+  compiler bundle carrying its Rust runtime's sources in base64, whose `let x =`, `=>`,
+  `eval(` and `thread::spawn(` looked like command-running JavaScript.
+  - **Resolution:** `SOURCE_MARKERS` (Rust, Go, C/C++, Java/C#): decoded text with more of one
+    of those languages' markers than of the script language's is that language's source.
+  - **Why it worked:** the replay re-run drops it; slices and the tuning half unchanged.
+- **One replay item over budget.** `@captify/desktop-mcp-setup@0.1.0-pilot.1` (E1 alone,
+  score 4) gunzips 422,540 base64 characters into a JSON map of files, writes them under the
+  user's application data and runs them. Probably a vendor's installer.
+  - **Resolution:** kept, and the acceptance reported as missed: telling this from a dropper
+    would mean trusting the JSON wrapper, which any payload can use.
+
+### Removed / abandoned
+- **v2's weight-1 LOW below 10k characters.** On the slices v2 fired on 544 tarballs and v3
+  on 203; the upper bound for removing v2 entirely is 0 tuning-half and 1 held-out sample.
+
+### Evaluation snapshot
+- Development slices (11,677 tarballs as new packages): **0 MEDIUM+**; LOW on 203 (weight 1:
+  161, 2: 39, 3: 3).
+- DataDog tuning half (396: step 3's misses plus v2's carriers): **+7 caught, 0 lost** by v3
+  (`cbc97b7a`, `rc-logger`, `bingo-logger` of the design's six; `math-utils-gava`,
+  `autotel-subscribers` ×2, `awaitly`); `ltval`, `vjri`, `fbfu` are held-out.
+- Offline replay of the four step-3 runs (`ws-w9` against `ws-w8`): **M1 98 → 99, M2 70 →
+  71 (+5.9 items a day), 1 added, 0 removed**: the brief's "≤ 3 items a day" is missed by
+  one item, `@captify/desktop-mcp-setup@0.1.0-pilot.1` (see Challenges).
+
+### Open questions / next steps
+- The held-out half (checkpoint 1): the 3 named gains and the 1 possible loss.
+- Python decoded payloads and network-only code don't escalate; a payload inside a lockfile
+  or a `.map` is silent; text decoded by code (XOR, custom alphabets) isn't decoded. E2 is a
+  file-level proxy until W20's flows.
+
 ## 2026-12-19: step 4 W8: files run as code under other names (extractor v11)
 
 **Stage(s):** Stage 3 (`lang/javascript.py`: `FileCapabilities.local_loads`,
