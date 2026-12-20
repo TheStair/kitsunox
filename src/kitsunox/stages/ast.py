@@ -56,6 +56,7 @@ from kitsunox.lang.javascript import (
     FileCapabilities,
     FoldedString,
     PackageLoad,
+    RunCommand,
     Use,
     analyse_source,
     language_for,
@@ -128,6 +129,11 @@ class PathDecoded(Record):
     payload: DecodedPayload
 
 
+class PathRunCommand(Record):
+    path: str
+    command: RunCommand
+
+
 class Profile(Record):
     """Capabilities of one version's code, with where each is used (paths sorted); the
     packages its own files load by name (not files under `node_modules/`), the packages
@@ -135,7 +141,8 @@ class Profile(Record):
     file is loaded (`FileCapabilities.identity_at_load`), the commands that run then
     (`FileCapabilities.commands_at_load`), and the strings that exist only after folding
     (`FileCapabilities.folded_strings`, step 4 W5), and the text it decodes from literals for
-    calls that run it (`FileCapabilities.decoded_payloads`, step 4 W20a)."""
+    calls that run it (`FileCapabilities.decoded_payloads`, step 4 W20a), and every command its
+    runner calls may run (`FileCapabilities.run_commands`, step 4 W20b)."""
 
     uses: tuple[PathUse, ...] = ()
     files_parsed: int = 0
@@ -146,6 +153,7 @@ class Profile(Record):
     commands: tuple[PathUse, ...] = ()
     folded_strings: tuple[PathFolded, ...] = ()
     decoded_payloads: tuple[PathDecoded, ...] = ()
+    run_commands: tuple[PathRunCommand, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -208,6 +216,7 @@ def profile(
     commands: list[PathUse] = []
     folded: list[PathFolded] = []
     decoded: list[PathDecoded] = []
+    run: list[PathRunCommand] = []
     packages: list[PathPackage] = []
     bundled: set[str] = set()
     count = errors = 0
@@ -228,6 +237,7 @@ def profile(
         commands.extend(PathUse(path=path, use=use) for use in result.commands_at_load)
         folded.extend(PathFolded(path=path, folded=f) for f in result.folded_strings)
         decoded.extend(PathDecoded(path=path, payload=p) for p in result.decoded_payloads)
+        run.extend(PathRunCommand(path=path, command=c) for c in result.run_commands)
         if vendored is None:
             packages.extend(PathPackage(path=path, load=load) for load in result.packages)
     return Profile(
@@ -240,6 +250,7 @@ def profile(
         commands=tuple(commands),
         folded_strings=tuple(folded),
         decoded_payloads=tuple(decoded),
+        run_commands=tuple(run),
     )
 
 

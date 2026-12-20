@@ -14,6 +14,7 @@ from kitsunox.ecosystems.npm.code_files import code_files
 from kitsunox.ecosystems.npm.entry import load_sources
 from kitsunox.ecosystems.npm.install import gyp_commands, install_sources
 from kitsunox.ecosystems.npm.registry import NpmEcosystem
+from kitsunox.ecosystems.npm.rules.download_exec import RULES as NPM_DOWNLOAD_EXEC_RULES
 from kitsunox.ecosystems.npm.rules.install_code import RULES as NPM_CODE_RULES
 from kitsunox.ecosystems.npm.rules.install_download import RULES as NPM_DOWNLOAD_RULES
 from kitsunox.ecosystems.npm.rules.install_inert import RULES as NPM_INERT_RULES
@@ -42,6 +43,7 @@ CODE_RULES: Final[tuple[CodeRule, ...]] = (
     *NPM_INERT_RULES,
     *NPM_UNDECLARED_RULES,
     *NPM_LOAD_RULES,
+    *NPM_DOWNLOAD_EXEC_RULES,
 )
 
 

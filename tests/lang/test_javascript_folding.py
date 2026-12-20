@@ -19,7 +19,7 @@ def caps(source: str, language: str = "javascript") -> set[tuple[Capability, str
 
 
 def test_extractor_version() -> None:
-    assert EXTRACTOR_VERSION == 13  # step 4 W20a: decoded payloads
+    assert EXTRACTOR_VERSION == 14  # step 4 W20b: every command a runner may run
 
 
 # Each probe of `scratch-step4/bypass-ideas/scripts/bypass2.py` (section 4) and the plain code

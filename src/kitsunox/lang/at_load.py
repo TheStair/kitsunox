@@ -254,6 +254,69 @@ def load_reach(root: ts.Node, language: ts.Language) -> Callable[[ts.Node], bool
     return _Reach(root, _queries(language)[1]).runs
 
 
+MAX_RUN_TEXTS: Final = 8  # texts one runner call's command may have (`run_commands`)
+_ASSIGNED_QUERY: Final = """
+(variable_declarator name: (identifier) @name value: [(string) (template_string)
+  (binary_expression)] @value)
+(assignment_expression left: (identifier) @name right: [(string) (template_string)
+  (binary_expression)] @value)
+"""
+
+
+@cache
+def _assigned_query(language: ts.Language) -> ts.Query:
+    return ts.Query(language, _ASSIGNED_QUERY)
+
+
+def run_commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Node, bool]]:
+    """Every call that runs a command, wherever it is (step 4 W20b), as (a text its command
+    may have, call node, whether it runs at load), in source order: a `COMMAND_RUNNERS` call
+    or a call by name of a function of this file that hands its first parameter to one, as
+    `commands` finds them. Unlike `commands`, a command named by a variable has every text
+    the file gives that variable (each `const`/`let`/`var` value and each assignment of a
+    string, a template or a `+` of those: `let cmd = ""` and later `cmd = "curl ..."`), at most
+    `MAX_RUN_TEXTS`; a call whose command can't be read gives nothing."""
+    runner_query, _ = _command_queries(language)
+    matches = ts.QueryCursor(runner_query).matches(root)
+    if not matches:
+        return
+    reach = _Reach(root, _queries(language)[1])
+    calls = {_key(m[1]["call"][0]): m[1]["call"][0] for m in matches}
+    for call in list(calls.values()):
+        function = _enclosing_function(call)
+        if function is not None and _passes_first_parameter(function, call):
+            for wrapper in reach._calls_of(_name(function)):
+                calls.setdefault(_key(wrapper), wrapper)
+    values: dict[str, list[ts.Node]] = {}
+    for _, match in ts.QueryCursor(_assigned_query(language)).matches(root):
+        listed = values.setdefault(_text(match["name"][0]), [])
+        if len(listed) < MAX_RUN_TEXTS:
+            listed.append(match["value"][0])
+    for _, call in sorted(calls.items()):
+        texts = dict.fromkeys(_command_texts(call, values))
+        if texts:
+            runs = reach.runs(call)
+            for text in texts:
+                yield text[:MAX_COMMAND_CHARS], call, runs
+
+
+def _command_texts(call: ts.Node, values: dict[str, list[ts.Node]]) -> Iterator[str]:
+    """`_command_text` with every value of a named command (`run_commands`); nothing empty."""
+    arguments = call.child_by_field_name("arguments")
+    given = arguments.named_children if arguments is not None else []
+    if not given:
+        return
+    first = given[0]
+    heads = values.get(_text(first), []) if first.type == "identifier" else [first]
+    rest = []
+    if len(given) > 1 and given[1].type == "array":
+        rest = [_literal(v) for v in given[1].named_children]
+    for head in heads:
+        text = " ".join(w for w in (_literal(head), *rest) if w)
+        if text.strip():
+            yield text
+
+
 def _passes_first_parameter(function: ts.Node, call: ts.Node) -> bool:
     """Whether the runner call's command is the function's first parameter (`run(cmd)`)."""
     parameters = function.child_by_field_name("parameters")

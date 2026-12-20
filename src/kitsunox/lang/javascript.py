@@ -35,7 +35,7 @@ import tree_sitter_javascript as tsjs
 import tree_sitter_typescript as tsts
 
 from kitsunox.core.models import Record
-from kitsunox.lang.at_load import commands, identity_reads, network_calls
+from kitsunox.lang.at_load import commands, identity_reads, network_calls, run_commands
 from kitsunox.lang.fold import (
     BROWSER_GLOBALS,
     CANONICAL_NAMES,
@@ -91,7 +91,9 @@ from kitsunox.lang.payloads import payloads
 # 13 (step 4 W20a): text the file decodes from a literal and hands to `eval`, `Function`, `vm`,
 #    `_compile`, a command runner or `require` (`decoded_payloads`, `lang.payloads`), with what
 #    the decoded code itself uses.
-EXTRACTOR_VERSION: Final = 13
+# 14 (step 4 W20b): every command a runner call may run, wherever the call is
+#    (`run_commands`, `lang.at_load.run_commands`), with whether it runs at load.
+EXTRACTOR_VERSION: Final = 14
 
 
 class Extractor:
@@ -114,6 +116,7 @@ MAX_FOLDED_TOTAL: Final = 64 * 1024  # characters of folded values kept per file
 MAX_FOLD_ROOTS: Final = 20_000  # expressions tried as folds per file
 MAX_LOCAL_LOADS: Final = 256  # relative specifiers kept per file (distinct, in source order)
 MAX_PAYLOAD_CHARS: Final = 4096  # of each decoded payload's text kept
+MAX_RUN_COMMANDS: Final = 64  # command texts kept per file (distinct, in source order)
 
 
 class Capability(StrEnum):
@@ -189,6 +192,18 @@ class DecodedPayload(Record):
     capabilities: tuple[Capability, ...] = ()
 
 
+class RunCommand(Record):
+    """A command a runner call (`exec`, `execSync`, `spawn`, `execa`, ... or a function of the
+    file wrapping one) may run (step 4 W20b, `lang.at_load.run_commands`): its text as written
+    (`${...}` kept; a command named by a variable has one record per text the file gives it),
+    where, and whether the call runs when the file is loaded."""
+
+    text: str
+    line: int
+    snippet: str
+    at_load: bool
+
+
 class FileCapabilities(Record):
     language: str
     parse_errors: bool
@@ -217,6 +232,9 @@ class FileCapabilities(Record):
     # Text decoded from a literal and handed to a call that runs it (step 4 W20a), in source
     # order, at most `lang.payloads.MAX_PAYLOADS`.
     decoded_payloads: tuple[DecodedPayload, ...] = ()
+    # Every command a runner call may run, wherever the call is (step 4 W20b): each distinct
+    # (text, line) once, in source order, at most MAX_RUN_COMMANDS.
+    run_commands: tuple[RunCommand, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -498,7 +516,21 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
         folded_strings=_folded_strings(folds, content, folder),
         local_loads=_local_loads(loads, content),
         decoded_payloads=_decoded_payloads(tree.root_node, content, language, nested=nested),
+        run_commands=_run_commands(tree.root_node, language, content),
     )
+
+
+def _run_commands(root: ts.Node, language: str, content: bytes) -> tuple[RunCommand, ...]:
+    out: dict[tuple[str, int], RunCommand] = {}
+    for text, node, at_load in run_commands(root, _language(language)[0]):
+        line = node.start_point.row + 1
+        if (text, line) not in out:
+            out[(text, line)] = RunCommand(
+                text=text, line=line, snippet=_snippet(content, node), at_load=at_load
+            )
+            if len(out) >= MAX_RUN_COMMANDS:
+                break
+    return tuple(out.values())
 
 
 def _decoded_payloads(
