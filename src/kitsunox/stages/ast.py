@@ -51,6 +51,7 @@ from kitsunox.ecosystems.npm.gitdep import read_manifest
 from kitsunox.lang.agent_config import agent_files
 from kitsunox.lang.javascript import (
     EXTRACTOR_VERSION,
+    AgentWrite,
     Capability,
     DecodedPayload,
     Exfil,
@@ -146,6 +147,11 @@ class PathExfil(Record):
     flow: Exfil
 
 
+class PathAgentWrite(Record):
+    path: str
+    write: AgentWrite
+
+
 class Profile(Record):
     """Capabilities of one version's code, with where each is used (paths sorted); the
     packages its own files load by name (not files under `node_modules/`), the packages
@@ -156,7 +162,8 @@ class Profile(Record):
     calls that run it (`FileCapabilities.decoded_payloads`, step 4 W20a), and every command its
     runner calls may run (`FileCapabilities.run_commands`, step 4 W20b), and where network
     data reaches code that runs it (`FileCapabilities.remote_evals`, step 4 W20c), and where a
-    secret reaches the network (`FileCapabilities.exfils`, step 4 W20d)."""
+    secret reaches the network (`FileCapabilities.exfils`, step 4 W20d), and the writes of an
+    AI coding agent's configuration (`FileCapabilities.agent_writes`, step 4 W21a)."""
 
     uses: tuple[PathUse, ...] = ()
     files_parsed: int = 0
@@ -170,6 +177,7 @@ class Profile(Record):
     run_commands: tuple[PathRunCommand, ...] = ()
     remote_evals: tuple[PathRemoteEval, ...] = ()
     exfils: tuple[PathExfil, ...] = ()
+    agent_writes: tuple[PathAgentWrite, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -235,6 +243,7 @@ def profile(
     run: list[PathRunCommand] = []
     remote: list[PathRemoteEval] = []
     sent: list[PathExfil] = []
+    agent: list[PathAgentWrite] = []
     packages: list[PathPackage] = []
     bundled: set[str] = set()
     count = errors = 0
@@ -258,6 +267,7 @@ def profile(
         run.extend(PathRunCommand(path=path, command=c) for c in result.run_commands)
         remote.extend(PathRemoteEval(path=path, flow=f) for f in result.remote_evals)
         sent.extend(PathExfil(path=path, flow=f) for f in result.exfils)
+        agent.extend(PathAgentWrite(path=path, write=w) for w in result.agent_writes)
         if vendored is None:
             packages.extend(PathPackage(path=path, load=load) for load in result.packages)
     return Profile(
@@ -273,6 +283,7 @@ def profile(
         run_commands=tuple(run),
         remote_evals=tuple(remote),
         exfils=tuple(sent),
+        agent_writes=tuple(agent),
     )
 
 

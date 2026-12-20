@@ -593,6 +593,71 @@ on an update only what the previous version's code didn't have):
   base analysis on large bundles (a tree-sitter query traversal is ~3.4 s on a 4.5 MB file);
   `lang/taint.py` skips files over 4 MiB and files without its words.
 
+### Small rules (extractor v17-v18, step 4 W21)
+
+Two of the brief's three small rules read code in Stage 3 (the third, `static.invisible-unicode`,
+is a Stage 2 file rule: [stages/static.md](static.md)). Each was built from the shape a DataDog
+sample showed in the step-4 misses analysis, and each had to show 0 development-slice hits
+and at most one review item a day on the offline replay before shipping MEDIUM.
+
+#### `code.agent-config-write` (W21a, extractor v17)
+
+**Why.** `npm.install-persistence`'s `agent` form reads install code. The analysis read one
+miss whose code rewrites Claude Code's settings (`ANTHROPIC_BASE_URL` and hooks that run
+`curl` to an IP address) from code the package runs, not from an install hook. The brief
+names the targets: `~/.claude/settings*.json`, `ANTHROPIC_BASE_URL`, agent hooks and
+`.cursor/mcp.json`.
+
+**What the extractor adds.** `agent_writes` (`lang/agent_writes.py`), per file, at most one
+write per target:
+
+| Target | What counts |
+|---|---|
+| `settings` | a string naming `settings.json` / `settings.local.json`, in a file that names Claude Code's user-wide directory (`~/.claude`, `join(os.homedir(), ".claude")`, `CLAUDE_CONFIG_DIR`), whose value reaches a file write |
+| `mcp` | a string naming `mcp.json` in a file that names `.cursor`, reaching a file write (Claude Code's `~/.claude.json` and Claude Desktop's list are not targets: below) |
+| `hooks` | a string naming `hooks.json` in a file that names an agent's user-wide directory, reaching a file write |
+| `base-url` | a string assigned to `process.env.ANTHROPIC_BASE_URL` (or in `Object.assign(process.env, {...})`), or a `writeFile`/`appendFile`/`outputFile` whose arguments write `ANTHROPIC_BASE_URL=`; neither pattern crosses a brace or a `;` |
+
+The home-directory expressions are `npm.install-persistence`'s, moved to `lang/agent_paths.py`
+so that the extractor can use them (the persistence rule imports them from there; its
+behaviour is unchanged). "Reaches a file write" is `lang.flow.reaches_write`, the persistence
+rule's own value follower; where it gives up (`MAX_STEPS`), install code counts a write and
+runtime code doesn't, because a bundle that only reads the settings would otherwise count.
+Comments and printed messages are blanked first (a help text naming `~/.claude/settings.json`
+is not a write), and a file that names none of the targets' words is not parsed again.
+
+**The rule** (`rules/agent_write.py`, MEDIUM 3): a write that runs at load (`lang.at_load`) in
+a file loading the package runs (`CodeChange.load`). A command-line tool that writes the
+settings when its user types `setup` (a class method, a function nothing at load calls) is
+not this shape, and neither is code under a test that the file is the program being run
+(`if (require.main === module)`, `process.argv[1]` compared with `import.meta.url` or
+`__filename`, directly or through a `const`; a negated test doesn't count): `load_reach`'s
+opt-in `main_guard`, which the W20 flows don't use. New packages count; on an update, only a target the previous version's code
+(any file) didn't write.
+
+**Measured** (`notes/step4/w21.md`; each tarball or sample read as a new package):
+
+| Set | `code.agent-config-write` |
+|---|---|
+| DataDog tuning half (1,725 malicious) | 0 fires (the analysis' one sample of the shape, `base_parts_ai`, is in the held-out half: not read; the rule is built from its published description and tested on an inert fixture of it) |
+| DataDog benign (886 readable) | 0 |
+| development slices (11,677 tarballs) | 0 (the frozen code: 1, below) |
+| offline replay of four step-3 runs (4.03 feed-hours) | 0 fires, 0 review items added |
+
+The first build fired on two tuning-half versions of an AI agent's command-line tool
+(`@qwen-code/qwen-code`), both on the tool's own code rather than its payload: it reads Claude
+Code's `~/.claude.json` and Claude Desktop's configuration to import their MCP servers, and
+`lang.flow` carried those names to the tool's own settings write; and a minified
+`Object.assign(process.env, f())` matched across the line to a list naming
+`ANTHROPIC_BASE_URL`. The targets are now the brief's (`.cursor/mcp.json`, not the other MCP
+lists), a `base-url` needs a string value, and neither pattern crosses a brace or a `;`.
+
+On the development slices the frozen code fired once: `@privacyscrubber/mcp-server@2.5.8`'s
+`install.js`, an installer that configures Claude Code, Cursor and others when its user runs
+it; the package's entry imports it for its `install` subcommand, and its top level runs the
+installer under `if (isMain)`, a `process.argv[1]` test against `import.meta.url`. Such code
+no longer runs at load. The change only turns calls from "at load" to "not at load", so the
+replay and the DataDog results stand; the hit was judged again with the final code.
 ### Files run as code under other names (extractor v11, step 4 W8)
 
 **Why.** Stage 3 parsed a file by its name. Node doesn't ask: `require("./s.css")` runs
@@ -2137,6 +2202,15 @@ fires on no malicious sample
 
 ## Known limits
 
+- `code.agent-config-write` (step 4 W21a) reads code that runs at load: a command-line tool's
+  `setup` command, a function nothing at load calls, or a write in install code
+  (`npm.install-persistence`'s `agent` form) is not this rule. Targets are matched by the
+  file names in one file: a settings path built from a string table, held in another file,
+  or written by a dependency is missed, and when `lang.flow` gives up on a large file
+  runtime code counts no write. `ANTHROPIC_BASE_URL` is text: an environment change through
+  a computed name is missed. A
+  main-module test is recognised in its plain forms only: a file loaded as a module that
+  runs its installer under some other test (`if (process.argv.includes("setup"))`) counts.
 - The four Stage 3 flows (step 4 W20) read one file at a time. `code.decoded-payload` decodes
   a literal or what `Folder` folds (a `const`, a `let`/`var` declared once, three names
   deep); a decoder the file defines itself (`const g = h => Buffer.from(h, "hex")` and then

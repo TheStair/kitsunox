@@ -96,7 +96,9 @@ from kitsunox.lang.payloads import payloads
 # 15 (step 4 W20c): network data that reaches code that runs it (`remote_evals`, `lang.taint`).
 # 16 (step 4 W20d): secrets (the whole environment, a secret-like variable, the machine's
 #    identity, a credential store's file) that reach the network (`exfils`, `lang.taint`).
-EXTRACTOR_VERSION: Final = 16
+# 17 (step 4 W21a): writes of an AI coding agent's configuration (Claude Code's settings, MCP
+#    server lists, hook files, `ANTHROPIC_BASE_URL`; `agent_writes`, `lang.agent_writes`).
+EXTRACTOR_VERSION: Final = 17
 
 
 class Extractor:
@@ -242,6 +244,17 @@ class Exfil(Record):
     at_load: bool
 
 
+class AgentWrite(Record):
+    """A write of an AI coding agent's configuration in one file (step 4 W21a,
+    `lang.agent_writes`): the target (`settings`, `mcp`, `hooks`, `base-url`), where the write
+    is, and whether it runs when the file is loaded."""
+
+    target: str
+    line: int
+    snippet: str
+    at_load: bool
+
+
 class FileCapabilities(Record):
     language: str
     parse_errors: bool
@@ -279,6 +292,8 @@ class FileCapabilities(Record):
     # Secrets that reach the network (step 4 W20d), one per source, at most
     # `lang.taint.MAX_SOURCES`.
     exfils: tuple[Exfil, ...] = ()
+    # Writes of an AI coding agent's configuration (step 4 W21a), at most one per target.
+    agent_writes: tuple[AgentWrite, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -563,6 +578,26 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
         run_commands=_run_commands(tree.root_node, language, content),
         remote_evals=_remote_evals(tree.root_node, content, language),
         exfils=_exfils(tree.root_node, content, language),
+        agent_writes=_agent_writes(tree.root_node, content, language),
+    )
+
+
+def _agent_writes(root: ts.Node, content: bytes, language: str) -> tuple[AgentWrite, ...]:
+    from kitsunox.lang.agent_writes import TRIGGER, agent_writes  # here: it imports this module
+
+    if not TRIGGER.search(content):
+        return ()
+    masked = mask_comments_and_messages(content, language)
+    return tuple(
+        AgentWrite(
+            target=target,
+            line=node.start_point.row + 1,
+            snippet=_snippet(content, node),
+            at_load=runs,
+        )
+        for target, node, runs in agent_writes(
+            root, content, masked, language, _language(language)[0]
+        )
     )
 
 

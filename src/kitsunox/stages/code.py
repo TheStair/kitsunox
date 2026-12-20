@@ -23,6 +23,7 @@ from kitsunox.ecosystems.npm.rules.install_persistence import RULES as NPM_PERSI
 from kitsunox.ecosystems.npm.rules.install_shapes import RULES as NPM_SHAPE_RULES
 from kitsunox.ecosystems.npm.rules.load_time import RULES as NPM_LOAD_RULES
 from kitsunox.ecosystems.npm.rules.undeclared import RULES as NPM_UNDECLARED_RULES
+from kitsunox.rules.agent_write import RULES as AGENT_WRITE_RULES
 from kitsunox.rules.agents import RULES as AGENT_RULES
 from kitsunox.rules.capabilities import RULES as GENERIC_CODE_RULES
 from kitsunox.rules.decoded import RULES as DECODED_RULES
@@ -38,6 +39,7 @@ CODE_RULES: Final[tuple[CodeRule, ...]] = (
     *DECODED_RULES,
     *REMOTE_EVAL_RULES,
     *LOAD_EXFIL_RULES,
+    *AGENT_WRITE_RULES,
     *AGENT_RULES,
     *NPM_CODE_RULES,
     *NPM_SHAPE_RULES,

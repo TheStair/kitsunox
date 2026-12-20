@@ -174,18 +174,66 @@ def _name(function: ts.Node) -> str | None:
     return _text(name) if name is not None and name.type == "identifier" else None
 
 
-class _Reach:
-    """Whether nodes of one file run at load, memoised per function."""
+# A test that the file is the program being run, not a module being loaded (`main_guard`):
+# `require.main === module`, `import.meta.main`, or `process.argv[1]` compared with the
+# file's own name (`__filename`, `import.meta.url`).
+_MAIN_MODULE: Final = re.compile(
+    r"\brequire\s*\.\s*main\s*===?\s*module\b|\bmodule\s*===?\s*require\s*\.\s*main\b"
+    r"|\bimport\s*\.\s*meta\s*\.\s*main\b"
+)
+_ARGV_ONE: Final = re.compile(r"\bprocess\s*\.\s*argv\s*\[\s*1\s*\]")
+_OWN_NAME: Final = re.compile(r"\b__filename\b|\bimport\s*\.\s*meta\s*\.\s*(?:url|filename)\b")
 
-    def __init__(self, root: ts.Node, calls_query: ts.Query) -> None:
+
+class _Reach:
+    """Whether nodes of one file run at load, memoised per function. `main_guard`: code under
+    an `if` that tests that the file is the program being run (`_MAIN_MODULE`, `process.argv[1]`
+    compared with the file's own name, directly or through a `const` of the file) doesn't run
+    when the file is loaded as a module (step 4 W21a)."""
+
+    def __init__(self, root: ts.Node, calls_query: ts.Query, *, main_guard: bool = False) -> None:
         self.root = root
         self.calls_query = calls_query
         self.memo: dict[tuple[int, int, str], bool] = {}
         self.callers: dict[str, list[ts.Node]] | None = None
+        self.main_guard = main_guard
+        self.consts: dict[str, ts.Node] | None = None
 
     def runs(self, node: ts.Node, depth: int = 0) -> bool:
+        if self.main_guard and self._under_main_test(node):
+            return False
         function = _enclosing_function(node)
         return function is None or self.function_runs(function, depth)
+
+    def _under_main_test(self, node: ts.Node) -> bool:
+        child, parent = node, node.parent
+        while parent is not None and parent.type not in _FUNCTIONS:
+            if parent.type == "if_statement" and _same(
+                child, parent.child_by_field_name("consequence")
+            ):
+                condition = parent.child_by_field_name("condition")
+                if condition is not None and self._main_test(condition):
+                    return True
+            child, parent = parent, parent.parent
+        return False
+
+    def _main_test(self, condition: ts.Node) -> bool:
+        text = _text(condition).strip("() \t\n")
+        if re.fullmatch(r"[A-Za-z_$][\w$]*", text):
+            if self.consts is None:
+                self.consts = {}
+                for declarator in _top_level_consts(self.root):
+                    name = declarator.child_by_field_name("name")
+                    value = declarator.child_by_field_name("value")
+                    if name is not None and value is not None:
+                        self.consts.setdefault(_text(name), value)
+            value = self.consts.get(text)
+            text = _text(value) if value is not None else ""
+        if "!" in text.replace("!==", "").replace("!=", "") or re.search(r"!==?", text):
+            return False  # a negated test runs its block when the file is loaded
+        if _MAIN_MODULE.search(text):
+            return True
+        return bool(_ARGV_ONE.search(text) and _OWN_NAME.search(text) and "==" in text)
 
     def function_runs(self, function: ts.Node, depth: int) -> bool:
         key = _key(function)
@@ -208,6 +256,23 @@ class _Reach:
             for _, match in ts.QueryCursor(self.calls_query).matches(self.root):
                 self.callers.setdefault(_text(match["name"][0]), []).append(match["call"][0])
         return self.callers.get(name, [])[:MAX_CALLERS]
+
+
+def _same(a: ts.Node, b: ts.Node | None) -> bool:
+    return b is not None and (a.start_byte, a.end_byte, a.type) == (
+        b.start_byte,
+        b.end_byte,
+        b.type,
+    )
+
+
+def _top_level_consts(root: ts.Node) -> Iterator[ts.Node]:
+    """The declarators of the file's top-level `const` declarations."""
+    for statement in root.named_children:
+        if statement.type == "export_statement":
+            statement = statement.child_by_field_name("declaration") or statement
+        if statement.type == "lexical_declaration" and _text(statement).startswith("const"):
+            yield from (c for c in statement.named_children if c.type == "variable_declarator")
 
 
 def identity_reads(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Node]]:
@@ -247,11 +312,14 @@ def commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Nod
             yield _command_text(call, bound)[:MAX_COMMAND_CHARS], call
 
 
-def load_reach(root: ts.Node, language: ts.Language) -> Callable[[ts.Node], bool]:
+def load_reach(
+    root: ts.Node, language: ts.Language, *, main_guard: bool = False
+) -> Callable[[ts.Node], bool]:
     """A test of whether a node of the file parsed as `root` runs at load (module docstring),
     memoised over the file's functions: for the step 4 W20 flows, which ask it of a few
-    calls each."""
-    return _Reach(root, _queries(language)[1]).runs
+    calls each. `main_guard`: code that only runs when the file is the program being run
+    doesn't count (`_Reach`; step 4 W21a, opt-in)."""
+    return _Reach(root, _queries(language)[1], main_guard=main_guard).runs
 
 
 MAX_RUN_TEXTS: Final = 8  # texts one runner call's command may have (`run_commands`)
