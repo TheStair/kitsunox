@@ -19,6 +19,7 @@ from typing import ClassVar, Final
 from kitsunox.core.models import Severity
 from kitsunox.core.rules import FileMatch
 from kitsunox.rules.encoded import MANIFEST_NOTE, PLACED_NOTE, EncodedBlob
+from kitsunox.rules.invisible import InvisibleUnicode
 from kitsunox.rules.padding import PaddedCode
 from kitsunox.rules.self_publish import SelfPublish
 from kitsunox.rules.signatures import KnownSignature, decoded_strings
@@ -1954,6 +1955,7 @@ RULES: Final = (
     Obfuscated(),
     NpmPublish(),
     SelfPublish(),
+    InvisibleUnicode(),
     ProcessExec(),
     Network(),
     PaddedCode(),

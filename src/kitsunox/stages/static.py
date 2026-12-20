@@ -45,6 +45,7 @@ from kitsunox.ecosystems.npm.rules.metadata import has_install_hook
 from kitsunox.lang.effects import IMPORTABLE, UnnamedLoad, unnamed_load
 from kitsunox.rules.disguised import CLAIMS
 from kitsunox.rules.encoded import VOLUME_TIERS, EncodedBlob
+from kitsunox.rules.invisible import InvisibleUnicode
 from kitsunox.rules.partial import omitted_files, partial_summary
 from kitsunox.rules.self_publish import SelfPublish
 from kitsunox.rules.signatures import KnownSignature
@@ -496,13 +497,16 @@ def _path_matches(cache: ContentCache, path: str, content: bytes) -> tuple[FileM
 def _scoped(matches: tuple[FileMatch, ...], path: str, source: bool) -> tuple[FileMatch, ...]:
     """`matches` without those of rules that don't apply to the file at `path` (`source`: it
     is a source or script file): `static.nul-in-source` is kept only for a source file, and
-    `static.self-publish` only for a JavaScript or TypeScript one (`SelfPublish.EXTENSIONS`;
-    step 4 W18)."""
+    `static.self-publish` and `static.invisible-unicode` only for a JavaScript or TypeScript one
+    (`SelfPublish.EXTENSIONS`, step 4 W18; `InvisibleUnicode.EXTENSIONS`, W21b)."""
     drop = set()
     if not source:
         drop.add(NulInSource.id)
-    if file_extension(path) not in SelfPublish.EXTENSIONS:
+    extension = file_extension(path)
+    if extension not in SelfPublish.EXTENSIONS:
         drop.add(SelfPublish.id)
+    if extension not in InvisibleUnicode.EXTENSIONS:
+        drop.add(InvisibleUnicode.id)
     if not any(m.rule_id in drop for m in matches):
         return matches
     return tuple(m for m in matches if m.rule_id not in drop)

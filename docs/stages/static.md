@@ -1208,6 +1208,38 @@ repository, same evidence, same day), 0.4 items a day. DataDog tuning half with 
 lost. The held-out half is in `notes/step4/w18.md` (aggregates only). Offline replay of the
 four step-3 runs: no fire, M1 and M2 unchanged (27 releases, 22 items).
 
+### Code hidden in invisible characters (`static.invisible-unicode`, step 4 W21b, 2026-12-20)
+
+Unicode's variation selectors (U+FE00-U+FE0F and U+E0100-U+E01EF, 256 code points) change how
+the character before them is drawn and are drawn as nothing themselves: an editor, a diff and
+a code review show a run of them as an empty string. The GlassWorm family (2025) hides its
+code this way: each selector stands for one byte (U+FE00-U+FE0F for 0-15, U+E0100-U+E01EF for
+16-255), and a few visible lines decode the run and run it. The step-4 misses analysis read
+one DataDog sample of the shape (the analysis' R8, `@aifabrix/miso-client@4.7.2`,
+`eval(Buffer.from(s(`...`)).toString("utf-8"))` with 9,123 selectors in a template literal);
+gate 1 dropped it at step 3, so no rule read it.
+
+**Rule** (`rules/invisible.py`, MEDIUM 3, one finding per file at the longest run): a run of at
+least 16 variation selectors in a row (`MIN_RUN`), in a JavaScript or TypeScript file
+(`InvisibleUnicode.EXTENSIONS`; Stage 2's path step drops the match in any other file, as for
+`static.self-publish`). Text uses one selector after a character (an emoji's U+FE0F); no
+writing system needs a run. The snippet shows the run's length and the first 48 bytes it
+decodes to (other bytes as `\xNN`), so the reviewer sees what the screen hides; the rule
+decodes for display only and runs nothing. It reports a version on its own.
+
+**Measured** (`notes/step4/w21.md`; each tarball or sample read as a new package, through
+Stage 2's path step):
+
+| Set | Fires |
+|---|---|
+| DataDog tuning half (1,725 malicious) | 3, all OSV-labelled: 2 of step 3's misses (`@aifabrix/miso-client@4.7.2`, the analysis' sample, and `@iflow-mcp/watercrawl-watercrawl-mcp@1.3.4`, one no design note inspected), 1 caught (`rabbitmq-sdk@1.2.0`) |
+| DataDog benign (886 readable) | 0 |
+| development slices (11,677 tarballs) | 0 |
+| offline replay of four step-3 runs | 0 |
+
+With the pipeline (`eval run --subset tune`): `watercrawl-mcp` is caught (score 3 -> 6), 0
+lost; `miso-client` stays a miss because gate 1 drops it before Stage 2 reads a file.
+
 ### A bare IP built into an identity URL (`static.host-ip-identity`, 2026-11-13)
 
 `@atedone/workspace-context` 0.0.23-0.0.25 (live, malicious) keep their server out of every
@@ -1980,6 +2012,10 @@ the blob. Evaluation tarballs live in their own store and are not pruned.
   pieces (`"npm " + "publish"`, a variable), a registry `PUT` or `libnpmpublish`, or a name
   set by `Object.assign` is not seen. A release script that republishes the package under a
   fixed second name fires (live: `@glittering0717/*`' legacy alias, step 4 W18).
+- `static.invisible-unicode` (step 4 W21b) counts variation selectors only, in JavaScript and
+  TypeScript files: a payload in other invisible code points (tags U+E0000-U+E007F,
+  zero-width spaces and joiners, Hangul fillers), in runs shorter than 16, in a `.json` or
+  `.md` file the code reads, or decoded by code in another file is not seen.
 - File rules see one file: an opt-in set in another file (`lexzymods-baileys`) or a start-up
   file named in one file and written in another (`@atedone` 0.0.13 on) isn't put together.
 - Regular expressions don't understand code: a URL in a comment and one in a `fetch` look the
