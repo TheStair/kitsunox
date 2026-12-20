@@ -33,7 +33,7 @@ its `main`, in a loop started at load.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import cache
 from typing import Final
 
@@ -245,6 +245,13 @@ def commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Nod
     for _, call in sorted(calls.items()):
         if reach.runs(call):
             yield _command_text(call, bound)[:MAX_COMMAND_CHARS], call
+
+
+def load_reach(root: ts.Node, language: ts.Language) -> Callable[[ts.Node], bool]:
+    """A test of whether a node of the file parsed as `root` runs at load (module docstring),
+    memoised over the file's functions: for the step 4 W20 flows, which ask it of a few
+    calls each."""
+    return _Reach(root, _queries(language)[1]).runs
 
 
 def _passes_first_parameter(function: ts.Node, call: ts.Node) -> bool:

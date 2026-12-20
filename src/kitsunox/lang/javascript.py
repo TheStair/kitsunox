@@ -49,6 +49,7 @@ from kitsunox.lang.fold import (
     unparenthesized,
 )
 from kitsunox.lang.fold import fold_string as fold_string
+from kitsunox.lang.payloads import payloads
 
 # Bump whenever extraction changes: it keys the on-disk cache (`stages/ast.py`).
 # 2: `eval`, `Function(...)` and `new Function(...)` whose every argument is a short constant
@@ -87,7 +88,10 @@ from kitsunox.lang.fold import fold_string as fold_string
 #    `var` of its own) is that function's own variable, not the constructor
 #    (`@little-stack/workflow`'s sandbox takes `AsyncFunction` only to block it, and a later
 #    `({ violationType: n }) => n` returned another `n`).
-EXTRACTOR_VERSION: Final = 12
+# 13 (step 4 W20a): text the file decodes from a literal and hands to `eval`, `Function`, `vm`,
+#    `_compile`, a command runner or `require` (`decoded_payloads`, `lang.payloads`), with what
+#    the decoded code itself uses.
+EXTRACTOR_VERSION: Final = 13
 
 
 class Extractor:
@@ -109,6 +113,7 @@ MAX_FOLDED_CHARS: Final = 4096  # of each folded value kept
 MAX_FOLDED_TOTAL: Final = 64 * 1024  # characters of folded values kept per file
 MAX_FOLD_ROOTS: Final = 20_000  # expressions tried as folds per file
 MAX_LOCAL_LOADS: Final = 256  # relative specifiers kept per file (distinct, in source order)
+MAX_PAYLOAD_CHARS: Final = 4096  # of each decoded payload's text kept
 
 
 class Capability(StrEnum):
@@ -163,6 +168,27 @@ class FoldedString(Record):
     verbatim: tuple[tuple[int, int], ...] = ()
 
 
+class DecodedPayload(Record):
+    """Text the file decodes from a literal and hands to a call that runs it (step 4 W20a,
+    `lang.payloads`): the call (`sink`: `eval`, `Function`, `runInThisContext`, `_compile`,
+    `exec`, `require`, ...) and how it reads the text (`reads_as`: code, a command or a
+    module's name), where, the decoding layers (`("fold",)` when the file's own `atob`,
+    `Buffer.from` or `String.fromCharCode` decodes it), the decoded text (cut at
+    MAX_PAYLOAD_CHARS; `chars` is its whole length), whether the call runs when the file is
+    loaded (`lang.at_load`), and, for code, the capabilities the decoded code uses (for a
+    module, the module's own)."""
+
+    sink: str
+    reads_as: str
+    line: int
+    snippet: str
+    layers: tuple[str, ...]
+    value: str
+    chars: int
+    at_load: bool
+    capabilities: tuple[Capability, ...] = ()
+
+
 class FileCapabilities(Record):
     language: str
     parse_errors: bool
@@ -188,6 +214,9 @@ class FileCapabilities(Record):
     # source order, at most MAX_LOCAL_LOADS. Stage 3 parses the package files they name
     # whatever their extension (an ecosystem's `CodeFiles`).
     local_loads: tuple[str, ...] = ()
+    # Text decoded from a literal and handed to a call that runs it (step 4 W20a), in source
+    # order, at most `lang.payloads.MAX_PAYLOADS`.
+    decoded_payloads: tuple[DecodedPayload, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -431,7 +460,9 @@ def module_capability(specifier: str) -> Capability | None:
     return MODULES.get(root)
 
 
-def analyse_source(content: bytes, language: str) -> FileCapabilities:
+def analyse_source(content: bytes, language: str, *, nested: bool = True) -> FileCapabilities:
+    """What the file can do (module docstring). `nested` False: decoded payloads are listed
+    without reading the decoded code itself (`_decoded_payloads` reads it one level deep)."""
     if len(content) > MAX_SOURCE_BYTES:
         return FileCapabilities(language=language, parse_errors=True, uses=())
     parser, query = _parser(language)
@@ -466,7 +497,38 @@ def analyse_source(content: bytes, language: str) -> FileCapabilities:
         commands_at_load=_commands_at_load(tree.root_node, language, content),
         folded_strings=_folded_strings(folds, content, folder),
         local_loads=_local_loads(loads, content),
+        decoded_payloads=_decoded_payloads(tree.root_node, content, language, nested=nested),
     )
+
+
+def _decoded_payloads(
+    root: ts.Node, content: bytes, language: str, *, nested: bool
+) -> tuple[DecodedPayload, ...]:
+    """`lang.payloads.payloads` as records: decoded code read one level deep (`nested`) for
+    the capabilities it uses, a decoded module name for its module's."""
+    out = []
+    for found in payloads(root, content, _language(language)[0]):
+        capabilities: tuple[Capability, ...] = ()
+        if found.reads_as == "code" and nested:
+            inner = analyse_source(found.text.encode("utf-8"), "javascript", nested=False)
+            capabilities = tuple(c for c in Capability if c in inner.capabilities)
+        elif found.reads_as == "module":
+            module = module_capability(found.text.strip())
+            capabilities = (module,) if module is not None else ()
+        out.append(
+            DecodedPayload(
+                sink=found.sink,
+                reads_as=found.reads_as,
+                line=found.call.start_point.row + 1,
+                snippet=_snippet(content, found.call),
+                layers=found.layers,
+                value=found.text[:MAX_PAYLOAD_CHARS],
+                chars=len(found.text),
+                at_load=found.at_load,
+                capabilities=capabilities,
+            )
+        )
+    return tuple(out)
 
 
 def _local_loads(loads: list[tuple[str, ts.Node]], content: bytes) -> tuple[str, ...]:
