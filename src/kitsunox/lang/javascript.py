@@ -98,7 +98,9 @@ from kitsunox.lang.payloads import payloads
 #    identity, a credential store's file) that reach the network (`exfils`, `lang.taint`).
 # 17 (step 4 W21a): writes of an AI coding agent's configuration (Claude Code's settings, MCP
 #    server lists, hook files, `ANTHROPIC_BASE_URL`; `agent_writes`, `lang.agent_writes`).
-EXTRACTOR_VERSION: Final = 17
+# 18 (step 4 W21c): the paths a file runs as a program or copies elsewhere (`program_uses`,
+#    `lang.programs`).
+EXTRACTOR_VERSION: Final = 18
 
 
 class Extractor:
@@ -122,6 +124,7 @@ MAX_FOLD_ROOTS: Final = 20_000  # expressions tried as folds per file
 MAX_LOCAL_LOADS: Final = 256  # relative specifiers kept per file (distinct, in source order)
 MAX_PAYLOAD_CHARS: Final = 4096  # of each decoded payload's text kept
 MAX_RUN_COMMANDS: Final = 64  # command texts kept per file (distinct, in source order)
+MAX_PROGRAM_USES: Final = 64  # calls running or copying a named path kept per file
 
 
 class Capability(StrEnum):
@@ -255,6 +258,18 @@ class AgentWrite(Record):
     at_load: bool
 
 
+class ProgramUse(Record):
+    """A call that runs or copies a path in one file (step 4 W21c, `lang.programs`): `run` or
+    `copy`, the strings the path may be made of (`lang.programs.PACKAGE_DIR` for the package's
+    own directory), where the call is, and whether it runs when the file is loaded."""
+
+    kind: str
+    strings: tuple[str, ...]
+    line: int
+    snippet: str
+    at_load: bool
+
+
 class FileCapabilities(Record):
     language: str
     parse_errors: bool
@@ -294,6 +309,8 @@ class FileCapabilities(Record):
     exfils: tuple[Exfil, ...] = ()
     # Writes of an AI coding agent's configuration (step 4 W21a), at most one per target.
     agent_writes: tuple[AgentWrite, ...] = ()
+    # Calls that run or copy a path the file names (step 4 W21c), at most MAX_PROGRAM_USES.
+    program_uses: tuple[ProgramUse, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -579,7 +596,27 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
         remote_evals=_remote_evals(tree.root_node, content, language),
         exfils=_exfils(tree.root_node, content, language),
         agent_writes=_agent_writes(tree.root_node, content, language),
+        program_uses=_program_uses(tree.root_node, content, language),
     )
+
+
+def _program_uses(root: ts.Node, content: bytes, language: str) -> tuple[ProgramUse, ...]:
+    from kitsunox.lang.programs import program_uses
+
+    out = []
+    for kind, strings, node, at_load in program_uses(root, _language(language)[0]):
+        out.append(
+            ProgramUse(
+                kind=kind,
+                strings=strings,
+                line=node.start_point.row + 1,
+                snippet=_snippet(content, node),
+                at_load=at_load,
+            )
+        )
+        if len(out) >= MAX_PROGRAM_USES:
+            break
+    return tuple(out)
 
 
 def _agent_writes(root: ts.Node, content: bytes, language: str) -> tuple[AgentWrite, ...]:

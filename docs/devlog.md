@@ -2,6 +2,79 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-20: step 4 W21: three small rules (agent configuration, invisible code, shipped programs)
+
+**Stage(s):** Stage 2 (`static.invisible-unicode`) and Stage 3 (extractor v17-v18,
+`code.agent-config-write`, `code.shipped-exe-run`).
+**Context:** the misses analysis left three small families with a clear shape and no rule:
+code that rewrites an AI agent's configuration from the code `require` runs (R6), code hidden
+in Unicode variation selectors (R8, GlassWorm), and a compiled program the package ships under
+no platform's name and runs or copies (R7). The brief asked for one MEDIUM rule each, an inert
+fixture each, 0 development-slice hits and at most one review item a day on the replay. One
+commit each (a-c).
+
+### Decisions
+- **a. `code.agent-config-write`** reuses `npm.install-persistence`'s agent home expressions
+  (moved to `lang/agent_paths.py`) and `lang.flow.reaches_write`, but only code that runs at
+  load counts: a command-line tool's `setup` command is not the shape. Where `lang.flow` gives
+  up, runtime code counts no write (install code does).
+- **a. The brief's targets only.** The first build also counted Claude Code's `~/.claude.json`
+  and Claude Desktop's MCP lists; on the DataDog tuning half it fired twice on an agent CLI
+  (`@qwen-code/qwen-code`) that reads them to import servers, and `lang.flow` carried the
+  read to the tool's own settings write. `ANTHROPIC_BASE_URL` now needs a string value, and
+  its patterns no longer cross a brace or `;` (a minified `Object.assign(process.env, f())`
+  matched a later list naming the variable).
+- **a. A main-module test is not load.** On the slices the frozen code fired on an MCP
+  server's installer (`@privacyscrubber/mcp-server`): the entry imports `install.js` for its
+  `install` subcommand, and `install.js` runs the installer under `if (isMain)`
+  (`process.argv[1]` against `import.meta.url`). `lang.at_load.load_reach` gained an opt-in
+  `main_guard` (`require.main === module`, `import.meta.main`, `process.argv[1]` compared
+  with the file's own name; not negated); only `agent_writes` uses it, so the W20 flows keep
+  their behaviour.
+- **b. `static.invisible-unicode`** counts runs of 16+ variation selectors in JavaScript and
+  TypeScript files (Stage 2's path step drops it elsewhere) and shows what the run decodes to.
+- **c. `code.shipped-exe-run`: platform naming, not a name list.** `os`/`cpu`, a platform
+  word in the package name or anywhere in the program's path, a Windows program's own name
+  (`.exe`) or a macOS bundle (`.app/`) clears a program. The first build read platform words
+  in directories only and cleared no `.exe`: the replay's run 022423Z then got 4 added review
+  items (`newt-linux-x64`, three Windows installers, a tray program's `.exe`), 24 a day
+  against a budget of 1.
+- **c. A program named as another program's argument is data** (`codesign --verify X`),
+  unless that program is a shell or launcher: the slices' one hit (`hybrid-vault`, two
+  betas). The command is read from the call's text (`ProgramUse.snippet`), so the extractor
+  and its cache didn't change again.
+
+### Challenges
+- **Three measurement passes.** Each narrowing above came after a measurement had started;
+  every pass ran with frozen code, and the final numbers are from the third pass (replay,
+  DataDog tuning half, development slices; about 8 hours of machine time between ticks). The
+  last two changes (the main-module test, a program handed to another program) only remove
+  fires, so the slices' hits were judged again with the final code instead of a fourth pass;
+  the replay and the DataDog results stand as they are.
+- **Minified code puts several calls on one line.** `apollo-ms`'s two runner calls share a
+  line; the first build deduplicated calls by (file, line, kind) and lost the second. The key
+  now holds the call's strings and text.
+- **Escapes in identifiers.** `llm-oracle` writes `f\u0073.copyFileSync(...)`; names are now
+  read as JavaScript reads them.
+
+### Evaluation snapshot
+- DataDog tuning half, rule level: 0 / 3 / 3 fires (agent-config / invisible / shipped), all
+  OSV-labelled; benign 0 of 886. Pipeline (`eval run --subset tune`): **+2, 0 lost**
+  (`watercrawl-mcp`, `react-query-core-utils`); three others are dropped by gate 1.
+- Development slices 0 / 0 / 1 of 11,677 tarballs with the final rules (the frozen code 1 / 0 / 3). Replay: M1 27, M2 22 (131.1 a day), as W20 shipped; no W21 rule
+  fires. Stage 3 cold 20.05 minutes per feed-hour (+28%).
+
+### Open questions / next steps
+- **`code.shipped-exe-run` misses the brief's "0 development-slice hits" by one**
+  (`@safetech/inheriti-cli`, a CLI that starts the window helper it ships, with no `os`
+  field): the rule's own shape. It ships MEDIUM on its replay budget (0 items) and its one
+  tuning-half gain (`react-query-core-utils`, lost as LOW); the owner may demote it.
+- The replay is no longer an independent check for `code.shipped-exe-run` (its first build's
+  benign items set the platform naming). A week of live findings should confirm it.
+- Gate 1 drops three of the five step-3 misses the rules catch at rule level before any file
+  is read (`miso-client`, `apollo-ms`, `llm-oracle`), as for W20's `load-exfil`.
+- `code.agent-config-write` has no tuning-half sample: its one known sample is held out.
+
 ## 2026-12-20: step 4 W20: Stage 3 flows (decoded payloads, download-exec, remote eval, load exfiltration)
 
 **Stage(s):** Stage 3 (extractor v13-v16; `lang/payloads.py`, `lang/taint.py`, four rules).

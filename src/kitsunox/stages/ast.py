@@ -30,7 +30,7 @@ import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Protocol
 
@@ -58,12 +58,14 @@ from kitsunox.lang.javascript import (
     FileCapabilities,
     FoldedString,
     PackageLoad,
+    ProgramUse,
     RemoteEval,
     RunCommand,
     Use,
     analyse_source,
     language_for,
 )
+from kitsunox.rules.partial import omitted_files
 from kitsunox.stages.funnel import (
     TEST_SALT,
     FunnelMode,
@@ -76,6 +78,7 @@ from kitsunox.stages.funnel import (
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.static import ArtifactFiles, Unavailable, partial_base
 from kitsunox.stages.triage import at_least
+from kitsunox.util.formats import program_format
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.http import FetchMode, HttpFetcher, Snapshot
 from kitsunox.util.sqlite_cache import SqliteCache
@@ -152,6 +155,11 @@ class PathAgentWrite(Record):
     write: AgentWrite
 
 
+class PathProgramUse(Record):
+    path: str
+    use: ProgramUse
+
+
 class Profile(Record):
     """Capabilities of one version's code, with where each is used (paths sorted); the
     packages its own files load by name (not files under `node_modules/`), the packages
@@ -163,7 +171,8 @@ class Profile(Record):
     runner calls may run (`FileCapabilities.run_commands`, step 4 W20b), and where network
     data reaches code that runs it (`FileCapabilities.remote_evals`, step 4 W20c), and where a
     secret reaches the network (`FileCapabilities.exfils`, step 4 W20d), and the writes of an
-    AI coding agent's configuration (`FileCapabilities.agent_writes`, step 4 W21a)."""
+    AI coding agent's configuration (`FileCapabilities.agent_writes`, step 4 W21a), and the
+    paths run as programs or copied (`FileCapabilities.program_uses`, step 4 W21c)."""
 
     uses: tuple[PathUse, ...] = ()
     files_parsed: int = 0
@@ -178,6 +187,7 @@ class Profile(Record):
     remote_evals: tuple[PathRemoteEval, ...] = ()
     exfils: tuple[PathExfil, ...] = ()
     agent_writes: tuple[PathAgentWrite, ...] = ()
+    program_uses: tuple[PathProgramUse, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -244,6 +254,7 @@ def profile(
     remote: list[PathRemoteEval] = []
     sent: list[PathExfil] = []
     agent: list[PathAgentWrite] = []
+    programs: list[PathProgramUse] = []
     packages: list[PathPackage] = []
     bundled: set[str] = set()
     count = errors = 0
@@ -268,6 +279,7 @@ def profile(
         remote.extend(PathRemoteEval(path=path, flow=f) for f in result.remote_evals)
         sent.extend(PathExfil(path=path, flow=f) for f in result.exfils)
         agent.extend(PathAgentWrite(path=path, write=w) for w in result.agent_writes)
+        programs.extend(PathProgramUse(path=path, use=u) for u in result.program_uses)
         if vendored is None:
             packages.extend(PathPackage(path=path, load=load) for load in result.packages)
     return Profile(
@@ -284,6 +296,7 @@ def profile(
         remote_evals=tuple(remote),
         exfils=tuple(sent),
         agent_writes=tuple(agent),
+        program_uses=tuple(programs),
     )
 
 
@@ -342,6 +355,12 @@ class CodeChange(Record):
     # for a rule that compares what the previous release's install code did
     # (`npm.install-download`'s form continuity). None when there is no base.
     manifest_before: dict[str, Any] | None = None
+    # The native programs the version ships (step 4 W21c): path -> SHA-256 of each file whose
+    # header is an ELF, PE or Mach-O program's (`util.formats.program_format`; for a partial
+    # read, also the binaries it only kept the head of). `programs_before`: the previous
+    # release's, None when there is no base. None: not given.
+    programs: dict[str, str] | None = None
+    programs_before: dict[str, str] | None = None
 
     @property
     def added(self) -> frozenset[Capability]:
@@ -394,6 +413,7 @@ class Reading:
     load: Profile | None
     code: dict[str, str]
     fingerprint: str | None = None
+    programs: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -441,7 +461,31 @@ def read(
         load=profile(tree, cache, paths=paths, code=code, parsed=parsed) if paths else None,
         code=code,
         fingerprint=fingerprint,
+        programs=shipped_programs(tree),
     )
+
+
+_PROGRAM_MAGIC: Final = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa",
+    b"\xce\xfa\xed",
+    b"\xcf\xfa\xed",
+    b"\xca\xfe",
+    b"MZ",
+)
+
+
+def shipped_programs(tree: Tree) -> dict[str, str]:
+    """The native programs in `tree` (`CodeChange.programs`): path -> SHA-256."""
+    out = {
+        path: sha256_hex(content)
+        for path, content in sorted(tree.items())
+        if content.startswith(_PROGRAM_MAGIC) and program_format(content) is not None
+    }
+    for omitted in omitted_files(tree):
+        if omitted.head and program_format(omitted.head, head=True) is not None:
+            out.setdefault(omitted.path, omitted.sha256)
+    return out
 
 
 def analyse_batch(
@@ -562,6 +606,8 @@ def _change(
         agent_files=agent_files(tree, reading.install_files),
         load=reading.load,
         shipped=frozenset(tree),
+        programs=reading.programs,
+        programs_before=base.programs if base is not None else None,
         manifest_before=(
             dict(previous_manifest) if base is not None and previous_manifest is not None else None
         ),

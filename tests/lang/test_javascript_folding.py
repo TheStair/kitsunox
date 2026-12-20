@@ -19,7 +19,7 @@ def caps(source: str, language: str = "javascript") -> set[tuple[Capability, str
 
 
 def test_extractor_version() -> None:
-    assert EXTRACTOR_VERSION == 17  # step 4 W21a: writes of an AI agent's configuration
+    assert EXTRACTOR_VERSION == 18  # step 4 W21c: paths run as programs or copied
 
 
 # Each probe of `scratch-step4/bypass-ideas/scripts/bypass2.py` (section 4) and the plain code

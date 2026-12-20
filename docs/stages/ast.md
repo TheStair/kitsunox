@@ -658,6 +658,84 @@ it; the package's entry imports it for its `install` subcommand, and its top lev
 installer under `if (isMain)`, a `process.argv[1]` test against `import.meta.url`. Such code
 no longer runs at load. The change only turns calls from "at load" to "not at load", so the
 replay and the DataDog results stand; the hit was judged again with the final code.
+#### `code.shipped-exe-run` (W21c, extractor v18)
+
+**Why.** No rule reads a compiled program. Three tuning-half misses ship one under no
+platform's name and run it: `llm-oracle@1.0.2` copies a 16 MB PE named `Base64Decode.ts` to
+`%LOCALAPPDATA%\...\chrome.exe` from a `setTimeout` at load, with escaped identifiers
+(`f\u0073.copyFileSync(m\u006fdelFilePath, ...)`); `react-query-core-utils@4.4.8`'s `bin`
+decrypts a script and starts it with a shipped 16 MB Mach-O's path in its environment
+(`GHOST_DECRYPTOR: path.join(__dirname, "decryptor")`); `apollo-ms@1.0.4`'s obfuscated
+index `execSync`s `lib/FILEBOT-MULTI`, an ELF.
+
+**What Stage 3 adds.**
+- `CodeChange.programs` (and `programs_before`, the previous release's): path -> SHA-256 of
+  every file whose header is an ELF, PE (with its `PE\0\0` header) or Mach-O program's
+  (`util.formats.program_format`), whatever its name; for a partial read, also the binaries
+  it kept only the head of (decision 0021).
+- Extractor v18, `program_uses` (`lang/programs.py`): per call that runs (a command runner:
+  every argument, so a path handed to the child in its options counts) or copies (`copyFile`,
+  `cp`, `rename`, `fs-extra`'s `copy`/`move`, or a write of what `readFile` read: the source),
+  the strings its path may be made of: literals and template text, a variable followed to
+  the values the file gives it (two deep), and a marker for `__dirname`, `__filename` and
+  `import.meta`. Identifiers written with escapes are read as JavaScript reads them.
+
+**The rule** (`ecosystems/npm/rules/shipped_exe.py`, MEDIUM 3) fires when a call in the code
+loading the package runs, its install code runs, or a file its `bin` names, runs or copies a
+shipped program that is not a library (`.node`, `.so(.N)`, `.dylib`, `.dll`, `.bare`,
+`.wasm`) and whose path names no platform (`linux`, `darwin`, `win32`, `x64`, `arm64`, ... as
+words anywhere in it, `prebuilds/`, a Windows program's `.exe`, a macOS `.app/` bundle), in a
+package with no `os` or `cpu` field and no platform in its name. That is the brief's
+"excluded by platform naming, not by a name list": `@esbuild/linux-x64`,
+`@img/sharp-darwin-arm64`, `vendor/ripgrep/x64-linux/rg`, `bin/tool-linux-x64` and
+`dist/tray.exe` all name their platform, and a launcher picks them for the machine. A call names the program when one of its strings (or the strings joined with `/`)
+ends with the program's path and is a path with a directory (`scripts/decryptor`), a file
+name with an extension (`Base64Decode.ts`), or a name joined to the package's own directory
+(`path.join(__dirname, "decryptor")`); a bare word (`spawn("node")`) may be a program on
+`PATH`, so it doesn't. A runner whose first argument is a plain string naming another
+program (`spawnSync("/usr/bin/codesign", ["--verify", bin])`) hands the program over as data,
+unless that program is a shell or a launcher (`LAUNCHERS`: `sh`, `cmd`, `powershell`,
+`nohup`, `sudo`, `open`, ...); the command is read from the call's text. On an update, a program whose bytes the previous release shipped and
+that its code already ran or copied the same way gives nothing; a swapped binary behind an
+unchanged call fires.
+
+**Measured** (`notes/step4/w21.md`; each tarball or sample read as a new package):
+
+| Set | Fires |
+|---|---|
+| DataDog tuning half (1,725 malicious) | 3, all OSV-labelled step-3 misses: `apollo-ms@1.0.4`, `llm-oracle@1.0.2`, `react-query-core-utils@4.4.8` (all three read in the design) |
+| DataDog benign (886 readable) | 0 |
+| development slices (11,677 tarballs) | **1** (`@safetech/inheriti-cli@0.0.37-dev.0`; the frozen code: 3) |
+| offline replay of four step-3 runs (4.03 feed-hours) | 0 (the first build: 5 fires, 4 review items added) |
+
+With the pipeline: `react-query-core-utils` is caught (score 2 -> 7), 0 lost; `apollo-ms` and
+`llm-oracle` stay misses because gate 1 drops them before Stage 3. The analysis' fourth
+dropper, `@chang-code-hub/screen-file-sender`, declares `os: ["win32"]` and runs
+`dist/screen-file-sender.exe`: a Windows program package by the brief's own definition.
+
+The first build tested platform words in directories only and counted any program it ran.
+On the replay it fired on five releases of run 022423Z, four of them reported: a launcher
+copying `bin/newt-linux-x64` (the platform in the file name), three `npm-plus-plus-*` packages
+starting a Windows installer (`Plinth-0.0.10-windows-x64-setup.exe`, ...) and `trayserve`
+starting `dist/trayserve.exe`. Platform words are now read over the whole path, and a
+Windows program's name (`.exe`) or a macOS bundle (`.app/`) is platform naming: such a
+program says what it is to any reviewer, and a launcher picks it for the machine. These were
+benign items of the replay itself, so the replay is no longer an independent check of this
+rule; the development slices are. There, the frozen code fired once (`hybrid-vault`, a
+`codesign --verify` of its own macOS helpers); a program named among the arguments of another
+program the call names is now that program's data unless it is a shell or launcher. Both
+changes only remove fires; the three tuning-half samples still fire. The one hit left is the
+rule's own shape, benign: a command-line tool's `bin` starts the window helper it ships
+(`dist/native/inheriti-window`, an ELF, beside `fallbacks/linux/xsel`) with no `os` field.
+Nothing in the call or the names tells it from `react-query-core-utils`' launcher, so the
+brief's "0 development-slice hits" is missed by one (at most 4.7 in 11,677 at 95%); the rule
+ships MEDIUM on its replay budget (0 items), with the owner's call to demote it.
+
+**Cost** (both W21 extractions, the replay with a cold Stage 3 cache): 20.05 minutes per
+feed-hour (W20's v16: 15.72; +28%), most of it `lang.programs`' query over every call of
+large bundles and `lang.flow` on files that name an agent's home. Warm, unchanged (85 s a
+run).
+
 ### Files run as code under other names (extractor v11, step 4 W8)
 
 **Why.** Stage 3 parsed a file by its name. Node doesn't ask: `require("./s.css")` runs
@@ -2202,6 +2280,13 @@ fires on no malicious sample
 
 ## Known limits
 
+- `code.shipped-exe-run` (step 4 W21c) needs the program's path in the call: a path read from
+  a list, built in a loop, handed through a helper in another file, or computed
+  (`["dec", "ryptor"].join("")`) is missed, as is a program the code writes from a buffer it
+  decoded (Stage 2's `static.encoded-blob` and `static.disguised-file` read those bytes). A
+  program under a platform word (`bin/linux/x`) is assumed to be a platform build, so a
+  payload placed there is missed. WebAssembly, shared libraries and addons are not programs
+  here (`static.silent-native-load` reads addons).
 - `code.agent-config-write` (step 4 W21a) reads code that runs at load: a command-line tool's
   `setup` command, a function nothing at load calls, or a write in install code
   (`npm.install-persistence`'s `agent` form) is not this rule. Targets are matched by the
