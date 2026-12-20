@@ -38,7 +38,7 @@ at least `GATE_SCORE` = 4. Within a gate the first match wins.
 
 | Gate | Where | Pass | Drop / exit |
 |---|---|---|---|
-| g1 | `triage_run`, after the intel, before `triage.jsonl` and the batches | `signal`; Stage 1's route (`watched`, `new`, `hook`, `grown`, `size-unknown`, `small`); `intel-incomplete`; `batch-sibling` | `no-signal:low`, `no-signal:clean` |
+| g1 | `triage_run`, after the intel, before `triage.jsonl` and the batches | `signal`; Stage 1's route (`watched`, `new`, `hook`, `grown`, `size-unknown`, `small`; `young` since step 4 W22, [addendum](#addendum-step-4-w22-the-young-route)); `intel-incomplete`; `batch-sibling` | `no-signal:low`, `no-signal:clean` |
 | g2 | Stage 2, per version against its `change.previous` | `signal`; `install-code` (install sources, hook commands in the tarball or the registry, or gyp commands; stratum `unchanged` when they equal the previous release's; since step 4 W10, gates version 2, `funnel.install_fingerprint`, which a partial read whose install code was kept has too); `no-base`; `manifest-entry`; `code-changed` | `no-code-change:low`, `no-code-change:clean`; exit `no-files:{size-cap,fetch-failed,transient,no-artifact}` |
 | g3 | Stage 3's decision | `signal` (raw Stages 1-3 findings), `lookup` (`npm.undeclared-package`) | `no-finding`, `below-gate:low` |
 | g4 | Stage 4's entry | `gates`, `git-dependency`, `follow-on`, `audit` | the stopping gate's code |
@@ -276,3 +276,77 @@ see the rollback note of [0024's W10 addendum](0024-capture-dropped-tarballs.md)
   audited versions, which enforce still reports), plus any report that rests only on a
   repository comparison enforce no longer makes (an unflagged watched update, or an entry
   without a signal); the 13 measured runs had no report resting on a repository rule alone.
+
+## Addendum (step 4 W22): the young route
+
+**Context.** On step 3's DataDog evaluation gate 1 dropped 173 of the 581 missed samples
+(`g1:no-signal`): Stage 2 never read them. 169 of the 173 are updates without an install hook
+that grew by less than 64 KiB and are not small; 172 of them were published by the account
+that published the release before. Neither the gap since the previous release (142 of 173
+within a day, but so are two thirds of all live drops) nor the publisher separates them. The
+package's age does: 75 of the 173 are releases of packages first published at most 7 days
+before (owner question 5 of the step 4 plan; default on).
+
+**Decision.** Stage 1 gets a seventh route, after the six of decision 0008
+([triage.md](../stages/triage.md), reason 7): an update published at most `YOUNG_DAYS` = 7
+days (inclusive) after its package's first release is read. Its reason is `young package:
+first release N days before`, its gate-1 code `g1:pass:young` (tried after `small`, before
+`intel-incomplete`), and `GATES_VERSION` goes from 2 to 3, so the `gates` fingerprint in
+`correlate.json` changes.
+
+- **Where the first release comes from.** The packument Stage 0 already fetched for the
+  package, as recorded in the run's `snapshot.json`: its earliest `time` entry for a version,
+  also one taken down since (`Packument.first_release`). The registry writes these times; a
+  publisher can't make a package look older. Stage 1 reads the body from the blob store
+  (`triage.RecordedFirstReleases`): disk only, no new request, and the `Change` record (Stage
+  0's output) is unchanged, so `ingest replay` stays byte-identical on every run.
+- **Only where it can change the answer.** The packument is read only for an update no other
+  route takes whose previous release is at most 7 days older (the first release is no later
+  than the previous release). On run `20261218T042534Z` that is 1,348 packages, about 4 s.
+- **Unknown is not young.** A package with no recorded packument (gone with a 404, or a body
+  retention pruned after 3 days) is not routed by this reason; `triage.json` counts the
+  lookups and the unknown ones by cause (`young`). On the live tick the packument is always
+  there (Stage 0 just fetched it). A re-score of a run older than the packument lifetime
+  loses the route, and its `triage.json` says so.
+- **Evaluation.** The DataDog predictors take the first release from the packument in each
+  sample's zip (`package_info`, `StaticRules.first_release`); live samples from their run's
+  Stage 0 snapshot when the data directory still holds it. `funnel replay` reads the run's.
+  The old `stage1` predictor (`evaluation/metrics.Triage`) has no lookup and leaves reason 7
+  out.
+
+**Measured.**
+
+Notes and scripts: `/srv/kitsunox/notes/step4/w22.md`.
+
+| Measure | Brief | Measured | |
+|---|---|---|---|
+| Gate-1 drops read, one copied run (`20261218T042534Z`, offline replay) | about 14% | 234 of 1,648 (14.2%), 5,520 a day | met |
+| The same, four step-3 runs (4.03 feed-hours, ws-w22 against ws-w21c) | about 14%, ~5,400 a day | 871 of 7,007 (12.4%), 5,190 a day | met |
+| DataDog gate-1 misses the route passes (step 3's 173) | >= 70 | 75 (tune 33, held 42; aggregates only, held-out look 5, not one of the three) | met |
+| Tick minutes per feed-hour, uncontended | <= 45 | about 32.6 (estimate, below) | met, not measured in a tick |
+
+- **Cost of the reads.** The tick never fetched these tarballs (gate 1 dropped them), so the
+  offline replay refuses most of them (refused requests 1,551 -> 2,602 on the four runs). On
+  `042534Z` the 234 versions and their bases were fetched from the registry into scratch and
+  Stages 2 and 3 run on them with a cold cache: 287 MB downloaded (13 s on 8 threads; about
+  6.8 GB a day), 124 CPU-seconds of analysis (about 2.0 CPU-minutes per feed-hour). Stage 1's
+  packument reads add about 7 s a run (triage 0.09 -> 0.20 minutes per feed-hour). With step
+  3's 27.2 minutes per feed-hour and W6's estimated +3.2, that is about 32.6, under 45. The
+  plan expected 4-5 minutes a tick.
+- **Reports.** None of the 234 passed gate 3 (187 no finding, 47 LOW below the gate; 24 over
+  the 16 MB cap): 0 items added on that run. On the four runs the replay's M1 and M2 are
+  unchanged (27 releases, 22 items), but there it reads only the young versions the tick
+  happened to capture (at most 1 MiB).
+- **DataDog tuning half.** `eval run --predictor full` on the 33 tuning-half gate-1 misses the
+  route now passes: 17 reported (15 of 25 OSV-labelled), all from Stages 2-4 on files never
+  read before. An upper bound: npm no longer serves 29 of their previous releases, so every
+  file counted as new. Benign samples: 46 of 1,306 (of 1,000 updates) are routed by it.
+
+**Contract.** Gate 1 has a new pass code and Stage 1 a new input (the run's Stage 0
+snapshot, read only). The ledger's `s1` route gains `young`. No record type changes.
+
+**Rollback.** Code before W22 can't parse `g1:pass:young` (`GateDecision.parse` raises), so it
+fails wherever it reads the gate codes of a run W22 triaged (Stage 4's entries, the ledger,
+the live evaluation), and on ledgers whose `s1` is `young`. Before a rollback, rerun such pending runs from
+Stage 1 with the old code; finished runs and ledgers this code wrote stay unreadable to the
+old code until they are pruned or rewritten (`kitsunox live ledger`).

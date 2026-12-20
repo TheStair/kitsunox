@@ -2,6 +2,54 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-20: step 4 W22: gate 1 reads updates of young packages
+
+**Stage(s):** Stage 1 (gate 1, `stages/triage.py`, `stages/funnel.py`).
+**Context:** gate 1 dropped 173 of step 3's 581 DataDog misses before any file was read,
+almost all updates without a hook that grew by less than 64 KiB. Most attacker packages are
+days old when their follow-up releases come. Owner question 5 (default on): route updates
+of packages first published at most 7 days earlier.
+
+### Decisions
+- **The first release comes from the packument Stage 0 already recorded**, read from disk
+  (`RecordedFirstReleases` over the run's `snapshot.json`), not from a new field on `Change`.
+  A field would have changed every `changes.jsonl` line and broken `ingest replay`'s
+  byte-identity on every recorded run; Stage 1 reading Stage 0's recorded packuments needs no
+  request and leaves Stage 0's output alone. It also works on the copied runs of the replay.
+- **Registry times, not publisher data.** The earliest `time` entry of any version, including
+  one taken down since: a publisher can't make a package look older.
+- **Last of the routes.** `young` is tried after `small`, so no version that was routed
+  before changes its code; only former drops do (and former batch siblings whose package now
+  passes on its own).
+- **No lookup when it can't matter.** The previous release is an earlier publish, so an
+  update whose previous release is already more than 7 days old is not young; its packument
+  is never read. Unknown (no packument, body pruned) is not routed, and `triage.json` counts it.
+- **Gates version 3**, so the `gates` fingerprint changes. The ledger's `s1` gains `young`.
+
+### Challenges
+- **The replay can't read what the tick never fetched.** Gate 1 dropped these versions, so
+  their tarballs are mostly not in the copy (refused requests 1,551 -> 2,602). The replay
+  measures how many are read; the cost and the findings were measured separately by fetching
+  one run's 234 newly read versions and their bases from npm into scratch and running Stages 2
+  and 3 on them.
+- **DataDog catches are an upper bound.** npm no longer serves 29 of the 33 tuning-half
+  samples' previous releases, so every file counts as new.
+
+### Evaluation snapshot
+- DataDog: the route passes 75 of the 173 gate-1 misses (tune 33, held 42; held-out look 5,
+  aggregates only). On the tuning half 17 of the 33 are then reported (15 OSV-labelled).
+- Live (offline replay, four step-3 runs): 871 of 7,007 gate-1 drops read (12.4%, ~5,190 a
+  day); M1 and M2 unchanged (27 releases, 22 items). On `20261218T042534Z`, 234 of 1,648
+  (14.2%); none passes gate 3; 287 MB and 124 CPU-seconds, about 2 minutes per feed-hour,
+  about 32.6 in all with W6 (estimate, <= 45).
+- Numbers: `/srv/kitsunox/notes/step4/w22.md`, decision
+  [0030, W22 addendum](decisions/0030-funnel-gates-and-audit-sample.md#addendum-step-4-w22-the-young-route).
+
+### Open questions / next steps
+- Confirm the tick time on the first live ticks after deploy (not measured in a real tick).
+- A re-score of a run older than 3 days loses the route (its packuments are pruned).
+- The held half's catches through the route are for the next checkpoint.
+
 ## 2026-12-20: step 4 W21: three small rules (agent configuration, invisible code, shipped programs)
 
 **Stage(s):** Stage 2 (`static.invisible-unicode`) and Stage 3 (extractor v17-v18,

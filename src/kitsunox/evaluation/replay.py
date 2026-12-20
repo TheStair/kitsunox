@@ -10,11 +10,12 @@ addendum), served from the data directory's blob store with the network disabled
 
 What it runs, on the one version, with the run's own inputs:
 
-- **Stage 1** (`triage.triage`) at the run's `as_of`, its intel rules (`intel.with_intel`) with
-  the label set Stage 1 used (`triage.json`, else `intel.run_labels`), the run's watchlist and
-  the dependency records the run recorded (`triage-snapshot.json`, `correlate-snapshot.json`),
-  then gate 1 (`triage.gated`, with the deployment's audit salt when the data directory has
-  one).
+- **Stage 1** (`triage.triage`) at the run's `as_of`, with the package's first release from
+  the run's Stage 0 snapshot (`triage.recorded_first_releases`, gate 1's `young` route), its
+  intel rules (`intel.with_intel`) with the label set Stage 1 used (`triage.json`, else
+  `intel.run_labels`), the run's watchlist and the dependency records the run recorded
+  (`triage-snapshot.json`, `correlate-snapshot.json`), then gate 1 (`triage.gated`, with the
+  deployment's audit salt when the data directory has one).
 - **Stages 2 and 3 whatever gate 1 decided** (`static_eval.analyse_sample`, the evaluation's
   one-version batch): the files as Stage 2 reads them (`static.ArtifactFiles`: its size caps
   and partial reads), against the version's `change.previous` (`static.diff_base`).
@@ -69,7 +70,7 @@ from kitsunox.stages.intel import NPM, TRIAGE_INFO, NpmDependencyLookup, run_lab
 from kitsunox.stages.repo import RepoComparison
 from kitsunox.stages.review import CORRELATION_RULES
 from kitsunox.stages.static import ArtifactFiles, ContentCache, Tree, Unavailable, diff_base
-from kitsunox.stages.triage import gated, triage
+from kitsunox.stages.triage import gated, recorded_first_releases, triage
 from kitsunox.util.files import atomic_write
 from kitsunox.util.http import (
     BlobStore,
@@ -287,7 +288,11 @@ def replay_version(data: DataDir, run_id: str, name: str, version: str) -> Repla
         cache = ContentCache(Path(tmp) / "static.sqlite", STATIC_RULES)
         capabilities = CapabilityCache(Path(tmp) / "ast.sqlite")
         try:
-            candidate = triage(change, RuleContext(as_of=manifest.as_of))
+            candidate = triage(
+                change,
+                RuleContext(as_of=manifest.as_of),
+                first_release=recorded_first_releases(data.blobs, run_dir),
+            )
             own = candidate.history[-1]
             intel_ctx = CorrelationContext(
                 as_of=manifest.as_of,

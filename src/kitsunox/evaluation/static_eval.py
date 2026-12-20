@@ -3,9 +3,11 @@
 Every predictor here runs the live stages' own code on one sample at a time: Stage 1
 (`triage.triage`, then for the predictors with intel `intel.with_intel`) and gate 1
 (`triage.gated`), Stage 2 (`static.analyse_batch`, which records gate 2) and Stage 3
-(`ast.analyse_batch`, which records gate 3), each on a one-version batch. A version is read
-when gate 1 passes it (`SampleFindings.routed`), and Stage 2 refuses a version over its size
-cap (`static.read_mode`) as live, so it exits without files (`g2:exit:no-files:size-cap`).
+(`ast.analyse_batch`, which records gate 3), each on a one-version batch. Gate 1's `young`
+route (step 4 W22) gets the package's first release from the sample's own packument
+(`StaticRules.first_release`). A version is read when gate 1 passes it
+(`SampleFindings.routed`), and Stage 2 refuses a version over its size cap
+(`static.read_mode`) as live, so it exits without files (`g2:exit:no-files:size-cap`).
 
 Where each sample's files come from:
 
@@ -66,7 +68,7 @@ from kitsunox.ecosystems.npm.repo import NpmLocator
 from kitsunox.ecosystems.npm.rules.artifact import RULES as NPM_ARTIFACT_RULES
 from kitsunox.ecosystems.npm.rules.artifact import HiddenInstallScript
 from kitsunox.ecosystems.npm.rules.correlate import INTEL_RULES, foreign_added_dependencies
-from kitsunox.evaluation.datadog import RAW_URL, SAMPLE_LIMITS, ZIP_PASSWORD
+from kitsunox.evaluation.datadog import RAW_URL, SAMPLE_LIMITS, ZIP_PASSWORD, sample_packument
 from kitsunox.evaluation.dataset import EvalSample, ExternalSampleSet
 from kitsunox.evaluation.funnel_eval import (
     GateInputs,
@@ -114,7 +116,13 @@ from kitsunox.stages.intel import (
 from kitsunox.stages.repo import RepoComparison, RepoMemory, compare, with_history, with_trust
 from kitsunox.stages.review import CORRELATION_RULES
 from kitsunox.stages.static import ContentCache, Unavailable, partial_policy, read_mode
-from kitsunox.stages.triage import at_least, gated, triage
+from kitsunox.stages.triage import (
+    FirstRelease,
+    RecordedFirstReleases,
+    at_least,
+    gated,
+    triage,
+)
 from kitsunox.util.archive import ArtifactTree, extract_zip, partial_view
 from kitsunox.util.disk import DiskSpaceError
 from kitsunox.util.env import env_value
@@ -241,6 +249,7 @@ class StaticRules:
                     self.zip_blobs[f"{sample_set.source}:{item.path}"] = by_url[url]
         self.notes: Counter[str] = Counter()
         self._lock = threading.Lock()
+        self._stage0: dict[str, Snapshot | None] = {}
 
     def forward(self, change: Change, sample: EvalSample) -> bool:
         try:
@@ -265,13 +274,48 @@ class StaticRules:
     def stage1(self, change: Change, sample: EvalSample) -> tuple[StageDecision, Candidate]:
         """Stage 1 as live (`triage`, the intel when the predictor has it, gate 1), with the
         release's own publish time as `as_of`: its own decision and the gated candidate."""
-        candidate = triage(change, RuleContext(as_of=_as_of(change)))
+        candidate = triage(
+            change,
+            RuleContext(as_of=_as_of(change)),
+            first_release=self.first_release(change, sample),
+        )
         own = candidate.history[-1]
         ctx = self.intel_context(change, sample)
         if ctx is not None:
             candidate = with_intel(candidate, ctx, INTEL_RULES)
         (candidate,) = gated((candidate,), EVAL_SALT)
         return own, candidate
+
+    def first_release(self, change: Change, sample: EvalSample) -> FirstRelease | None:
+        """Gate 1's `young` lookup (step 4 W22) for an update: a DataDog sample's from the
+        packument its zip holds (`package_info`, fetched when DataDog collected it, which may
+        list later versions but never a later first release); a live sample's from its run's
+        Stage 0 snapshot when the data directory still has it (`RecordedFirstReleases`). None
+        (the route is off) for a new package or when neither is there; counted in the notes."""
+        if change.previous is None:
+            return None
+        label = next((i for i in sample.label_ids if i in self.zip_blobs), None)
+        if label is not None:
+            try:
+                archive = self.malware.get(self.zip_blobs[label])
+                packument = sample_packument(archive, sample.ref.name)
+            except FileNotFoundError, FetchError, ValueError:
+                self._note("first release unknown (no readable package_info)")
+                return None
+            first = packument.first_release()
+            return lambda name: first if name == sample.ref.name else None
+        stage0 = self._stage0_snapshot(sample.run_id)
+        if stage0 is None:
+            self._note("first release unknown (no Stage 0 snapshot)")
+            return None
+        return RecordedFirstReleases(self.data.blobs, stage0)
+
+    def _stage0_snapshot(self, run_id: str) -> Snapshot | None:
+        with self._lock:
+            if run_id not in self._stage0:
+                path = self.data.run_dir(run_id) / "snapshot.json"
+                self._stage0[run_id] = Snapshot.load(path) if path.exists() else None
+            return self._stage0[run_id]
 
     def collect(self, change: Change, sample: EvalSample) -> SampleFindings:
         own, candidate = self.stage1(change, sample)

@@ -1,15 +1,16 @@
 """DataDog importer against a mocked GitHub, with an inert encrypted fixture."""
 
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from conftest import FIXTURES, Router
+from kitsunox.core.models import PublishInfo
 from kitsunox.core.run import DataDir
 from kitsunox.evaluation.datadog import API_URL, RAW_URL, parse_sample_path
-from kitsunox.evaluation.dataset import Label, Shape
+from kitsunox.evaluation.dataset import EvalSample, Label, Shape
 from kitsunox.evaluation.harness import (
     external_store,
     make_dataset,
@@ -19,7 +20,8 @@ from kitsunox.evaluation.harness import (
 )
 from kitsunox.evaluation.labels import LabelSet, label_store
 from kitsunox.evaluation.metrics import ForwardAll
-from kitsunox.evaluation.static_eval import ABOUT, strip_to_package
+from kitsunox.evaluation.static_eval import ABOUT, StaticRules, strip_to_package
+from kitsunox.stages.triage import young_age
 
 COMMIT = "c0ffee" + "0" * 34
 GOOD = "compromised_lib/kx-fixture/1.1.0/2026-03-02-kx-fixture-v1.1.0.zip"
@@ -177,3 +179,53 @@ def test_stage2_predictor_reads_files_from_the_encrypted_zip(
     assert notes == {"base unavailable (all files treated as new)": 1} or (
         name.startswith("pipeline") and not notes  # not routed to Stage 2 at all
     )
+
+
+def test_gate1s_young_route_reads_the_samples_own_packument(tmp_path: Path, github: Router) -> None:
+    """Step 4 W22: an update's first release comes from the packument in its zip; a live
+    sample's from its run's Stage 0 snapshot, when the data directory still has it."""
+    data = DataDir(tmp_path)
+    when = datetime(2026, 10, 27, tzinfo=UTC)
+    limits: dict[str, int | None] = {"compromised_lib": None, "malicious_intent": 0}
+    sync_datadog(data, fetched_at=when, limits=limits, client=github.client())
+    store = external_store(data)
+    latest = store.latest_id("npm")
+    assert latest is not None
+    external = store.load("npm", latest)
+    item = next(s for s in external.samples if s.change.new.ref.name == "kx-fixture")
+    sample = EvalSample(
+        ref=item.change.new.ref,
+        run_id=external.id,
+        label=Label.MALICIOUS,
+        shape=item.shape,
+        watched=False,
+        settled=True,
+        label_ids=(f"{external.source}:{item.path}",),
+        source=external.source,
+    )
+    predictor = StaticRules(data, [external])
+    lookup = predictor.first_release(item.change, sample)
+    assert lookup is not None and lookup("kx-fixture") == datetime(2026, 1, 1, tzinfo=UTC)
+    assert lookup("another") is None
+    # 1.1.0 came two months after 1.0.0: not young; the same release three days after it is.
+    assert young_age(item.change, lookup) is None
+    assert item.change.previous is not None
+    soon = item.change.model_copy(
+        update={
+            "new": item.change.new.model_copy(
+                update={"publish": PublishInfo(published_at=datetime(2026, 1, 4, tzinfo=UTC))}
+            ),
+            "previous": item.change.previous.model_copy(
+                update={"publish": PublishInfo(published_at=datetime(2026, 1, 1, tzinfo=UTC))}
+            ),
+        }
+    )
+    assert young_age(soon, lookup) == timedelta(days=3)
+    # A new package needs no lookup; a live sample without its run's snapshot has none.
+    new = item.change.model_copy(update={"previous": None})
+    assert predictor.first_release(new, sample) is None
+    live = sample.model_copy(
+        update={"label_ids": (), "run_id": "gone-npm", "source": "prospective"}
+    )
+    assert predictor.first_release(item.change, live) is None
+    assert predictor.notes["first release unknown (no Stage 0 snapshot)"] == 1

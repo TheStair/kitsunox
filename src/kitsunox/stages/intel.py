@@ -75,7 +75,7 @@ from kitsunox.stages.correlate import (
 )
 from kitsunox.stages.funnel import FunnelMode
 from kitsunox.stages.repo import NetworkRequests
-from kitsunox.stages.triage import triage_run
+from kitsunox.stages.triage import recorded_first_releases, triage_run
 from kitsunox.util.files import atomic_write
 from kitsunox.util.http import FetchError, FetchMode, HttpFetcher, Snapshot, TransientFetchError
 
@@ -459,8 +459,10 @@ def run_triage_stage(
     `triage-snapshot.json`. `triage.json` and the snapshot are written before `triage.jsonl`,
     so a run that has it has them. A `seed` (a re-score: the run's own earlier snapshot) serves
     what it holds as recorded; `mode` REPLAY serves only the seed (a measurement offline).
-    `funnel`: the funnel's mode (enforce: Stage 2 also reads the audited gate-1 drops). The
-    caller holds the lock."""
+    `funnel`: the funnel's mode (enforce: Stage 2 also reads the audited gate-1 drops). Gate
+    1's `young` route (step 4 W22) reads each package's first release from the packuments of
+    the run's Stage 0 snapshot (`triage.recorded_first_releases`), and `triage.json` records
+    how many it looked up (`young`). The caller holds the lock."""
     run_dir = data.run_dir(run_id)
     manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
     snapshot = seed if seed is not None else Snapshot()
@@ -480,8 +482,11 @@ def run_triage_stage(
         ),
     )
 
+    first_release = recorded_first_releases(data.blobs, run_dir)
+
     def step(candidates: Sequence[Candidate]) -> Sequence[Candidate]:
         out, info = intel(candidates, ctx, INTEL_RULES, workers=workers)
+        info["young"] = first_release.stats() if first_release is not None else None
         atomic_write(run_dir / TRIAGE_INFO, json.dumps(info, indent=2).encode())
         snapshot.save(run_dir / TRIAGE_SNAPSHOT)
         return out
@@ -493,6 +498,7 @@ def run_triage_stage(
             intel=step,
             salt=data.audit_salt(),
             mode=funnel,
+            first_release=first_release,
         )
     finally:
         fetcher.close()

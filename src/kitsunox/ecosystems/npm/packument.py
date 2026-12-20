@@ -118,6 +118,13 @@ class Packument:
         self.modified_at = _parse_time(_dict(root.get("time")).get("modified"))
         self.top_level_repository = root.get("repository")
 
+    def first_release(self) -> datetime | None:
+        """When the package's first version was published (the earliest `version_times`
+        entry, so also a version taken down since); None when no version has a time. The
+        registry sets these times, not the publisher. Gate 1's `young` route reads it (step 4
+        W22, `stages/triage.py`)."""
+        return min(self.version_times.values(), default=None)
+
     def versions_in(self, window: Window) -> list[str]:
         """Versions published inside the window, oldest first."""
         hits = [v for v, t in self.publish_times.items() if window.contains(t)]

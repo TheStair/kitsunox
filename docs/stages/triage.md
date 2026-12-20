@@ -24,11 +24,12 @@ uv run kitsunox eval run <dataset> --predictor stage1         # full forward pol
 
 ## Contract
 
-- **Input:** `Change`. **Output:** `Candidate` (findings + a `StageDecision`).
+- **Input:** `Change`, and the packuments Stage 0 recorded (`snapshot.json`; reason 7 only).
+  **Output:** `Candidate` (findings + a `StageDecision`).
 - **Rules** implement `core.rules.Rule`: `evaluate(change, ctx) -> findings`. `RuleContext`
   carries `as_of` and nothing else; rules never read the clock, network or environment. Each
-  finding records the rule id and version. `triage()` is a pure function of the change and
-  `as_of`. The intel rules after it are not (see [Intel](#intel-decision-0029)), so Stage 1 as a
+  finding records the rule id and version. `triage()` is a pure function of the change,
+  `as_of` and the first-release lookup reason 7 reads (step 4 W22). The intel rules after it are not (see [Intel](#intel-decision-0029)), so Stage 1 as a
   whole is no longer a pure function of `changes.jsonl` and `as_of` since decision 0029.
 - **Forward policy** (the reason is recorded, first match wins):
   1. `rules: ...`: any finding is MEDIUM or above. The change is *flagged*: Stage 1 alone would
@@ -48,8 +49,20 @@ uv run kitsunox eval run <dataset> --predictor stage1         # full forward pol
      16,200 versions and 0.14 GB of tarballs a day (≤ 0.5 GB with bases); on a 1/10 sample of
      4 days, 2 of 6,436 were reported, both look benign (~5 a day). Numbers:
      [prefreeze-recall](../proposals/prefreeze-recall.md#3-small-updates-to-stage-2).
+  7. `young package: first release N days before` (step 4 W22, owner question 5, default on;
+     [decision 0030, W22 addendum](../decisions/0030-funnel-gates-and-audit-sample.md#addendum-step-4-w22-the-young-route)):
+     an update published at most `YOUNG_DAYS` = 7 days after its package's first release
+     (`triage.young_age`, inclusive). When the package was first released is the registry's
+     `time` record (the earliest version time, also of a version taken down since;
+     `Packument.first_release`): the publisher can't set it. `triage_run` reads it from the
+     packument Stage 0 recorded for the package (`RecordedFirstReleases` over the run's
+     `snapshot.json` and the blob store: disk only, no request). An update whose previous
+     release is already more than 7 days older needs no lookup (the first release is no later
+     than it). A package with no recorded packument (a 404, a body pruned after 3 days) is
+     not routed by this reason; `triage.json` counts the lookups (`young`). Gate 1 code
+     `g1:pass:young`.
 
-  Reasons 3, 5 and 6 route code; 3 and 5 were added on 2026-10-27 (the "hybrid" policy): they don't flag anything,
+  Reasons 3, 5, 6 and 7 route code; 3 and 5 were added on 2026-10-27 (the "hybrid" policy): they don't flag anything,
   they send code that has no metadata signal to Stage 2. LOW findings are kept for scoring
   (Stage 4) but don't forward on their own. See [static.md](static.md#routing-what-stage-2-reads)
   for the numbers behind the routing.
@@ -111,8 +124,8 @@ the batches are formed and anything is written (`triage.gated`):
 
 - **The bar first:** `signal` over the metadata and intel findings (any finding at MEDIUM or
   above, or a score of at least `GATE_SCORE` = 4), code `g1:pass:signal`. Then the route the
-  forward policy above recorded (`watched`, `new`, `hook`, `grown`, `size-unknown`, `small`;
-  unchanged, decision 0008), then `intel-incomplete` (a dependency lookup still failed, or was
+  forward policy above recorded (`watched`, `new`, `hook`, `grown`, `size-unknown`, `small`,
+  decision 0008; `young`, step 4 W22), then `intel-incomplete` (a dependency lookup still failed, or was
   over the caps: never read as clean, decision 0009). Anything else drops:
   `g1:drop:no-signal:low` (a LOW finding) or `:clean`.
 - **The decision:** `forwarded` is the gate's, `code` its code, `score` the score it saw, and on
