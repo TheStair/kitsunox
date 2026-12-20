@@ -86,6 +86,14 @@ damaged database is a miss, never an error).
   profile also cover the files the package runs as code under another name (an ecosystem's
   `CodeFiles`, passed as `code_files=`; npm: `ecosystems/npm/code_files.py`), and each
   version's files are looked up once for all its profiles (`stages.ast.read`).
+  Since v13-v16 (step 4 W20) also four flows per file, kept in every profile
+  ([Stage 3 flows](#stage-3-flows-extractor-v13-v16-step-4-w20)): `Profile.decoded_payloads`
+  (v13: text a file decodes from a literal and hands to `eval`, `Function`, `vm`, `_compile`,
+  a command runner or `require`, with the decoded code's own capabilities),
+  `Profile.run_commands` (v14: every command text a runner call may run, with one level of
+  same-file wrappers and the texts a variable command is given), `Profile.remote_evals` (v15:
+  network data that reaches code that runs it) and `Profile.exfils` (v16: a secret that
+  reaches the network).
   The **install profile** covers only the files its install hooks run (`node setup.js` →
   `setup.js`; `ecosystems/npm/install.py`), and since 2026-10-30 the package files those
   load or run by a constant path (`require("./lib/x")`, `import`, `export ... from`,
@@ -171,6 +179,10 @@ is the malicious set.
 | `npm.install-script-obfuscated` (v2) | a file an install hook runs (as `install-script-code` reads them, first 256 KiB each) has 20+ javascript-obfuscator `_0x` identifiers (`static.obfuscated`'s test) or, with identifiers renamed, the tool's string-array rotation prologue (`while(!![]){try{const x=parseInt(`). On updates, only an obfuscated file that is new to the install code or changed | HIGH | `vm-day1`: 0 of 1,500 | `vm-day1`: 100 of 3,444 |
 | `code.function-constructor` (v2) | a version's code reaches the Function constructor through `constructor` (extractor v5; v12: a variable's own references only, not called with short constant code). New packages count; on an update, only a form the previous version's code didn't use | MEDIUM (a constructor's constructor, or Node's loader handed over) / LOW (a function literal's otherwise) | `vm-day1`: 2 of 1,500 (both LOW); live: ~3 reports a day | `vm-day1`: 4 of 3,443, all LOW (recall unchanged); live: `txnforge`, `mock-datas-lib` and 3 unreviewed |
 | `code.folded-indicator` (v1, step 4 W5) | a string the version's code builds that exists only after folding (extractor v10: concatenation, escapes, `const` names, `join`, reversed splits, `fromCharCode`, `atob`, `Buffer.from(..).toString()`) matches a Stage 2 pattern (`exfil-endpoint`, `webhook-placeholder`, `hardcoded-ip` at their own severity, `sensitive-path`, or `child_process`) across text that no single literal holds. New packages count; on an update, only an indicator the previous version's code didn't build; [below](#folded-strings-codefolded-indicator-extractor-v10-step-4-w5) | MEDIUM (weight 3) | development slices: 3 of 11,677 tarballs as new packages (2.6 per 10k); replay of 4.03 feed-hours: 0 | DataDog at checkpoint 1 |
+| `code.decoded-payload` (v1, step 4 W20a) | text a file decodes from a literal (base64, hex, character codes, gzip; or folded `atob`/`fromCharCode`/`Buffer.from`) reaches `eval`, `Function`, `vm`, `_compile`, a command runner or `require`, and is a command, a module that does something, or code that does something or names an endpoint, URL, credential path or `npm install` (extractor v13); [below](#stage-3-flows-extractor-v13-v16-step-4-w20) | MEDIUM (weight 3) / HIGH (5) at load in load or install code | development slices: 0 of 11,677 tarballs as new packages; replay of 4.03 feed-hours: 0 | DataDog tuning half (rule level): 7 (3 HIGH), 2 step-3 misses (`math-utils-gava`); with the pipeline +1 |
+| `code.download-exec` (v1, step 4 W20b) | a command runtime code (load code, `bin` targets) hands a runner pipes a download into a shell, runs or makes executable a download it saved, or `npm install`s non-dependencies (extractor v14); only new command texts | MEDIUM (weight 3) | development slices: 2 of 11,677 (an `irm ... \| iex` installer, a CLI's `npm install -g` of itself); replay: 0 | tuning half: 15, 9 step-3 misses (`internallib_*`, `mgc`, `sysverify`, `jsonlogbundler`), all OSV-labelled; with the pipeline +8 |
+| `code.remote-eval` (v1, step 4 W20c) | network data reaches code that runs it (`eval`, `Function`, `vm`, `_compile`), or a file the same file then loads (extractor v15, `lang/taint.py`) | LOW (weight 1; the replay's one added item, 6 a day, is over the brief's 1 a day for MEDIUM) | development slices: 4 of 11,677 (a rule loader, two hot-reload runtimes, a map worker's script loader); replay: 1 (`@ohos-ports/anyproxy`, as MEDIUM) | tuning half: 17, 3 step-3 misses (`snore-log`; `duckdb-wasm` on Emscripten's own loader); with the pipeline +1 as MEDIUM, 0 as LOW |
+| `code.load-exfil` (v1, step 4 W20d) | at load, in load or install code, the whole environment, a secret-like variable, an identity read or a credential file reaches a network call (extractor v16) | MEDIUM (weight 3) / HIGH (5) to a literal IP, OAST endpoint or webhook | development slices: 8 of 11,677 (telemetry with the host name, API keys sent to their own API, a test agent; all updates); replay: 0 | tuning half: 260 (16 HIGH), 6 step-3 misses, all OSV-labelled; with the pipeline +0 (the six are not read by Stage 3) |
 | `npm.undeclared-package` (v2) | loading the version (its `exports`/`main`/`module`/`browser` entry, `index.js` by default, and the package files those load by a constant relative path, `ecosystems/npm/entry.py`) loads a package at module load (not in a `try`, not inside a function that isn't called in place; extractor v7) that `dependencies`, `peerDependencies`, `optionalDependencies` and `bundleDependencies` don't list and the tarball doesn't ship (Node's modules, paths and the package's own name don't count; on an update, only names the previous version's code didn't load). One evidence item per package (at most 10), which Stage 4's `npm.undeclared.missing` looks up | INFO (weight 0) | `vm-day1`: 3 of 1,500 (v1: 61), none for a name npm lacks; live: 204 of 29,470 versions in 29.2 h (v1: 993) | `vm-day1`: 131 of 3,443 (v1: 669); live: `tailwind-animate-engine@1.0.6` (with Stage 4's lookup: reported) |
 | `npm.load-fingerprint` (v1) | one file that loading the version runs (`CodeChange.load`) reads two or more of `os.hostname()`, `os.userInfo()`, `os.networkInterfaces()`, `os.homedir()` in code that runs at load (extractor v8, `lang/at_load.py`), and the loaded files use the network; not a `bin` target's file; on an update, only if the previous version's code didn't; [below](#load-time-payloads-npmload-fingerprint-extractor-v8) | MEDIUM | `vm-day1`: 0 of 1,500; live: 4 newly reported in 33.2 h (~3 a day) | `vm-day1`: 310 of 3,444, 42 newly reported (2 new packages, 40 follow-ons); live: `archetype-index-sdk` and 2 others, reported already |
 | `npm.publish-at-load` (v1) | a command that runs at load (extractor v9, `lang.at_load.commands`: an `exec`/`spawn`/`execa` call, or a same-file wrapper of one, reached at load) in a file loading the version runs (not a `bin` target) or a file its install hooks run publishes to npm (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`); on an update, only if the previous version's code didn't; [below](#self-publishing-at-load-or-install-npmpublish-at-load-extractor-v9) | MEDIUM | `vm-day1`: 0 of 1,452; live: 0 of 37,154 versions in 33.7 h; reviewed: 0 of 1,434 | `vm-day1`: 105 of 3,444, **46 newly reported** (the `*_z3n` spam); live positives: none publishes |
@@ -473,6 +485,113 @@ is not counted) v2 fires on 3 of the 1,046 routed benign samples (`react`, `expo
 `ember-*`, `rc-logger-abstract-transport` from `rc-logger`), and the other 2
 (`react-tmedia@2.1.4`, `tailwind-state@1.0.3` -> `bingo-logger-abstract-transport`, the
 wrapper-and-payload shape again) are reported already.
+
+### Stage 3 flows (extractor v13-v16, step 4 W20)
+
+**Why.** The step-4 misses analysis found DataDog samples whose harm is a short path inside
+one file that no Stage 2 pattern and no capability delta separates from ordinary code: a
+base64 string decoded and handed to `eval` (`math-utils-gava`), `curl ... > /tmp/x; chmod
++x /tmp/x; /tmp/x` built in runtime code (`internallib_v157`, `mgc`'s `bin`), an
+`axios.get(...).then(r => eval(r.data))` in a logger's constructor (`snore-log`), and
+`process.env` posted at load. W20 adds four flows to the extractor and one rule over each.
+Each is a series item (a-d) with its own commit; the measurements are below.
+
+**What the extractor adds** (per file, cached with the rest of `FileCapabilities`):
+
+| Extractor | Field | What it holds |
+|---|---|---|
+| v13 (W20a) | `decoded_payloads` (`lang/payloads.py`) | the argument of a sink (`eval`, `Function`, `vm`'s runners and `new vm.Script`, `_compile`, a command runner, `require`), read two ways: an argument that calls a decoder (`atob`, `String.fromCharCode`, `Buffer.from(..).toString()`), folded by `Folder`; or a literal of 32+ characters that passes Stage 2's `encoded_text`, decoded by Stage 2's decoder (`util.encoded`: base64, hex, character codes, gzip, up to three layers). Names are followed to a `const` or a `let`/`var` declared once and never assigned, three deep. Decoded text must be mostly printable (U+FFFD, what undecodable bytes become, is not); decoded code is analysed by the extractor itself (`nested=False`) for its capabilities, a decoded module name by `module_capability`. At most 16 a file, 4,096 characters kept |
+| v14 (W20b) | `run_commands` (`lang.at_load.run_commands`) | every command text a runner call (`exec`, `execSync`, `spawn`, `execa`, ...) or one level of same-file wrapper may run: a literal, a template, the texts a variable command is assigned anywhere in the file, or the argument vector joined. At most 8 texts a call, 64 a file |
+| v15 (W20c) | `remote_evals` (`lang/taint.py`) | network data that reaches code that runs it, or a file the same file then loads (below) |
+| v16 (W20d) | `exfils` (`lang/taint.py`) | a secret that reaches the network (below) |
+
+`lang/taint.py` is `lang.flow`'s value follower started at a source and stopped at a sink.
+`lang.flow` is built never to miss a file write, so it lets values go far (every read of a
+property name in the file, every call's result, every function of a name); started at every
+`fetch` of a bundle it reached every `Function` (the first dev-slice pass: 8 of 2,911
+tarballs, all benign). The taint follower is narrower, each narrowing from a benign live hit:
+an object literal that holds the value carries it but a property name is not followed
+through the file; an unknown call stops the value (only conversions, encodings,
+decompression, decryption and string helpers carry it, `CARRYING_CALLS`); at most four
+bindings between source and sink and 6,000 values a file; `x = value` binds `x` where it is
+declared (minified code declares one short name in many functions), and function names of one
+or two characters are not followed; from the whole environment a variable read carries it
+only when its name is secret-like, and a secret set as an authorization header is a client
+calling its API. A network call is `at_load`'s list read more narrowly as a method: `fetch`
+and `request` of the global object or an HTTP client (not an SDK's `this.request`), an HTTP
+client's `get`/`post`/`put`/`request`, `connect` of `net`/`tls`/a socket (not a database's),
+DNS lookups. When the follower gives up, nothing is found.
+
+**The rules** (MEDIUM, weight 3, but `code.remote-eval` LOW, weight 1; new packages count, and
+on an update only what the previous version's code didn't have):
+
+- **`code.decoded-payload`** (W20a, `rules/decoded.py`): a decoded payload a reviewer must
+  see: any decoded command; a decoded module name for a module that reaches the network, runs
+  processes, reads files, runs code or loads native code; decoded code that uses `network`,
+  `process`, `env-all` or `native`, or names `child_process`, an endpoint, a webhook, a public
+  IP or credential path (`code.folded-indicator`'s patterns), a URL or `npm install`. HIGH
+  (weight 5) when the call runs at load in a file loading or installing the package runs.
+  Files that only hold documentation, tests or examples count only when that code reads them.
+- **`code.download-exec`** (W20b, `ecosystems/npm/rules/download_exec.py`): a runner command
+  in the files loading the package runs or in its `bin` targets that pipes a download into a
+  shell or interpreter (`curl ... | sh`, `irm ... | iex`, `bash -c "$(curl ...)"`), saves a
+  download (`-o`, `-O`, `>`, `-OutFile`, `DownloadFile`) that a command of the same file then
+  runs or makes executable (`chmod` only with an executable mode: `chmod a+r` on a keyring is
+  not), or `npm install`s packages that are not dependencies (`npm.install-download`'s own
+  test). A download alone is not a form. A command whose text the previous version ran gives
+  nothing.
+- **`code.remote-eval`** (W20c, `rules/remote_eval.py`): network data reaches `eval`,
+  `Function`, `vm`'s runners, `new vm.Script` or `_compile`, or is written to a file the same
+  file then loads (`require`, `import`, `fork`). Files that only hold documentation, tests
+  or examples count only when install or load code reads them. **LOW** (weight 1, outside
+  `GENERIC_LOW`): the brief's MEDIUM held only within one review item a day, and the offline
+  replay of four step-3 runs added one (`@ohos-ports/anyproxy`'s rule loader, which downloads
+  a rule file and `require`s it: the shape itself, benign), 6 a day.
+- **`code.load-exfil`** (W20d, `rules/load_exfil.py`): in a file loading or installing the
+  package runs, at load, the whole environment, a secret-like variable (`NPM_TOKEN`,
+  `*_SECRET*`, `*_KEY`, not `*_PUBLIC_KEY`), an identity read (`os.hostname()`, ...) or a
+  credential file (Stage 2's `static.sensitive-path` pattern over the read) reaches a network
+  call. HIGH (weight 5) when the call's destination is one Stage 2 rates MEDIUM or above as a
+  literal IP, an OAST or exfiltration endpoint or a webhook.
+
+**Measurements** (the final code; raw outputs and scripts in the step-4 notes, `w20.md`):
+
+| | `decoded-payload` | `download-exec` | `remote-eval` | `load-exfil` |
+|---|---|---|---|---|
+| DataDog tuning half, rule level (1,725 malicious, read as new packages): fires | 7 (3 HIGH) | 15 | 17 | 260 (16 HIGH) |
+| of which step-3 misses (OSV-labelled) | 2 (1) | 9 (9) | 3 (2) | 6 (6) |
+| the same without samples inspected in the design | 1 (0) | 4 (4) | 2 (1) | 4 (4) |
+| DataDog benign (882 readable) | 0 | 0 | 0 | 0 |
+| tuning half with the pipeline (`eval run --subset tune`, 297 samples any rule fired on): missed -> caught | 1 | 8 | 1 as MEDIUM, 0 as LOW | 0 |
+| development slices (11,677 tarballs, as new packages) | 0 | 2 | 4 | 8 |
+| replay of 4 step-3 runs (4.03 feed-hours): added review items | 0 | 0 | 1 (6 a day) | 0 |
+| brief's budget (items a day) | <= 1 | <= 2 | <= 1 | <= 2 |
+| ships as | MEDIUM / HIGH at load | MEDIUM | **LOW** | MEDIUM / HIGH |
+
+- Together with the pipeline: **+9 tuning-half samples against step 3's dump, 0 lost** (10
+  with `code.remote-eval` as MEDIUM; caught -> missed 0, so no OSV-labelled loss); 4 of the 9
+  are samples no design note inspected (`internallib_v125`, `_v52`, `_v730`, `sysverify`).
+  The rule-level misses the pipeline doesn't gain are never read by Stage 3 there
+  (`cortana-md`, `winston-prisma`, `chai-*`, `jsonlogbundler`, `@uallianceorg/config`) or have
+  no files (`duckdb-wasm`). `duckdb-wasm@1.29.2`'s fire is on Emscripten's own script loader
+  (`readAsync(url).then(data => eval(data))`), which earlier releases have too: not the
+  injected payload.
+- Replay: M2 131.1 -> 137.1 items a day with `code.remote-eval` as MEDIUM (the one item
+  above, reported by it alone, score 7); as LOW its score is 5, under `REPORT_SCORE`, so the
+  shipped rules add 0 (run 042534Z replayed again with the shipped code: 8 releases to review,
+  as without W20).
+- Every development-slice hit is benign. `load-exfil`'s 8 are all updates (an earlier
+  release most likely holds the same flow, which the rule then skips; the slices read every
+  tarball as new): `@wdio/browserstack-service` and `@0ps/localbridge` (the host name in
+  telemetry or a hello message), `@flowselections/...` (API keys sent to their API in a
+  header the `AUTH_HEADER` list doesn't name), `@extenshi/cli` (an analytics key, postinstall
+  telemetry), `apteva` (`os.homedir()` in a download's local path handed to a function the
+  package names `fetch`), and three `@parcha/agentrun-harness-acp` betas (a test agent's
+  `GEMINI_API_KEY`).
+- **Cost.** Stage 3 with a cold cache: 15.72 minutes per feed-hour on the replay (W13's cold
+  extractor v12: 10.43; +51%); warm, 1.44 as before. The flows cost about as much as the
+  base analysis on large bundles (a tree-sitter query traversal is ~3.4 s on a 4.5 MB file);
+  `lang/taint.py` skips files over 4 MiB and files without its words.
 
 ### Files run as code under other names (extractor v11, step 4 W8)
 
@@ -2018,6 +2137,16 @@ fires on no malicious sample
 
 ## Known limits
 
+- The four Stage 3 flows (step 4 W20) read one file at a time. `code.decoded-payload` decodes
+  a literal or what `Folder` folds (a `const`, a `let`/`var` declared once, three names
+  deep); a decoder the file defines itself (`const g = h => Buffer.from(h, "hex")` and then
+  `g("...")`, the DataDog pino clones' writer) is not run, so its text is not decoded.
+  `code.download-exec` reads command text a runner is given; a download done in JavaScript
+  (`https.get` of a zip, `AdmZip`, then `execSync("node x.js")`: `magala`) is not a command.
+  `code.remote-eval` and `code.load-exfil` follow values at most `MAX_HOPS` bindings, through
+  no property name and no unknown call, so a value kept in `this.code` or handed through a
+  helper is lost; a callee reached by a computed key (`require(k[1])[[k[2]]](...)`) is not a
+  network call. All four are upper bounds on new packages and skip what a base already had.
 - `npm.install-script-loader` and `npm.install-script-exfil` are line patterns on script text,
   not a shell parser: a command split over variables (`c=curl; $c ... | sh`), built from a
   `case` table, or started more than `SCRIPT_DEPTH` scripts deep is missed, and a

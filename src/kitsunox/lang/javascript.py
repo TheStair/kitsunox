@@ -94,7 +94,9 @@ from kitsunox.lang.payloads import payloads
 # 14 (step 4 W20b): every command a runner call may run, wherever the call is
 #    (`run_commands`, `lang.at_load.run_commands`), with whether it runs at load.
 # 15 (step 4 W20c): network data that reaches code that runs it (`remote_evals`, `lang.taint`).
-EXTRACTOR_VERSION: Final = 15
+# 16 (step 4 W20d): secrets (the whole environment, a secret-like variable, the machine's
+#    identity, a credential store's file) that reach the network (`exfils`, `lang.taint`).
+EXTRACTOR_VERSION: Final = 16
 
 
 class Extractor:
@@ -221,6 +223,25 @@ class RemoteEval(Record):
     at_load: bool
 
 
+class Exfil(Record):
+    """A secret that reaches the network in one file (step 4 W20d, `lang.taint.exfils`): what
+    it is (`source`: `env` for the whole environment, `env:NAME` for a secret-like variable,
+    `identity:hostname` for a read of the machine's identity, `file` for a read whose path may
+    name a credential store; `source_snippet` is the read with what its named path holds),
+    the call that sends it (`sink`, with its line and code), what that call is told
+    (`destination`: its first argument, folded when it is a constant) and whether the call
+    runs when the file is loaded."""
+
+    source: str
+    source_line: int
+    source_snippet: str
+    sink: str
+    line: int
+    snippet: str
+    destination: str
+    at_load: bool
+
+
 class FileCapabilities(Record):
     language: str
     parse_errors: bool
@@ -255,6 +276,9 @@ class FileCapabilities(Record):
     # Network data that reaches code that runs it (step 4 W20c), one per network call, at most
     # `lang.taint.MAX_SOURCES`.
     remote_evals: tuple[RemoteEval, ...] = ()
+    # Secrets that reach the network (step 4 W20d), one per source, at most
+    # `lang.taint.MAX_SOURCES`.
+    exfils: tuple[Exfil, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -538,6 +562,7 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
         decoded_payloads=_decoded_payloads(tree.root_node, content, language, nested=nested),
         run_commands=_run_commands(tree.root_node, language, content),
         remote_evals=_remote_evals(tree.root_node, content, language),
+        exfils=_exfils(tree.root_node, content, language),
     )
 
 
@@ -555,6 +580,30 @@ def _remote_evals(root: ts.Node, content: bytes, language: str) -> tuple[RemoteE
             at_load=flow.at_load,
         )
         for flow in remote_evals(root, content, language, _language(language)[0])
+    )
+
+
+def _exfils(root: ts.Node, content: bytes, language: str) -> tuple[Exfil, ...]:
+    from kitsunox.lang.taint import SNIPPET_CHARS as TAINT_CHARS  # here: it imports this module
+    from kitsunox.lang.taint import exfils, read_text
+
+    folder = Folder()
+    return tuple(
+        Exfil(
+            source=flow.kind,
+            source_line=flow.source.start_point.row + 1,
+            source_snippet=" ".join(
+                (
+                    read_text(flow.source, folder) if flow.kind == "file" else _text(flow.source)
+                ).split()
+            )[:TAINT_CHARS],
+            sink=flow.sink_name,
+            line=flow.sink.start_point.row + 1,
+            snippet=_snippet(content, flow.sink),
+            destination=flow.destination,
+            at_load=flow.at_load,
+        )
+        for flow in exfils(root, content, language, _language(language)[0])
     )
 
 

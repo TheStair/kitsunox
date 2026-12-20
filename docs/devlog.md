@@ -2,6 +2,70 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-20: step 4 W20: Stage 3 flows (decoded payloads, download-exec, remote eval, load exfiltration)
+
+**Stage(s):** Stage 3 (extractor v13-v16; `lang/payloads.py`, `lang/taint.py`, four rules).
+**Context:** the misses analysis found DataDog samples whose harm is a short path inside one
+file: a base64 literal decoded into `eval` (`math-utils-gava`), `curl ... -o x; chmod +x x;
+./x` in runtime code or a `bin` target (`internallib_*`, `mgc`), `axios.get(...)` whose
+response is `eval`ed (`snore-log`), `process.env` posted at load. No Stage 2 pattern or
+capability delta separates these from ordinary code. W20 is a series, one commit each; each
+rule ships MEDIUM only within its budget of review items a day.
+
+### Decisions
+- **a. `code.decoded-payload`**: the arguments of `eval`, `Function`, `vm`, `_compile`, a
+  command runner and `require` are decoded (a literal through W9's decoder, or a folded
+  `atob`/`fromCharCode`/`Buffer.from`) and the decoded text read with W5's indicators and the
+  extractor. MEDIUM, HIGH at load. Ships MEDIUM (replay 0, dev slices 0).
+- **b. `code.download-exec`**: `install_download`'s command patterns over every runner
+  command in load code and `bin` targets, only new command texts. **A download alone is not a
+  form** (the brief listed `FETCH_COMMAND`): a fetch must be piped to a shell, or saved and
+  then run or made executable (`chmod` only with an executable mode), or be an `npm install`
+  of non-dependencies. Ships MEDIUM (replay 0, dev slices 2).
+- **c, d: a narrower follower than `lang.flow`.** `lang.flow` is built never to miss a file
+  write: started at every `fetch` of a bundle it reached every `Function` (8 of the first
+  2,911 dev-slice tarballs, all benign). `lang/taint.py` subclasses it with narrowings, each
+  from a benign dev-slice hit: objects carry a value but property names are not followed
+  through the file, unknown calls stop it (`CARRYING_CALLS` carry), at most 4 bindings and
+  6,000 steps a file, assignments bind where the name is declared (minified scopes), one- and
+  two-letter function names are not followed, a secret in an authorization header is a client
+  calling its API, public keys are not secrets. `lang.flow` gained four hooks whose defaults
+  keep its behaviour.
+- **c. `code.remote-eval` ships LOW (weight 1).** The replay added one review item
+  (`@ohos-ports/anyproxy`, a proxy whose rule loader downloads a rule file and `require`s it,
+  benign, the shape itself): 6 a day against a budget of 1. As LOW that item's score is 5,
+  under `REPORT_SCORE`. Its one pipeline gain (`snore-log`, score 4 as MEDIUM) is lost with it.
+- **d. `code.load-exfil` ships MEDIUM** on the brief's measure (replay 0 against 2 a day),
+  though the development slices give 8 benign tarballs (below).
+
+### Challenges
+- **Speed.** The first `remote_evals` took 104 s on one bundle: `_Flow.references` searched
+  the whole text for each name. A word index built once per file, a shared function index and
+  a step budget brought the whole tarball from 126 s to 9.4 s. A regex for a name's declaring
+  scope then backtracked without end on large DataDog samples (a faulthandler traceback in the
+  scan); it was replaced by an index of each function's declarations from one tree walk.
+- **The scratch Stage 3 cache is keyed by extractor version only**, so every reading change
+  during development needed the cache deleted before a measurement.
+- **The development slices read every tarball as new.** `load-exfil`'s 8 hits are all
+  updates whose earlier release most likely has the same flow (then the rule is silent), but
+  the replay's 4 feed-hours are too short to bound a rule of 2 a day either way.
+
+### Evaluation snapshot
+- DataDog tuning half, rule level (new packages): fires 7 / 15 / 17 / 260, step-3 misses
+  2 / 9 / 3 / 6; benign 0 of 882. Pipeline (`eval run --subset tune`): **+9, 0 lost** against
+  step 3's dump (decoded 1, download-exec 8, remote-eval 0 as LOW); 4 of the 9 uninspected.
+- Development slices 0 / 2 / 4 / 8 of 11,677 tarballs, all benign. Replay: M2 unchanged as
+  shipped (+1 item with remote-eval MEDIUM).
+- Stage 3 cold: 15.72 minutes per feed-hour (10.43 at W13): +51% on new files.
+
+### Open questions / next steps
+- `load-exfil`'s benign shapes: host name in telemetry, an API key in a header named
+  `X-...-Api-Key`, `os.homedir()` in a local path handed to a function named `fetch`. A week of
+  live findings should decide whether it stays MEDIUM.
+- Not caught: a decoder the file defines itself (the pino clones), a download done in
+  JavaScript then run (`magala`), values kept in `this.x` or handed through a helper, flows
+  across files.
+
 ## 2026-12-19: step 4 W19: the hosted page (`static.html-redirector` v2)
 
 **Stage(s):** Stage 2 (an npm artifact rule, `ecosystems/npm/rules/hosted_page.py`).

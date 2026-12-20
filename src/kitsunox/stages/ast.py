@@ -53,6 +53,7 @@ from kitsunox.lang.javascript import (
     EXTRACTOR_VERSION,
     Capability,
     DecodedPayload,
+    Exfil,
     FileCapabilities,
     FoldedString,
     PackageLoad,
@@ -140,6 +141,11 @@ class PathRemoteEval(Record):
     flow: RemoteEval
 
 
+class PathExfil(Record):
+    path: str
+    flow: Exfil
+
+
 class Profile(Record):
     """Capabilities of one version's code, with where each is used (paths sorted); the
     packages its own files load by name (not files under `node_modules/`), the packages
@@ -149,7 +155,8 @@ class Profile(Record):
     (`FileCapabilities.folded_strings`, step 4 W5), and the text it decodes from literals for
     calls that run it (`FileCapabilities.decoded_payloads`, step 4 W20a), and every command its
     runner calls may run (`FileCapabilities.run_commands`, step 4 W20b), and where network
-    data reaches code that runs it (`FileCapabilities.remote_evals`, step 4 W20c)."""
+    data reaches code that runs it (`FileCapabilities.remote_evals`, step 4 W20c), and where a
+    secret reaches the network (`FileCapabilities.exfils`, step 4 W20d)."""
 
     uses: tuple[PathUse, ...] = ()
     files_parsed: int = 0
@@ -162,6 +169,7 @@ class Profile(Record):
     decoded_payloads: tuple[PathDecoded, ...] = ()
     run_commands: tuple[PathRunCommand, ...] = ()
     remote_evals: tuple[PathRemoteEval, ...] = ()
+    exfils: tuple[PathExfil, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -226,6 +234,7 @@ def profile(
     decoded: list[PathDecoded] = []
     run: list[PathRunCommand] = []
     remote: list[PathRemoteEval] = []
+    sent: list[PathExfil] = []
     packages: list[PathPackage] = []
     bundled: set[str] = set()
     count = errors = 0
@@ -248,6 +257,7 @@ def profile(
         decoded.extend(PathDecoded(path=path, payload=p) for p in result.decoded_payloads)
         run.extend(PathRunCommand(path=path, command=c) for c in result.run_commands)
         remote.extend(PathRemoteEval(path=path, flow=f) for f in result.remote_evals)
+        sent.extend(PathExfil(path=path, flow=f) for f in result.exfils)
         if vendored is None:
             packages.extend(PathPackage(path=path, load=load) for load in result.packages)
     return Profile(
@@ -262,6 +272,7 @@ def profile(
         decoded_payloads=tuple(decoded),
         run_commands=tuple(run),
         remote_evals=tuple(remote),
+        exfils=tuple(sent),
     )
 
 

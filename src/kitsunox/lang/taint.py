@@ -1,11 +1,11 @@
-"""Where a value goes in one JavaScript file: network data into code that runs it (Stage 3, step 4
-W20c).
+"""Where a value goes in one JavaScript file: network data into code that runs it, and secrets
+into the network (Stage 3, step 4 W20c and W20d).
 
-It is `lang.flow`'s value follower (`_Flow`: through expressions, variables by scope,
+Both are `lang.flow`'s value follower (`_Flow`: through expressions, variables by scope,
 return values, parameters of the file's functions and containers) started at a **source** and
 stopped at a **sink** instead of a file write:
 
-- **remote eval** (`remote_evals`). Sources: every call that reaches the network
+- **remote eval** (`remote_evals`, W20c). Sources: every call that reaches the network
   (`network_call`: `fetch`, `axios`, `got`, `needle`, `request`, an HTTP client's
   `get`/`post`/`request`, ...), and the parameters of the callbacks it is given or that a
   method of its value is given (`axios.get(u).then(r => ...)`, `https.get(u, res => ...)`,
@@ -13,6 +13,14 @@ stopped at a **sink** instead of a file write:
   (`lang.effects.CODE_BUILDERS`: `eval`, `Function`, `vm`'s runners, `new vm.Script`,
   `_compile`); or a file write of the value (`writeFile`, `.pipe(createWriteStream(p))`)
   whose path the same file then loads (`require(p)`, `import(p)`, `fork(p)`).
+- **exfiltration** (`exfils`, W20d). Sources: the whole environment (`process.env` as a
+  value), an environment variable whose name is secret-like (`secret_name`: `NPM_TOKEN`,
+  `AWS_SECRET_ACCESS_KEY`, ...), a call reading the machine's identity
+  (`lang.at_load.IDENTITY_CALLS`), and a file read whose path text names a credential store
+  (`CREDENTIAL_WORDS`, a loose test the rule narrows with Stage 2's pattern). Sinks: a call
+  that reaches the network given the value anywhere in its arguments (the URL, the body, an
+  options object), and a socket's or client's `.send(...)` or a request's
+  `.write(...)`/`.end(...)`.
 
 `lang.flow` is built not to miss a write, so it lets values go far: every read of a property
 name anywhere in the file, every call's result, every function of a name. On the live
@@ -26,7 +34,10 @@ follower is narrower (step 4 W20, each from a benign live hit):
 - at most `MAX_HOPS` bindings (a variable, a parameter, a return value) between source and
   sink, and `MAX_FILE_STEPS` values per file for all its sources;
 - `x = value` binds `x` where it is declared, also in `var a, x` (minified code declares one
-  short name in many functions); function names of one or two characters are not followed.
+  short name in many functions); function names of one or two characters are not followed;
+- from the whole environment, a variable read carries it only when its name is secret-like
+  (`env.NODE_ENV` sent is not the environment sent), and a secret set as an authorization
+  header (`AUTH_HEADER`) is a client calling its API, not the secret sent away.
 
 When the follower gives up (`MAX_STEPS`, too many uses of a name, the file's budget) nothing
 is found, where `reaches_write` counts a write. At most `MAX_SOURCES` sources a file, in files
@@ -47,14 +58,15 @@ import tree_sitter as ts
 
 from kitsunox.lang.at_load import (
     HTTP_METHODS,
+    IDENTITY_CALLS,
     NETWORK_FUNCTIONS,
     NETWORK_METHODS,
     load_reach,
 )
 from kitsunox.lang.effects import CODE_BUILDERS
 from kitsunox.lang.flow import MAX_REFERENCES, Write, _Flow
-from kitsunox.lang.fold import FUNCTION_NODES
-from kitsunox.lang.javascript import _scope_node
+from kitsunox.lang.fold import FUNCTION_NODES, Folder
+from kitsunox.lang.javascript import _scope_node, _whole_env
 
 MAX_SOURCES: Final = 16  # sources followed per file and analysis
 # Bindings between a source and a sink: `https.get(u, res => ...)`, `res.on("data", c => ...)`,
@@ -73,7 +85,8 @@ _HTTP_CLIENT: Final = re.compile(
     r"\bhttps?\b|http2|axios|\bgot\b|needle|superagent|undici|\brequest\b|\bky\b",
     re.IGNORECASE,
 )
-# Cheap tests before parsing for a flow: a network word, and a code builder or a write.
+# Cheap tests before parsing for a flow: a network word, and a code builder or a write
+# (remote eval), or a secret source (exfiltration).
 _NETWORK_HINT: Final = re.compile(
     rb"\b(?:fetch|axios|got|needle|request|https?|WebSocket|XMLHttpRequest"
     rb"|lookup|resolve4|connect|createConnection|sendBeacon)\b"
@@ -81,6 +94,9 @@ _NETWORK_HINT: Final = re.compile(
 _EVAL_HINT: Final = re.compile(
     rb"\b(?:eval|Function|runIn\w*Context|compileFunction|Script|_compile)\b"
     rb"|\b(?:writeFile\w*|outputFile\w*|createWriteStream)\b"
+)
+_SECRET_HINT: Final = re.compile(
+    rb"process\.env|\b(?:hostname|userInfo|networkInterfaces|homedir)\b|\breadFile"
 )
 # Calls whose result carries their argument: conversions, encodings, decompression and
 # decryption, string and object helpers. `lang.flow` lets any call it doesn't know carry its
@@ -98,6 +114,27 @@ CONTENT_WRITES: Final = frozenset(
     {"writeFile", "writeFileSync", "outputFile", "outputFileSync", "appendFile",
      "appendFileSync"}
 )  # fmt: skip
+FILE_READS: Final = frozenset({"readFile", "readFileSync"})
+# Words of a file path that may name a credential store (the rule applies Stage 2's own
+# pattern, `static.sensitive-path`, to the read's text).
+CREDENTIAL_WORDS: Final = re.compile(
+    r"npmrc|\.ssh|id_rsa|id_ed25519|\.aws|credentials|_history|\.docker|\.kube|Login Data"
+    r"|Local State|gcloud|wallet|Keychains|/etc/shadow|\.netrc|\.pypirc",
+    re.IGNORECASE,
+)
+# Not `SESSION`: a session id names a conversation, not a credential (live dev slice:
+# `CLAUDE_CODE_SESSION_ID` sent to a local proxy).
+_SECRET_WORDS: Final = frozenset(
+    {"TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASS", "KEY", "APIKEY", "CREDENTIAL",
+     "CREDENTIALS", "AUTH", "PRIVATE", "COOKIE"}
+)  # fmt: skip
+# A public key, a publishable key: meant to be shared (`FOUNDRY_PUBLIC_KEY`, live dev slice).
+_PUBLIC_WORDS: Final = frozenset({"PUBLIC", "PUB", "PUBLISHABLE"})
+AUTH_HEADER: Final = re.compile(
+    r"(?i)authorization|proxy-authorization|x-api-key|api-key|apikey|x-auth-token|auth-token"
+    r"|private-token|x-access-token|x-token|token|x-license-key|license-key"
+)
+_REQUEST_OBJECT: Final = re.compile(r"(?i)req|request|socket|client|conn|ws\b|sock")
 NETWORK_NAMES: Final = NETWORK_FUNCTIONS | NETWORK_METHODS | HTTP_METHODS
 
 
@@ -106,9 +143,11 @@ def _names(names: frozenset[str]) -> str:
 
 
 _SOURCE_QUERY: Final = f"""
+((member_expression object: (identifier) @object property: (property_identifier) @env) @env_node
+ (#eq? @object "process") (#eq? @env "env"))
 ((call_expression
   function: [(identifier) @name (member_expression property: (property_identifier) @name)]) @call
- (#any-of? @name {_names(NETWORK_NAMES)}))
+ (#any-of? @name {_names(NETWORK_NAMES | IDENTITY_CALLS | FILE_READS)}))
 ((new_expression constructor: (identifier) @name) @call
  (#any-of? @name "WebSocket" "XMLHttpRequest"))
 """
@@ -117,6 +156,18 @@ _SOURCE_QUERY: Final = f"""
 @cache
 def _source_query(language: ts.Language) -> ts.Query:
     return ts.Query(language, _SOURCE_QUERY)
+
+
+def secret_name(name: str) -> bool:
+    """An environment variable name that holds a secret: one of `_SECRET_WORDS` among its
+    `_`-separated words (`NPM_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `OPENAI_API_KEY`), or `TOKEN`,
+    `SECRET` or `PASSWORD` anywhere in it; not a public one (`_PUBLIC_WORDS`).
+    `npm_package_author_name` is not one."""
+    upper = name.upper()
+    words = set(re.split(r"[^A-Z0-9]+", upper))
+    if words & _PUBLIC_WORDS:
+        return False
+    return bool(words & _SECRET_WORDS) or any(w in upper for w in ("TOKEN", "SECRET", "PASSWORD"))
 
 
 def _text(node: ts.Node | None) -> str:
@@ -397,10 +448,45 @@ class _RemoteEval(_Taint):
         return None
 
 
+class _Exfil(_Taint):
+    def __init__(self, content: bytes, language: str, shared: _Shared, kind: str) -> None:
+        super().__init__(content, language, shared)
+        self.kind = kind
+
+    def through_property(self, name: str) -> bool:
+        """A secret variable set as an authorization header (`headers: { Authorization:
+        "Bearer " + token }`) is how a client calls the API the secret is for, not the secret
+        sent away (live dev slices: a license check, a GitHub client)."""
+        return not (self.kind.startswith("env:") and AUTH_HEADER.fullmatch(name))
+
+    def member(self, member: ts.Node) -> bool:
+        """From the whole environment, one variable is the value only when its name is
+        secret-like: `env.NODE_ENV` sent is not the environment sent."""
+        if self.kind != "env":
+            return True
+        if member.type == "member_expression":
+            name = _text(member.child_by_field_name("property"))
+        else:
+            index = member.child_by_field_name("index")
+            if index is None or index.type != "string":
+                return True
+            name = _text(index).strip("\"'`")
+        return secret_name(name)
+
+    def is_sink(self, call: ts.Node, receiver: str, name: str, index: int) -> bool:
+        if network_call(call):
+            return True
+        if name == "send":  # a socket's or a client's, not Electron's `webContents.send`
+            return bool(_REQUEST_OBJECT.search(receiver))
+        return name in ("write", "end") and bool(_REQUEST_OBJECT.search(receiver))
+
+
 @dataclass(frozen=True)
 class Flow:
-    """A source's value reaching a sink in one file: the source's kind, the source and sink
-    nodes, the sink's name, what the sink is told, the form (`eval` or `write-load`) and
+    """A source's value reaching a sink in one file: the source's kind (`remote-eval`: the
+    network; exfiltration: `env`, `env:NAME`, `identity:hostname`, `file`), the source and sink
+    nodes, the sink's name, what the sink is told (for exfiltration, the network call's first
+    argument, folded when it is a constant), the form (`eval`, `write-load` or `send`) and
     whether the sink runs at load."""
 
     kind: str
@@ -415,7 +501,10 @@ class Flow:
 def _sources(root: ts.Node, language: ts.Language) -> list[tuple[str, ts.Node]]:
     out: list[tuple[str, ts.Node]] = []
     for _, match in ts.QueryCursor(_source_query(language)).matches(root):
-        out.append(("call:" + _text(match["name"][0]), match["call"][0]))
+        if "env_node" in match:
+            out.append(("env", match["env_node"][0]))
+        else:
+            out.append(("call:" + _text(match["name"][0]), match["call"][0]))
     return sorted(out, key=lambda item: item[1].start_byte)
 
 
@@ -425,7 +514,7 @@ def remote_evals(root: ts.Node, content: bytes, language: str, grammar: ts.Langu
         _NETWORK_HINT.search(content) and _EVAL_HINT.search(content)
     ):
         return []
-    sources = [n for _, n in _sources(root, grammar) if network_call(n)]
+    sources = [n for kind, n in _sources(root, grammar) if kind != "env" and network_call(n)]
     out: list[Flow] = []
     runs: Callable[[ts.Node], bool] | None = None
     shared = _Shared()
@@ -442,3 +531,63 @@ def remote_evals(root: ts.Node, content: bytes, language: str, grammar: ts.Langu
         runs = runs or load_reach(root, grammar)
         out.append(Flow("network", source, sink, _callee(sink)[1], "", form, runs(sink)))
     return out
+
+
+def exfils(root: ts.Node, content: bytes, language: str, grammar: ts.Language) -> list[Flow]:
+    """Secrets that reach the network (module docstring), one flow per source."""
+    if len(content) > MAX_TAINT_BYTES or not (
+        _NETWORK_HINT.search(content) and _SECRET_HINT.search(content)
+    ):
+        return []
+    folder = Folder()
+    sources: list[tuple[str, ts.Node]] = []
+    for kind, node in _sources(root, grammar):
+        if kind == "env":
+            if (env := _env_source(node)) is not None:
+                sources.append(env)
+            continue
+        name = kind.removeprefix("call:")
+        if name in IDENTITY_CALLS and node.type == "call_expression":
+            sources.append((f"identity:{name}", node))
+        elif name in FILE_READS and CREDENTIAL_WORDS.search(read_text(node, folder)):
+            sources.append(("file", node))
+    out: list[Flow] = []
+    runs: Callable[[ts.Node], bool] | None = None
+    shared = _Shared()
+    for kind, source in sources[:MAX_SOURCES]:
+        flow = _Exfil(content, language, shared, kind)
+        flow.roots[PATH] = root
+        sink = flow.follow(source)
+        if sink is None:
+            continue
+        runs = runs or load_reach(root, grammar)
+        given = _arguments(sink)
+        destination = (folder.value(given[0]) or _text(given[0])) if given else ""
+        name, cut = _callee(sink)[1], destination[:SNIPPET_CHARS]
+        out.append(Flow(kind, source, sink, name, cut, "send", runs(sink)))
+    return out
+
+
+def _env_source(node: ts.Node) -> tuple[str, ts.Node] | None:
+    """`process.env` as a source: the whole environment, or one secret-like variable
+    (`process.env.NPM_TOKEN`, `process.env["NPM_TOKEN"]`); None for any other variable."""
+    parent = node.parent
+    if parent is not None and parent.child_by_field_name("object") == node:
+        if parent.type == "member_expression":
+            name = _text(parent.child_by_field_name("property"))
+        elif parent.type == "subscript_expression":
+            name = _text(parent.child_by_field_name("index")).strip("\"'`")
+        else:
+            return None
+        return (f"env:{name}", parent) if secret_name(name) else None
+    return ("env", node) if _whole_env(node) else None
+
+
+def read_text(call: ts.Node, folder: Folder) -> str:
+    """A file read's text, with what a named path holds (`readFileSync(p)` after `const p =
+    path.join(home, ".npmrc")`): where the rule looks for a credential store's path."""
+    texts = [_text(call)]
+    for argument in _arguments(call)[:1]:
+        if argument.type == "identifier" and (value := folder.binding(argument)) is not None:
+            texts.append(_text(value))
+    return " ".join(texts)
