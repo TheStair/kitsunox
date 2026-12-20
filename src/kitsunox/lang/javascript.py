@@ -93,7 +93,8 @@ from kitsunox.lang.payloads import payloads
 #    the decoded code itself uses.
 # 14 (step 4 W20b): every command a runner call may run, wherever the call is
 #    (`run_commands`, `lang.at_load.run_commands`), with whether it runs at load.
-EXTRACTOR_VERSION: Final = 14
+# 15 (step 4 W20c): network data that reaches code that runs it (`remote_evals`, `lang.taint`).
+EXTRACTOR_VERSION: Final = 15
 
 
 class Extractor:
@@ -204,6 +205,22 @@ class RunCommand(Record):
     at_load: bool
 
 
+class RemoteEval(Record):
+    """Network data that reaches code that runs it, in one file (step 4 W20c,
+    `lang.taint.remote_evals`): the sink (`eval`, `Function`, `runInThisContext`, `_compile`,
+    ...; for `write-load`, the call that loads the written file), the form (`eval`: the data
+    is run; `write-load`: written to a file the same file then loads), where the sink is, the
+    network call it came from, and whether the sink runs when the file is loaded."""
+
+    sink: str
+    form: str
+    line: int
+    snippet: str
+    source_line: int
+    source_snippet: str
+    at_load: bool
+
+
 class FileCapabilities(Record):
     language: str
     parse_errors: bool
@@ -235,6 +252,9 @@ class FileCapabilities(Record):
     # Every command a runner call may run, wherever the call is (step 4 W20b): each distinct
     # (text, line) once, in source order, at most MAX_RUN_COMMANDS.
     run_commands: tuple[RunCommand, ...] = ()
+    # Network data that reaches code that runs it (step 4 W20c), one per network call, at most
+    # `lang.taint.MAX_SOURCES`.
+    remote_evals: tuple[RemoteEval, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -517,6 +537,24 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
         local_loads=_local_loads(loads, content),
         decoded_payloads=_decoded_payloads(tree.root_node, content, language, nested=nested),
         run_commands=_run_commands(tree.root_node, language, content),
+        remote_evals=_remote_evals(tree.root_node, content, language),
+    )
+
+
+def _remote_evals(root: ts.Node, content: bytes, language: str) -> tuple[RemoteEval, ...]:
+    from kitsunox.lang.taint import remote_evals  # here: `lang.taint` imports this module
+
+    return tuple(
+        RemoteEval(
+            sink=flow.sink_name,
+            form=flow.form,
+            line=flow.sink.start_point.row + 1,
+            snippet=_snippet(content, flow.sink),
+            source_line=flow.source.start_point.row + 1,
+            source_snippet=_snippet(content, flow.source),
+            at_load=flow.at_load,
+        )
+        for flow in remote_evals(root, content, language, _language(language)[0])
     )
 
 
