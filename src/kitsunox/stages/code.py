@@ -4,6 +4,8 @@ use. Kept apart from `stages/ast.py`, which is ecosystem-agnostic."""
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from typing import Final
 
 import httpx
@@ -13,6 +15,7 @@ from kitsunox.core.run import DataDir
 from kitsunox.ecosystems.npm.code_files import code_files
 from kitsunox.ecosystems.npm.entry import load_sources
 from kitsunox.ecosystems.npm.install import gyp_commands, install_sources
+from kitsunox.ecosystems.npm.links import FileKeySink
 from kitsunox.ecosystems.npm.registry import NpmEcosystem
 from kitsunox.ecosystems.npm.rules.download_exec import RULES as NPM_DOWNLOAD_EXEC_RULES
 from kitsunox.ecosystems.npm.rules.install_code import RULES as NPM_CODE_RULES
@@ -33,7 +36,11 @@ from kitsunox.rules.load_exfil import RULES as LOAD_EXFIL_RULES
 from kitsunox.rules.remote_eval import RULES as REMOTE_EVAL_RULES
 from kitsunox.stages.ast import CodeRule, record_ast
 from kitsunox.stages.funnel import FunnelMode
+from kitsunox.stages.links import LinkStore
+from kitsunox.util.files import atomic_write
 
+# Stage 3's link-store counts, next to `ast.jsonl`.
+AST_LINKS: Final = "ast-links.json"
 CODE_RULES: Final[tuple[CodeRule, ...]] = (
     *GENERIC_CODE_RULES,
     *FOLDED_RULES,
@@ -63,7 +70,11 @@ def run_code_stage(
     client: httpx.Client | None = None,
     funnel: FunnelMode = "shadow",
 ) -> tuple[PackageBatch, ...]:
-    return record_ast(
+    """Stage 3 on the run, then the role-file keys it collected into the link store (step 4
+    W23, `stages/links.py`), counted in `ast-links.json` (`files`, or the store's `error`: a
+    store that can't be written loses this run's keys, never the stage)."""
+    sink = FileKeySink()
+    batches = record_ast(
         data,
         run_id,
         NpmEcosystem,
@@ -75,4 +86,13 @@ def run_code_stage(
         workers=workers,
         client=client,
         mode=funnel,
+        links=sink,
     )
+    info: dict[str, object] = {"files": 0, "error": None}
+    try:
+        with LinkStore(data.links_db) as store:
+            info["files"] = store.add_files(sink.taken())
+    except sqlite3.Error as exc:
+        info["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    atomic_write(data.run_dir(run_id) / AST_LINKS, json.dumps(info, indent=2).encode())
+    return batches

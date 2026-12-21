@@ -138,6 +138,7 @@ uv run kitsunox eval build <name> && uv run kitsunox eval run <name> --predictor
 uv run kitsunox eval split <name>                  # step 4 tuning / held-out halves (decision 0032); then eval run --subset tune|held,
                                                    # --samples-file, --osv-labels, --inspected; held-out samples need --looks-log + --look-note
 uv run kitsunox eval redecide <name> --remove RULE[:unchanged] [--demote ...] [--weak ...] [--low-cap-all] [--low-only-mode 0028|J|K2]   # cuts re-decided from the full dump
+uv run kitsunox eval links <name> [--pass] [--code-medium]   # step 4 W23: the link store replayed over the dataset in time order (decision 0037)
 uv run kitsunox replay copy --data-dir DATA --to COPY   # step 4 W2: copy finished runs out for offline replays (read-only on DATA)
 uv run kitsunox replay run --copy COPY --to WS --label NAME --tier sample --next 1   # one copied run re-scored offline
 uv run kitsunox replay summary WS [--against BASE_WS] --out FILE.json   # M1/M2, rules, added/removed, labels (decision 0032)

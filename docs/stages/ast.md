@@ -2260,6 +2260,21 @@ fires on no malicious sample
 (the pre-filter `ddfire.py` over all 2,319 malicious samples with an install hook: it fires on
 2 Baileys forks before the engine guard, 0 after).
 
+## Link store keys (step 4 W23)
+
+Stage 3 hands every version it analyses to a `LinkSink` (`analyse_batch(links=...)`; npm's is
+`ecosystems.npm.links.FileKeySink`), with its tree and the previous release's role-file
+hashes when that release's files were loaded. The sink keeps the version's **new or changed
+role files** (`role_files`: the files the install hooks run, the `main`/`exports` entry, the
+`bin` targets) with a code sketch (`util/sketch.py`: raw SHA-256; the hash of the
+identifier-normalised token stream; a 64-bin one-permutation MinHash over 5-token shingles,
+16 bands of 4) when the file has at least 30 tokens, and their strong endpoints
+(`stages.links.endpoint_keys`), plus the endpoints in changed install-hook command lines
+(path `package.json#hooks`). Files over 1 MiB keep only their raw hash. `run_code_stage`
+writes them to `data/links.sqlite` after the stage, in one transaction, and records the count
+(or the store's error) in `ast-links.json`. Findings, decisions and `ast.jsonl` don't change
+([decision 0037](../decisions/0037-campaign-links.md)).
+
 ## Evaluation
 
 `day1` (sha256 `d99626981ae6`), 2026-10-28:

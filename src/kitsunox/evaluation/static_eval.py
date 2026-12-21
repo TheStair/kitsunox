@@ -44,6 +44,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Final, override
 
+import httpx
 from pydantic import Field
 
 from kitsunox.core.models import (
@@ -224,7 +225,15 @@ class StaticRules:
     include_stage3 = False
     capped = False
 
-    def __init__(self, data: DataDir, external: list[ExternalSampleSet]) -> None:
+    def __init__(
+        self,
+        data: DataDir,
+        external: list[ExternalSampleSet],
+        *,
+        client: httpx.Client | None = None,
+    ) -> None:
+        """`client`: the tarball fetcher's (e.g. `util.http.OfflineNetwork`'s, so only the
+        evaluation's cache answers)."""
         root = data.root / "eval" / "tarballs"
         self.data = data
         self.npm = NpmEcosystem(
@@ -233,6 +242,7 @@ class StaticRules:
                 snapshot=Snapshot(),
                 mode=FetchMode.RECORD,
                 immutable_index=root / "http-immutable",
+                client=client,
             )
         )
         self.cache = ContentCache(data.cache_db("static"), STATIC_RULES)
@@ -369,6 +379,17 @@ class StaticRules:
             # 0021, option B: partial reads change nothing for a version read whole).
             base = as_read(change.previous, base)
         return new, base
+
+    def sample_files(
+        self, change: Change, sample: EvalSample
+    ) -> tuple[Tree | Unavailable, Tree | Unavailable]:
+        """The sample's files and its previous release's, as the stages read them (`_files`):
+        `eval links` (step 4 W23) reads role files from them."""
+        return self._files(change, sample)
+
+    def note(self, key: str) -> None:
+        """Count something that happened to a sample in `notes`."""
+        self._note(key)
 
     def _new_tree(self, change: Change, sample: EvalSample) -> ArtifactTree | Unavailable:
         label = next((i for i in sample.label_ids if i in self.zip_blobs), None)

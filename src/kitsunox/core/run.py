@@ -201,6 +201,11 @@ class DataDir:
         `cache/static.sqlite`. `cache/` may be a symlink to a disk that is wiped at times."""
         return self.root / "cache" / f"{name}.sqlite"
 
+    @property
+    def links_db(self) -> Path:
+        """The link store (`stages/links.py`, step 4 W23): not a cache, it holds seeds."""
+        return self.root / "links.sqlite"
+
     def checkpoint_path(self, ecosystem: str) -> Path:
         return self.root / "state" / f"{ecosystem}.json"
 

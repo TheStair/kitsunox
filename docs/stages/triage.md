@@ -116,6 +116,20 @@ watchlist and the lookups; no repository comparison, follow-on or git dependenci
   intel findings equal those of the live Stage 4 on all 86,119 versions of the 16 runs of
   2026-12-17 (957 intel findings, every moved rule among them).
 
+## Link store (step 4 W23)
+
+After the intel rules, Stage 1 writes every triaged release to the link store
+(`data/links.sqlite`, [decision 0037](../decisions/0037-campaign-links.md); `record_links`):
+package, version, publish time, the run and when it was first seen, whether the package is
+new-like (here: a first release; Stage 4 marks the reported updates of young packages), and
+its account keys (`ecosystems/npm/links.py`, `account_keys`): the publisher unless the release
+came through trusted publishing, and the `_npmUser` and maintainer e-mail addresses,
+normalised (`normalise_email`: lower case, `+tag` dropped, Gmail dots dropped and
+`googlemail.com` folded into `gmail.com`; no-reply, OIDC and `npmjs.com` addresses and npm's
+own accounts dropped). Nothing in Stage 1's output changes. `triage.json` `links` counts the
+releases written, or names the store's `error` (a store that can't be written loses the run's
+keys, never the stage). Stage 4 reads the store ([correlate](correlate.md#campaign-links-campaign-stage-version-32)).
+
 ## Gate 1 (decision 0030)
 
 Since step 3 W5 ([decision 0030](../decisions/0030-funnel-gates-and-audit-sample.md)),

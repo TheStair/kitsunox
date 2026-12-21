@@ -6,9 +6,10 @@ malware, provenance and the declared dependencies' lookups are Stage 1's since s
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Executor
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
 
@@ -23,7 +24,10 @@ from kitsunox.ecosystems.npm.rules.correlate import RULES as NPM_CORRELATION_RUL
 from kitsunox.ecosystems.npm.rules.git_dependency import RULES as GIT_DEPENDENCY_RULES
 from kitsunox.ecosystems.npm.rules.metadata import is_registry_spec, runtime_dependencies, scripts
 from kitsunox.ecosystems.npm.rules.obfuscation_only import RULES as OBFUSCATION_ONLY_RULES
+from kitsunox.evaluation.labels import LabelSet
 from kitsunox.githost.github import GitHub
+from kitsunox.reporting.verdicts import read_verdicts
+from kitsunox.rules.campaign import RULES as CAMPAIGN_RULES
 from kitsunox.rules.follow_on import FollowOnRelease
 from kitsunox.rules.partial import omitted_files
 from kitsunox.rules.repo import RULES as REPO_RULES
@@ -43,8 +47,9 @@ from kitsunox.stages.correlate import (
 from kitsunox.stages.funnel import FunnelMode
 from kitsunox.stages.gitdeps import NpmGitDependencyLookup
 from kitsunox.stages.intel import NPM as NPM
-from kitsunox.stages.intel import NpmDependencyLookup, dependency_cap, intel_info
+from kitsunox.stages.intel import NpmDependencyLookup, dependency_cap, intel_info, run_labels
 from kitsunox.stages.intel import run_watchlist as run_watchlist
+from kitsunox.stages.links import CampaignLink, LinkStore, seeds_from_verdicts
 from kitsunox.stages.repo import (
     NetworkRequests,
     RepoComparison,
@@ -55,7 +60,7 @@ from kitsunox.stages.repo import (
     with_trust,
 )
 from kitsunox.stages.static import ArtifactFiles, Unavailable
-from kitsunox.stages.triage import at_least
+from kitsunox.stages.triage import FirstRelease, at_least, recorded_first_releases
 from kitsunox.util.http import FetchError, FetchMode, HttpFetcher, Snapshot, TransientFetchError
 
 CORRELATION_RULES: Final[tuple[CorrelationRule, ...]] = (
@@ -63,6 +68,8 @@ CORRELATION_RULES: Final[tuple[CorrelationRule, ...]] = (
     *REPO_RULES,
     *GIT_DEPENDENCY_RULES,
     FollowOnRelease(),
+    # Only in the campaign pass (`ctx.campaign`, step 4 W23).
+    *CAMPAIGN_RULES,
     # Last: it reads every other rule's findings (`npm.obfuscation-only`).
     *OBFUSCATION_ONLY_RULES,
 )
@@ -249,6 +256,62 @@ def _index_entries(index: Path) -> list[ReportedRelease]:
         return []
 
 
+class StoreCampaign:
+    """npm's `CampaignLookup` (step 4 W23): the data directory's link store, its seeds made
+    again from the verdict log first (`seeds_from_verdicts`: our own `malicious` verdicts, with
+    when each was recorded and, if changed, when), and the run's packuments for whether a
+    reported release's package was new (`ecosystems.npm.links.new_like`). A store that can't be
+    read or written links nothing this run; the error goes to `correlate.json`."""
+
+    def __init__(
+        self,
+        data: DataDir,
+        first_release: FirstRelease | None,
+        labels: Callable[[], LabelSet | None] = lambda: None,
+    ) -> None:
+        self.data = data
+        self.first_release = first_release
+        self.labels = labels
+        self.info: dict[str, object] = {"seeds": 0, "active_seeds": 0, "error": None}
+
+    def __call__(
+        self, releases: Sequence[tuple[str, str]], as_of: datetime
+    ) -> Mapping[tuple[str, str], tuple[CampaignLink, ...]]:
+        records = [(r.name, r.version, r.verdict, r.at) for r in read_verdicts(self.data.root, NPM)]
+        try:
+            with LinkStore(self.data.links_db) as store:
+                self.info["seeds"] = store.replace_seeds(seeds_from_verdicts(records))
+                active = len(store.active_seeds(as_of))
+                self.info["active_seeds"] = active
+                if not active:
+                    return {}
+                # Loaded only with seeds: OSV-labelled releases never make a key generic.
+                labels = self.labels()
+                self.info["labels"] = labels.id if labels is not None else None
+
+                def labelled(name: str, version: str) -> bool:
+                    return labels is not None and bool(labels.covering(name, version, as_of))
+
+                return store.links(releases, as_of, labelled)
+        except sqlite3.Error as exc:
+            self.info["error"] = f"{type(exc).__name__}: {exc}"[:300]
+            return {}
+
+    def reported(self, releases: Sequence[tuple[str, str]]) -> None:
+        if self.first_release is None or not releases:
+            return
+        first = self.first_release
+        known = [(name, version, first(name)) for name, version in releases]
+        try:
+            with LinkStore(self.data.links_db) as store:
+                self.info["new_like_marked"] = store.mark_new_like(known)
+        except sqlite3.Error as exc:
+            self.info["error"] = f"{type(exc).__name__}: {exc}"[:300]
+
+    def stats(self) -> Mapping[str, object]:
+        return dict(self.info)
+
+
 def run_correlate_stage(
     data: DataDir,
     run_id: str,
@@ -319,6 +382,11 @@ def run_correlate_stage(
                 salt=data.audit_salt(),
                 mode=funnel,
                 timings=timings,
+                campaign=StoreCampaign(
+                    data,
+                    recorded_first_releases(data.blobs, run_dir),
+                    lambda: run_labels(data, manifest),
+                ),
             )
     finally:
         fetcher.close()

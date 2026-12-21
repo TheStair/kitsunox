@@ -399,6 +399,20 @@ LoadEntries = SourcesOf
 MAX_INSTALL_FILE_BYTES: Final = 256 * 1024  # of each install file kept for the diff
 
 
+class LinkSink(Protocol):
+    """Where Stage 3 hands each version it reads for the link store (step 4 W23,
+    `stages/links.py`; npm: `ecosystems.npm.links.FileKeySink`). `base` gives what a later
+    version is compared with (its role files' hashes); the call records the version's new or
+    changed role files against its previous release's `base` (None: no base). Must be
+    thread-safe."""
+
+    def base(self, tree: Tree, /) -> Mapping[str, str]: ...
+
+    def __call__(
+        self, snapshot: VersionSnapshot, tree: Tree, base: Mapping[str, str] | None, /
+    ) -> None: ...
+
+
 @dataclass(frozen=True)
 class Reading:
     """One version's code as Stage 3 reads it: its profile, its install code's profile and
@@ -501,6 +515,7 @@ def analyse_batch(
     threshold: Severity = DEFAULT_THRESHOLD,
     salt: bytes = TEST_SALT,
     mode: FunnelMode = "shadow",
+    links: LinkSink | None = None,
 ) -> PackageBatch:
     """Run Stage 3 on a batch. Each version is compared with its `change.previous` (the base,
     or an earlier version in the batch), so a capability is attributed to the version that
@@ -517,10 +532,14 @@ def analyse_batch(
     `threshold`. `salt`: the audit draw's. In enforce `mode` a version an earlier gate stopped
     (`funnel.stage4_exit`: a drop no audit draw carries on, or no files) is not analysed and
     passes through as it came, with no Stage 3 decision; it is loaded only as a later
-    version's previous release. `code_files`: the ecosystem's `CodeFiles` (step 4 W8)."""
+    version's previous release. `code_files`: the ecosystem's `CodeFiles` (step 4 W8).
+    `links` (step 4 W23): each version analysed is handed to it with its tree and its previous
+    release's `LinkSink.base` (None when that release's files weren't loaded); findings don't
+    change."""
     ecosystem = Ecosystem(install_entries, load_entries, code_files)
     readings: dict[str, Reading] = {}
     unavailable: set[str] = set()
+    link_bases: dict[str, Mapping[str, str]] = {}
 
     def load(snapshot: VersionSnapshot) -> None:
         tree = trees(snapshot)
@@ -528,6 +547,8 @@ def analyse_batch(
             unavailable.add(snapshot.ref.version)
             return
         readings[snapshot.ref.version] = read(tree, cache, ecosystem, snapshot.manifest, load=False)
+        if links is not None:
+            link_bases[snapshot.ref.version] = links.base(tree)
 
     if batch.base is not None:
         load(batch.base)
@@ -581,6 +602,9 @@ def analyse_batch(
         )
         updated.append(_gated(_with(candidate, findings, decision), salt))
         readings[snapshot.ref.version] = reading
+        if links is not None:
+            links(snapshot, tree, link_bases.get(previous.ref.version) if previous else None)
+            link_bases[snapshot.ref.version] = links.base(tree)
     return batch.model_copy(update={"versions": tuple(updated)})
 
 
@@ -683,12 +707,13 @@ def ast_run(
     workers: int = 8,
     salt: bytes = TEST_SALT,
     mode: FunnelMode = "shadow",
+    links: LinkSink | None = None,
 ) -> tuple[PackageBatch, ...]:
     """Stage 3 over a run that Stage 2 has processed: reads `static.jsonl`, writes `ast.jsonl`
     (the same batches in the same order, with Stage 3 findings and decisions, gate 3's
     included). `files` must be thread-safe; parsers are per thread. `salt`: the audit
     draw's. `mode`: the funnel's (enforce: only what gate 2 or an audit let through is
-    analysed, `analyse_batch`)."""
+    analysed, `analyse_batch`). `links`: the link store's writer (`analyse_batch`)."""
     lines = [line for line in (run_dir / "static.jsonl").read_bytes().splitlines() if line]
     with ThreadPoolExecutor(max_workers=workers) as pool:
         batches = tuple(
@@ -704,6 +729,7 @@ def ast_run(
                     code_files=code_files,
                     salt=salt,
                     mode=mode,
+                    links=links,
                 ),
                 lines,
             )
@@ -725,8 +751,10 @@ def record_ast(
     workers: int = 8,
     client: httpx.Client | None = None,
     mode: FunnelMode = "shadow",
+    links: LinkSink | None = None,
 ) -> tuple[PackageBatch, ...]:
-    """Stage 3 on a run Stage 2 has processed (`mode`: the funnel's, `ast_run`). Tarballs come
+    """Stage 3 on a run Stage 2 has processed (`mode`: the funnel's, `ast_run`; `links`: the
+    link store's writer, which the caller empties into the store). Tarballs come
     from the blob store through the immutable index (Stage 2 fetched and recorded them);
     anything not there is fetched but not recorded, since Stage 2's snapshot is what retention
     keeps. The caller holds the lock."""
@@ -751,6 +779,7 @@ def record_ast(
             workers=workers,
             salt=data.audit_salt(),
             mode=mode,
+            links=links,
         )
     finally:
         cache.close()

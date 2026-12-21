@@ -2,6 +2,69 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-21: step 4 W23: campaign links (link store, `campaign.*`, same-run pass)
+
+**Stage(s):** Stage 1 (writes releases and accounts), Stage 3 (writes role files), Stage 4
+(the campaign pass, `STAGE_VERSION` 32), `collect` (retention), evaluation (`eval links`).
+**Context:** analysis 4 found that releases we catch share an account, a role file or an
+endpoint with many DataDog samples we miss. The brief's W23: a link store fed by the stages,
+seeded only by our own `malicious` verdicts (owner question 4, decision 0016 intact), and
+three MEDIUM/LOW rules naming the seed. [Decision 0037](decisions/0037-campaign-links.md).
+
+### Decisions
+- **One SQLite store, two writers, one reader.** Stage 1 writes every triaged release and its
+  normalised account keys; Stage 3 hands each version it reads to a sink that keeps new or
+  changed role files (hashes, identifier-normalised hash, MinHash bands) and strong endpoints;
+  Stage 4 syncs seeds from the verdict log and runs a campaign pass after the follow-on pass.
+  A store error costs links, never a stage.
+- **One-permutation MinHash instead of bottom-64** (the brief's): bands cut from two bottom-k
+  lists don't line up position by position. 64 bins, 16 bands of 4, the same size.
+- **Account links only from new-like seeds** (a first release, or a package at most 30 days
+  old), 0-90 days after the seed. `NEW_PACKAGE_DAYS` 30 was chosen on the tuning half: 90 and
+  365 days gain nothing; "any package" adds 10 samples without an OSV record.
+- **Document frequency for code and endpoints only;** OSV-labelled releases don't count as
+  "unlabelled" (read only when there are seeds). For accounts the new-like rule does the job:
+  under "not a seed" an attacker's uncaught packages would make the attacker's own account
+  generic.
+- **`campaign.code` ships LOW 1** (the brief), `campaign.account` and `campaign.endpoint`
+  MEDIUM 3.
+- **Registry placeholders are not recorded** (found on the replay's stress proxy: a staged
+  package's `0.0.0-stage` placeholder linked to its siblings).
+
+### Challenges
+- **The evaluation was slow.** Reading the keys of 4,750 samples (zips and tarballs) takes
+  ~31 min, and the first replay built a lookup per sample over ~1,500 seeds and recomputed a
+  global "shares a key" set after each new seed (GBs of SQLite temp writes).
+  - **Resolution:** the key store is cached per dataset (`keyed_store`), the lookup is a
+    reusable `Linker` (seeds read once, `as_of` applied per lookup, document-frequency matches
+    cached), and the "shares a key" set grows per seed. A run now takes ~45 s.
+- **The gain is far below the brief's.** See below; the tuning-half diagnosis says why.
+
+### Evaluation snapshot
+- DataDog `baseline-1217` (against step 3's dump; held-out looks 6 and 7, aggregates only):
+  strict (shipped) +11 (9 OSV-labelled): tune +2, held +9; with the same-run pass +15 (12):
+  tune +5, held +10. 0 benign samples linked, 0 dropped. **Brief: >= +37 (+47): missed.**
+  `campaign.code` MEDIUM would give tune +10 (+13 with the pass).
+- Why (tuning half): of 222 misses, 102 share a key with some seed; 53 of them only with a seed
+  that came later (a look-back list, not built), 15 only by an account whose seed was not
+  new-like, 8 only within their own package (the follow-on pass's job); 10 link, 8 of them by
+  code only (LOW). The document-frequency drop blocks none.
+- Live replay (four step-3 runs, ws-w23 against ws-w22): M1 160.9 -> 160.9, M2 131.1 -> 131.1
+  a day, **0 `campaign.*` fires** (no verdicts, so no seeds: `/srv/kitsunox/data/verdicts/`
+  does not exist). Stress proxy (every report of a run taken as a malicious verdict an hour
+  later): 13 / 11 / 9 releases linked in the next three runs, all one porting organisation's
+  new packages by account (~264 a day if every report were confirmed); with the
+  OSV-labelled reports as seeds: 0. Store: 9.6 MB for 4.03 feed-hours (~57 MB a day,
+  ~5 GB at 90 days). Stage 3's sink: +14 s a run (A/B on one run with warm caches, 87.6 ->
+  101.7 s); the replay's own timings doubled for Stage 2 as well, which W23 doesn't touch (a
+  cold page cache after the evaluation).
+
+### Open questions / next steps
+- Live seeding waits for recorded verdicts; until then the store fills and links nothing.
+- A look-back list (earlier releases linked to a new seed) would reach the 53 "seed came
+  later" tuning-half misses: analysis 4's question 4 for the owner.
+- `campaign.code` to MEDIUM after a week of live data, if its fires stay rare.
+
 ## 2026-12-20: step 4 W22: gate 1 reads updates of young packages
 
 **Stage(s):** Stage 1 (gate 1, `stages/triage.py`, `stages/funnel.py`).

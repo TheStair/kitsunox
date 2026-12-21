@@ -91,7 +91,9 @@ uv run kitsunox eval run <dataset> --predictor funnel       # enforce mode, from
   (Stage 4's own, the undeclared names; see [Dependency lookups](#dependency-lookups)) and,
   since stage version 30, `intel`: Stage 1's `triage.json` (its label set, watchlist, intel
   rules' fingerprint and lookup counts). `known_bad` is the label set the known-malware rules
-  used (Stage 1's since then; Stage 4 no longer loads one). `correlate.jsonl` is streamed to
+  used (Stage 1's since then; Stage 4 no longer loads one); since stage version 32,
+  `campaign` (the campaign pass, [below](#campaign-links-campaign-stage-version-32)).
+  `correlate.jsonl` is streamed to
   `correlate.jsonl.tmp` and renamed into place last, after `correlate.json` and
   `correlate-snapshot.json`, so a run that has it has finished Stage 4 (see
   [architecture](../architecture.md#stage-outputs-are-atomic)).
@@ -669,6 +671,44 @@ whose previous version is a sample and that round 3 didn't report): A +0, B1 +12
 (`@operato/*`, `@things-factory/email-base`: the same install-time `bundle.js`, 6-27 minutes
 later), B2 +0, none lost.
 
+## Campaign links (`campaign.*`; stage version 32)
+
+Step 4 W23 ([decision 0037](../decisions/0037-campaign-links.md)). A release that shares an
+account, a role file or a strong endpoint with a release in another package that we
+confirmed malicious (a **seed**: our own `malicious` verdict, never an OSV record or a
+takedown) is correlated again with the links, after the follow-on pass.
+
+- **The store** is `data/links.sqlite` (`stages/links.py`, `LinkStore`): Stage 1 writes every
+  triaged release and its account keys ([triage](triage.md#link-store-step-4-w23)), Stage 3 the
+  new or changed role files of each version it reads, with their code and endpoint keys
+  ([ast](ast.md#link-store-keys-step-4-w23)). Retention: 90 days after a release is first seen
+  (`collect`'s prune), seeds' releases for good.
+- **Seeds** come from the verdict log, made again on every run (`StoreCampaign`,
+  `seeds_from_verdicts`): each span during which a release's latest verdict is `malicious`.
+- **The pass** (`_campaign_pass`): every version the first pass correlated (in enforce mode,
+  the work set) is looked up with `as_of` the run's; a linked version is correlated again with
+  `ctx.campaign` set (and with what the follow-on pass carried into it), and its line replaced.
+  Then the run's reported releases are marked `new_like` when their package was first released
+  at most 30 days before them (the run's recorded packuments, `RecordedFirstReleases`), so a
+  later verdict on one can seed account links.
+- **What links** (`LinkStore.links`): an account key of a new-like seed in another package
+  published 0-90 days before; a role file equal (raw or identifier-normalised hash) or nearly
+  equal (a shared band and Jaccard ≥ 0.8) to a seed's; an endpoint key in a seed's role file.
+  A code or endpoint key two or more other unrelated, unlabelled packages also have is generic
+  and links nothing (the document-frequency drop; OSV-labelled releases don't count, read only
+  when there are seeds).
+- **`correlate.json` `campaign`:** `looked_up`, `linked`, `re_correlated`, `reported`,
+  `newly_reported`, `families` (linked versions per family), `run_reported`, and the lookup's
+  `seeds`, `active_seeds`, `labels`, `new_like_marked` and `error` (a store that can't be read
+  links nothing this run; Stage 4 goes on).
+- **Limits:** live seeding depends on recorded verdicts (none on the VM when this was built);
+  a verdict comes after its run, so the same-run pass links only to seeds confirmed earlier;
+  enforce mode doesn't look up the versions it drops.
+- **Measured** (decision 0037): DataDog +11 (9 OSV-labelled), +15 with the pass modelled as
+  instant verdicts, below the brief's +37 (+47); 0 fires on the live replay (no seeds).
+  `kitsunox eval links NAME [--pass] [--code-medium]` replays the store over a dataset in time
+  order (`evaluation/links_eval.py`).
+
 ## Git dependencies (`npm.git-dependency`; stage version 22)
 
 A dependency installed from a git repository runs its install code when the release is
@@ -1125,6 +1165,9 @@ with the candidate. Reports label them `Stage 1: intel`.
 | `npm.repo.install-script-not-in-repo` (v2) | the release's install hook isn't in the repository's `package.json` (or has another command). INFO instead when the repository's build writes it (`ManifestDifference.built_by`): every package file the command names is in the repository byte for byte, and another repository file holds the command (the release's version may be a placeholder there). First VM day: `@nutui/nutui-react-taro` (`scripts/build-taro.mjs`) and `@opencode/cli` (`script/pack.ts`); `@pulumi/*` still fire, since Pulumi's code generator, not the repository, writes their hook. With `repository.directory` only that directory is searched. v3: LOW, weight 1, when the previous release shipped the same hook (its version string aside), so a generated hook that is in every release (`@pulumi/*`) stops counting; the release that adds a hook still fires HIGH | HIGH | 5 |
 | `npm.repo.dependency-not-in-repo` | a runtime dependency the repository's `package.json` doesn't name in any section | LOW | 1 |
 | `npm.obfuscation-only` | a new package whose only finding above INFO is `static.obfuscated` MEDIUM, with no HTML page among the obfuscated files or in the manifest's entry fields, no script npm runs at some install (`prepare` included) and a declared `repository` or `homepage` (Decision and score, above). Explains `static.obfuscated` (LOW, weight 1) | INFO | 0 |
+| `campaign.account` | shares a publisher or e-mail key with a seed (our `malicious` verdict) in another package whose package was new-like, published 0-90 days before (Campaign links, above) | MEDIUM | 3 |
+| `campaign.code` | a role file (install target, entry point, bin) equal or nearly equal to a seed's in another package, not generic | LOW | 1 |
+| `campaign.endpoint` | a role file or hook line names a public IP, OAST or tunnel host, webhook or bot id a seed's role file names, not generic | MEDIUM | 3 |
 | `correlate.follow-on` | the previous release, published at most 7 days earlier, was reported by this run or (part C) an earlier one with payload evidence (`payload_evidence`) that this release still holds unchanged: the same bytes at the same path, or the same manifest value (Follow-on releases, above). INFO "not evaluated" when the files couldn't be read | MEDIUM | 3 |
 
 ## Evaluation
