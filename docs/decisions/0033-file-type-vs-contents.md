@@ -109,3 +109,22 @@ end is. A file `static.disguised-file` reports is left to it, so one file is one
   here (Stage 4).
 - A payload in a format no walk knows (TIFF, MP4, Ogg, an encrypted blob) is still only
   checked for being a program; so is a script under a text name.
+
+## Addendum 2026-12-21: step 4 review fixes
+
+- **`static.format-mismatch` v2.** An SVG script's `www.w3.org` namespace URLs are removed
+  before the shared capability patterns read it: every interactive SVG names its namespace,
+  and v1 read that as network use (MEDIUM). The cost, measured on DataDog's tuning-half step-3
+  misses (`scratch-step4/w7/dd_tune.py` with the review code): **both of W7's SVG catches are
+  lost**, `3layerdipstackuew4bh@0.1.4` and `opiumbest@1.1.1` fall from MEDIUM to LOW (6
+  findings), as the Consequences above foresaw for the first. `opiumbest`'s second script
+  builds its loader's URL and the `script` tag from reversed strings, which no shared pattern
+  reads. Getting them back needs a reading of what an SVG script builds, not the namespace.
+- **Fonts.** A font collection whose table directories share bytes or overlap is broken;
+  directories are read in offset order. Gzip members are decompressed in growing pieces, so
+  many small members cost their length, not their count times the rest.
+- **`static.disguised-file` v4.** An ELF object file or core dump and a Mach-O object, core
+  or dSYM companion are no programs (`util.formats.program_format`): node-gyp's `.o`
+  leftovers were HIGH. `.pyd`, `.out`, `.debug` and `.bundle` are programs' names. The
+  global-object lookup polyfill (`Function("return this")`) is no dynamic code here either.
+  On the same tuning-half misses `llm-oracle@1.0.2` is still HIGH.

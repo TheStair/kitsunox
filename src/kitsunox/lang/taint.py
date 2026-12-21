@@ -63,6 +63,7 @@ from kitsunox.lang.at_load import (
     NETWORK_METHODS,
     load_reach,
 )
+from kitsunox.lang.cursor import cursor
 from kitsunox.lang.effects import CODE_BUILDERS
 from kitsunox.lang.flow import MAX_REFERENCES, Write, _Flow
 from kitsunox.lang.fold import FUNCTION_NODES, Folder
@@ -500,7 +501,7 @@ class Flow:
 
 def _sources(root: ts.Node, language: ts.Language) -> list[tuple[str, ts.Node]]:
     out: list[tuple[str, ts.Node]] = []
-    for _, match in ts.QueryCursor(_source_query(language)).matches(root):
+    for _, match in cursor(_source_query(language)).matches(root):
         if "env_node" in match:
             out.append(("env", match["env_node"][0]))
         else:

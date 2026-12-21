@@ -522,3 +522,17 @@ def test_local_loads_leave_out_imports_with_attributes() -> None:
     )
     for language in ("javascript", "typescript"):
         assert analyse_source(source, language).local_loads == ("./k.css", "./m.foo", "./e.x")
+
+
+def test_masking_a_long_concatenation_is_linear() -> None:
+    # Review fix: each string climbed to its call through tree-sitter's `parent` (a walk from
+    # the root each time): 3,000 `"a" + ...` terms took about 90 s in each mask.
+    import time
+
+    source = ("var x = " + "+".join(['"a"'] * 3000) + "; console.log('hi ' + x);").encode()
+    started = time.perf_counter()
+    masked = mask_comments_and_messages(source, "javascript")
+    printed = mask_printed_text(source, "javascript")
+    assert time.perf_counter() - started < 1.0
+    assert masked.endswith(b"console.log('   ' + x);") and masked.count(b'"a"') == 3000
+    assert printed is not None and printed.endswith(b"console.log('\x00' + x);")

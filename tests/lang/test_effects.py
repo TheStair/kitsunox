@@ -254,3 +254,11 @@ def test_unnamed_load_bounds() -> None:
     assert unnamed_load(long, "javascript") is None
     deep = "(" * (MAX_TAINT_DEPTH + 1) + "readFileSync(p)" + ")" * (MAX_TAINT_DEPTH + 1)
     assert unnamed_load(js(f"eval({deep})"), "javascript") is None
+
+
+def test_a_deeply_nested_guard_is_no_guard_and_no_crash() -> None:
+    # Review fix: a `+` of 3,000 terms raised `RecursionError` out of the reader.
+    from kitsunox.lang.effects import guard_only
+
+    source = ("const v = " + "+".join(["process.version"] * 3000) + ";").encode()
+    assert guard_only(source, "javascript") is False

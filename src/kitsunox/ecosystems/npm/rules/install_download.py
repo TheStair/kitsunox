@@ -81,6 +81,7 @@ decision 0035."""
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
@@ -205,6 +206,11 @@ HOOK_ECHO: Final = re.compile(r"""\becho\s+(?:-\w+\s+)*(?:'[^']*'|"(?:[^"\\]|\\.
 # YAML comment kept in a JavaScript template is no download. A JavaScript private name (`#x`)
 # has no space after its `#`.
 HASH_COMMENT: Final = re.compile(r"(?:^|(?<=\s))#[ \t][^\n]*", re.MULTILINE)
+# In JavaScript (v10) a `#` comment (of a YAML or TOML document kept in a string) ends at the
+# line's end or at the first quote: a quote closes the string the `#` is in. Blanking to the
+# line's end hid a plain `https.get` download after a `' # '` string on the same line
+# (minified install code is one line).
+JS_HASH_COMMENT: Final = re.compile(r"(?:^|(?<=\s))#[ \t][^\n\"'`]*", re.MULTILINE)
 # A bare executable name in an `[exe]` match (no directory part).
 _EXE_NAME: Final = re.compile(r"([\w.-]+\.(?:exe|msi))\b", re.IGNORECASE)
 # A runner of a package from the registry, and the package it runs.
@@ -621,9 +627,12 @@ def _text_downloads(
     for match in PREBUILT.finditer(text):
         if runs(match.end() - 1):
             add("prebuilt", match)
-    for match in (*TOOL.finditer(text), *TOOL_ARGV.finditer(text)):
-        if runs(match.end() - 1):
-            add("tool", match, tool_word(match.group(0)))
+    for argv, matches in ((False, TOOL.finditer(text)), (True, TOOL_ARGV.finditer(text))):
+        for match in matches:
+            if runs(match.end() - 1):
+                word = tool_word(match.group(0))
+                fetched = tool_command(text, match, word, argv=argv)
+                add("tool", match, f"{word} {fetched}".strip())
     for match in (*NPX.finditer(text), *NPX_ARGV.finditer(text)):
         package = match.group(1)
         if at_load is not None and not _npx_at_load(
@@ -639,7 +648,8 @@ def _text_downloads(
         if foreign and runs(match.start(1)):
             add("npm", match)
     if network or path.lower().endswith(SCRIPT_SUFFIXES):
-        plain = HASH_COMMENT.sub(lambda m: " " * len(m.group(0)), text)
+        comments = HASH_COMMENT if language_for(path) is None else JS_HASH_COMMENT
+        plain = comments.sub(lambda m: " " * len(m.group(0)), text)
         plain = _EXPRESSION.sub(lambda m: "${" + "x" * (len(m.group(0)) - 3) + "}", plain)
         for match in URL.finditer(plain):
             url = match.group(0).rstrip(".,;")
@@ -693,6 +703,39 @@ _TOOL_ALIASES: Final = {
 }
 
 
+# Where a tool's command ends: a command line's end, a string's, a shell separator; an
+# argument list's at its `]` or the call's `)`.
+_COMMAND_END: Final = re.compile(r"[\n\"'`;|&)]|\$\(")
+_ARGV_END: Final = re.compile(r"[\])\n]")
+_COMMAND_CHARS: Final = 300
+
+
+# Tools whose arguments name what they fetch from a third party (a package, a module path, a
+# git URL, a skill or model repository). The browser tools' arguments only pick browsers from
+# their vendor's own host: their word is enough.
+_PACKAGE_TOOLS: Final = frozenset(
+    {"pip", "pipx", "uv", "cargo", "go", "gem", "skills", "huggingface-cli"}
+)
+
+
+def tool_command(text: str, match: re.Match[str], word: str, *, argv: bool) -> str:
+    """What a `tool` match fetches (v10): for a package tool (`_PACKAGE_TOOLS`), its arguments
+    after the match to the end of the command (`_COMMAND_END`; an argument list's `]`),
+    normalised so a release that only bumps a version fetches the same: quotes, brackets and
+    commas dropped, `${...}` and dotted version numbers masked, spaces joined, lower-cased;
+    for any other tool, nothing. `pip install kx-cli` and `pip install evil-stealer` differ;
+    so do `go install github.com/a/kx@latest` and `.../b/kx@latest`."""
+    if word not in _PACKAGE_TOOLS:
+        return ""
+    tail = text[match.end() : match.end() + _COMMAND_CHARS]
+    end = (_ARGV_END if argv else _COMMAND_END).search(tail)
+    command = tail[: end.start()] if end else tail
+    command = re.sub(r"\$\{[^}]*\}", "${}", command)
+    command = re.sub(r"\d+(?:\.\d+)+", "N", command)
+    command = re.sub(r"[\"'`\[\],]", " ", command)
+    return " ".join(command.lower().split())
+
+
 def tool_word(text: str) -> str:
     """The tool a `TOOL` or `TOOL_ARGV` match runs (`playwright`, `pip`, `cargo`, ...), its
     aliases joined; the whole match, lower-cased and spaces joined, when no word is found."""
@@ -740,19 +783,33 @@ def identity(manifest: Mapping[str, Any]) -> tuple[str | None, str | None, froze
     return repository_url(manifest), _home_host(manifest), frozenset(_author_names(manifest))
 
 
+def prebuilt_source(manifest: Mapping[str, Any]) -> tuple[str | None, str]:
+    """Where a native prebuilt comes from (v10): `prebuild-install` builds its URL from the
+    declared `repository` (or `binary.host`), `node-pre-gyp` from `binary` (`host`,
+    `remote_path`, `package_name`)."""
+    binary = manifest.get("binary")
+    return repository_url(manifest), json.dumps(binary, sort_keys=True, default=str)
+
+
 def continued(change: CodeChange, found: Sequence[Found]) -> bool:
     """Whether `found` (the version's downloads) only continues what its previous release's
     install code already did (v9, option P): every form is one of `CONTINUED_FORMS`; the
     version has a base (`install_files_before` and `manifest_before`); `downloads()` on the
     base's install files, manifest and install profile finds every one of the forms; for
-    `own`, the identity (`identity`) is the base's; for `tool`, every tool word was the base's
-    too. Anything else (a new package, no base, another form, a changed identity) is not."""
+    `own`, the identity (`identity`) is the base's; for `tool`, every tool word and what a
+    package tool fetches (`tool_command`) was the base's too; for `prebuilt`, where the
+    prebuilt comes from (`prebuilt_source`) is the base's. Anything else (a new package, no
+    base, another form, a changed identity, another package or prebuilt host) is not."""
     forms = {f[0] for f in found}
     before = change.install_files_before
     manifest = change.manifest_before
     if not forms or not forms <= CONTINUED_FORMS or before is None or manifest is None:
         return False
     if "own" in forms and identity(change.snapshot.manifest) != identity(manifest):
+        return False
+    if "prebuilt" in forms and prebuilt_source(change.snapshot.manifest) != prebuilt_source(
+        manifest
+    ):
         return False
     install = change.install_before
     base = downloads(
@@ -829,10 +886,19 @@ class InstallDownload(BaseRule):
     install code changed, but not how or from whose host it downloads: `@ekravo/cli`,
     `@newtjs/newt` and other own-release downloaders were reported on every changed release.
     `fetch`, `downloader`, `npx`, `npm`, `exe`, a new package and a changed identity stay
-    MEDIUM."""
+    MEDIUM.
+    v10 (step 4 review fixes): (1) continuity compares what a `tool` installs, not only the
+    tool's word (`tool_command`: `pip install kx-cli` -> `pip install evil-stealer`, or `go
+    install` of another owner's module, was LOW), and where a `prebuilt` comes from
+    (`prebuilt_source`: `repository` and `binary`, so `binary.host` moved to another host is
+    MEDIUM); (2) in JavaScript a `#` comment ends at the first quote (`JS_HASH_COMMENT`): a
+    `' # '` string before a URL on a minified line hid the download;
+    (3) install code reads as unchanged only with the package.json fields and shipped data
+    files it reads unchanged too (`funnel.install_fingerprint` v2): a release that only moves
+    `artifactDownloadUrls` or `binary.host` to another host changed its install code."""
 
     id = "npm.install-download"
-    version = 9
+    version = 10
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"

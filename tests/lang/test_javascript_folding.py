@@ -19,7 +19,7 @@ def caps(source: str, language: str = "javascript") -> set[tuple[Capability, str
 
 
 def test_extractor_version() -> None:
-    assert EXTRACTOR_VERSION == 18  # step 4 W21c: paths run as programs or copied
+    assert EXTRACTOR_VERSION == 19  # step 4 review fixes: linear folds, too-deep files
 
 
 # Each probe of `scratch-step4/bypass-ideas/scripts/bypass2.py` (section 4) and the plain code
@@ -210,3 +210,47 @@ def test_string_raw_is_read_as_written_and_other_tags_are_not_read() -> None:
     assert raw.folded_strings == ()
     tag = analyse_source(b"require(tag`child_process`);", "javascript")
     assert {u.capability.value for u in tag.uses} == {"dynamic-require"}
+
+
+def _timed(source: bytes) -> tuple[float, tuple[str, ...]]:
+    import time
+
+    started = time.perf_counter()
+    result = analyse_source(source, "javascript")
+    return time.perf_counter() - started, tuple(f.value for f in result.folded_strings)
+
+
+def test_a_long_concatenation_folds_in_linear_time() -> None:
+    # Review fix: each `+` copied the value and its spans so far (quadratic): 16,000 terms
+    # took 10 s, 32,000 took 41 s. Now both take well under a second.
+    seconds, values = _timed(("var x = " + "+".join(['"a"'] * 16_000) + ";").encode())
+    assert seconds < 2.0
+    assert values == ("a" * MAX_FOLDED_CHARS,)  # stored cut
+
+
+def test_a_chain_that_does_not_fold_is_settled_once() -> None:
+    # Review fix: when the outermost `+` failed (a last term that doesn't fold, or the
+    # 64 KiB cap), every inner `+` starting at the same byte was folded again from scratch.
+    seconds, values = _timed(("var x = " + "+".join(['"a"'] * 16_000) + "+y;").encode())
+    assert seconds < 2.0
+    assert values == ("a" * MAX_FOLDED_CHARS,)  # the longest prefix that folds, as before
+    seconds, values = _timed(("var x = " + "+".join(['"ab"'] * 40_000) + ";").encode())
+    assert seconds < 3.0
+    assert values == ("ab" * (MAX_FOLDED_CHARS // 2),)  # the prefix within the cap
+
+
+def test_a_fold_grows_through_names_in_linear_time() -> None:
+    seconds, values = _timed(
+        ('const C = \'q\';\nvar x = "a" + "b" + ' + "+".join(["C"] * 20_000) + ";").encode()
+    )
+    assert seconds < 2.0
+    assert values == (("ab" + "q" * 20_000)[:MAX_FOLDED_CHARS],)
+
+
+def test_a_tree_too_deep_to_query_is_not_parsed() -> None:
+    # tree-sitter keeps a query state's start depth in 16 bits: past 65,535 levels a query
+    # grows quadratically (70,000 terms: 20 s), so such a file reads as one that doesn't parse.
+    source = ("var x = " + "+".join(['"a"'] * 70_000) + "; require('child_process');").encode()
+    seconds, _ = _timed(source)
+    assert seconds < 2.0
+    assert analyse_source(source, "javascript").parse_errors

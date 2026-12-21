@@ -33,11 +33,13 @@ its `main`, in a loop started at load.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from functools import cache
 from typing import Final
 
 import tree_sitter as ts
+
+from kitsunox.lang.cursor import cursor
 
 IDENTITY_CALLS: Final = frozenset({"hostname", "userInfo", "networkInterfaces", "homedir"})
 TIMERS: Final = frozenset({"setTimeout", "setImmediate", "setInterval", "queueMicrotask"})
@@ -191,13 +193,25 @@ class _Reach:
     compared with the file's own name, directly or through a `const` of the file) doesn't run
     when the file is loaded as a module (step 4 W21a)."""
 
-    def __init__(self, root: ts.Node, calls_query: ts.Query, *, main_guard: bool = False) -> None:
+    def __init__(
+        self,
+        root: ts.Node,
+        calls_query: ts.Query,
+        *,
+        main_guard: bool = False,
+        methods: ts.Query | None = None,
+    ) -> None:
         self.root = root
         self.calls_query = calls_query
         self.memo: dict[tuple[int, int, str], bool] = {}
         self.callers: dict[str, list[ts.Node]] | None = None
         self.main_guard = main_guard
         self.consts: dict[str, ts.Node] | None = None
+        # `methods` (step 4 review fix, `network_calls` only): a query of method calls
+        # (`o.run()`); a method, or a function that is an object's property, runs when a
+        # method call of its name runs.
+        self.methods = methods
+        self.method_callers: dict[str, list[ts.Node]] | None = None
 
     def runs(self, node: ts.Node, depth: int = 0) -> bool:
         if self.main_guard and self._under_main_test(node):
@@ -239,21 +253,46 @@ class _Reach:
         key = _key(function)
         if key in self.memo:
             return self.memo[key]
-        if depth >= MAX_DEPTH or function.type == "method_definition":
+        if depth >= MAX_DEPTH or (function.type == "method_definition" and self.methods is None):
             return False
         self.memo[key] = False  # a cycle (recursion) doesn't make itself run
-        result = (_site(function) and self.runs(function, depth + 1)) or any(
-            self.runs(call, depth + 1) for call in self._calls_of(_name(function))
+        result = (
+            (
+                function.type != "method_definition"
+                and _site(function)
+                and self.runs(function, depth + 1)
+            )
+            or any(self.runs(call, depth + 1) for call in self._calls_of(_name(function)))
+            or any(self.runs(call, depth + 1) for call in self._method_calls_of(function))
         )
         self.memo[key] = result
         return result
+
+    def _method_calls_of(self, function: ts.Node) -> list[ts.Node]:
+        """With `methods`: the method calls (`x.name(...)`) of the name a method or an object
+        property's function is called by (`{ name() {} }`, `{ name: () => {} }`, a class's
+        `name() {}`)."""
+        if self.methods is None:
+            return []
+        name: ts.Node | None = None
+        if function.type == "method_definition":
+            name = function.child_by_field_name("name")
+        elif (parent := _outer(function).parent) is not None and parent.type == "pair":
+            name = parent.child_by_field_name("key")
+        if name is None or name.type != "property_identifier":
+            return []
+        if self.method_callers is None:
+            self.method_callers = {}
+            for _, match in cursor(self.methods).matches(self.root):
+                self.method_callers.setdefault(_text(match["name"][0]), []).append(match["call"][0])
+        return self.method_callers.get(_text(name), [])[:MAX_CALLERS]
 
     def _calls_of(self, name: str | None) -> list[ts.Node]:
         if name is None:
             return []
         if self.callers is None:
             self.callers = {}
-            for _, match in ts.QueryCursor(self.calls_query).matches(self.root):
+            for _, match in cursor(self.calls_query).matches(self.root):
                 self.callers.setdefault(_text(match["name"][0]), []).append(match["call"][0])
         return self.callers.get(name, [])[:MAX_CALLERS]
 
@@ -279,7 +318,7 @@ def identity_reads(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, 
     """Each call reading the machine's identity (`IDENTITY_CALLS`) that runs at load, as
     (name, call node), in source order."""
     identity_query, calls_query = _queries(language)
-    matches = ts.QueryCursor(identity_query).matches(root)
+    matches = cursor(identity_query).matches(root)
     if not matches:
         return
     reach = _Reach(root, calls_query)
@@ -294,7 +333,7 @@ def commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Nod
     order: a `COMMAND_RUNNERS` call, or a call by name of a function of this file that makes
     one. A command whose text can't be read (a parameter, a computed value) is `""`."""
     runner_query, bindings_query = _command_queries(language)
-    matches = ts.QueryCursor(runner_query).matches(root)
+    matches = cursor(runner_query).matches(root)
     if not matches:
         return
     reach = _Reach(root, _queries(language)[1])
@@ -305,7 +344,7 @@ def commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Nod
             for wrapper in reach._calls_of(_name(function)):
                 calls.setdefault(_key(wrapper), wrapper)
     bound: dict[str, ts.Node] = {}
-    for _, match in ts.QueryCursor(bindings_query).matches(root):
+    for _, match in cursor(bindings_query).matches(root):
         bound.setdefault(_text(match["name"][0]), match["value"][0])
     for _, call in sorted(calls.items()):
         if reach.runs(call):
@@ -345,7 +384,7 @@ def run_commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts
     string, a template or a `+` of those: `let cmd = ""` and later `cmd = "curl ..."`), at most
     `MAX_RUN_TEXTS`; a call whose command can't be read gives nothing."""
     runner_query, _ = _command_queries(language)
-    matches = ts.QueryCursor(runner_query).matches(root)
+    matches = cursor(runner_query).matches(root)
     if not matches:
         return
     reach = _Reach(root, _queries(language)[1])
@@ -356,7 +395,7 @@ def run_commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts
             for wrapper in reach._calls_of(_name(function)):
                 calls.setdefault(_key(wrapper), wrapper)
     values: dict[str, list[ts.Node]] = {}
-    for _, match in ts.QueryCursor(_assigned_query(language)).matches(root):
+    for _, match in cursor(_assigned_query(language)).matches(root):
         listed = values.setdefault(_text(match["name"][0]), [])
         if len(listed) < MAX_RUN_TEXTS:
             listed.append(match["value"][0])
@@ -467,18 +506,100 @@ _NETWORK_QUERY: Final = """
 """
 
 
+_METHOD_CALLS_QUERY: Final = """
+(call_expression function: (member_expression property: (property_identifier) @name)) @call
+"""
+# Local names for a network function (step 4 review fix): `const g = https.get`, `let f =
+# fetch`, `const send = axios.post.bind(axios)`, `const { get } = require("https")`.
+_ALIAS_QUERY: Final = """
+(variable_declarator name: (identifier) @name value: (_) @value)
+(assignment_expression left: (identifier) @name right: (_) @value)
+(variable_declarator name: (object_pattern) @pattern value: (_) @value)
+"""
+
+
 @cache
 def _network_query(language: ts.Language) -> ts.Query:
     return ts.Query(language, _NETWORK_QUERY)
 
 
+@cache
+def _alias_queries(language: ts.Language) -> tuple[ts.Query, ts.Query]:
+    return ts.Query(language, _ALIAS_QUERY), ts.Query(language, _METHOD_CALLS_QUERY)
+
+
+def _network_name(name: str, target: str | None) -> bool:
+    """Whether calling `name` (of `target`, an object's text, if a method) reaches the
+    network."""
+    if target is None:
+        return name in NETWORK_FUNCTIONS
+    return (
+        name in NETWORK_METHODS
+        or name in NETWORK_FUNCTIONS
+        or (name in HTTP_METHODS and bool(_HTTP_CLIENT.search(target)))
+    )
+
+
+def _network_value(value: ts.Node, values: Mapping[str, str]) -> bool:
+    """Whether a value is a network function: `fetch`, `https.get`, `x.get.bind(x)`;
+    `values`: the text names are bound to (`h.get` with `const h = require("https")`)."""
+    if value.type == "call_expression":
+        callee = value.child_by_field_name("function")
+        if callee is None or callee.type != "member_expression":
+            return False
+        if _text(callee.child_by_field_name("property")) != "bind":
+            return False
+        value = callee.child_by_field_name("object") or value
+    if value.type == "identifier":
+        return _network_name(_text(value), None)
+    if value.type == "member_expression":
+        target = _text(value.child_by_field_name("object"))
+        return _network_name(
+            _text(value.child_by_field_name("property")), values.get(target, target)
+        )
+    return False
+
+
+def _network_aliases(root: ts.Node, language: ts.Language) -> tuple[frozenset[str], dict[str, str]]:
+    """The local names (`_ALIAS_QUERY`) bound to a network function, and the text each name is
+    bound to (its first binding), to read an object's name as what it holds."""
+    matches = [match for _, match in cursor(_alias_queries(language)[0]).matches(root)]
+    values: dict[str, str] = {}
+    for match in matches:
+        if "name" in match:
+            values.setdefault(_text(match["name"][0]), _text(match["value"][0]))
+    names: set[str] = set()
+    for match in matches:
+        value = match["value"][0]
+        if "name" in match:
+            if _network_value(value, values):
+                names.add(_text(match["name"][0]))
+            continue
+        source = _text(value)
+        source = values.get(source, source)
+        for field in match["pattern"][0].named_children:
+            key = field if field.type == "shorthand_property_identifier_pattern" else None
+            if field.type == "pair_pattern":
+                key = field.child_by_field_name("key")
+                bound = field.child_by_field_name("value")
+                local = _text(bound) if bound is not None else ""
+            else:
+                local = _text(key)
+            if key is not None and local and _network_name(_text(key), source):
+                names.add(local)
+    return frozenset(names), values
+
+
 def network_calls(root: ts.Node, language: ts.Language) -> Iterator[ts.Node]:
     """Each call that reaches the network (`NETWORK_FUNCTIONS`, `NETWORK_METHODS`, an HTTP
-    client's `HTTP_METHODS`, `new WebSocket`/`XMLHttpRequest`) and runs at load, in source
-    order."""
-    reach = _Reach(root, _queries(language)[1])
+    client's `HTTP_METHODS`, `new WebSocket`/`XMLHttpRequest`, or a local name bound to one of
+    them, `_network_aliases`) and runs at load, in source order. A method, or a function held
+    in an object, runs at load when a call of its name as a method runs (`o.run()`)."""
+    methods = _alias_queries(language)[1]
+    reach = _Reach(root, _queries(language)[1], methods=methods)
+    local, values = _network_aliases(root, language)
     for _, match in sorted(
-        ts.QueryCursor(_network_query(language)).matches(root),
+        cursor(_network_query(language)).matches(root),
         key=lambda m: m[1]["call"][0].start_byte,
     ):
         call, name = match["call"][0], _text(match["name"][0])
@@ -486,12 +607,9 @@ def network_calls(root: ts.Node, language: ts.Language) -> Iterator[ts.Node]:
         if call.type == "new_expression":
             network = name in ("WebSocket", "XMLHttpRequest")
         elif target is None:
-            network = name in NETWORK_FUNCTIONS
+            network = name in NETWORK_FUNCTIONS or name in local
         else:
-            network = (
-                name in NETWORK_METHODS
-                or name in NETWORK_FUNCTIONS
-                or (name in HTTP_METHODS and bool(_HTTP_CLIENT.search(_text(target[0]))))
-            )
+            object_text = _text(target[0])
+            network = _network_name(name, values.get(object_text, object_text))
         if network and reach.runs(call):
             yield call

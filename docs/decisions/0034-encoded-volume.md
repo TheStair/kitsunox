@@ -110,3 +110,17 @@ in [stages/static.md](../stages/static.md#encoded-volume-staticencoded-blob-v3-s
   (XOR, custom tables) are not decoded; a payload in 63-character pieces with no chain
   between them is not a segment; E2's proxy reads the whole file, not a flow (W20 adds the
   flows).
+
+## Addendum 2026-12-21: step 4 review fixes (`static.encoded-blob` v4)
+
+- The source markers' bracket runs (a Rust `impl`, a Go `func`, a C function, Java's
+  `private`/`protected`) are bounded at 200 characters: unbounded, a long text with no
+  closing bracket made each a quadratic scan.
+- A decoded inline worker whose only "dynamic code" is the global-object lookup polyfill
+  (`Function("return this")()`) no longer escalates: the rule applies `DynamicCode`'s own
+  exemption.
+- Not re-measured on the development slices or DataDog. The polyfill exemption only removes
+  escalations; the bounded markers can, in a decoded text whose only marker of another
+  language has a bracketed part over 200 characters, read it as a script where v3 read it as
+  that language's source. The volume tiers are unchanged (boundary tests added at exactly
+  10,000 and 1,000,000 characters).

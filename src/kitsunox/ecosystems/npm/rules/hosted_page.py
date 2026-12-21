@@ -28,7 +28,9 @@ one of these:
   or with a variable whose declaration in the same file does, at most `MAX_HOPS` declarations
   away (`redirectUrl = 'https://...'; location.href = redirectUrl`, and the
   `finalUrl = urlPath + "#" + email` of the beamglea `redirect-*` packages). The host is
-  external: not `localhost` and not a loopback, private or reserved address;
+  external: not `localhost` and not a loopback, private or reserved address. Version 3: not
+  in a JavaScript file that exports something (`MODULE_EXPORTS`): a library's navigation
+  (OAuth sign-in, checkout, app-store links) runs when the application using it calls it;
 - **holds a password field and sends off the page's host** in the same file: `type="password"`
   and EmailJS, the Telegram bot API, a Discord webhook or a form-handling service, or a form
   `action`, `fetch(`, `$.post(`, `$.ajax({url:`, `axios.post(`, `sendBeacon(`, an
@@ -230,8 +232,20 @@ class Shape:
     evidence: tuple[Evidence, ...]
 
 
+# A JavaScript module's exports: its navigation is a library's API (an OAuth, checkout or
+# app-store helper the embedding application calls), not a page sending its visitor away.
+MODULE_EXPORTS: Final = re.compile(
+    r"(?<![\w$.])export\s*(?:default\b|\{|\*|const\b|let\b|var\b|function\b|class\b|async\b)"
+    r"|\bmodule\s*\.\s*exports\b|(?<![\w$.])exports\s*\.\s*[\w$]+\s*=(?!=)"
+)
+
+
 def navigation(path: str, text: str) -> Shape | None:
-    """The first navigation in `text` to an external URL (module docstring)."""
+    """The first navigation in `text` to an external URL (module docstring). A JavaScript
+    file that exports something is a library, whose navigation runs when an application
+    calls it: not this shape (v3)."""
+    if not path.lower().endswith(_PAGE) and MODULE_EXPORTS.search(text):
+        return None
     for site in NAV_SITE.finditer(text):
         head = value_head(text, site.end())
         host = external_host(head.text) if head is not None else None
@@ -321,7 +335,10 @@ class HtmlRedirector(BaseRule):
     docstring)."""
 
     id = "static.html-redirector"
-    version = 2
+    # v3 (step 4 review fixes): a JavaScript module that exports something has no navigation
+    # shape (a 3-file OAuth helper setting `window.location.href` to GitHub's authorize URL was
+    # MEDIUM on every release).
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "The package is a web page that sends its visitors elsewhere or collects passwords"

@@ -19,9 +19,12 @@ The rule is the conjunction the design measured (`scratch-step4/design/r1_dd.py`
    `publish` as the first word of its argument array;
 2. the same file writes `package.json`: a `writeFile*` / `writeJson*` / `outputFile*` /
    `outputJson*` call, and the string `package.json`;
-3. it assigns a package's `.name`, or it assigns `.version` and also draws a random value
-   (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`) and runs on a
-   timer or in an endless loop (`setInterval`, `setTimeout`, `while (true)`, `for (;;)`).
+3. it gives the package a new name (`X.name = <computed value>`, where `X` is the object it
+   writes back with `JSON.stringify(X` or a `writeJson`-style call, and the value isn't one
+   fixed string or built from `X.name` itself), or it assigns `.version` and also draws a
+   random value (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`)
+   and runs on a timer or in an endless loop (`setInterval`, `setTimeout`, `while (true)`,
+   `for (;;)`).
 
 Release scripts publish too: they bump the version they are given (from argv or CI) and
 publish once. The third part is what tells the two apart: the one live file with the first two
@@ -65,7 +68,12 @@ _PROGRAM: Final = re.compile(
     r"""(?:["'`]--?[\w-]+(?:=[^"'`\n]*)?["'`]\s*,\s*){0,3}["'`](?:npm["'`]\s*,\s*["'`])?publish["'`]"""
 )
 _WRITE: Final = re.compile(r"(?<![\w$])(?:write|output)(?:File|Json|JSON)(?:Sync)?\s*\(")
-_NAME_SET: Final = re.compile(r"""(?:\.name|\[\s*["'`]name["'`]\s*\])\s*=(?![=>])""")
+_NAME_SET: Final = re.compile(
+    r"""(?<![\w$.])(?P<target>[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)"""
+    r"""(?:\.name|\[\s*["'`]name["'`]\s*\])\s*=(?![=>])\s*(?P<value>[^;\n]{0,200})"""
+)
+# A value that is one string with nothing computed in it: a fixed name, not a made-up one.
+_FIXED: Final = re.compile(r"""\s*(?:"[^"\\\n]*"|'[^'\\\n]*'|`[^`\\$]*`)\s*(?:\)\s*)*""")
 _VERSION_SET: Final = re.compile(r"""(?:\.version|\[\s*["'`]version["'`]\s*\])\s*=(?![=>])""")
 _RANDOM: Final = re.compile(r"Math\.random\b|\bcrypto\.random\w*|\brandom(?:Bytes|UUID|Int)\b")
 _LOOP: Final = re.compile(
@@ -95,6 +103,30 @@ def publish_call(text: str) -> re.Match[str] | None:
     return None
 
 
+def _renamed(text: str) -> re.Match[str] | None:
+    """The first assignment that gives a package a new name (part 3): `X.name = <value>` where
+    `X` is what the file writes back (`JSON.stringify(X`, or `X` handed to a `writeJson`-style
+    call), and the value is computed (not one fixed string) and isn't built from `X`'s own name
+    (`pkg.name = "@owner/" + pkg.name`, a GitHub Packages scope). `this.name = "MyError"` in an
+    error class and `fn.name = ...` are no such thing (review fix: they made an ordinary release
+    script MEDIUM)."""
+    for found in _NAME_SET.finditer(text):
+        target, value = found.group("target"), found.group("value")
+        if target == "this" or _FIXED.fullmatch(value):
+            continue
+        own = re.escape(target)
+        if re.search(rf"""(?<![\w$.]){own}(?:\.name\b|\[\s*["'`]name)""", value):
+            continue
+        written = re.search(
+            rf"""JSON\.stringify\s*\(\s*{own}\b(?!\s*\.)"""
+            rf"""|(?:write|output)J(?:son|SON)(?:Sync)?\s*\([^;]{{0,200}}?[,(]\s*{own}\s*[,)]""",
+            text,
+        )
+        if written is not None:
+            return found
+    return None
+
+
 class SelfPublish:
     """A file that runs `npm publish`, writes `package.json`, and sets the package's name, or
     its version from a random value in a timer or loop (module docstring). MEDIUM 3, at most
@@ -102,7 +134,10 @@ class SelfPublish:
     (`EXTENSIONS`, applied by Stage 2's path step)."""
 
     id: ClassVar[str] = "static.self-publish"
-    version: ClassVar[int] = 1
+    # v2 (step 4 review fixes): the name must be the written package's and computed (`_renamed`):
+    # any `.name =` counted, so an error class's `this.name = "ReleaseError"` in a release
+    # script that publishes the version it is given was MEDIUM.
+    version: ClassVar[int] = 2
     severity: ClassVar[Severity] = Severity.MEDIUM
     weight: ClassVar[float] = 3.0
     title: ClassVar[str] = "Renames or re-versions its own package and publishes it"
@@ -146,7 +181,7 @@ class SelfPublish:
     @staticmethod
     def _sets(text: str) -> str | None:
         """How the file changes the package (part 3), as a clause for the explanation."""
-        if (name := _NAME_SET.search(text)) is not None:
+        if (name := _renamed(text)) is not None:
             return f"sets a package's `name` (line {_line(text, name.start())})"
         version = _VERSION_SET.search(text)
         if version is None:

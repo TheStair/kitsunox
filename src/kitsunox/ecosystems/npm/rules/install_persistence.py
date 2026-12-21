@@ -166,10 +166,15 @@ class InstallPersistence(BaseRule):
     and registry hooks all the previous release's). v1-v7 compared the install files only
     (`ONLY_WHEN_CHANGED`), so a changed hook command with the same files read as unchanged and
     kept only the `agent` and `shell-rc` forms; it now reads as changed, every form counting.
-    The text no longer cites the retired "unwanted" ruling (decision 0031)."""
+    The text no longer cites the retired "unwanted" ruling (decision 0031).
+
+    v9 (step 4 review fixes): "unchanged" also needs the package.json fields and shipped data
+    files the install code names unchanged (`funnel.install_fingerprint` v2). v8 read an
+    installer that copies `templates/` into the user's home as unchanged when only the
+    templates changed (a `settings.json` that now adds agent hooks)."""
 
     id = "npm.install-persistence"
-    version = 8
+    version = 9
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) changes the user's machine beyond the project"

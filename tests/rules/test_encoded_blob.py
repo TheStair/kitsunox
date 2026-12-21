@@ -11,6 +11,7 @@ import base64
 import gzip
 import hashlib
 import json
+import time
 from collections.abc import Mapping, Sequence
 
 import pytest
@@ -32,6 +33,9 @@ from kitsunox.rules.encoded import (
     MANIFEST_NOTE,
     MAX_DECODED_SEGMENTS,
     PLACED_NOTE,
+    RUN_VOLUME,
+    SOURCE_MARKERS,
+    VOLUME_TIERS,
     EncodedBlob,
     classify,
     survey,
@@ -111,6 +115,22 @@ def test_volume_alone_is_low_and_grows_by_tier(chars: int, weight: float | None)
     assert (match.severity, match.weight) == (Severity.LOW, weight)
     assert match.explanation.startswith(f"{chars:,} encoded characters that nothing explains")
     assert EncodedBlob.volume(match) == chars
+
+
+def test_volume_tiers_start_exactly_at_their_threshold() -> None:
+    """Boundaries (review fix): `VOLUME_TIERS[0]` characters weigh 1, four fewer nothing."""
+    assert VOLUME_TIERS[0] == 10_000
+    (match,) = matches(f'const data = "{blob(VOLUME_TIERS[0])}";')
+    assert match.weight == 1.0 and EncodedBlob.volume(match) == VOLUME_TIERS[0]
+    assert matches(f'const data = "{blob(VOLUME_TIERS[0] - 4)}";') == []
+
+
+def test_e2_starts_exactly_at_run_volume() -> None:
+    assert RUN_VOLUME == 1_000_000
+    at = f'const p = "{blob(RUN_VOLUME)}";\neval(atob(p));\n'
+    assert len(by_severity(matches(at))[Severity.MEDIUM]) == 1
+    under = f'const p = "{blob(RUN_VOLUME - 4)}";\neval(atob(p));\n'
+    assert Severity.MEDIUM not in by_severity(matches(under))
 
 
 def test_200_and_2m_characters_weigh_differently() -> None:
@@ -436,3 +456,36 @@ def test_compiled_language_source_is_not_a_script() -> None:
 def test_javascript_that_mentions_another_language_is_still_a_script() -> None:
     js = COMMANDS + b'\n// see std::thread\nconst src = "#include <stdio.h>";\n'
     assert classify(js).kind == "script"
+
+
+@pytest.mark.parametrize("probe", ["int a(", "func (", "impl <", "private a<"])
+def test_source_markers_stay_linear_without_a_closing_bracket(probe: str) -> None:
+    # Review fix: `\([^)]*\)` scanned to the end of the text from every `int a(` (quadratic:
+    # 480 KB of decoded text took 10.6 s in `evaluate_text`). Bounded, 240 KB takes
+    # milliseconds; unbounded it took over a second per marker.
+    text = probe * (240_000 // len(probe))
+    started = time.perf_counter()
+    for markers in SOURCE_MARKERS.values():
+        for marker in markers:
+            marker.search(text)
+    assert time.perf_counter() - started < 0.5
+
+
+def test_a_c_function_still_reads_as_c_source() -> None:
+    text = "#include <stdio.h>\nstatic int add(int a, int b) {\n  return a + b;\n}\n"
+    assert sum(1 for marker in SOURCE_MARKERS["C or C++"] if marker.search(text)) == 2
+
+
+def test_an_inline_worker_with_the_global_object_lookup_does_not_escalate() -> None:
+    # Review fix: webpack's runtime `return this||new Function("return this")()` counted as
+    # "dynamic code" (the raw pattern, without `static.dynamic-code`'s polyfill exemption).
+    worker = (
+        b"var g=function(){return this||new Function('return this')()}();\n"
+        b"self.onmessage=function(e){self.postMessage(e.data*2)};\n"
+    ) * 8
+    text = f'const encodedJs = "{b64(worker)}";\nnew Blob([atob(encodedJs)]);'
+    assert Severity.MEDIUM not in by_severity(matches(text))
+    runs = worker + b"var f=new Function(e.data);f();\n"
+    text = f'const encodedJs = "{b64(runs)}";\nnew Blob([atob(encodedJs)]);'
+    (match,) = by_severity(matches(text))[Severity.MEDIUM]
+    assert "dynamic code" in match.explanation

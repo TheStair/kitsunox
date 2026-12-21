@@ -323,7 +323,7 @@ Notes and scripts: `/srv/kitsunox/notes/step4/w22.md`.
 | Gate-1 drops read, one copied run (`20261218T042534Z`, offline replay) | about 14% | 234 of 1,648 (14.2%), 5,520 a day | met |
 | The same, four step-3 runs (4.03 feed-hours, ws-w22 against ws-w21c) | about 14%, ~5,400 a day | 871 of 7,007 (12.4%), 5,190 a day | met |
 | DataDog gate-1 misses the route passes (step 3's 173) | >= 70 | 75 (tune 33, held 42; aggregates only, held-out look 5, not one of the three) | met |
-| Tick minutes per feed-hour, uncontended | <= 45 | about 32.6 (estimate, below) | met, not measured in a tick |
+| Tick minutes per feed-hour, uncontended | <= 45 | about 42 (estimate, below; corrected in review) | met narrowly, not measured in a tick |
 
 - **Cost of the reads.** The tick never fetched these tarballs (gate 1 dropped them), so the
   offline replay refuses most of them (refused requests 1,551 -> 2,602 on the four runs). On
@@ -333,6 +333,11 @@ Notes and scripts: `/srv/kitsunox/notes/step4/w22.md`.
   packument reads add about 7 s a run (triage 0.09 -> 0.20 minutes per feed-hour). With step
   3's 27.2 minutes per feed-hour and W6's estimated +3.2, that is about 32.6, under 45. The
   plan expected 4-5 minutes a tick.
+- **Correction (step 4 review).** 32.6 used step 3's Stage 3 cost. Stage 3 has grown since:
+  cold, 10.43 minutes per feed-hour at W13 (extractor v12) and 20.05 at W21 (+9.6; W5's
+  extractor change alone cost +13% of parse time, W20 and W21 the rest), and W23's link keys
+  add about 0.23. The estimate is about **42 minutes per feed-hour**, still under the 45 cap
+  but close to it: the next Stage 3 cost increase needs a measured tick before it ships.
 - **Reports.** None of the 234 passed gate 3 (187 no finding, 47 LOW below the gate; 24 over
   the 16 MB cap): 0 items added on that run. On the four runs the replay's M1 and M2 are
   unchanged (27 releases, 22 items), but there it reads only the young versions the tick

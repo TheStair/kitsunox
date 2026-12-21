@@ -37,6 +37,7 @@ from typing import Final
 
 import tree_sitter as ts
 
+from kitsunox.lang.cursor import parsed
 from kitsunox.lang.javascript import _FUNCTIONS, _function_name, _parser, _scope_node, _text
 
 MAX_STEPS: Final = 4000  # values followed per call
@@ -154,7 +155,7 @@ class _Flow:
         if path not in self.roots:
             content, language = self.files[path]
             parser, _ = _parser(language)
-            self.roots[path] = parser.parse(content).root_node
+            self.roots[path] = parsed(parser, content).root_node
         return self.roots[path]
 
     def push(self, path: str, node: ts.Node) -> None:
@@ -631,7 +632,7 @@ def unfollowed_installer(files: Mapping[str, tuple[bytes, str]]) -> Write | None
         if not _RUNS_PROGRAM.search(content):
             continue
         parser, _ = _parser(language)
-        root = parser.parse(content).root_node
+        root = parsed(parser, content).root_node
         stack = [root]
         while stack:
             node = stack.pop()

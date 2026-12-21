@@ -40,6 +40,7 @@ from typing import Final, Literal
 import tree_sitter as ts
 
 from kitsunox.lang.at_load import COMMAND_RUNNERS, load_reach
+from kitsunox.lang.cursor import cursor
 from kitsunox.lang.fold import Folder, fold_string, unparenthesized
 from kitsunox.util.encoded import MAX_DECODED_BYTES, Segment, decode, encoded_text
 
@@ -122,9 +123,7 @@ def payloads(root: ts.Node, content: bytes, language: ts.Language) -> Iterator[P
     if not _HINT.search(content):
         return
     sink_query, declarations_query = _queries(language)
-    matches = sorted(
-        ts.QueryCursor(sink_query).matches(root), key=lambda m: m[1]["call"][0].start_byte
-    )
+    matches = sorted(cursor(sink_query).matches(root), key=lambda m: m[1]["call"][0].start_byte)
     if not matches:
         return
     finder = _Finder(root, declarations_query)
@@ -213,7 +212,7 @@ class _Finder:
             return value
         if self._declared is None:
             self._declared = {}
-            for _, match in ts.QueryCursor(self.query).matches(self.root):
+            for _, match in cursor(self.query).matches(self.root):
                 if "assigned" in match:
                     self._assigned.add(_text(match["assigned"][0]))
                 else:

@@ -36,6 +36,7 @@ from typing import Final
 import tree_sitter as ts
 
 from kitsunox.lang.at_load import COMMAND_RUNNERS, load_reach
+from kitsunox.lang.cursor import cursor
 
 COPY_CALLS: Final = frozenset(
     {
@@ -97,7 +98,7 @@ def program_uses(
     source order. A call whose path holds no string gives nothing."""
     calls_query, values_query = _queries(language)
     found: list[tuple[str, ts.Node, ts.Node]] = []
-    for _, match in ts.QueryCursor(calls_query).matches(root):
+    for _, match in cursor(calls_query).matches(root):
         name = _name(match["name"][0]).rstrip("0123456789")  # bundlers number imports
         call = match["call"][0]
         arguments = call.child_by_field_name("arguments")
@@ -113,7 +114,7 @@ def program_uses(
     if not found:
         return
     values: dict[str, list[ts.Node]] = {}
-    for _, match in ts.QueryCursor(values_query).matches(root):
+    for _, match in cursor(values_query).matches(root):
         listed = values.setdefault(_name(match["name"][0]), [])
         if len(listed) < MAX_VALUES:
             listed.append(match["value"][0])

@@ -33,12 +33,15 @@ import struct
 import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 from kitsunox.util.binary import FORMATS
 
 MAX_WALK_BYTES: Final = 16 * 1024 * 1024
 GZIP_BUDGET: Final = 64 * 1024 * 1024
+# A gzip member's input is fed from this many bytes, doubling up to the maximum.
+_GZIP_FIRST_PIECE: Final = 64
+_GZIP_MAX_PIECE: Final = 1024 * 1024
 # A fat Mach-O lists at most a handful of architectures; a Java class file's version
 # (minor 0, major 45 or more) reads as 45 or more there.
 MAX_FAT_ARCHES: Final = 20
@@ -205,6 +208,7 @@ def _woff(minimum: int) -> Callable[[bytes], int]:
 
 
 def _sfnt_font(data: bytes, offset: int) -> int:
+    """The end of the font whose offset table is at `offset`."""
     tables = _u16be(data, offset + 4)
     directory = offset + 12 + 16 * tables
     if tables == 0 or directory > len(data):
@@ -222,13 +226,20 @@ def _sfnt_font(data: bytes, offset: int) -> int:
 
 
 def _sfnt(data: bytes) -> int:
+    """A font's end. A collection's fonts each have their own table directory, after the
+    collection's header and apart from each other: fonts that point at one directory, or at
+    overlapping ones, would make the walk quadratic (fonts x tables), so they are broken."""
     if data.startswith(b"ttcf"):
         fonts = _u32be(data, 8)
         if fonts == 0 or 12 + 4 * fonts > len(data):
             raise _Broken("bad collection")
-        end = 12 + 4 * fonts
-        for index in range(fonts):
-            end = max(end, _sfnt_font(data, _u32be(data, 12 + 4 * index)))
+        offsets = sorted(_u32be(data, 12 + 4 * index) for index in range(fonts))
+        free = 12 + 4 * fonts  # where the next directory may start
+        for offset in offsets:
+            if offset < free:
+                raise _Broken("table directories overlap")
+            free = offset + 12 + 16 * _u16be(data, offset + 4)
+        end = max(_sfnt_font(data, offset) for offset in offsets)
     else:
         end = _sfnt_font(data, 0)
     return min(len(data), (end + 3) & ~3)  # tables are padded to 4 bytes
@@ -305,18 +316,29 @@ def _zip(data: bytes) -> int:
 
 
 def _gzip(data: bytes) -> int | None:
+    """The end of the last gzip member. Each member's input is fed in pieces that start small
+    and double, so a member costs about its own length: slicing the rest of the file for every
+    member (and zlib's copy of what is left over) would make many tiny members quadratic."""
     at, budget = 0, GZIP_BUDGET
+    view = memoryview(data)
     while at < len(data) and data.startswith(b"\x1f\x8b", at):
         stream = zlib.decompressobj(31)
-        try:
-            budget -= len(stream.decompress(data[at:], budget))
-        except zlib.error as error:
-            raise _Broken("bad deflate stream") from error
-        if not stream.eof:
+        fed, piece = at, _GZIP_FIRST_PIECE
+        while not stream.eof:
             if budget <= 0:
                 return None  # too large to tell
-            raise _Broken("truncated member")
-        at = len(data) - len(stream.unused_data)
+            if fed >= len(data):
+                raise _Broken("truncated member")
+            chunk = view[fed : fed + piece]
+            fed += len(chunk)
+            piece = min(2 * piece, _GZIP_MAX_PIECE)
+            try:
+                budget -= len(stream.decompress(chunk, budget))
+            except zlib.error as error:
+                raise _Broken("bad deflate stream") from error
+            if stream.unconsumed_tail and not stream.eof:
+                return None  # the output budget ran out inside this piece
+        at = fed - len(stream.unused_data)
     return at
 
 
@@ -398,15 +420,33 @@ def walk(content: bytes, fmt: str | None = None) -> Walk | None:
     return None if end is None else Walk(format=fmt, end=end)
 
 
+# ELF file types that can't be run: a relocatable object (`ET_REL`, a compiler's `.o`) and a
+# core dump (`ET_CORE`). Mach-O's: an object file, a core dump and a dSYM's debug companion.
+_ELF_NOT_RUN: Final = frozenset({1, 4})
+_MACHO_NOT_RUN: Final = frozenset({1, 4, 0xA})
+
+
 def program_format(content: bytes, *, head: bool = False) -> str | None:
     """The native program format `content` is (`elf`, `pe`, `macho`), by its header, or None.
+    An object file or a core dump (ELF `e_type`, Mach-O `filetype`) is not a program: nothing
+    runs it (review fix: node-gyp's `.o` leftovers were HIGH as disguised programs).
     `head`: `content` is only a binary file's first bytes (a partial read, decision 0021), so a
     PE header past them can't be checked and `MZ` is trusted."""
     if content.startswith(b"\x7fELF"):
+        if len(content) >= 18 and content[5] in (1, 2):
+            order: Literal["little", "big"] = "little" if content[5] == 1 else "big"
+            if int.from_bytes(content[16:18], order) in _ELF_NOT_RUN:
+                return None
         return "elf"
-    if content[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe"):
-        return "macho"
-    if content[:4] == b"\xcf\xfa\xed\xfe":
+    if content[:4] in (
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xcf\xfa\xed\xfe",
+    ):
+        endian: Literal["little", "big"] = "big" if content[0] == 0xFE else "little"
+        if len(content) >= 16 and int.from_bytes(content[12:16], endian) in _MACHO_NOT_RUN:
+            return None
         return "macho"
     if content[:4] == b"\xca\xfe\xba\xbe":
         arches = int.from_bytes(content[4:8], "big")

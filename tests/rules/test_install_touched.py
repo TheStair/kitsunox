@@ -109,3 +109,44 @@ def test_an_environment_taken_as_a_default_parameter_is_not_the_whole_environmen
     its environment so tests can pass another; harvesting needs the object itself."""
     found = InstallScriptCode().evaluate_code(change(pkg("node p.js", {"p.js": code}), None))
     assert bool(found) is fires, code
+
+
+# Step 4 W3 at the base-comparison sites (review fix: only the update's own file was tested):
+# a source file with a NUL byte (`/*\0*/`) is read as source everywhere the previous release's
+# install code is compared, not as a binary file.
+NUL = b"/*\x00*/\n"
+
+
+def test_a_nul_byte_in_the_previous_install_code_keeps_its_lines() -> None:
+    """`_Before`: the base's lines are known, so a moved line is not touched."""
+    moved = b"function check() {\n    " + SPAWN + b"}\ncheck()\n"
+    assert isc(NUL + SPAWN + b"f(1)\n", moved).severity is Severity.LOW
+
+
+def test_a_renamed_chunk_with_a_nul_byte_is_renamed() -> None:
+    """`_renamed_from`: the old chunk is a candidate and the new one is compared, the same
+    bytes or the same but for a date."""
+    dated = NUL + SPAWN + b'const built = "2026-12-01"\n'
+    old = pkg("node a.js", {"a.js": b"import './chunk-1.js'\n", "chunk-1.js": dated})
+    same = pkg("node a.js", {"a.js": b"import './chunk-2.js'\n", "chunk-2.js": dated})
+    (found,) = InstallScriptChanged().evaluate_code(change(same, old))
+    assert "chunk-2.js" not in found.explanation  # unchanged once renamed
+    later = dated.replace(b"2026-12-01", b"2026-12-02")
+    moved = pkg("node a.js", {"a.js": b"import './chunk-2.js'\n", "chunk-2.js": later})
+    (found,) = InstallScriptChanged().evaluate_code(change(moved, old))
+    assert "chunk-2.js" not in found.explanation  # the same but for a date
+
+
+def test_a_date_change_in_a_file_with_a_nul_byte_is_unremarkable() -> None:
+    """`_unremarkable`: only a volatile string changed."""
+    v1 = NUL + SPAWN + b'const built = "2026-12-01"\n'
+    found = isc(v1, v1.replace(b"2026-12-01", b"2026-12-02"))
+    assert found.severity is Severity.LOW and "Only version strings" in found.explanation
+
+
+def test_the_diff_of_a_file_with_a_nul_byte_is_shown() -> None:
+    """`_diff_evidence`: the changed lines, not "(binary file changed)"."""
+    found = isc(NUL + SPAWN, NUL + SPAWN.replace(b"--version", b"--install"))
+    snippet = found.evidence[0].snippet or ""
+    assert '+const r = spawnSync("tool", ["--install"])' in snippet
+    assert "binary" not in snippet

@@ -2,6 +2,70 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-21: step 4 review fixes
+
+**Stage(s):** Stage 2 (file and artifact rules, `util/formats.py`, `util/sketch.py`), Stage 3
+(extractor v19, install rules, `funnel.install_fingerprint` v2), gate 2 (`GATES_VERSION` 4),
+Stage 1 (`npm.publisher.unfamiliar` v4), Stage 4 (`campaign.*` v2), evaluation (`eval links`).
+**Context:** a review of the step 4 branch confirmed 27 defects: quadratic scans, false
+positives with a clear cause, recall holes in W11-W15's narrowing, an evaluation cache and
+split leak, tests that didn't reach the code they named, and wrong numbers in the docs. Each
+fix has a test that fails without it; each rule whose findings change has a new version.
+Notes: `/srv/kitsunox/notes/step4/review-fixes.md` (VM).
+
+### Decisions
+- **Install fingerprint v2.** "Install code unchanged" also needs the package.json fields the
+  install code names (or that `prebuild-install` and `node-pre-gyp` read) and the shipped data
+  files it names; version, name, description, scripts and dependency lists are left out.
+  [Decision 0035](decisions/0035-install-code-change-not-state.md)'s addendum.
+- **Continuity (W15) compares what is fetched,** not only the tool's word: a package tool's
+  arguments and a prebuilt's source (`npm.install-download` v10).
+- **Trusted publishing is familiar only from the same repository** (`npm.publisher.unfamiliar`
+  v4): the registry ties provenance to the declared `repository`, so that is compared with
+  the previous release's.
+- **A seed that copied a package never links that package** (`campaign.*` v2, decision
+  0037's addendum).
+- **The SVG namespace fix ships though it costs W7's two SVG catches** (decision 0033's
+  addendum): the catches rested on the false positive.
+- **Deep trees are parse errors** past 60,000 levels (`lang/cursor.py`): tree-sitter's queries
+  are quadratic past 65,535.
+
+### Challenges
+- **The fold was quadratic in four places at once.** Fixing the join left the time
+  quadratic; then a query pattern with a `right:` field, `Node.parent` (O(depth) in
+  tree-sitter), and re-folding each prefix each showed up in turn, and last tree-sitter's 16-bit
+  start depth on a 70,000-term chain.
+  - **Resolution:** one join, a fold cache and a parent map in `Folder`, a plain
+    `(binary_expression)` capture folded once per chain, top-down masking, and a depth limit.
+- **The sketch regex stayed quadratic after the first fix:** a trailing backslash at the end
+  of the input stopped the possessive match. **Resolution:** `\\?\Z` as an end.
+- **`guard_only` raised `RecursionError` at about 1,000 terms;** nothing catches that per
+  version. **Resolution:** caught there; other recursive helpers are a known limit.
+- **Fingerprint v2's first version changed 240 of the 1,045 releases v1 called unchanged.**
+  Most were a `checksums.json`, `VERSION` or versioned URL that follows the release, or a
+  directory that an identifier happened to match (`app`, `install`).
+  - **Resolution:** names come only from string literals and commands; data and fields are
+    compared with `util.volatile` masking (moved out of `install_code`); an omitted file counts
+    by its recorded SHA-256. That leaves 123, mostly real input (shipped binaries, templates,
+    build ids). Not narrowed further.
+
+### Measurements
+- **W11 (-719 +/- 5%): missed, -661** (372 reported, 384.0 a day). **W12 (about 256 a day):
+  missed, 337.5 a day.** This is the price of fingerprint v2; DataDog can only gain.
+- **W7 ("3layerdipstackuew4bh and opiumbest caught"): missed.** Both rested on the SVG
+  namespace false positive (`static.format-mismatch` v2).
+- W14: J -52 and K2 -22 unchanged (met); `publisher.unfamiliar` v4's own cut -11 -> -7.
+- W18: DataDog 117/117, development slices 0, live window 0 (met). W19: DataDog tune 4, held 7,
+  development slices 0, live window 0 (met). Newer live runs add 1 W18 and 4 W19 fires (not
+  caused by these changes: v2/v3 only remove findings).
+
+### Open questions / next steps
+- Not re-measured: `eval links` (campaign v2, held-out seeds, rebuilt cache), encoded v4 and
+  disguised v4 on the slices, canary v3 and exfil v13 live, the extractor v19 replay.
+- Recall work for the two lost SVG samples needs a reading of what an SVG script builds.
+- Other recursive helpers may raise `RecursionError`; the tick estimate (~42) is near the cap.
+- W19's newer live fires include `westmere-moonstone@1.0.0`, which looks like a real redirector.
+
 ## 2026-12-21: step 4 W23: campaign links (link store, `campaign.*`, same-run pass)
 
 **Stage(s):** Stage 1 (writes releases and accounts), Stage 3 (writes role files), Stage 4
@@ -405,7 +469,7 @@ unlabelled twin `tailwind-animated-css@3.2.7` had the same shape and was still `
   gain can't be measured there (the design said so).
 
 ### Open questions / next steps
-- The window figure is 2.08 items a day against a budget of 2, carried by the campaign itself;
+- The window figure is 2.06 items a day (2.08 before the step 4 review's feed-hour correction) against a budget of 2, carried by the campaign itself;
   one more benign placeholder edge a day would cost a report. Watch it after deploy.
 - Notes: `/srv/kitsunox/notes/step4/w17.md` (VM).
 

@@ -93,8 +93,12 @@ CLAIMS: Final[Mapping[str, str]] = {
 }
 # Names a native program or library goes by (`native_name`). Step 4 W7: `.elf` (Rust and C
 # toolchains' output, `@armuser/linux`) and `.bare` (the Bare runtime's addons) were the 5
-# programs the development slices had under other names; `.wasm` is the brief's.
-NATIVE_NAMES: Final = frozenset({"node", "so", "dylib", "dll", "exe", "elf", "bare", "wasm"})
+# programs the development slices had under other names; `.wasm` is the brief's. Review fix:
+# `.pyd` (a Python extension module, a DLL), `.out` (`a.out`, a compiler's default output),
+# `.debug` (split debug information, an ELF) and `.bundle` (a macOS loadable bundle).
+NATIVE_NAMES: Final = frozenset(
+    {"node", "so", "dylib", "dll", "exe", "elf", "bare", "wasm", "pyd", "out", "debug", "bundle"}
+)
 _SHARED_LIBRARY: Final = re.compile(r"\.so(?:\.\d+)+$", re.IGNORECASE)
 # Programs and libraries an npm package ships for one platform. A script under such a name is
 # the launcher or placeholder shape of packages that put a platform binary there at install
@@ -302,6 +306,18 @@ def script_language(text: str) -> str | None:
     return best[1] if best else None
 
 
+_DYNAMIC: Final = DynamicCode()
+
+
+def _first(pattern: re.Pattern[str], text: str) -> re.Match[str] | None:
+    """`pattern`'s first match in `text` that counts: for `static.dynamic-code`'s pattern, one
+    its rule accepts (`Function("return this")`, the global-object lookup of bundlers'
+    runtimes, is no dynamic code; review fix: E1 escalated an inline worker on it)."""
+    if pattern is not DynamicCode.pattern:
+        return pattern.search(text)
+    return next((m for m in pattern.finditer(text) if _DYNAMIC.accept(m)), None)
+
+
 def capabilities(
     text: str, patterns_by_name: Mapping[str, tuple[re.Pattern[str], ...]] = CAPABILITIES
 ) -> tuple[tuple[str, str], ...]:
@@ -309,7 +325,7 @@ def capabilities(
     the first match as evidence."""
     out = []
     for name, patterns in patterns_by_name.items():
-        found = [m for p in patterns if (m := p.search(text))]
+        found = [m for p in patterns if (m := _first(p, text))]
         if found:
             first = min(found, key=lambda m: m.start())
             out.append((name, first.group(0)[:80]))
@@ -471,10 +487,16 @@ class DisguisedFile(BaseRule):
     program's (`native_name`; `.bin` and `.dat` no longer are one); and a matching magic number
     no longer clears text under a binary format's name: only a structure that walks to an end
     does (`GIF89a=1;` or `wOF2/*...*/` and then a script was a GIF or a font). `platform` says
-    whether a version is a platform package (npm: `os` or `cpu` in its manifest)."""
+    whether a version is a platform package (npm: `os` or `cpu` in its manifest).
+
+    v4 (step 4 review fixes): an object file or a core dump is no program (ELF `e_type`
+    `ET_REL`/`ET_CORE`, Mach-O object, core and dSYM files: node-gyp's
+    `build/Release/obj.target/**/*.o` leftovers were HIGH on every release); `.pyd`, `.out`
+    (`a.out`), `.debug` and `.bundle` are native names; and a script's "dynamic code" leaves out
+    the `Function("return this")` global lookup, as `static.dynamic-code` does."""
 
     id = "static.disguised-file"
-    version = 3
+    version = 4
     severity = Severity.HIGH
     weight = 5.0
     title = "File disguised as another type"

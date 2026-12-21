@@ -190,10 +190,13 @@ def _key(item: PathProgramUse, program: str) -> tuple[str, str, str]:
 
 class ShippedExeRun(BaseRule):
     """Code the package runs starts or copies a native program the package ships, in a package
-    not built for some platforms (module docstring). MEDIUM, weight 3."""
+    not built for some platforms (module docstring). MEDIUM, weight 3.
+
+    v2 (step 4 review fixes): an object file or a core dump is no program
+    (`util.formats.program_format`), so copying a `.o` doesn't count."""
 
     id = "code.shipped-exe-run"
-    version = 1
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Runs or copies a native program it ships"

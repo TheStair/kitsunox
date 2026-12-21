@@ -109,10 +109,15 @@ class CanaryCallback(BaseRule):
     volceapi.com`) as a constant; `@messagebird/sdk` names a SIP trunk host in a doc comment.
     Hook command lines and shell scripts run at install, as before. Known limit: a call that
     runs at load only through another file's call to one of this file's functions is not
-    seen."""
+    seen.
+
+    v3 (step 4 review fixes): `network_at_load` also follows a local name for a network
+    function (`const g = https.get; g(u)`, `const { get } = require("https")`) and a method
+    called at load (`const o = { run() { fetch(u) } }; o.run()`); v2 missed both, so a probe
+    could hide its load-time call behind one assignment."""
 
     id = "npm.canary-callback"
-    version = 2
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Tiny package that calls a random-id callback host (a probe's canary)"

@@ -9,14 +9,17 @@ been confirmed by a reviewer?
    release's tarball from the evaluation's cache, never the network: a base not cached counts
    as no base, and every role file as new).
 2. **Seeds.** A malicious sample the `full` dump reports (`FunnelPredictor`), not on its own
-   OSV record alone, is a seed known `SEED_LAG` (2 h) after its release: one tick and a
-   reviewer's verdict. In `pass` mode a seed is known at its release and a sample is looked up
-   at the end of its tick (`TICK` later): Stage 4's same-run pass, as if a verdict arrived
-   within the run. Live, seeds are verdicts, which come after a run, so `pass` is an upper
-   bound only; `strict` is what live seeding can reach.
+   OSV record alone and not in the held-out half (`initial_seeds`), is a seed known
+   `SEED_LAG` (2 h) after its release: one tick and a reviewer's verdict. Held-out samples
+   never seed, so the tuning half's gains use nothing the held-out half knows. In `pass`
+   mode a seed is known at its release and a sample is looked up at the end of its tick
+   (`TICK` later): Stage 4's same-run pass, as if a verdict arrived within the run. Live,
+   seeds are verdicts, which come after a run, so `pass` is an upper bound only; `strict` is
+   what live seeding can reach.
 3. **Time order.** Samples are taken by publish time; each is looked up with `as_of` its
    publish time (`pass`: plus `TICK`), so no seed or document-frequency count comes from its
-   future. A sample a link makes reported becomes a seed in turn (if malicious).
+   future. A sample a link makes reported becomes a seed in turn (if malicious and not
+   held out).
 4. **Decision.** The `campaign.*` findings are added to Stage 4's output for the sample and it
    is decided again (`correlate.decide`): the campaign pass. `code_medium` measures
    `campaign.code` as MEDIUM 3 instead of the LOW 1 it ships with.
@@ -28,6 +31,8 @@ listed (decision 0032).
 
 from __future__ import annotations
 
+import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -78,6 +83,7 @@ class SampleKeys:
 
     release: ReleaseKeys
     files: tuple[FileKeys, ...]
+    base_missing: bool = False  # a previous release whose files the cache doesn't hold
 
 
 def sample_keys(files: StaticRules, change: Change, sample: EvalSample) -> SampleKeys | None:
@@ -100,7 +106,8 @@ def sample_keys(files: StaticRules, change: Change, sample: EvalSample) -> Sampl
     if not isinstance(new, Unavailable):
         base_hashes = None if isinstance(base, Unavailable) else hooks_hash(base)
         found = tuple(file_keys(change.new, new, base_hashes))
-    return SampleKeys(release=release, files=found)
+    missing = change.previous is not None and isinstance(base, Unavailable)
+    return SampleKeys(release=release, files=found, base_missing=missing)
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,13 +258,43 @@ class LinkEvaluation(Persisted):
     dropped: tuple[str, ...] = ()
 
 
-# Bumped when what `sample_keys` records changes, so a cached key store is rebuilt.
-KEYS_VERSION: Final = 1
+# Bumped when what `sample_keys` records changes, so a cached key store is rebuilt. 2 (step 4
+# review fixes): the name also hashes the key code itself (`keys_code`).
+KEYS_VERSION: Final = 2
+# The modules whose code decides a sample's keys: the role files and account keys, the
+# sketch (tokens, `MIN_TOKENS`, `BINS`, `JACCARD`, normalisation), the endpoint keys and the
+# store's `new_like`, and the code that turns a sample into keys (this module).
+_KEY_MODULES: Final = (
+    "kitsunox.ecosystems.npm.links",
+    "kitsunox.util.sketch",
+    "kitsunox.stages.links",
+    "kitsunox.evaluation.links_eval",
+)
+# Samples whose base was missing that a cached store re-reads to see whether the cache now
+# holds the base (then the store is rebuilt: their role files were all read as new).
+BASE_CHECKS: Final = 20
+
+
+def keys_code(modules: Sequence[str] = _KEY_MODULES) -> str:
+    """The first 12 hex digits of the SHA-256 of the key code: `KEYS_VERSION`,
+    `NEW_PACKAGE_DAYS` and the source text of `modules`. Any change to how keys are made,
+    a constant included, names another cache."""
+    digest = hashlib.sha256(f"{KEYS_VERSION}:{NEW_PACKAGE_DAYS}".encode())
+    for name in modules:
+        spec = importlib.util.find_spec(name)
+        origin = spec.origin if spec is not None else None
+        digest.update(name.encode() + b"\0")
+        digest.update(Path(origin).read_bytes() if origin else b"")
+    return digest.hexdigest()[:12]
 
 
 def keys_cache_name(dataset_sha256: str) -> str:
-    """The cached key store's file name: the dataset, the key code and `NEW_PACKAGE_DAYS`."""
-    return f"links-keys-{dataset_sha256[:16]}-v{KEYS_VERSION}-new{NEW_PACKAGE_DAYS}d.sqlite"
+    """The cached key store's file name: the dataset and the key code (`keys_code`, which
+    covers `KEYS_VERSION` and `NEW_PACKAGE_DAYS`)."""
+    return (
+        f"links-keys-{dataset_sha256[:16]}-v{KEYS_VERSION}-{keys_code()}"
+        f"-new{NEW_PACKAGE_DAYS}d.sqlite"
+    )
 
 
 def keyed_store(
@@ -272,18 +309,22 @@ def keyed_store(
     copied to `cache`, with the samples beside it, and copied back from there next time."""
     listing = cache.with_suffix(".json") if cache is not None else None
     if cache is not None and listing is not None and cache.exists() and listing.exists():
-        shutil.copyfile(cache, db)
-        return [
-            Timed(
-                key=row["key"],
-                package=row["package"],
-                version=row["version"],
-                published=datetime.fromisoformat(row["published"]),
-                malicious=bool(row["malicious"]),
-            )
-            for row in json.loads(listing.read_text())
-        ]
+        saved = json.loads(listing.read_text())
+        if not _bases_now_cached(dataset, changes, files, saved.get("bases_missing", [])):
+            shutil.copyfile(cache, db)
+            return [
+                Timed(
+                    key=row["key"],
+                    package=row["package"],
+                    version=row["version"],
+                    published=datetime.fromisoformat(row["published"]),
+                    malicious=bool(row["malicious"]),
+                )
+                for row in saved["samples"]
+            ]
+        db.unlink(missing_ok=True)
     order: list[Timed] = []
+    missing: list[str] = []
     with LinkStore(db) as store:
         for sample in dataset.samples:
             found = sample_keys(files, changes[sample.key], sample)
@@ -291,6 +332,8 @@ def keyed_store(
                 continue
             store.add_releases([found.release])
             store.add_files(found.files)
+            if found.base_missing:
+                missing.append(sample.key)
             order.append(
                 Timed(
                     key=sample.key,
@@ -304,19 +347,60 @@ def keyed_store(
         shutil.copyfile(db, cache)
         listing.write_text(
             json.dumps(
-                [
-                    {
-                        "key": t.key,
-                        "package": t.package,
-                        "version": t.version,
-                        "published": t.published.isoformat(),
-                        "malicious": t.malicious,
-                    }
-                    for t in order
-                ]
+                {
+                    "samples": [
+                        {
+                            "key": t.key,
+                            "package": t.package,
+                            "version": t.version,
+                            "published": t.published.isoformat(),
+                            "malicious": t.malicious,
+                        }
+                        for t in order
+                    ],
+                    "bases_missing": sorted(missing),
+                }
             )
         )
     return order
+
+
+def _bases_now_cached(
+    dataset: EvalDataset, changes: Mapping[str, Change], files: StaticRules, keys: Sequence[str]
+) -> bool:
+    """Whether the cache now holds the base of one of the first `BASE_CHECKS` samples (by key)
+    whose base was missing when the store was built: the cached keys read their role files
+    as all new, so the store is stale."""
+    by_key = {s.key: s for s in dataset.samples}
+    for key in sorted(keys)[:BASE_CHECKS]:
+        if key not in by_key or key not in changes:
+            continue
+        try:
+            _, base = files.sample_files(changes[key], by_key[key])
+        except Exception:
+            files.note("links: files unreadable")
+            continue
+        if not isinstance(base, Unavailable):
+            return True
+    return False
+
+
+def initial_seeds(
+    order: Sequence[Timed],
+    base: Mapping[str, tuple[bool, Outcome | None]],
+    halves: Mapping[str, str],
+) -> dict[str, bool]:
+    """Which samples are seeds before any link: caught (`base`), malicious, not on their own
+    OSV record alone, and not in the held-out half (review fix: a held-out seed linked
+    tuning-half samples, so the tuning gains read what the held-out half knew). Unsplit
+    samples seed."""
+    seeds: dict[str, bool] = {}
+    for item in order:
+        caught, found_outcome = base[item.key]
+        own_record_only = found_outcome is not None and found_outcome.self_known_only
+        held = halves.get(item.key) == HELD
+        seeds[item.key] = bool(caught and item.malicious and not own_record_only and not held)
+    return seeds
 
 
 def evaluate_links(
@@ -342,15 +426,13 @@ def evaluate_links(
         db = Path(tmp) / "links.sqlite"
         cache = None if scratch is None else scratch / keys_cache_name(dataset_sha256)
         order = keyed_store(dataset, changes, files, db, cache)
-        seeds: dict[str, bool] = {}
-        for item in order:
-            caught, found_outcome = base[item.key]
-            own_record_only = found_outcome is not None and found_outcome.self_known_only
-            seeds[item.key] = bool(caught and item.malicious and not own_record_only)
+        seeds = initial_seeds(order, base, halves)
         store = LinkStore(db)
         by_key = {s.key: s for s in dataset.samples}
 
         def reported_with(key: str, links: tuple[CampaignLink, ...]) -> bool:
+            if halves.get(key) == HELD:
+                return False  # a held-out sample never seeds (`initial_seeds`)
             sample = by_key[key]
             one = LinkedPredictor(source, {key: links}, code_medium=code_medium)
             return one.outcome(changes[key], sample).forwarded

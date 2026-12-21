@@ -32,6 +32,7 @@ from kitsunox.evaluation.links_eval import (
 from kitsunox.evaluation.static_eval import StaticRules
 from kitsunox.stages.correlate import STAGE_ID
 from kitsunox.stages.links import CampaignLink, LinkStore, ReleaseKeys
+from kitsunox.stages.static import Unavailable
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 ACCOUNT = ("email", "attacker@example.invalid")
@@ -170,3 +171,86 @@ def test_keyed_store_is_cached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert [t.malicious for t in again] == [True, False]
     with LinkStore(tmp_path / "two.sqlite") as found:
         assert found.counts()["release"] == 2 and found.counts()["seed"] == 0
+
+
+def test_the_key_cache_names_the_key_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review fix: the cache name changes with the code and constants that make the keys
+    (v1 named `KEYS_VERSION` and `NEW_PACKAGE_DAYS` only, so a changed `MIN_TOKENS`, band
+    count or extractor reused stale keys)."""
+    from kitsunox.evaluation import links_eval
+
+    name = keys_cache_name("ab" * 32)
+    assert links_eval.keys_code() in name
+    other = links_eval.keys_code(("kitsunox.util.sketch",))
+    assert other != links_eval.keys_code()
+    monkeypatch.setattr(links_eval, "KEYS_VERSION", 99)
+    assert keys_cache_name("ab" * 32) != name
+    monkeypatch.setattr(links_eval, "KEYS_VERSION", links_eval.KEYS_VERSION)
+
+
+def test_a_store_built_without_a_base_now_cached_is_rebuilt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kitsunox.evaluation import links_eval
+
+    sample = EvalSample(
+        ref=PackageVersionRef(ecosystem="npm", name="a", version="1.0.1"),
+        run_id="r",
+        label="malicious",
+        shape="A",
+        watched=False,
+        settled=True,
+    )
+    calls: list[str] = []
+
+    def keys(files: object, change: Change, found: EvalSample) -> SampleKeys | None:
+        calls.append(found.ref.name)
+        release = ReleaseKeys("a", "1.0.1", T0, T0, "r", True, (ACCOUNT,))
+        return SampleKeys(release=release, files=(), base_missing=True)
+
+    class Files:
+        base: object = Unavailable(reason="not cached")
+
+        def sample_files(self, change: Change, found: EvalSample) -> tuple[object, object]:
+            return {}, self.base
+
+        def note(self, key: str) -> None:
+            pass
+
+    monkeypatch.setattr(links_eval, "sample_keys", keys)
+    dataset = cast(EvalDataset, SimpleNamespace(samples=[sample]))
+    changes = {sample.key: cast(Change, None)}
+    files = Files()
+    cache = tmp_path / keys_cache_name("cd" * 32)
+    keyed_store(dataset, changes, cast(StaticRules, files), tmp_path / "1.sqlite", cache)
+    keyed_store(dataset, changes, cast(StaticRules, files), tmp_path / "2.sqlite", cache)
+    assert calls == ["a"]  # the base is still missing: the cache holds
+    files.base = {"package.json": b"{}"}
+    keyed_store(dataset, changes, cast(StaticRules, files), tmp_path / "3.sqlite", cache)
+    assert calls == ["a", "a"]
+
+
+def test_held_out_samples_never_seed() -> None:
+    """Review fix: the tuning half's gains are seeded by the tuning half (and unsplit samples)
+    only; a held-out seed linked tuning samples, so held-out knowledge leaked into them."""
+    from kitsunox.evaluation import links_eval
+    from kitsunox.evaluation.metrics import Outcome
+    from kitsunox.evaluation.split import HELD
+
+    order = [
+        links_eval.Timed(key=k, package=k, version="1.0.0", published=T0, malicious=True)
+        for k in ("tune", "held", "unsplit", "own-record")
+    ]
+    base = {
+        "tune": (True, Outcome(forwarded=True)),
+        "held": (True, Outcome(forwarded=True)),
+        "unsplit": (True, None),
+        "own-record": (True, Outcome(forwarded=True, self_known_only=True)),
+    }
+    halves = {"tune": "tune", "held": HELD}
+    assert links_eval.initial_seeds(order, base, halves) == {
+        "tune": True,
+        "held": False,
+        "unsplit": True,
+        "own-record": False,
+    }

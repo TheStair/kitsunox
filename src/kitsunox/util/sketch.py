@@ -90,9 +90,14 @@ KEYWORDS: Final = frozenset(
         "exports",
     )
 )
+# Comments, strings and templates are possessive and end at their close or, unclosed, at the
+# end of the line (strings) or of the text (block comments, templates): a lazy `/\*.*?\*/`
+# with no `*/` after it scanned to the end of the text from every `/*` (quadratic: a 1 MiB
+# `/*a/*a...` took about 16 minutes; review fix). Closed ones tokenise as before.
 _TOKEN: Final = re.compile(
-    r"""(?P<c>//[^\n]*|/\*.*?\*/)"""
-    r"""|(?P<s>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)"""
+    r"""(?P<c>//[^\n]*|/\*(?:[^*]|\*(?!/))*+(?:\*/|\Z))"""
+    r"""|(?P<s>"(?:[^"\\\n]|\\.)*+(?:"|(?=\n)|\\?\Z)|'(?:[^'\\\n]|\\.)*+(?:'|(?=\n)|\\?\Z)"""
+    r"""|`(?:[^`\\]|\\.)*+(?:`|\\?\Z))"""
     r"""|(?P<n>0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"""
     r"""|(?P<i>[A-Za-z_$][\w$]*)"""
     r"""|(?P<p>[^\s\w])""",

@@ -1,5 +1,9 @@
 """Code sketches for the link store (`util/sketch.py`, step 4 W23). Inert text only."""
 
+import time
+
+import pytest
+
 from kitsunox.util.sketch import (
     BANDS,
     BINS,
@@ -77,3 +81,21 @@ def test_minhash_edges() -> None:
     assert jaccard((), ()) == 0.0
     assert jaccard((EMPTY,) * BINS, (EMPTY,) * BINS) == 0.0
     assert jaccard(mins, mins[:-1]) == 0.0
+
+
+@pytest.mark.parametrize("unit", [b"/*a", b'"\\', b"'\\", b"`\\"])
+def test_unclosed_comments_and_strings_stay_linear(unit: bytes) -> None:
+    # Review fix: a lazy `/\*.*?\*/` (and a string that never closes) scanned to the end of
+    # the text from every opening: 160 KB of `/*a` took 23 s, so a 1 MiB main file stalled
+    # Stage 3 for about 16 minutes. 90 KB took about 6 s before; now milliseconds.
+    content = unit * (90_000 // len(unit))
+    started = time.perf_counter()
+    sketch(content)
+    assert time.perf_counter() - started < 0.5
+
+
+def test_closed_comments_and_strings_tokenise_as_before() -> None:
+    text = 'a = "x\\"y" + \'z\' /* c */ + `t\\`u` // end\nb'
+    assert tokens(text) == ["I", "=", '"x\\"y"', "+", "'z'", "+", "`t\\`u`", "I"]
+    assert tokens("/* unclosed\nx") == []
+    assert tokens('"abc\nd') == ['"abc', "I"]

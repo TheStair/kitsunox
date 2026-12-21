@@ -37,6 +37,9 @@ the run's `as_of` gets a `campaign.*` finding (`rules/campaign.py`) in Stage 4's
 - **code**: a role file of the release is the same as a seed's role file (raw or
   identifier-normalised hash) or nearly the same (`sketch.jaccard` at least `sketch.JACCARD`);
 - **endpoint**: a role file names the same strong endpoint as a seed's role file;
+- **first owner**: a code or endpoint key the release's package already had in a release
+  published before the seed's links nothing: the seed copied it from that package (a
+  typosquat of the victim's entry file names the victim's own service);
 - **document frequency**: a code or endpoint key that the store holds (published by A) in at
   least `DF_LIMIT` other packages that are unrelated to the seed (no account key in common with
   the seed's release) and unlabelled (not a seed, and no OSV record covering it by A when the
@@ -887,6 +890,8 @@ class _Lookup:
                     continue
                 if self._is_generic("code", sfid, release.package, srelease):
                     continue
+                if self._owned_before("code", sfid, release.package, srelease):
+                    continue
                 if sfid in exact:
                     found.append(
                         self._link(
@@ -920,12 +925,26 @@ class _Lookup:
                         continue
                     if self._is_generic("endpoint", kid, release.package, srelease):
                         continue
+                    if self._owned_before("endpoint", kid, release.package, srelease):
+                        continue
                     found.append(
                         self._link(
                             release, srelease, "endpoint", kid, path=str(path), seed_path=spath
                         )
                     )
         return found
+
+    def _owned_before(self, what: str, item: int, package: str, seed: int) -> bool:
+        """Whether `package` already had the seed file's code (`what` `code`) or the endpoint
+        key (`endpoint`) in a release published before the seed's release: the seed copied it
+        from `package` (a typosquat or starjacking clone of the victim's entry file, which
+        names the victim's own service), so it says nothing about `package` (review fix: the
+        victim linked to its own copy)."""
+        published = self.linker.seeds[seed][0].published_at
+        return any(
+            name == package and when < published
+            for _, name, _, when in self.linker.matches(what, item, seed)
+        )
 
     def _is_generic(self, what: str, item: int, package: str, seed: int) -> bool:
         """Whether the seed file's code (`what` `code`, `item` its file id) or the endpoint key

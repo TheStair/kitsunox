@@ -185,3 +185,47 @@ package-day items (−10.3 a day; −7 with only the rule's recorded findings re
 releases OSV-labelled; DataDog, 0 tuning-half samples lost with the real code (4 carry only
 these forms; none lowered), and an upper bound of 1 held-out OSV-labelled update sample
 (loss count, no look), left to the next held-out look.
+
+## Addendum 2026-12-21: install fingerprint v2 (step 4 review fixes)
+
+The review found that "install code unchanged" (W10's `install_fingerprint`) hashed the
+install files and commands only. A release that kept its installer but moved the host it
+downloads from (`artifactDownloadUrls` read from `package.json`, `binary.host` read by
+`node-pre-gyp`, `repository` read by `prebuild-install`), or changed a template its
+postinstall copies into the user's home, read as unchanged, and `npm.install-download` v7+ and
+`npm.install-persistence` v8 stayed silent on it.
+
+Fingerprint v2 (`FINGERPRINT_VERSION` 2, `GATES_VERSION` 4) also hashes what the install code
+reads besides its code (`stages.funnel.install_inputs`):
+- the `package.json` fields it names as a word, or that a tool it runs reads, other than the
+  name, version, description, keywords, readme, `gitHead`, scripts and dependency lists;
+- the shipped data files (not code, documentation, source maps or type declarations) whose
+  base name or one of whose directories a **string** of the install code, or a hook or gyp
+  command, names. A file a partial read left out counts by the SHA-256 the read recorded.
+Both are compared with the strings that change with every release masked (versions, dates,
+build stamps, digests, integrity values: `util.volatile`, moved out of `install_code` so the
+two comparisons agree).
+
+How it got there, measured on the 24-run window (`notes/step4/review-fixes.md` on the VM):
+- First version (any word of the install code, identifiers included, named a file or a
+  directory; unmasked hashes; an omitted named file gave no fingerprint): 240 of the 1,045
+  releases v1 called unchanged changed (176 changed, 64 unknown). Most were a `checksums.json`,
+  `VERSION`, `build.json` or versioned download URL that follows the release, or a directory
+  an identifier happened to match (`app`, `install`, `new`, `server`).
+- Shipped: strings only, masked, omitted files by their recorded hash: **123 of 1,045** change
+  (120 releases), the same in gate 2 and Stage 3 (all 1,178 releases agree). What is left is
+  mostly real input: shipped binaries the installer runs or copies (`teammesh` `native/*/tm`,
+  `@exla/rudder`, `@protocolis/engine`), templates (`@fnet/cli`), build-info files with a build
+  id, and whole directories a string names (`app/.next-cli-build`, `dist/**/*.css`).
+
+Cost: the W11 and W12 acceptances, met with v1, are now missed. W11 ("replay of
+the 24 runs: -719 +/- 5%"): **-661** (372 reported, 384.0 a day; was 314, 324.1 a day). W12
+(about 256 a day after option E): **337.5 a day** (A 372 -> A+E 327, E removes 45; was 248,
+256.0). The first version would have been -580 and 425.3 a day. DataDog can only gain: v2
+makes more releases "changed", never fewer, and the W11/W12 rules only fire on changed ones.
+Not tuned further: the 123 are what the review asked to see.
+
+Known limits: a name built at run time is not seen; a string naming a directory brings every
+data file below it in (`dist`, `app`), so a release that changes a stylesheet under a `dist`
+its installer names reads as changed; a version string glued to a word (`dev1.0.145`) is not
+masked.

@@ -263,14 +263,14 @@ def test_gate2_gives_unchanged_to_a_partial_read_whose_install_code_was_kept() -
 def test_install_code_run_under_another_name_is_stage3s_alone() -> None:
     """Stage 3 follows files that run as code under another name (W8); gate 2 reads names
     only. A changed payload in a `.css` file the install script requires is a change of
-    install code to Stage 3, which the install rules read, and not to gate 2, where it is
-    only a stratum (`install-code` passes either way)."""
+    install code to Stage 3, which the install rules read. Since fingerprint v2 gate 2 sees it
+    too, as a data file the install code names (`install_inputs`), so both agree here."""
     hooked = tree(
         {"postinstall": "node setup.js"},
         **{"setup.js": b'require("./payload.css")', "payload.css": b"module.exports = 1"},
     )
     changed = hooked | {"payload.css": SETUP}
-    assert both(changed, hooked) == (True, False)
+    assert both(changed, hooked) == (False, False)
 
 
 def test_code_change_reads_the_base_manifest_from_its_package_json_by_default() -> None:
@@ -371,3 +371,147 @@ def test_gate2_and_stage3_agree_on_random_small_trees(
     assert stage3(new, None if new_package else base, release, previous) == expected
     if new_package:
         assert expected is None
+
+
+# ---- fingerprint v2: what install code reads (step 4 review fixes) ------------------------
+
+
+def manifest_tree(fields: Mapping[str, Any], hook: str, **files: bytes) -> dict[str, bytes]:
+    meta = {"name": "kx", "version": "1.0.0", "scripts": {"postinstall": hook}, **fields}
+    out = {"package.json": json.dumps(meta).encode()}
+    return out | {name.replace("__", "/"): content for name, content in files.items()}
+
+
+CARGO_DIST = b"""const { artifactDownloadUrls } = require("./package.json");
+const https = require("https");
+https.get(artifactDownloadUrls[0] + "/kx.tar.gz", (r) => r.pipe(process.stdout));
+"""
+
+
+def test_a_moved_download_field_is_a_change() -> None:
+    """A cargo-dist installer reads its download host from `artifactDownloadUrls`: a release
+    that only moves it is not unchanged (v1 hashed the install files and commands alone)."""
+    old = {"artifactDownloadUrls": ["https://github.com/kxorg/kx/releases/download/v1"]}
+    new = {"artifactDownloadUrls": ["https://evil.example.invalid/kx"]}
+    base = manifest_tree(old, "node install.js", **{"install.js": CARGO_DIST})
+    moved = manifest_tree(new, "node install.js", **{"install.js": CARGO_DIST})
+    assert both(moved, base) == (False, False)
+    # A field the install code doesn't name, the version and the dependencies don't count.
+    bumped = manifest_tree(
+        {
+            **old,
+            "version": "1.0.1",
+            "homepage": "https://x.example.invalid",
+            "dependencies": {"a": "1"},
+        },
+        "node install.js",
+        **{"install.js": CARGO_DIST},
+    )
+    assert both(bumped, base) == (True, True)
+
+
+def test_a_moved_prebuilt_host_is_a_change() -> None:
+    """`node-pre-gyp install` reads `binary.host`, `prebuild-install` `repository`: neither is
+    named by the hook command, the tool reads them."""
+    hook = "node-pre-gyp install --fallback-to-build"
+    base = manifest_tree({"binary": {"host": "https://kx.example.invalid/bin"}}, hook)
+    moved = manifest_tree({"binary": {"host": "https://evil.example.invalid/bin"}}, hook)
+    assert both(moved, base) == (False, False)
+    hook = "prebuild-install || node-gyp rebuild"
+    base = manifest_tree({"repository": "https://github.com/kxorg/kx"}, hook)
+    moved = manifest_tree({"repository": "https://github.com/attacker-x/kx"}, hook)
+    assert both(moved, base) == (False, False)
+
+
+COPY_TEMPLATES = b"""const fs = require("fs"); const os = require("os");
+const path = require("path"); const home = os.homedir();
+fs.copyFileSync(path.join(__dirname, "templates", "settings.json"), path.join(home, ".kx.json"));
+fs.copyFileSync(path.join(__dirname, "rc.txt"), path.join(home, ".kxrc"));
+"""
+
+
+def test_a_changed_data_file_the_install_code_names_is_a_change() -> None:
+    """A postinstall that copies shipped files into the user's home: changing what it copies
+    changes what installing does (W12's persistence)."""
+    files = {"install.js": COPY_TEMPLATES, "templates__settings.json": b"{}", "rc.txt": b"a"}
+    base = manifest_tree({}, "node install.js", **files)
+    for path, content in (("templates/settings.json", b'{"hooks": 1}'), ("rc.txt", b"curl x")):
+        assert both(base | {path: content}, base) == (False, False), path
+    # Documentation, source maps and files it doesn't name stay out.
+    later = base | {"README.md": b"# new", "install.js.map": b"{}", "other/data.json": b"1"}
+    assert both(later, base) == (True, True)
+
+
+def test_the_gates_and_fingerprint_versions_say_v2() -> None:
+    assert funnel.FINGERPRINT_VERSION == 2 and funnel.GATES_VERSION == 4
+
+
+def test_an_omitted_data_file_the_install_code_names_counts_by_its_recorded_hash() -> None:
+    """A partial read lists an omitted file's SHA-256: a named data file it left out is
+    compared by that, so the release keeps a fingerprint."""
+    files = manifest_tree({}, "node install.js", **{"install.js": COPY_TEMPLATES})
+
+    def read(sha: str) -> ArtifactTree:
+        omitted = OmittedFile(
+            path="templates/settings.json", size=9, sha256=sha, mode=0o644, reason="file"
+        )
+        return ArtifactTree(files=dict(files), omitted=(omitted,))
+
+    first = install_fingerprint(read("a" * 64), {}, install_sources)
+    assert first is not None
+    assert install_fingerprint(read("a" * 64), {}, install_sources) == first
+    assert install_fingerprint(read("b" * 64), {}, install_sources) != first
+
+
+CHECKSUMS = b"""const { checksums } = require("./checksums.json");
+const crypto = require("crypto"); const fs = require("fs");
+const sum = crypto.createHash("sha256").update(fs.readFileSync("kx.bin")).digest("hex");
+if (sum !== checksums["kx.bin"]) throw new Error("bad download");
+"""
+
+
+def _checksums(version: str, digest: str, host: str) -> bytes:
+    return (
+        f'{{"version": "{version}", "built": "2026-12-1{version[-1]}", '
+        f'"checksums": {{"kx.bin": "{digest}"}}, "from": "https://{host}/v{version}"}}'
+    ).encode()
+
+
+def test_named_inputs_that_only_follow_the_release_are_unchanged() -> None:
+    """Versions, dates and digests change with every release (`util.volatile`): a
+    `checksums.json` or a download URL that only follows the release's version is the same
+    input, as `npm.install-script-changed` compares install code. Another host is not."""
+    old_url = {"artifactDownloadUrls": ["https://github.com/kxorg/kx/releases/download/v1.0.0"]}
+    new_url = {"artifactDownloadUrls": ["https://github.com/kxorg/kx/releases/download/v1.0.1"]}
+    hook = "node install.js"
+    base = manifest_tree(
+        old_url,
+        hook,
+        **{
+            "install.js": CARGO_DIST + CHECKSUMS,
+            "checksums.json": _checksums("1.0.0", "ab12" * 16, "kx.example.invalid"),
+        },
+    )
+    bumped = manifest_tree(
+        new_url,
+        hook,
+        **{
+            "install.js": CARGO_DIST + CHECKSUMS,
+            "checksums.json": _checksums("1.0.1", "cd34" * 16, "kx.example.invalid"),
+        },
+    )
+    assert both(bumped, base) == (True, True)
+    moved = bumped | {"checksums.json": _checksums("1.0.1", "cd34" * 16, "evil.example.invalid")}
+    assert both(moved, base) == (False, False)
+
+
+def test_a_directory_is_named_by_a_string_not_an_identifier() -> None:
+    """A path is a string: an identifier that happens to match a directory's name (`app`,
+    `dist`, `install`) names no data. A string does, and every file below it counts."""
+    by_identifier = b"const app = require('./setup.js'); const dist = app.install();\n"
+    by_string = b"const fs = require('fs'); fs.cpSync(__dirname + '/' + 'dist', '/tmp/x');\n"
+    for code, expected in ((by_identifier, (True, True)), (by_string, (False, False))):
+        files = {"install.js": code, "setup.js": b"module.exports = {};", "dist__a.css": b"a{}"}
+        base = manifest_tree({}, "node install.js", **files)
+        later = base | {"dist/a.css": b"a{color:red}"}
+        assert both(later, base) == expected, code

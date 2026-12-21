@@ -119,9 +119,9 @@ def test_html_entries() -> None:
 
 
 def test_version_2() -> None:
-    assert HtmlRedirector.version == 2
+    assert HtmlRedirector.version == 3
     (finding,) = HtmlRedirector().evaluate_artifact(SNAP, FILES)
-    assert finding.rule_version == 2
+    assert finding.rule_version == 3
     assert "unwanted" not in finding.explanation.lower()
 
 
@@ -372,3 +372,29 @@ def test_credential_sends_that_count() -> None:
         assert f"sends what is typed to `{to}" in explanation, send
     # The send must be in the same file as the field.
     assert _fire({"a.html": field.encode(), "b.js": b"fetch('https://x.example.invalid');"}) == []
+
+
+OAUTH_HELPER = b"""export function login(clientId, state) {
+  window.location.href = `https://github.com/login/oauth/authorize?client_id=${clientId}&state=${state}`;
+}
+"""
+
+
+def test_a_library_s_navigation_is_no_hosted_page() -> None:
+    # Review fix (v3): a 3-file OAuth helper (`dist/index.js`, `dist/index.mjs`) that sends
+    # the visitor to GitHub's authorize URL when the application calls `login` was MEDIUM on
+    # every release.
+    cjs = OAUTH_HELPER.replace(b"export function login", b"function login") + (
+        b"module.exports = { login };\n"
+    )
+    files = {
+        "package.json": _manifest(main="dist/index.js"),
+        "dist/index.js": cjs,
+        "dist/index.mjs": OAUTH_HELPER,
+        "dist/index.d.ts": b"export declare function login(c: string, s: string): void;",
+        "README.md": b"# oauth helper",
+    }
+    assert HtmlRedirector().evaluate_artifact(SNAP, files) == ()
+    # The same script with no exports, as a page's script, is still the shape.
+    page = {"package.json": _manifest(), "go.js": b"login('x', 'y');\n" + cjs.split(b"module")[0]}
+    assert "sends the visitor to `github.com`" in _finding(page)

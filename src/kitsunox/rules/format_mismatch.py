@@ -44,6 +44,7 @@ from kitsunox.core.rules import BaseRule
 from kitsunox.rules.disguised import (
     ARCHIVES,
     CLAIMS,
+    JAVASCRIPT_CAPABILITIES,
     SCRIPT_NAMES,
     Disguise,
     capabilities,
@@ -80,6 +81,9 @@ _WHITESPACE: Final = b" \t\r\n\f"
 _SVG_SCRIPT: Final = re.compile(
     rb"<(?:svg:)?script\b.*?(?:</(?:svg:)?script\s*>|\Z)", re.DOTALL | re.IGNORECASE
 )
+# XML namespace names: identifiers that look like URLs (`createElementNS("http://www.w3.org/
+# 2000/svg", "rect")`), not addresses anything is fetched from.
+_NAMESPACE_URL: Final = re.compile(r"https?://www\.w3\.org/[\w./#-]*")
 _FORMAT_NAMES: Final = {
     "png": "PNG image",
     "gif": "GIF image",
@@ -242,7 +246,7 @@ def svg_script(content: bytes) -> Mismatch | None:
         snippet=snippet,
         offset=scripts[0].start(),
         size=sum(len(m.group(0)) for m in scripts),
-        capabilities=capabilities(text),
+        capabilities=capabilities(_NAMESPACE_URL.sub("", text), JAVASCRIPT_CAPABILITIES),
     )
 
 
@@ -296,7 +300,12 @@ class FormatMismatch(BaseRule):
     (the module's table)."""
 
     id = "static.format-mismatch"
-    version = 1
+    # v2 (step 4 review fixes): an SVG's script is judged by JavaScript's forms only, with XML
+    # namespace URLs left out (an interactive SVG's `createElementNS("http://www.w3.org/2000/
+    # svg", ...)` was MEDIUM "network", and minified code matched the shell's `| sh`); a script
+    # whose only "dynamic code" is `Function("return this")` uses none; a font collection whose
+    # table directories overlap is broken (`util.formats`: the walk was fonts x tables long).
+    version = 2
     severity = Severity.HIGH
     weight = 5.0
     title = "File holds more than its format"

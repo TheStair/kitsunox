@@ -36,6 +36,7 @@ from typing import Final, NamedTuple
 
 import tree_sitter as ts
 
+from kitsunox.lang.cursor import parsed
 from kitsunox.lang.javascript import MAX_SOURCE_BYTES, _parser, _text, fold_string
 
 CHMOD_CALLS: Final = frozenset({"chmod", "chmodSync", "lchmod", "lchmodSync"})
@@ -46,7 +47,7 @@ def _root(content: bytes, language: str) -> ts.Node | None:
     if len(content) > MAX_SOURCE_BYTES:
         return None
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    root = parsed(parser, content).root_node
     return None if root.has_error else root
 
 
@@ -348,7 +349,7 @@ def unnamed_load(content: bytes, language: str) -> UnnamedLoad | None:
     if not loads and not builds:
         return None
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    root = parsed(parser, content).root_node
     declared = _assigned_values(root)
     imported: UnnamedLoad | None = None
     if loads:
@@ -605,12 +606,16 @@ def guard_only(content: bytes, language: str) -> bool:
     and `process.exit(<number>)`; it prints (`GUARD_PRINTS`) only in a branch that then ends
     with `process.exit(<non-zero>)`, so it is silent unless it fails the install. Empty code is
     a guard too. A banner (`console.log(...)` on its own), any other call, assignment, loop or
-    function is not. False if the code doesn't parse cleanly."""
+    function is not. False if the code doesn't parse cleanly, or nests deeper than the reader
+    recurses (a `+` of a few thousand terms; review fix: it raised `RecursionError`)."""
     root = _root(content, language)
     if root is None:
         return False
     names: set[str] = set()
-    return all(_guard_statement(s, names) for s in root.named_children)
+    try:
+        return all(_guard_statement(s, names) for s in root.named_children)
+    except RecursionError:
+        return False
 
 
 def _guard_statement(node: ts.Node, names: set[str]) -> bool:

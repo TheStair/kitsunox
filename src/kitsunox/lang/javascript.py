@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from enum import StrEnum
 from functools import cache
 from typing import Final
@@ -36,6 +36,7 @@ import tree_sitter_typescript as tsts
 
 from kitsunox.core.models import Record
 from kitsunox.lang.at_load import commands, identity_reads, network_calls, run_commands
+from kitsunox.lang.cursor import cursor, parsed, too_deep
 from kitsunox.lang.fold import (
     BROWSER_GLOBALS,
     CANONICAL_NAMES,
@@ -44,7 +45,9 @@ from kitsunox.lang.fold import (
     NODE_GLOBALS,
     Fold,
     Folder,
+    concat,
     has_hiding_escape,
+    plus_terms,
     reached,
     unparenthesized,
 )
@@ -100,7 +103,10 @@ from kitsunox.lang.payloads import payloads
 #    server lists, hook files, `ANTHROPIC_BASE_URL`; `agent_writes`, `lang.agent_writes`).
 # 18 (step 4 W21c): the paths a file runs as a program or copies elsewhere (`program_uses`,
 #    `lang.programs`).
-EXTRACTOR_VERSION: Final = 18
+# 19 (step 4 review fixes): folds are linear (a long `+` chain was quadratic, and a chain that
+#    didn't fold was refolded from each inner `+`); a file nested deeper than tree-sitter's
+#    queries can follow (`lang.cursor.MAX_QUERY_DEPTH`) is not parsed.
+EXTRACTOR_VERSION: Final = 19
 
 
 class Extractor:
@@ -445,7 +451,7 @@ _QUERY: Final = f"""
 (template_string (escape_sequence)) @fold
 (template_string (template_substitution)) @fold
 (binary_expression left: [(string) (template_string)]) @fold
-(binary_expression right: [(string) (template_string)]) @fold
+(binary_expression) @plus
 ((call_expression function: (member_expression property: (property_identifier) @fold_method))
   @fold
  (#any-of? @fold_method "join" "fromCharCode" "toString"))
@@ -502,7 +508,7 @@ def local_paths(content: bytes, language: str) -> tuple[str, ...]:
         return ()
     parser, _ = _parser(language)
     found: dict[str, None] = {}
-    matches = ts.QueryCursor(_local_query(language)).matches(parser.parse(content).root_node)
+    matches = cursor(_local_query(language)).matches(parsed(parser, content).root_node)
     for _, match in sorted(matches, key=lambda m: _first_byte(m[1])):
         if "join" in match:
             arguments = match["join"][0].child_by_field_name("arguments")
@@ -561,6 +567,8 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
         return FileCapabilities(language=language, parse_errors=True, uses=())
     parser, query = _parser(language)
     tree = parser.parse(content)
+    if too_deep(tree.root_node):
+        return FileCapabilities(language=language, parse_errors=True, uses=())
     uses: dict[Capability, list[Use]] = {}
     kept: dict[tuple[Capability, str], int] = {}
     loads: list[tuple[str, ts.Node]] = []
@@ -899,11 +907,13 @@ def _uses(
     that may fold to `folds`."""
     accesses: list[ts.Node] = []
     passes_loader = False
-    for _, match in ts.QueryCursor(query).matches(root):
+    for _, match in cursor(query).matches(root):
         if "declarator" in match:
             declarators.append(match)
             continue
-        if "fold" in match or "fold_pair" in match or "const_name" in match:
+        if "plus" in match:
+            folder.note_plus(match["plus"][0])
+        if "fold" in match or "fold_pair" in match or "const_name" in match or "plus" in match:
             folds.append(match)
             continue
         if "passed" in match:
@@ -1456,7 +1466,14 @@ def _folded_strings(
     constants = {_text(m["const_name"][0]) for m in folds if "const_name" in m}
     nodes = {}
     for match in folds:
-        if "fold" in match:
+        if "plus" in match:
+            node = match["plus"][0]
+            right = node.child_by_field_name("right")
+            if right is None or right.type not in ("string", "template_string"):
+                continue
+            if _text(node.child_by_field_name("operator")) != "+":
+                continue
+        elif "fold" in match:
             node = match["fold"][0]
         elif "fold_pair" in match and constants:
             node = match["fold_pair"][0]
@@ -1469,11 +1486,12 @@ def _folded_strings(
     out: dict[str, FoldedString] = {}
     total = 0
     covered = -1
+    done: set[tuple[int, int]] = set()
     for tried, key in enumerate(sorted(nodes)):
         if tried >= MAX_FOLD_ROOTS or len(out) >= MAX_FOLDED_STRINGS:
             break
         node = nodes[key]
-        if node.start_byte < covered:
+        if node.start_byte < covered or (node.start_byte, node.end_byte) in done:
             continue
         lone = node.type in ("string", "template_string") and not any(
             c.type == "template_substitution" for c in node.named_children
@@ -1481,14 +1499,16 @@ def _folded_strings(
         if lone and not has_hiding_escape(node):
             continue
         folded = folder.fold(node)
-        if folded is None:
-            continue
         top = node
-        while (parent := _plus_parent(top)) is not None:
-            bigger = folder.fold(parent)
-            if bigger is None:
-                break
-            top, folded = parent, bigger
+        if folded is None:
+            # A `+` chain that doesn't fold: its inner roots (the chain's prefixes, which
+            # start at the same byte) are settled here at once, by its longest prefix that
+            # folds, not tried one by one (each try is as long as the chain).
+            prefix = _folding_prefix(node, folder, done)
+            if prefix is None:
+                continue
+            top, folded = prefix
+        top, folded = _grown(top, folded, folder)
         covered = top.end_byte
         if ((lone and top is node) or folded.hidden) and folded.value not in out:
             item = _folded_string(folded, top, content)
@@ -1499,18 +1519,62 @@ def _folded_strings(
     return tuple(out.values())
 
 
-def _plus_parent(node: ts.Node) -> ts.Node | None:
-    """The `+` `node` is an operand of (through parentheses), or None."""
-    parent = node.parent
-    while parent is not None and parent.type == "parenthesized_expression":
-        parent = parent.parent
-    if (
-        parent is not None
-        and parent.type == "binary_expression"
-        and _text(parent.child_by_field_name("operator")) == "+"
+def _folding_prefix(
+    node: ts.Node, folder: Folder, done: set[tuple[int, int]]
+) -> tuple[ts.Node, Fold] | None:
+    """The longest prefix of the `+` chain `node` (a node of its left spine, with at least
+    two terms) that folds, and its fold; None when none does. Every node of the spine is
+    added to `done`."""
+    spine: list[ts.Node] = []
+    current: ts.Node | None = node
+    while (
+        current is not None
+        and current.type == "binary_expression"
+        and _text(current.child_by_field_name("operator")) == "+"
     ):
-        return parent
-    return None
+        spine.append(current)
+        done.add((current.start_byte, current.end_byte))
+        current = unparenthesized(current.child_by_field_name("left"))
+    if not spine:
+        return None
+    parts, _ = folder.plus_parts(plus_terms(node), 0)
+    if len(parts) < 2:
+        return None
+    top = spine[len(spine) - (len(parts) - 1)]
+    return top, concat(parts)
+
+
+def _grown(top: ts.Node, folded: Fold, folder: Folder) -> tuple[ts.Node, Fold]:
+    """A fold grown through the `+` around it while that still folds, one operand at a time,
+    joined once at the end (refolding each bigger `+` whole would be quadratic). The parents
+    come from the query (`Folder.note_plus`): a tree-sitter node's `parent` is a walk from
+    the root, so climbing a long chain with it is quadratic too."""
+    before: list[Fold] = []
+    after: list[Fold] = []
+    length = len(folded.value)
+    while (parent := folder.plus_parent(top)) is not None:
+        right = parent.child_by_field_name("right")
+        if right is not None and top.start_byte >= right.start_byte:  # `x + top`
+            parts, whole = folder.plus_parts(
+                plus_terms(unparenthesized(parent.child_by_field_name("left")) or parent),
+                0,
+                length=length,
+            )
+            if not whole or not parts:
+                break
+            before = parts + before
+        else:  # `top + x`
+            parts, whole = folder.plus_parts(
+                [right] if right is not None else [], 0, after=True, length=length
+            )
+            if not whole or not parts:
+                break
+            after += parts
+        length += sum(len(part.value) for part in parts)
+        top = parent
+    if before or after:
+        folded = concat([*before, folded, *after])
+    return top, folded
 
 
 def _folded_string(folded: Fold, node: ts.Node, content: bytes) -> FoldedString:
@@ -1569,18 +1633,14 @@ def mask_printed_text(content: bytes, language: str) -> bytes | None:
     if len(content) > MAX_SOURCE_BYTES:
         return None
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    root = parsed(parser, content).root_node
     if root.has_error:
         return None
-    spans = []
-    stack = [root]
-    while stack:
-        node = stack.pop()
-        if node.type in ("string_fragment", "escape_sequence"):
-            if _printed(node):
-                spans.append((node.start_byte, node.end_byte))
-            continue
-        stack.extend(node.children)
+    spans = [
+        (node.start_byte, node.end_byte)
+        for node, inside in _walk_messages(root, _printing_call)
+        if inside and node.type in ("string_fragment", "escape_sequence")
+    ]
     out = bytearray()
     position = 0
     for start, end in sorted(spans):
@@ -1609,19 +1669,66 @@ def mask_comments_and_messages(content: bytes, language: str) -> bytes:
     if len(content) > MAX_SOURCE_BYTES:
         return content
     parser, _ = _parser(language)
-    stack = [parser.parse(content).root_node]
     out = bytearray(content)
-    while stack:
-        node = stack.pop()
+    for node, inside in _walk_messages(parsed(parser, content).root_node, _message_call):
         if node.type == "comment" or (
-            node.type in ("string_fragment", "escape_sequence") and _message(node)
+            inside and node.type in ("string_fragment", "escape_sequence")
         ):
             for i in range(node.start_byte, node.end_byte):
                 if out[i] != 0x0A:
                     out[i] = 0x20
-            continue
-        stack.extend(node.children)
     return bytes(out)
+
+
+def _walk_messages(
+    root: ts.Node, takes_message: Callable[[ts.Node], bool]
+) -> Iterator[tuple[ts.Node, bool]]:
+    """Every node under `root`, with whether it is a message's text: inside the `arguments` of
+    a call `takes_message` accepts, through strings, templates, parentheses and `+` only
+    (`console.log("a" + b)`, not `console.log(f("a"))` or `console.log(c ? "a" : "b")`; a
+    template's `${...}` is code). Top-down: a string climbing to its call through
+    tree-sitter's `parent` (a walk from the root each time) was quadratic on a long `+`."""
+    stack: list[tuple[ts.Node, bool]] = [(root, False)]
+    while stack:
+        node, inside = stack.pop()
+        yield node, inside
+        for child in node.children:
+            if child.type == "arguments":
+                stack.append((child, takes_message(node)))
+            elif inside and child.type in _PRINTED_PATH and _plus_only(child):
+                stack.append((child, True))
+            else:
+                stack.append(
+                    (child, inside and child.type in ("string_fragment", "escape_sequence"))
+                )
+
+
+def _plus_only(node: ts.Node) -> bool:
+    return node.type != "binary_expression" or _text(node.child_by_field_name("operator")) == "+"
+
+
+def _printing_call(node: ts.Node) -> bool:
+    """A call whose arguments are printed (`PRINTING_CALLS`)."""
+    return node.type == "call_expression" and (
+        _text(node.child_by_field_name("function")) in PRINTING_CALLS
+    )
+
+
+def _message_call(node: ts.Node) -> bool:
+    """A call or `new` whose arguments are messages: a printing call, a logging method of any
+    object (`MESSAGE_METHODS`) or a new error (`MESSAGE_ERRORS`)."""
+    if node.type == "new_expression":
+        return _text(node.child_by_field_name("constructor")) in MESSAGE_ERRORS
+    if node.type != "call_expression":
+        return False
+    function = node.child_by_field_name("function")
+    if _text(function) in PRINTING_CALLS:
+        return True
+    return (
+        function is not None
+        and function.type == "member_expression"
+        and _text(function.child_by_field_name("property")) in MESSAGE_METHODS
+    )
 
 
 _TEXT_NODES: Final = frozenset({"string", "template_string", "comment", "regex"})
@@ -1655,7 +1762,7 @@ def network_at_load(content: bytes, language: str) -> bool:
     if len(content) > MAX_SOURCE_BYTES:
         return True  # not parsed: as if it did
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    root = parsed(parser, content).root_node
     lang = _language(language)[0]
     if next(network_calls(root, lang), None) is not None:
         return True
@@ -1676,7 +1783,7 @@ def in_comment(content: bytes, language: str, offset: int) -> bool:
     if len(content) > MAX_SOURCE_BYTES:
         return False
     parser, _ = _parser(language)
-    node: ts.Node | None = parser.parse(content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = parsed(parser, content).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     while node is not None:
@@ -1698,7 +1805,7 @@ def shown_not_run(content: bytes, language: str, offset: int) -> bool:
     if len(content) > MAX_SOURCE_BYTES:
         return False
     parser, _ = _parser(language)
-    node: ts.Node | None = parser.parse(content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = parsed(parser, content).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     while node is not None and node.type not in ("string", "template_string"):
@@ -1755,7 +1862,7 @@ def shown_or_kept(content: bytes, language: str, offset: int) -> bool:
     if len(content) > MAX_SOURCE_BYTES:
         return False
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    root = parsed(parser, content).root_node
     node: ts.Node | None = root.descendant_for_byte_range(offset, offset + 1)
     while node is not None and node.type not in ("string", "template_string"):
         node = node.parent
@@ -1821,7 +1928,7 @@ def handed_to_runner(content: bytes, language: str, offset: int) -> bool:
     if len(content) > MAX_SOURCE_BYTES:
         return False
     parser, _ = _parser(language)
-    node: ts.Node | None = parser.parse(content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = parsed(parser, content).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     while node is not None and node.type not in ("string", "template_string"):
@@ -1861,7 +1968,7 @@ def _variable_run(content: bytes, name: str) -> bool:
 def in_text(content: bytes, language: str, offset: int) -> bool:
     """Whether the byte at `offset` is inside a string, template, regex or comment."""
     parser, _ = _parser(language)
-    node: ts.Node | None = parser.parse(content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = parsed(parser, content).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     while node is not None:
@@ -1886,7 +1993,7 @@ def opt_in_parameter(content: bytes, language: str, offset: int) -> tuple[str, i
     if len(content) > MAX_SOURCE_BYTES:
         return None
     parser, _ = _parser(language)
-    node: ts.Node | None = parser.parse(content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = parsed(parser, content).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     guards: set[str] = set()
@@ -1912,7 +2019,7 @@ def passes_argument(content: bytes, language: str, name: str, index: int) -> boo
     `...args` at or before it may be), or hands `name` itself to a call (a callback is called
     with arguments the code doesn't show)."""
     parser, _ = _parser(language)
-    stack = [parser.parse(content).root_node]
+    stack = [parsed(parser, content).root_node]
     while stack:
         node = stack.pop()
         stack.extend(node.children)
@@ -1993,48 +2100,6 @@ def _parameters(function: ts.Node) -> list[str | None]:
         )
         out.append(_text(left) if off else None)
     return out
-
-
-def _message(node: ts.Node) -> bool:
-    parent = node.parent
-    while parent is not None and parent.type in _PRINTED_PATH:
-        if (
-            parent.type == "binary_expression"
-            and _text(parent.child_by_field_name("operator")) != "+"
-        ):
-            return False
-        node, parent = parent, parent.parent
-    if parent is None or node.type != "arguments":
-        return False
-    if parent.type == "new_expression":
-        return _text(parent.child_by_field_name("constructor")) in MESSAGE_ERRORS
-    if parent.type != "call_expression":
-        return False
-    function = parent.child_by_field_name("function")
-    if _text(function) in PRINTING_CALLS:
-        return True
-    return (
-        function is not None
-        and function.type == "member_expression"
-        and _text(function.child_by_field_name("property")) in MESSAGE_METHODS
-    )
-
-
-def _printed(node: ts.Node) -> bool:
-    parent = node.parent
-    while parent is not None and parent.type in _PRINTED_PATH:
-        if (
-            parent.type == "binary_expression"
-            and _text(parent.child_by_field_name("operator")) != "+"
-        ):
-            return False
-        node, parent = parent, parent.parent
-    return (
-        parent is not None
-        and parent.type == "call_expression"
-        and node.type == "arguments"
-        and _text(parent.child_by_field_name("function")) in PRINTING_CALLS
-    )
 
 
 def _text(node: ts.Node | None) -> str:

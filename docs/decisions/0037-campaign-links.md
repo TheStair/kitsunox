@@ -118,3 +118,26 @@ reviewer confirms them.
   later): 13, 11 and 9 releases linked in the next three runs, all new packages of one porting
   organisation's account; with the OSV-labelled reports as seeds, 0. Store: ~57 MB a day
   (~5 GB at 90 days). The rest is in `docs/evaluation.md` and the dev log.
+
+## Addendum 2026-12-21: step 4 review fixes
+
+- **First owner** (`campaign.code` v2, `campaign.endpoint` v2). A code or endpoint key that
+  the release's own package already had, in a release published before the seed's, links
+  nothing: the seed copied it from that package. A typosquat that copies the victim's entry
+  file names the victim's own server, and the victim's next release linked to "the endpoint
+  of a confirmed malicious package" (the document-frequency drop saw only one other package,
+  the victim). Account links are unchanged (their own age and new-like rules apply).
+- **`eval links` cache.** The cached key store's name now hashes the key code itself
+  (`keys_code`: the source of `ecosystems.npm.links`, `util.sketch`, `stages.links` and
+  `evaluation.links_eval`, with `KEYS_VERSION` 2 and `NEW_PACKAGE_DAYS`): a changed
+  `MIN_TOKENS`, band count, normalisation or extractor reused stale keys before. A store whose
+  samples had a missing base is rebuilt when the cache now holds one of the first 20 of those
+  bases (`BASE_CHECKS`): their role files were all read as new.
+- **Seeds from the tuning half only.** A held-out sample never seeds (`initial_seeds`, and
+  never in turn): the tuning half's gains above were partly seeded by held-out samples, so
+  they read what the held-out half knew. The numbers above were measured before this fix and
+  are not re-measured here (a run rebuilds the key store, ~40 minutes); the strict tuning
+  gain (+2) can only stay or fall.
+- **Sketch tokens.** `util.sketch`'s tokeniser no longer reads an unclosed comment, string or
+  template quadratically; an unclosed one is now one token to the end of its line or file, so
+  a malformed file's sketch and link keys can differ from those the W23 store recorded.

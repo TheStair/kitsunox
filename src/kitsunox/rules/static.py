@@ -186,9 +186,13 @@ class ExfilEndpoint(RegexRule):
     # blueprint of a script it generates), not a call it makes. `@eggysh/cli` and
     # `@eggysh/core` 0.0.1 (live, 2026-12-18) were HIGH for four such lines. An unescaped
     # template (`\`…/bot${token}/send\``) is unchanged.
+    # v13 (step 4 review fixes): not when the outer template is run (`_template_runs`: handed
+    # to `eval`, `Function`, `vm` or a child process, directly or by name, or written to a file
+    # that is then loaded or run): a blueprint handed to `eval` makes the call. Written out
+    # only, it stays LOW.
 
     id = "static.exfil-endpoint"
-    version = 12
+    version = 13
     severity = Severity.HIGH
     weight = 5.0
     title = "Known exfiltration endpoint"
@@ -691,13 +695,76 @@ TEMPLATE_NOTE: Final = (
 def _escaped_template(match: re.Match[str]) -> bool:
     """Whether the match's URL sits in an escaped template on its line: an escaped backtick
     opens it (at most 200 characters before, no unescaped backtick between) and an escaped
-    `\\${` follows it before any backtick."""
+    `\\${` follows it before any backtick; and (v13) the template that holds it is not run
+    (`_template_runs`)."""
     text = match.string
     at = _host_span(match)[0]
     lo = max(text.rfind("\n", 0, at) + 1, at - 200)
     return (
         _ESCAPED_OPENER.search(text, lo, at) is not None
         and _ESCAPED_REST.match(text, match.end(), match.end() + 400) is not None
+        and not _template_runs(text, at)
+    )
+
+
+# v13 (review fix): code held in a template is still run when the template is handed to
+# something that runs code (`eval`, `Function`, `vm`, a child process: `node -e`), directly or
+# through the name it is assigned to, or written to a file that is then loaded or run.
+_RUNS_CODE: Final = (
+    r"(?:\beval|\bFunction|\bvm\s*\.\s*[\w$]+|\brunIn(?:New|This)?Context|\bScript"
+    r"|\b(?:exec|execFile|spawn|fork)(?:Sync)?|\bexeca\w*)"
+)
+_RUN_ARGUMENT: Final = r"\s*\(\s*(?:[^()`;]{0,80},\s*)?"
+_RUN_OPEN: Final = re.compile(_RUNS_CODE + _RUN_ARGUMENT + r"$")
+_WRITE_OPEN: Final = re.compile(r"\bwriteFile\w*\s*\(\s*([^,()`;]{1,80}?)\s*,\s*$")
+_NAMED: Final = re.compile(
+    r"(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^()]*\)\s*=>\s*|[\w$]+\s*=>\s*)?$"
+)
+_TEMPLATE_SCAN: Final = 20_000
+
+
+def _outer_backtick(text: str, at: int) -> int | None:
+    """The unescaped backtick nearest before `at` (within `_TEMPLATE_SCAN` characters): the
+    opening of the template an escaped template is written in."""
+    i = at
+    while (i := text.rfind("`", max(0, at - _TEMPLATE_SCAN), i)) > 0:
+        if text[i - 1] != "\\":
+            return i
+    return 0 if text.startswith("`") else None
+
+
+def _template_runs(text: str, at: int) -> bool:
+    r"""Whether the template holding `at` is run: handed to `_RUNS_CODE` as an argument, or
+    assigned to a name (`const s = \`…`, `const s = (env) => \`…`) that is, or written to a
+    file (`writeFile*(path, …)`) that is then loaded or run (`require(path)`, `import(path)`,
+    a child process naming `path`). Written only, it stays the text of a script."""
+    outer = _outer_backtick(text, at)
+    if outer is None:
+        return False
+    before = text[max(0, outer - 120) : outer]
+    if _RUN_OPEN.search(before):
+        return True
+    if (write := _WRITE_OPEN.search(before)) is not None:
+        return _file_runs(text, write.group(1))
+    if (named := _NAMED.search(before)) is None:
+        return False
+    name = re.escape(named.group(1))
+    if re.search(_RUNS_CODE + _RUN_ARGUMENT + name + r"(?![\w$])", text):
+        return True
+    return any(
+        _file_runs(text, write.group(1))
+        for write in re.finditer(
+            r"\bwriteFile\w*\s*\(\s*([^,()`;]{1,80}?)\s*,\s*" + name + r"(?![\w$])", text
+        )
+    )
+
+
+def _file_runs(text: str, path: str) -> bool:
+    """Whether the file written to `path` (its argument's text) is loaded or run."""
+    target = re.escape(path.strip())
+    return (
+        re.search(r"\b(?:require|import)\s*\(\s*" + target + r"\s*\)", text) is not None
+        or re.search(_RUNS_CODE + r"\s*\([^;\n]{0,160}?" + target + r"(?![\w$])", text) is not None
     )
 
 

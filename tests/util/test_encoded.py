@@ -18,6 +18,8 @@ from hypothesis import strategies as st
 
 from kitsunox.util.encoded import (
     MAX_LAYERS,
+    MIN_ARRAY,
+    MIN_BARE,
     MIN_QUOTED,
     PREFIX_BYTES,
     Segment,
@@ -163,3 +165,15 @@ def test_any_base64_literal_round_trips(data: bytes) -> None:
 def test_quotes(quote: str) -> None:
     body = b64(noise(120))
     assert kinds(f"x = {quote}{body}{quote}") == [("quoted", len(body))]
+
+
+def test_bare_runs_and_arrays_start_exactly_at_their_minimum() -> None:
+    """Boundaries (review fix): a bare run of `MIN_BARE` characters and an array of
+    `MIN_ARRAY` byte values are segments; one fewer is not."""
+    body = b64(noise(300)).replace("+", "A").replace("/", "B")
+    assert kinds(f"<!-- {body[:MIN_BARE]} -->") == [("bare", MIN_BARE)]
+    assert kinds(f"<!-- {body[: MIN_BARE - 1]} -->") == []
+    values = [str(b) for b in noise(MIN_ARRAY)]
+    (segment,) = segments("[" + ",".join(values) + "]")
+    assert (segment.kind, segment.pieces) == ("array", MIN_ARRAY)
+    assert segments("[" + ",".join(values[:-1]) + "]") == []

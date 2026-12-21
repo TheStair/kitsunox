@@ -732,6 +732,27 @@ def trusted_ci(publish: PublishInfo) -> bool:
     return publish.trusted_publisher is not None and publish.has_provenance
 
 
+def declared_repository(manifest: Mapping[str, Any]) -> str | None:
+    """The repository a manifest declares (`repository` or its `url`), normalised
+    (`normalize_repository_url`) and lower-cased; None when it declares none."""
+    repo = manifest.get("repository")
+    if isinstance(repo, Mapping):
+        repo = repo.get("url")
+    url = normalize_repository_url(repo) if isinstance(repo, str) else None
+    return None if url is None else url.lower().removesuffix(".git").rstrip("/")
+
+
+def ci_of_the_same_repository(change: Change) -> bool:
+    """`trusted_ci` for this release, from the repository the previous release declared: the
+    registry checks that a provenance attestation's source repository is the one
+    `package.json` declares (it refuses the publish otherwise), so this release's declared
+    repository is the repository its CI ran in."""
+    if change.previous is None or not trusted_ci(change.new.publish):
+        return False
+    repository = declared_repository(change.new.manifest)
+    return repository is not None and repository == declared_repository(change.previous.manifest)
+
+
 class UnfamiliarPublisher(BaseRule):
     """Published by an account that was not a maintainer of the previous release.
 
@@ -750,16 +771,22 @@ class UnfamiliarPublisher(BaseRule):
     with provenance; trusted publishing without provenance (a private repository) still fires.
     A stolen token can make neither. A hijacked CI workflow can, and this rule could not tell
     it from an ordinary move to CI anyway: its code (Stages 2-3) and the repository comparison
-    are what see that."""
+    are what see that.
+
+    v4 (step 4 review fixes): only when the CI ran in the repository the previous release
+    declared (`ci_of_the_same_repository`). v3 stayed silent for any trusted publishing with
+    provenance, so a stolen token used to set up trusted publishing from the attacker's own
+    repository (and to declare it) made the takeover quiet. The registry ties the provenance's
+    source repository to the declared `repository`, so the declared one is compared."""
 
     id = "npm.publisher.unfamiliar"
-    version = 3
+    version = 4
     severity = Severity.LOW
     weight = 1.0
     title = "Publisher was not a previous maintainer"
 
     def evaluate(self, change: Change, ctx: RuleContext) -> Sequence[Finding]:
-        if change.previous is None or trusted_ci(change.new.publish):
+        if change.previous is None or ci_of_the_same_repository(change):
             return []
         publisher = change.new.publish.publisher
         known = set(change.previous.publish.maintainers) | {change.previous.publish.publisher}

@@ -87,7 +87,8 @@ CHANGELOG = """\
 # A changelog quoting the whole shape as code: the rule matches the text, Stage 2's path step
 # drops it (not a JavaScript or TypeScript file).
 CHANGELOG_CODE = CHANGELOG + (
-    '- `pkg.name = "x"; fs.writeFileSync("package.json", s); exec("npm publish")` was a bug.\n'
+    '- `pkg.name = n + "-x"; fs.writeFileSync("package.json", JSON.stringify(pkg)); '
+    'exec("npm publish")` was a bug.\n'
 )
 
 
@@ -256,3 +257,44 @@ def test_stage2_reports_an_auto_js_nothing_loads(tmp_path: Path) -> None:
     assert finding.evidence[0].path == "auto.js" and finding.evidence[0].line_start == 11
     assert read.history[-1].flagged
     assert decide(read.findings).forwarded
+
+
+RELEASE_WITH_ERROR_CLASS = """\
+const fs = require("fs");
+const { execSync } = require("child_process");
+class ReleaseError extends Error {
+  constructor(m) { super(m); this.name = "ReleaseError"; }
+}
+function step(fn) { fn.name = fn.name || "step"; return fn; }
+const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+pkg.version = process.argv[2];
+if (!pkg.version) throw new ReleaseError("no version");
+fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2));
+execSync("npm publish --access public");
+"""
+
+
+def test_an_error_class_s_name_is_no_rename() -> None:
+    # Review fix: any `.name =` counted, so this release script (the version it is given,
+    # published once) was MEDIUM "sets a package's `name` (line 4)".
+    assert ids(RELEASE_WITH_ERROR_CLASS) == []
+    renamed = RELEASE_WITH_ERROR_CLASS.replace(
+        "pkg.version = process.argv[2];", "pkg.name = `${process.argv[2]}-x`;"
+    )
+    assert ids(renamed) == [SelfPublish.id]
+
+
+def test_a_github_packages_scope_and_a_fixed_name_are_no_rename() -> None:
+    scoped = RELEASE_WITH_ERROR_CLASS.replace(
+        "pkg.version = process.argv[2];", 'pkg.name = "@owner/" + pkg.name;'
+    ).replace("npm publish --access public", "npm publish --registry https://npm.example.invalid")
+    assert ids(scoped) == []
+    fixed = RELEASE_WITH_ERROR_CLASS.replace(
+        "pkg.version = process.argv[2];", 'pkg.name = "kx-beta";'
+    )
+    assert ids(fixed) == []
+
+
+def test_a_name_set_on_an_object_never_written_is_no_rename() -> None:
+    other = AUTO_JS.replace("packageData.name =", "const meta = {}; meta.name =")
+    assert ids(other) == []

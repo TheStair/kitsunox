@@ -111,7 +111,9 @@ class CampaignAccount(CampaignRule):
 
 class CampaignCode(CampaignRule):
     id = "campaign.code"
-    version = 1
+    # v2 (step 4 review fixes): code the release's package had before the seed was published
+    # is the package's own, copied by the seed (`stages.links`, first owner): no link.
+    version = 2
     severity = Severity.LOW
     weight = 1.0
     title = "Runs the same code as a confirmed malicious package"
@@ -125,7 +127,9 @@ class CampaignCode(CampaignRule):
 
 class CampaignEndpoint(CampaignRule):
     id = "campaign.endpoint"
-    version = 1
+    # v2 (step 4 review fixes): an endpoint the release's package named before the seed was
+    # published is the package's own (a typosquat copied the victim's entry file): no link.
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Names the endpoint of a confirmed malicious package"
@@ -133,7 +137,7 @@ class CampaignEndpoint(CampaignRule):
     lead = "A file npm runs or loads first names an IP, host, webhook or bot id also named by"
     why = (
         "An endpoint seen in two or more other unrelated packages is never linked, so this is "
-        "not a public service."
+        "not a public service, nor one this package named before the seed was published."
     )
 
 

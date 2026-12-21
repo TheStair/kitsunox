@@ -52,6 +52,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol, cast, get_args
@@ -72,7 +73,9 @@ from kitsunox.ecosystems.npm.install import gyp_commands, install_commands, inst
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.lang.javascript import language_for
 from kitsunox.rules.partial import omitted_files
+from kitsunox.util.binary import read_as_binary
 from kitsunox.util.hashing import sha256_hex
+from kitsunox.util.volatile import masked
 
 # The one bar every gate uses (`signal`): a score of 4 is a weak MEDIUM plus a LOW, or LOWs
 # that a single MEDIUM would equal. Measured on the 13 live runs of 2026-12-17, no report is
@@ -146,8 +149,9 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # The gate definitions' version, in the `gates` fingerprint (`gates_fingerprint`): 1 is step 3's
 # shadow funnel (W5); 2 (step 4 W10): gate 2's `install-code:unchanged` is `install_fingerprint`'s,
 # so a release read partially whose install code was read whole can carry it; 3 (step 4 W22):
-# gate 1's `young` route.
-GATES_VERSION: Final = 3
+# gate 1's `young` route; 4 (step 4 review fixes): `install_fingerprint` v2 also covers the
+# package.json fields and data files install code names, so fewer releases are `unchanged`.
+GATES_VERSION: Final = 4
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -325,7 +329,121 @@ def _exit_stratum(missing: Missing) -> str:
 # What installing a tree runs, as path -> code (npm: `install_sources`, or Stage 3's
 # `InstallEntries` with the files it runs as code under another name).
 InstallSources = Callable[[Tree], Mapping[str, bytes]]
-FINGERPRINT_VERSION: Final = 1  # hashed into every `install_fingerprint`
+# Hashed into every `install_fingerprint`. 2 (step 4 review fixes): the package.json fields
+# and the shipped data files the install code reads (`install_inputs`).
+FINGERPRINT_VERSION: Final = 2
+# package.json fields left out of the fingerprint although install code may read them: ones
+# nearly every release changes and that can't name a download source (the version a download
+# URL is built from is the release's own; dependencies are registry packages, other rules'),
+# and `scripts` (the hooks are `install_commands`).
+_VOLATILE_FIELDS: Final = frozenset(
+    {
+        "name",
+        "version",
+        "description",
+        "keywords",
+        "readme",
+        "readmeFilename",
+        "gitHead",
+        "scripts",
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "peerDependenciesMeta",
+        "optionalDependencies",
+        "bundleDependencies",
+        "bundledDependencies",
+    }
+)
+# Fields an install tool reads without the install code naming them: `prebuild-install` builds
+# its download URL from `repository` (or `binary.host`) and reads `config`; `node-pre-gyp` from
+# `binary`.
+_TOOL_FIELDS: Final = (
+    ("prebuild-install", ("repository", "binary", "config")),
+    ("node-pre-gyp", ("binary",)),
+)
+# Shipped files that are never install input: documentation, source maps, type declarations.
+_NOT_INPUT: Final = re.compile(
+    r"(?:^|/)(?:readme|license|licence|changelog|history|authors|notice)[^/]*$"
+    r"|\.(?:md|markdown|map|d\.ts|d\.mts|d\.cts)$",
+    re.IGNORECASE,
+)
+_WORDS: Final = (re.compile(r"[\w$]+"), re.compile(r"[\w$-]+"), re.compile(r"[\w$.-]+"))
+# A string literal in install code (a path is one; an identifier that happens to match a
+# directory's name is not). Possessive and line-bounded: an unclosed quote costs its line.
+_STRING: Final = re.compile(r""""[^"\n]*+"|'[^'\n]*+'|`[^`]*+`""")
+
+
+def install_inputs(
+    tree: Tree, found: Mapping[str, bytes], text: Iterable[str]
+) -> tuple[dict[str, str], dict[str, str]]:
+    """What install code reads besides its own code (fingerprint v2): the package.json fields
+    (from the tarball's `package.json`) that the install code (`found`) or the hook and gyp
+    commands (`text`) name as a word, or that a tool they run reads (`_TOOL_FIELDS`), other
+    than `_VOLATILE_FIELDS`, as field -> JSON; and the shipped data files (not code, not
+    documentation, `_NOT_INPUT`) whose base name or one of whose directories a string literal
+    of the install code or a command names (`_STRING`; an identifier is no path), as
+    path -> SHA-256 (`_data_hash`; an omitted file's recorded SHA-256). Both are compared with
+    the strings that change with every release masked (`util.volatile`). A cargo-dist
+    installer's `artifactDownloadUrls`, a `binary.host`, a
+    `templates/settings.json` the postinstall copies into the user's home. Known limit: a name
+    built at run time is not seen."""
+    fields, data, _ = _inputs(tree, found, text)
+    return fields, data
+
+
+def _inputs(
+    tree: Tree, found: Mapping[str, bytes], text: Iterable[str]
+) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    words: set[str] = set()
+    names: set[str] = set()
+    code = [content.decode("latin-1") for content in found.values()]
+    commands = list(text)
+    for chunk in code + commands:
+        for pattern in _WORDS:
+            words.update(pattern.findall(chunk))
+    for chunk in [m.group(0) for c in code for m in _STRING.finditer(c)] + commands:
+        for pattern in _WORDS:
+            names.update(pattern.findall(chunk))
+    texts = code + commands
+    manifest = read_manifest(tree.get("package.json")) or {}
+    joined = "\n".join(texts)
+    tools = {f for tool, fields in _TOOL_FIELDS if tool in joined for f in fields}
+    fields = {
+        key: masked(json.dumps(value, sort_keys=True, ensure_ascii=True, default=str))
+        for key, value in manifest.items()
+        if key not in _VOLATILE_FIELDS
+        and not key.startswith("_")
+        and (key in words or key in tools)
+    }
+    data = {
+        path: _data_hash(path, content)
+        for path, content in tree.items()
+        if _named_data(path, found, names)
+    }
+    data.update(
+        (o.path, o.sha256) for o in omitted_files(tree) if _named_data(o.path, found, names)
+    )
+    return dict(sorted(fields.items())), dict(sorted(data.items())), names
+
+
+def _data_hash(path: str, content: bytes) -> str:
+    """A named data file's SHA-256: of its bytes when it is read as binary, otherwise of its
+    text with the strings that change with every release masked (`util.volatile`: versions,
+    dates and build stamps, digests, integrity values), as `npm.install-script-changed`
+    compares install code. A `checksums.json` or `VERSION` file that only follows the
+    release's version is the same input."""
+    if read_as_binary(path, content):
+        return sha256_hex(content)
+    return sha256_hex(masked(content.decode("utf-8", "replace")).encode())
+
+
+def _named_data(path: str, found: Mapping[str, bytes], names: set[str]) -> bool:
+    if path == "package.json" or path in found or language_for(path) is not None:
+        return False
+    if path.lower().endswith(GYP_SUFFIXES) or _NOT_INPUT.search(path):
+        return False
+    return any(part in names for part in path.split("/"))
 
 
 def install_fingerprint(
@@ -338,15 +456,20 @@ def install_fingerprint(
     file `install_entries` gives for `tree` (its install sources, inline hook code included),
     the hook commands of the tarball's `package.json` (`install_commands`), the commands
     `binding.gyp` runs (`gyp_commands`), and the install hooks of `manifest`, the registry's
-    metadata for the release (`_registry_hooks`). Two releases whose fingerprints are equal
-    install the same code; "install code unchanged" means exactly that.
+    metadata for the release (`_registry_hooks`), and (v2) what the install code reads besides
+    its code: the package.json fields and shipped data files it names (`install_inputs`). Two
+    releases whose fingerprints are equal install the same code with the same inputs it names;
+    "install code unchanged" means that. Version 1 left the inputs out, so a release that only
+    moved `artifactDownloadUrls` or `binary.host` to another host, or changed a template the
+    postinstall copies, read as unchanged and the W11/W12 rules skipped it.
 
     `sources`: `install_entries(tree)`, when the caller has it. None: the install code can't be
     known whole. That is a partial read (decision 0021) whose install code may sit in a file it
     didn't keep: one of the omitted files is a gyp file, or the install sources differ when the
     omitted files are put back as empty files (an omitted file is named by a hook, or loaded or
     started by install code). A partial read whose install code was all kept has a
-    fingerprint."""
+    fingerprint; an omitted data file the install code names counts by the SHA-256 the read
+    recorded for it."""
     found = install_entries(tree) if sources is None else sources
     if omitted := omitted_files(tree):
         paths = [o.path for o in omitted]
@@ -355,11 +478,16 @@ def install_fingerprint(
         restored = dict(tree) | {p: b"" for p in paths if p not in tree}
         if install_entries(restored).keys() != found.keys():
             return None
+    commands = install_commands(tree)
+    gyp = tuple(gyp_commands(tree))
+    fields, data, _ = _inputs(tree, found, [*commands.values(), *gyp])
     return _fingerprint(
         {path: sha256_hex(content) for path, content in found.items()},
-        install_commands(tree),
-        tuple(gyp_commands(tree)),
+        commands,
+        gyp,
         _registry_hooks(manifest),
+        fields,
+        data,
     )
 
 
@@ -368,6 +496,8 @@ def _fingerprint(
     commands: Mapping[str, str],
     gyp: tuple[str, ...],
     registry: Mapping[str, str],
+    fields: Mapping[str, str],
+    data: Mapping[str, str],
 ) -> str:
     parts = {
         "version": FINGERPRINT_VERSION,
@@ -375,6 +505,8 @@ def _fingerprint(
         "commands": dict(sorted(commands.items())),
         "gyp": list(gyp),
         "registry": dict(sorted(registry.items())),
+        "fields": dict(sorted(fields.items())),
+        "data": dict(sorted(data.items())),
     }
     return sha256_hex(json.dumps(parts, sort_keys=True, ensure_ascii=True).encode())
 

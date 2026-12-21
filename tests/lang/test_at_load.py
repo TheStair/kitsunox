@@ -147,6 +147,18 @@ def test_command_texts_are_kept_once_and_cut() -> None:
         (b"const m = new Map(); m.get('a'); Promise.resolve(1);", False),
         (b"require('child_process').execSync('git rev-parse HEAD');", False),
         (b"const url = 'https://x.example.invalid';", False),
+        # review fix: local names for a network function, and methods called at load
+        (b"const h = require('https'); const g = h.get; g('https://x.example.invalid');", True),
+        (b"const { get } = require('https'); get(u);", True),
+        (b"const { request: r } = require('http'); r(u).end();", True),
+        (b"const send = axios.post.bind(axios); send(u, d);", True),
+        (b"let f; f = fetch; f(u);", True),
+        (b"const o = { run() { fetch(u); } }; o.run();", True),
+        (b"const o = { run: () => fetch(u) }; o.run();", True),
+        (b"class P { ping() { return fetch(u); } }\nnew P().ping();", True),
+        (b"const m = new Map(); const g = m.get; g('a');", False),
+        (b"const { get } = require('lodash'); get(o, 'a');", False),
+        (b"const o = { run() { fetch(u); } }; module.exports = o;", False),
     ],
 )
 def test_network_at_load(source: bytes, reaches: bool) -> None:

@@ -155,8 +155,8 @@ def test_the_code_and_the_ledger_route() -> None:
 
 
 def test_the_gates_fingerprint_names_the_young_route() -> None:
-    assert funnel.GATES_VERSION == 3
-    assert gates_fingerprint(TEST_SALT, "shadow")["version"] == 3
+    assert funnel.GATES_VERSION >= 3
+    assert gates_fingerprint(TEST_SALT, "shadow")["version"] == funnel.GATES_VERSION
 
 
 # The recorded lookup -----------------------------------------------------------------------

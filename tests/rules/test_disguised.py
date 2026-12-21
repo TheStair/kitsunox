@@ -7,6 +7,7 @@ name capabilities (`example.invalid` hosts); nothing here is real malware.
 import base64
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from typing import Literal
 
 import pytest
 
@@ -365,7 +366,7 @@ def test_a_program_under_any_name_but_a_program_s_is_high(path: str) -> None:
     ((severity, found, why),) = run({path: ELF, "index.js": QUIET_JS})
     assert severity is Severity.HIGH and found == path
     assert "ELF executable" in why
-    assert DisguisedFile.version == 3
+    assert DisguisedFile.version == 4
 
 
 def test_a_program_s_explanation_names_its_extension() -> None:
@@ -437,3 +438,38 @@ def test_text_that_walks_as_its_format_is_still_cleared() -> None:
     )
     assert run({"docs/a.pdf": pdf}) == []
     assert run({"docs/a.pdf": pdf.replace(b"%%EOF", b"")}) != []
+
+
+def _elf(e_type: int, *, big: bool = False) -> bytes:
+    order: Literal["little", "big"] = "big" if big else "little"
+    return (
+        b"\x7fELF\x02"
+        + (b"\x02" if big else b"\x01")
+        + b"\x01"
+        + bytes(9)
+        + (e_type.to_bytes(2, order))
+        + bytes(30)
+    )
+
+
+@pytest.mark.parametrize("big", [False, True])
+def test_an_object_file_or_core_dump_is_no_program(big: bool) -> None:
+    # Review fix: node-gyp's leftovers (`build/Release/obj.target/addon/src/addon.o`, an ELF
+    # relocatable object) were HIGH "disguised executables" on every release.
+    for e_type in (1, 4):  # ET_REL, ET_CORE
+        assert disguise("o", _elf(e_type, big=big), native=False) is None
+    assert run({"build/Release/obj.target/addon/src/addon.o": _elf(1), "index.js": QUIET_JS}) == []
+    executable = disguise("o", _elf(2, big=big), native=False)  # ET_EXEC named `.o`
+    assert executable is not None and executable.kind == "executable"
+
+
+def test_mach_o_object_files_are_no_programs() -> None:
+    header = b"\xcf\xfa\xed\xfe" + bytes(8)
+    assert disguise("o", header + (1).to_bytes(4, "little") + bytes(16), native=False) is None
+    found = disguise("o", header + (2).to_bytes(4, "little") + bytes(16), native=False)
+    assert found is not None and found.kind == "executable"
+
+
+@pytest.mark.parametrize("path", ["test/a.out", "py/_ext.pyd", "lib/x.debug", "x.bundle"])
+def test_native_toolchain_names_are_programs_names(path: str) -> None:
+    assert run({path: _elf(3), "index.js": QUIET_JS}) == []

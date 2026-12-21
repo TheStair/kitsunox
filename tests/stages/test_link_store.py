@@ -28,6 +28,7 @@ from kitsunox.stages.intel import record_links
 from kitsunox.stages.links import (
     ACCOUNT_DAYS,
     KEY_DAYS,
+    NEW_PACKAGE_DAYS,
     CampaignLink,
     Family,
     FileKeys,
@@ -232,6 +233,31 @@ def test_account_links_need_a_new_like_seed() -> None:
     assert found.mark_new_like([("next-pkg", "1.0.0", T0 - timedelta(days=400))]) == 0
 
 
+def test_day_limits_are_inclusive() -> None:
+    """Boundaries (review fix): a release exactly `ACCOUNT_DAYS` after the seed links, one
+    second later doesn't; a package first released exactly `NEW_PACKAGE_DAYS` before is
+    new-like; a release seen exactly `KEY_DAYS` ago is kept."""
+    limit = timedelta(days=ACCOUNT_DAYS).total_seconds() / 3600
+    found = store(
+        rel("seed-pkg", 0, ACCOUNT),
+        rel("at-limit", limit, ACCOUNT),
+        rel("past-limit", limit + 1 / 3600, ACCOUNT),
+    )
+    found.replace_seeds([seed("seed-pkg", 0)])
+    as_of = T0 + timedelta(hours=limit + 1)
+    links = found.links([("at-limit", "1.0.0"), ("past-limit", "1.0.0")], as_of)
+    assert list(links) == [("at-limit", "1.0.0")]
+    first = T0 - timedelta(days=NEW_PACKAGE_DAYS)
+    assert found.mark_new_like([("at-limit", "1.0.0", first)]) == 0  # published later
+    fresh = store(rel("a", 0, new_like=False), rel("b", 0, new_like=False))
+    assert fresh.mark_new_like([("a", "1.0.0", first)]) == 1
+    assert fresh.mark_new_like([("b", "1.0.0", first - timedelta(seconds=1))]) == 0
+    kept = T0 - timedelta(days=KEY_DAYS)
+    aged = store(ReleaseKeys("edge", "1.0.0", kept, kept, "r", True, ()))
+    assert aged.prune(T0) == 0
+    assert aged.prune(T0 + timedelta(seconds=1)) == 1
+
+
 def test_same_package_never_links_to_itself() -> None:
     found = store(rel("seed-pkg", 0, ACCOUNT), rel("seed-pkg", 3, ACCOUNT, version="1.0.1"))
     found.replace_seeds([seed("seed-pkg", 1)])
@@ -324,6 +350,42 @@ def test_endpoint_document_frequency(monkeypatch: pytest.MonkeyPatch) -> None:
     found.add_releases([rel("lib-b", 2)])
     found.add_files([code("lib-b", 2, PAYLOAD + b"//b", endpoints=host)])
     assert found.links([("next-pkg", "1.0.0")], T0 + timedelta(hours=5)) == {}
+
+
+def test_a_seed_that_copied_a_package_s_file_never_links_that_package() -> None:
+    # Review fix: a typosquat seed copies `victim/index.js`, which names the victim's own
+    # service; the victim's later releases linked to "the endpoint of a confirmed malicious
+    # package" (the only other package naming it was the victim, so the count stayed 0).
+    host = (("ip", "203.0.113.20"),)
+    victim_v1 = code("victim", 0, PAYLOAD, endpoints=host)
+    clone = code("vicitm", 10, PAYLOAD + b"//payload", endpoints=host)
+    victim_v2 = code("victim", 20, PAYLOAD + b"//v2", version="1.1.0", endpoints=host)
+    found = store(
+        rel("victim", 0),
+        rel("vicitm", 10),
+        rel("victim", 20, version="1.1.0"),
+        files=[victim_v1, clone, victim_v2],
+    )
+    found.replace_seeds([seed("vicitm", 11)])
+    assert found.links([("victim", "1.1.0")], T0 + timedelta(hours=20)) == {}
+    # A package that named it only after the seed still links.
+    found.add_releases([rel("other", 21)])
+    found.add_files([code("other", 21, OTHER, endpoints=host)])
+    (link,) = found.links([("other", "1.0.0")], T0 + timedelta(hours=21))[("other", "1.0.0")]
+    assert (link.family, link.seed) == ("endpoint", "vicitm@1.0.0")
+
+
+def test_a_seed_that_copied_a_package_s_code_never_links_that_package() -> None:
+    files = [
+        code("victim", 0, PAYLOAD),
+        code("vicitm", 10, PAYLOAD),
+        code("victim", 20, PAYLOAD, version="1.1.0", path="lib/index.js"),
+    ]
+    found = store(
+        rel("victim", 0), rel("vicitm", 10), rel("victim", 20, version="1.1.0"), files=files
+    )
+    found.replace_seeds([seed("vicitm", 11)])
+    assert found.links([("victim", "1.1.0")], T0 + timedelta(hours=20)) == {}
 
 
 # ---- retention -------------------------------------------------------------------------

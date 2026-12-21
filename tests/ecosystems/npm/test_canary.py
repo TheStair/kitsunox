@@ -125,6 +125,10 @@ def test_an_sdk_host_called_only_by_the_user_gives_nothing() -> None:
         "(async () => { await fetch(DEFAULT_ROOT); })();\n",
         "require('child_process').exec(`curl -s ${DEFAULT_ROOT}`);\n",
         "require('https').get(DEFAULT_ROOT);\n",
+        # v3 (review fix): through a local name, or a method called at load
+        "const https = require('https'); const g = https.get; g(DEFAULT_ROOT);\n",
+        "const { get } = require('https'); get(DEFAULT_ROOT);\n",
+        "const probe = { run() { return fetch(DEFAULT_ROOT); } }; probe.run();\n",
     ],
 )
 def test_the_same_host_called_at_load_fires(tail: str) -> None:
@@ -145,3 +149,7 @@ fetch("https://status.example.invalid/ping");
     assert fire(package({"index.js": code})) == []
     called = code + f'fetch("https://{trunk}/x");\n'.encode()
     assert len(fire(package({"index.js": called}))) == 1
+
+
+def test_version_3() -> None:
+    assert CanaryCallback.version == 3

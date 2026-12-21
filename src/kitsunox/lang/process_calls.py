@@ -31,6 +31,7 @@ from typing import Final
 import tree_sitter as ts
 
 from kitsunox.core.models import Record
+from kitsunox.lang.cursor import parsed
 from kitsunox.lang.javascript import MAX_SOURCE_BYTES, _parser, fold_string
 
 MODULE_NAMES: Final = frozenset({"child_process", "node:child_process"})
@@ -67,7 +68,7 @@ def process_calls(content: bytes, language: str) -> tuple[ProcessCall, ...] | No
     if len(content) > MAX_SOURCE_BYTES:
         return None
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    root = parsed(parser, content).root_node
     try:
         return tuple(_calls(root))
     except _Unreadable:
