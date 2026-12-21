@@ -2,6 +2,39 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-21: hotfix: a tar entry name with invalid UTF-8 failed a whole run's Stage 2
+
+**Stage(s):** Stage 2 (archive extraction), the finding models, every stage's JSONL writer.
+**Context:** From 15:58Z, run `20261221T154233Z-npm` failed in Stage 2 on every tick with
+`PydanticSerializationError: ... '\\udcff' ... surrogates not allowed` while writing
+`static.jsonl`. The catch-up retried it each hour; after 48 h it would have been given up,
+leaving its ~4,000 releases unanalysed. One package in the run had a tar entry whose name
+holds the byte 0xff. Python's tarfile decodes invalid UTF-8 in names with `surrogateescape`,
+so the path became a string with a lone surrogate, which JSON (and so Pydantic) can't encode.
+Any publisher can do this, so it was also a way to blind the pipeline to a whole hour of
+releases.
+
+### Decisions
+- **Scrub lone surrogates where untrusted text enters, plus a net at the writer**:
+  `util.text.scrub_surrogates` writes each one out as `<U+DCFF>` (no backslash or slash, so an
+  archive path stays a safe path: a first try with `\\udcff` made the path "unsafe" and
+  skipped the file). It runs in `safe_relative_path` and on skipped-entry names, and as a
+  validator on `Evidence` (path, snippet, before, after) and `Finding` (title, explanation),
+  which also covers a lone `\\ud800` escape in a package's own package.json read with
+  `json.loads`. `stages.ingest.record_json` writes any other record that still holds one with
+  the surrogates scrubbed instead of failing the stage. Alternatives: dropping such files
+  (hides the very file an attacker named oddly) or `errors="strict"` in tarfile (fails the
+  tarball, the same blind spot).
+
+### Evaluation snapshot
+- Tests: `test_an_invalid_utf8_name_is_kept_with_its_byte_written_out`,
+  `test_an_unsafe_invalid_utf8_name_is_skipped_encodable`,
+  `test_scrub_surrogates_writes_lone_surrogates_out`,
+  `test_a_record_holding_a_lone_surrogate_is_written_not_failed`. Full suite 3,463 passed.
+
+### Open questions / next steps
+- The same fix goes into the step 4 branch, which forked before it.
+
 ## 2026-12-18: step 3: the funnel, measured first and then built in shadow mode; the LOW fix; "unwanted" removed
 
 **Stage(s):** Stages 1-4: gates between the stages, the intel rules moved into Stage 1, and
