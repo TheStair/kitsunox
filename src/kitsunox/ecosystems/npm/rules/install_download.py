@@ -94,7 +94,7 @@ from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
 from kitsunox.ecosystems.npm.install import BIN_PACKAGES as BIN_PACKAGES
 from kitsunox.ecosystems.npm.install import declared as declared
-from kitsunox.ecosystems.npm.install import hook_paths, inline_blanked, virtual_path
+from kitsunox.ecosystems.npm.install import hook_paths, inline_blanked, resolve, virtual_path
 from kitsunox.ecosystems.npm.rules.install_persistence import (
     SCRIPT_SUFFIXES,
     code_text,
@@ -102,7 +102,13 @@ from kitsunox.ecosystems.npm.rules.install_persistence import (
 )
 from kitsunox.ecosystems.npm.rules.install_shapes import URL, _home_host, _own_kind, own_repo
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts, snippet
-from kitsunox.lang.javascript import Capability, handed_to_runner, language_for, shown_or_kept
+from kitsunox.lang.javascript import (
+    Capability,
+    handed_to_runner,
+    language_for,
+    local_paths,
+    shown_or_kept,
+)
 from kitsunox.lang.shell import fetched_as_data, mask_script_messages
 from kitsunox.stages.ast import CodeChange, Profile
 from kitsunox.util.volatile import masked
@@ -208,16 +214,15 @@ FILE_FALLBACK: Final = re.compile(
 )
 # An `echo` whose quoted message spans lines in a hook command.
 HOOK_ECHO: Final = re.compile(r"""\becho\s+(?:-\w+\s+)*(?:'[^']*'|"(?:[^"\\]|\\.)*")""")
-# A `#` comment (YAML, TOML, shell, PowerShell): `#` at the start of a line or after a space,
-# then a space, to the end of the line. Blanked before the URL form (v8): a `$schema` URL in a
-# YAML comment kept in a JavaScript template is no download. A JavaScript private name (`#x`)
-# has no space after its `#`.
-HASH_COMMENT: Final = re.compile(r"(?:^|(?<=\s))#[ \t][^\n]*", re.MULTILINE)
+# Where a `#` comment (YAML, TOML, shell, PowerShell) starts: `#` at the start of a line or
+# after a space, then a space. Blanked before the URL form (v8): a `$schema` URL in a YAML
+# comment kept in a JavaScript template is no download. A JavaScript private name (`#x`) has
+# no space after its `#`. Which of these are comments is `_hash_comments`' (v12).
+HASH_COMMENT: Final = re.compile(r"(?:^|(?<=\s))#[ \t]", re.MULTILINE)
 # In JavaScript (v10) a `#` comment (of a YAML or TOML document kept in a string) ends at the
-# line's end or at the first quote: a quote closes the string the `#` is in. Blanking to the
-# line's end hid a plain `https.get` download after a `' # '` string on the same line
-# (minified install code is one line).
-JS_HASH_COMMENT: Final = re.compile(r"(?:^|(?<=\s))#[ \t][^\n\"'`]*", re.MULTILINE)
+# line's end or at the first quote: a quote closes the string the `#` is in.
+_JS_COMMENT_END: Final = re.compile(r"[\n\"'`]|\Z")
+_QUOTE: Final = re.compile(r"[\"'`]")
 # A bare executable name in an `[exe]` match (no directory part).
 _EXE_NAME: Final = re.compile(r"([\w.-]+\.(?:exe|msi))\b", re.IGNORECASE)
 # A runner of a package from the registry, and the package it runs.
@@ -459,7 +464,7 @@ def downloads(
     None reads as v7 did. An `[exe]` with no directory part (`codex.exe`, found on PATH) counts
     only when the package ships a file of that name or the install code downloads one. An
     `[npx]` in a file the install code only loads (not one a hook runs) counts only when it
-    runs at load."""
+    runs at load, or (v12) when install code may call into the file (`called_into`)."""
     texts = install_texts(install_files, manifest)
     found: list[Found] = []
     network = network or any(
@@ -483,6 +488,7 @@ def downloads(
             network,
             at_load=at_load.get(path, ()) if at_load is not None and loaded_only else None,
             exe=lambda word: exe_runs(word, shipped, texts),
+            called=_once(_called(path, install_files, texts)),
         )
 
     urls = manifest.get("artifactDownloadUrls")  # cargo-dist's installer downloads these
@@ -580,6 +586,114 @@ def _npx_at_load(line: int, package: str, at_load: Sequence[tuple[int, str]]) ->
     return any(0 <= line - start <= 3 or runner.search(text) for start, text in at_load)
 
 
+def _once(test: Callable[[], bool]) -> Callable[[], bool]:
+    """`test`, run at most once (`called_into` parses the install files)."""
+    result: list[bool] = []
+
+    def once() -> bool:
+        if not result:
+            result.append(test())
+        return result[0]
+
+    return once
+
+
+def _called(
+    path: str, install_files: Mapping[str, bytes], texts: Mapping[str, str]
+) -> Callable[[], bool]:
+    return lambda: called_into(path, install_files, texts)
+
+
+def called_into(path: str, install_files: Mapping[str, bytes], texts: Mapping[str, str]) -> bool:
+    """Whether install code may call into the loaded install file `path` (v12): another install
+    file loads it (`lang.javascript.local_paths`, `install.resolve`) other than only for its
+    top-level code (`_only_loads`). Unknown counts as called: a load by a path built at run
+    time (`path.join`, a `+` of strings), a dynamic `import()`, a re-export, the module handed
+    on (`module.exports = require(...)`, `f(require(...))`). Over-inclusive on purpose: a call
+    of any export, or a use of the module in a function never called, counts too. A file no
+    JavaScript install file loads (one a script runs as a program, `node lib/x.js`) is not
+    called into; what runs then is its top level."""
+    for importer, data in sorted(install_files.items()):
+        language = "javascript" if virtual_path(importer) else language_for(importer)
+        if importer == path or language is None:
+            continue
+        specifiers = [
+            s for s in local_paths(data, language) if resolve(importer, s, install_files) == path
+        ]
+        text = texts.get(importer) or data.decode("utf-8", "replace")
+        if any(not _only_loads(text, specifier) for specifier in specifiers):
+            return True
+    return False
+
+
+_ID: Final = r"[A-Za-z_$][\w$]*"
+# A load for the file's top-level code only, as what precedes the specifier's string: a
+# `require(` or `import` statement (`require("./x");`, `import "./x";`), or a name bound to
+# the module (`const x = require(`, `const { a, b: c } = require(`, `import x from`,
+# `import * as x from`, `import { a, b as c } from`, `import x, { a } from`).
+_BARE_REQUIRE: Final = re.compile(r"(?:\A|[;{}])\s*require\s*\(\s*\Z")
+_BARE_IMPORT: Final = re.compile(r"(?:\A|[;{}]|\n)[ \t]*import\s*\Z")
+_BOUND_REQUIRE: Final = re.compile(
+    r"(?<![\w$.])(?:const|let|var)\s+(" + _ID + r"|\{[^{}]*\})\s*=\s*require\s*\(\s*\Z"
+)
+_BOUND_IMPORT: Final = re.compile(
+    r"(?:\A|[;{}]|\n)[ \t]*import\s+(?!type\b)((?:" + _ID + r"\s*,\s*)?(?:\*\s*as\s+"
+    + _ID + r"|\{[^{}]*\})|" + _ID + r")\s+from\s*\Z"
+)  # fmt: skip
+# After a `require("./x"` that is a statement: its `)`, then the statement's end.
+_REQUIRE_END: Final = re.compile(r"\A\s*\)[ \t]*(?:;|\}|\Z|\n(?=\s*(?:[}]|(?!in\b)" + _ID + r")))")
+# After a `require("./x"` bound to a name: its `)`, not called, read or tagged.
+_BOUND_END: Final = re.compile(r"\A\s*\)(?!\s*(?:[.(\[`]|\?\.))")
+_LOOKBACK: Final = 400
+
+
+def _only_loads(text: str, specifier: str) -> bool:
+    """Whether every place `text` names `specifier` (as a quoted string) loads it only for its
+    top-level code: a bare `require`/`import` statement, or names bound to the module that
+    `text` never uses again (`_BOUND_REQUIRE`, `_BOUND_IMPORT`). No such place (the path built
+    at run time) is not only loading (v12)."""
+    places = list(re.finditer(r"([\"'`])" + re.escape(specifier) + r"\1", text))
+    if not places:
+        return False
+    for place in places:
+        start = max(0, place.start() - _LOOKBACK)
+        # `\A` is the file's start: a window cut from inside the file starts with a stop.
+        before = ("\0" if start else "") + text[start : place.start()]
+        after = text[place.end() : place.end() + _LOOKBACK]
+        if _BARE_IMPORT.search(before):
+            continue
+        if _BARE_REQUIRE.search(before) and _REQUIRE_END.match(after):
+            continue
+        bound = _BOUND_REQUIRE.search(before)
+        if bound is not None and not _BOUND_END.match(after):
+            return False
+        bound = bound or _BOUND_IMPORT.search(before)
+        names = _bound_names(bound.group(1)) if bound is not None else None
+        if bound is None or not names:
+            return False
+        declared_at = place.start() - (len(before) - bound.start())
+        rest = text[:declared_at] + " " * (place.end() - declared_at) + text[place.end() :]
+        if any(re.search(r"(?<![\w$./])" + re.escape(n) + r"(?![\w$])", rest) for n in names):
+            return False
+    return True
+
+
+def _bound_names(binding: str) -> list[str] | None:
+    """The local names a `require` or `import` binding gives (`x`, `{ a, b: c, d = 1 }`,
+    `* as x`, `{ a, b as c }`, `x, { a }`); None when one can't be read (a nested pattern)."""
+    names = []
+    for part in re.split(r"[,{}]", binding):
+        part = part.split("=")[0].strip()
+        part = re.split(r"\s+as\s+|:", part)[-1].strip().removeprefix("...").strip()
+        part = re.sub(r"^(?:\*\s*as\s+|type\s+)", "", part).strip()
+        if not part:
+            continue
+        if not re.fullmatch(_ID, part):
+            return None
+        names.append(part)
+    return names
+
+
 def _text_downloads(
     path: str,
     text: str,
@@ -590,6 +704,7 @@ def _text_downloads(
     *,
     at_load: Sequence[tuple[int, str]] | None = None,
     exe: Callable[[str], bool] = lambda _: True,
+    called: Callable[[], bool] = lambda: True,
 ) -> list[Found]:
     runs = _runs(path, data, text)
     found: list[Found] = []
@@ -631,14 +746,17 @@ def _text_downloads(
                 add("tool", match, f"{word} {fetched}".strip())
     for match in (*NPX.finditer(text), *NPX_ARGV.finditer(text)):
         package = match.group(1)
-        if at_load is not None and not _npx_at_load(
-            text.count("\n", 0, match.start()) + 1, package, at_load
+        if not _foreign_package(package, manifest, name) or not runs(match.start(1)):
+            continue
+        if (
+            at_load is not None
+            and not _npx_at_load(text.count("\n", 0, match.start()) + 1, package, at_load)
+            and not called()
         ):
-            continue  # v8: in a file the install code only loads, not run at load
-        if _foreign_package(package, manifest, name) and runs(match.start(1)):
-            form = "guard" if package.lower().split("@")[0] in GUARDS else "npx"
-            if form == "npx" or GUARDS_COUNT:
-                add(form, match)
+            continue  # v8: only loaded, not run at load; v12: and never called into
+        form = "guard" if package.lower().split("@")[0] in GUARDS else "npx"
+        if form == "npx" or GUARDS_COUNT:
+            add(form, match)
     for match in (*NPM_INSTALL.finditer(text), *NPM_INSTALL_ARGV.finditer(text)):
         foreign = any(_foreign_package(n, manifest, name) for n in _npm_names(match.group(1)))
         if foreign and runs(match.start(1)):
@@ -654,12 +772,59 @@ def _text_downloads(
 
 
 def url_text(path: str, text: str) -> str:
-    """`text` as the URL form reads it, offsets kept: `#` comments blanked (`HASH_COMMENT`; in
-    JavaScript `JS_HASH_COMMENT`) and each template expression one placeholder
-    (`_EXPRESSION`)."""
-    comments = HASH_COMMENT if language_for(path) is None else JS_HASH_COMMENT
-    plain = comments.sub(lambda m: " " * len(m.group(0)), text)
-    return _EXPRESSION.sub(lambda m: "${" + "x" * (len(m.group(0)) - 3) + "}", plain)
+    """`text` as the URL form reads it, offsets kept: `#` comments blanked (`_hash_comments`)
+    and each template expression one placeholder (`_EXPRESSION`)."""
+    plain = list(text)
+    for start, end in _hash_comments(path, text):
+        plain[start:end] = " " * (end - start)
+    return _EXPRESSION.sub(lambda m: "${" + "x" * (len(m.group(0)) - 3) + "}", "".join(plain))
+
+
+def _hash_comments(path: str, text: str) -> list[tuple[int, int]]:
+    """The (start, end) offsets of the `#` comments of an install text (`HASH_COMMENT`).
+
+    In JavaScript only a line of a document kept in a multi-line string or template (a YAML or
+    TOML file the code writes) has `#` comments: the `#` must have no quote before it on its
+    line, so the string it is in opened on an earlier line; it ends at the line's end or the
+    first quote (v10). JavaScript source never has one: comments are blanked already
+    (`code_text`), and a `#` after a quote on its line is in a one-line string (v12: v8 and
+    v10 blanked `get(" # https://...".slice(3))` and, before v10, the rest of a minified line
+    after `' # '`). In a shell, PowerShell or batch script and a hook command line a `#` comment
+    runs to the line's end, but not from a `#` inside quotes (`X=" # "; ...`, v12)."""
+    javascript = language_for(path) is not None
+    spans: list[tuple[int, int]] = []
+    for match in HASH_COMMENT.finditer(text):
+        start = match.start()
+        if spans and start < spans[-1][1]:
+            continue  # inside the comment before it
+        before = text[text.rfind("\n", 0, start) + 1 : start]
+        if javascript:
+            if _QUOTE.search(before):
+                continue
+            end = _JS_COMMENT_END.search(text, match.end())
+            spans.append((start, end.start() if end else len(text)))
+        elif not _in_shell_quotes(before):
+            newline = text.find("\n", start)
+            spans.append((start, newline if newline >= 0 else len(text)))
+    return spans
+
+
+def _in_shell_quotes(line: str) -> bool:
+    """Whether the end of `line` (a shell line's text before a `#`) is inside a quoted string:
+    `'...'` has no escapes, `"..."` and unquoted text have `\\`."""
+    quote = ""
+    escaped = False
+    for char in line:
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+    return bool(quote)
 
 
 def download_hosts(texts: Mapping[str, str], manifest: Mapping[str, Any], name: str) -> set[str]:
@@ -964,8 +1129,8 @@ class InstallDownload(BaseRule):
     `openyida` spawns `codex.exe`, another product's CLI found on PATH. (3) `[npx]` in a file the
     install code only loads counts only when it runs at load (`Profile.commands`,
     `lang.at_load`): `@jlongo78/agent-spaces`'s postinstall loads `bin/spaces.js`, whose
-    `npx next start` runs only in the CLI's `start` command. Known limit: a function of a loaded
-    file that the hook's file calls is not followed across files.
+    `npx next start` runs only in the CLI's `start` command. Known limit (closed by v12): a
+    function of a loaded file that the hook's file calls was not followed across files.
 
     v9 (2026-12-19, step 4 W15, option P): form continuity. On an update with a base, a
     finding whose forms are only `own`, `prebuilt`, `tool` or `guard` is LOW, weight 1, when
@@ -980,7 +1145,8 @@ class InstallDownload(BaseRule):
     tool's word (`tool_command`: `pip install kx-cli` -> `pip install evil-stealer`, or `go
     install` of another owner's module, was LOW), and where a `prebuilt` comes from
     (`prebuilt_source`: `repository` and `binary`, so `binary.host` moved to another host is
-    MEDIUM); (2) in JavaScript a `#` comment ends at the first quote (`JS_HASH_COMMENT`): a
+    MEDIUM); (2) in JavaScript a `#` comment ends at the first quote (`JS_HASH_COMMENT`, since
+    v12 `_hash_comments`): a
     `' # '` string before a URL on a minified line hid the download;
     (3) install code reads as unchanged only with the package.json fields and shipped data
     files it reads unchanged too (`funnel.install_fingerprint` v2): a release that only moves
@@ -995,10 +1161,22 @@ class InstallDownload(BaseRule):
     LOW; (2) "unchanged" is `funnel.install_fingerprint` v3: it also covers what this rule
     reads without the install code naming it (`artifactDownloadUrls`, which of the packages
     `npx` runs are declared dependencies, a shipped program's name in another case), so a
-    release that drops the dependency its unchanged `npx` hook runs is read."""
+    release that drops the dependency its unchanged `npx` hook runs is read.
+
+    v12 (2026-12-23, ultrareview of #7, findings 4 and 5): (1) a `#` comment is blanked only
+    where it is one (`_hash_comments`). In JavaScript, only on a line of a document kept in a
+    multi-line string or template (no quote before the `#` on its line): v10 still blanked
+    `get(" # https://...".slice(3))`, a URL in the same one-line string as a `#`. In a script
+    or hook command line, not from a `#` inside quotes (`X=" # "; ... https://...`).
+    `@phnx-labs/agents-cli`'s YAML template comment stays blanked. (2) An `npx` in a file the
+    install code only loads also counts when install code may call into that file
+    (`called_into`): `require("./spaces.js").start()`, a bound or destructured name used
+    again, an `import` whose names are used, a re-export, a path built at run time. v8 dropped
+    an exported helper the hook's file calls (its "known limit"). `@jlongo78/agent-spaces`,
+    whose postinstall binds `bin/spaces.js` and never uses it, stays dropped."""
 
     id = "npm.install-download"
-    version = 11
+    version = 12
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"

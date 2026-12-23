@@ -264,3 +264,29 @@ are the baseline to measure the added noise against. Known limits: a constant fr
 file or one built at run time is not followed; a hook command with an environment assignment
 before the tool (`X=<url> prebuild-install`) is not read as the tool at all (a detection gap
 outside continuity, left open).
+
+## Addendum 2026-12-23: Ultrareview of #7 (comment masking and loaded helpers, `npm.install-download` v12)
+
+Findings 4 and 5 of the same review were about two of the W13d narrowings (v8), each a cut
+that could hide a download rather than noise.
+
+4. **A `#` comment is blanked only where it is one.** v8 blanked `#` comments before the URL
+   form so that a `$schema` URL in a YAML comment of a template wasn't a download; it ran over
+   JavaScript source as well. v10 already ended a JavaScript `#` comment at the first quote (the
+   review's `" # "` on a minified line), but a URL in the same one-line string as the `#` was
+   still blanked. **v12** blanks a JavaScript `#` comment only when no quote precedes it on its
+   line (a line of a multi-line string or template, the document case v8 was for), and in a
+   script or hook command line not from a `#` inside quotes. The YAML template case stays cut.
+5. **An `npx` in a helper the install code calls counts.** v8 dropped an `npx` in a file the
+   install code only loads unless the call ran at that file's load, so an exported function
+   the hook's file calls was missed (v8's own "known limit"). **v12** keeps the match when
+   another install file does more than load the file (`called_into`: anything but a bare
+   `require`/`import` or names bound and never used again; unknown counts as a call). The
+   live W13d case, a postinstall that binds the CLI module and never uses it, stays cut.
+
+Chosen over following each export to the function that holds the `npx` (precise, but every
+alias, export object and wrapper is a way to lose the call) because a missed install-time
+download is costlier than the extra report. Not measured: v12 only blanks less and drops
+fewer matches, so it can add reports and cannot lose one. Known limits: any call into a
+loaded file brings in all of its `npx` matches; a file a shell script runs as a program is
+judged by its top level only.

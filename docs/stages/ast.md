@@ -171,7 +171,7 @@ is the malicious set.
 | `npm.install-explained` (v6) | the install code is a platform-binary launcher (S1), inert (S5, v3); v6 (round 6 R, the owner's strict download ruling): no download shape any more (S2, an own-release download with a checksum, and S6, an own-binary download that runs nothing it fetched, v4, [below](#v4-s6-own-binary-downloads-that-run-nothing-they-fetch-2026-11-10-round-5), removed); since v5 an update whose hook is new is judged like a new package for S1, S3 and S5 ([below](#v5-an-update-whose-install-hook-is-new-2026-11-11-round-6)), or an agent-skill copier whose copied configuration passes the three guards (S3); since v2 (2026-11-09) S3 only for copies into the project: no home-directory reference in the install code or hook line, no package loaded by name; [below](#explained-install-s1-s3-and-agent-configuration). An explanation for Stage 4, which makes the three install rules LOW | INFO | live (with Stage 4, 3,244 reported verdicts): 85 fewer reports (S1 36, S2 34, S3 15; 70 packages), all benign, 0 positives; v2: S3 keeps 23 of the 69 live versions it explained (5.6 days), +7 reports, 16 reviewed benign (14 user-wide copiers) reported again | `vm-day1`: 0 of the 433 malicious samples reported only through install rules |
 | `npm.install-inert` (v1) | a new package whose every install hook only runs package code (`node <file>`, `node -e`, chained with `&&`/`\|\|`/`;`) or a constant `echo`, that Stage 3 read in full and that reaches nothing outside the package; carries agent E's S5 guards (no Baileys `engine-requirements.js`, no `require.resolve`, no placeholder, no risky text, no deleting, readable UTF-8) and refuses probes (`PROBE_TEXT`). An explanation for Stage 4, which makes `npm.install-hook` LOW; [below](#inert-install-hooks-npminstall-inert-round-4) | INFO (weight 0) | live: see below | `vm-day1`: fires on none |
 | `npm.install-agent-user-wide` (v1) | install code that names an agent directory refers to the user's home directory (`os.homedir()`, `process.env.HOME`, `~/`, `$HOME` in the hook line, ...): it may write skills or agent settings user-wide, which the owner rules unwanted (decision 0015, addendum 2026-11-09). A reviewer's note: such code is never S3; [below](#s3-v2-copies-into-the-project-only-2026-11-09) | INFO (weight 0) | live: 311 of 479 versions whose install code names an agent directory (5.6 days), most unreported; reviewed: 148 of 202 | `vm-day1`: 1 of the 433 reported only through install rules (`aicp-tracker@1.0.7`, reported as before) |
-| `npm.install-download` (v11) | new or changed install code (or a hook command line; since v7, step 4 W11, nothing when `CodeChange.install_unchanged` is True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included, in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install, v8: shipped or downloaded); v8: `#` comments, release pages and an `npx` in a loaded file not run at load don't count; v9 (step 4 W15, form continuity): LOW, weight 1, on an update whose forms are only `own`, `prebuilt`, `tool` or `guard` and whose previous release's install code had them all, with the same repository, homepage host and authors (`own`) and tool words (`tool`); v10 (step 4 review): continuity also needs a package tool's arguments (`pip install kx-cli` is not `pip install evil-stealer`) and a prebuilt's source (`repository`, `binary`), a `#` comment in JavaScript ends at the first quote, and "unchanged" is fingerprint v2's (the package.json fields and data files install code names); v11 (ultrareview of #7): continuity reads a tool's constant argument as its value, compares a prebuilt's `config`, and needs no download host the previous release's install code didn't name, and "unchanged" is fingerprint v3's (also what this rule reads without the code naming it: `artifactDownloadUrls`, declared dependencies `npx` runs, a shipped program in another case); never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3); LOW (weight 1) when continued | live: see the round-6 R proposal; v7: 1,033 → 314 reports in the 24-run window; with fingerprint v2 (step 4 review): 372 | `vm-day1`: adds findings only; v7: `baseline-1217` −14 (`esoftplay` follow-ons; −10 was a miscount, corrected in the step 4 review), 0 OSV-labelled |
+| `npm.install-download` (v12) | new or changed install code (or a hook command line; since v7, step 4 W11, nothing when `CodeChange.install_unchanged` is True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included, in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install, v8: shipped or downloaded); v8: `#` comments, release pages and an `npx` in a loaded file not run at load don't count; v9 (step 4 W15, form continuity): LOW, weight 1, on an update whose forms are only `own`, `prebuilt`, `tool` or `guard` and whose previous release's install code had them all, with the same repository, homepage host and authors (`own`) and tool words (`tool`); v10 (step 4 review): continuity also needs a package tool's arguments (`pip install kx-cli` is not `pip install evil-stealer`) and a prebuilt's source (`repository`, `binary`), a `#` comment in JavaScript ends at the first quote, and "unchanged" is fingerprint v2's (the package.json fields and data files install code names); v11 (ultrareview of #7): continuity reads a tool's constant argument as its value, compares a prebuilt's `config`, and needs no download host the previous release's install code didn't name, and "unchanged" is fingerprint v3's (also what this rule reads without the code naming it: `artifactDownloadUrls`, declared dependencies `npx` runs, a shipped program in another case); v12 (ultrareview of #7): a `#` comment is blanked only where it is one (in JavaScript only a line of a document kept in a multi-line string; in a script not inside quotes), and an `npx` in a loaded file counts when install code calls into the file; never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3); LOW (weight 1) when continued | live: see the round-6 R proposal; v7: 1,033 → 314 reports in the 24-run window; with fingerprint v2 (step 4 review): 372 | `vm-day1`: adds findings only; v7: `baseline-1217` −14 (`esoftplay` follow-ons; −10 was a miscount, corrected in the step 4 review), 0 OSV-labelled |
 | `npm.install-persistence` (v10; v9, step 4 review: "unchanged" is fingerprint v2's, so a changed template the installer copies counts; v10, ultrareview of #7: fingerprint v3's) | new or changed install code (or a hook command line; v6, round 8 R: for the `agent` form any install code, changed or not; v7, round 9 Q4: also for `shell-rc`; since v8, step 4 W12, every form only when `CodeChange.install_unchanged` is not True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, writes an AI agent's configuration user-wide, a shell start-up file or the persistent PATH, or installs system packages; v2 (round 5): a system-package command that JavaScript only prints, returns or keeps in a table doesn't count, an argument list (`spawnSync("sudo", ["apt-get", "install", ...])`) does; v3 (round 5 M): changing the global or system git configuration for a key that runs code or redirects data in every repository (`git config --global core.hooksPath`, `credential.helper`, `url.*.insteadOf`, ...), or writing `~/.gitconfig`; v5 (round 6 S): in JavaScript an agent path or shell start-up file counts only when its value reaches a write (`lang/flow.py`), or the install code runs an installer it cannot read; an agent CLI command kept as data does not count; [below](#install-code-that-changes-the-machine-beyond-the-project-npminstall-persistence-2026-11-09) | MEDIUM (weight 3) | live (reviewed versions with install code): see the round-4 proposal | `vm-day1`: adds findings only |
 | `npm.install-script-loader` (v2) | a shell, PowerShell or batch install script (run by a hook or started by install code) or a hook command line, comments and messages aside, fetches or decodes code and runs it, or hides it: `curl ... \| sh`, `bash -c "$(curl ...)"`, `base64 -d \| sh`, `/dev/tcp/`, `-EncodedCommand`, `irm ... \| iex`, `iex` of decoded text, `[char]` chains, `-join` reversals, `certutil -urlcache`/`-decode`, `bitsadmin /transfer`, `mshta`, `regsvr32 /i:http`, batch substring chains, code behind 100+ spaces that the hidden-code check skips; only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3); LOW (weight 1) for a download piped into a shell from the package's own site | live: 0 of the 3,716 verdicted versions change (64 have install scripts); 0 fires in a day of 2,044 hooked versions | `vm-day1`: fires on 8 malicious samples, all reported already (one, `@optimystic99/dev-utils@1.0.17`, otherwise only by `npm.install-hook`); 0 of 1,452 benign |
 | `npm.install-script-exfil` (v2) | the same scripts and hook lines pipe command output into an upload, upload a file, read the cloud metadata service, or name a credential file (SSH private key, `~/.npmrc`, `.aws/credentials`, ...); only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3) | live: as above, 0 | `vm-day1`: fires on 81; **3 newly reported** (`justgetit@1.2.4`, `ts-form-helpers` 1.0.3 and 1.0.12), 0 lost; 0 of 1,452 benign |
@@ -2136,7 +2136,7 @@ Three narrowings from live false positives, each with an inert malicious twin in
 
 - **The URL form** (a download URL kept by install code that reaches the network) skips `#`
   comments (`HASH_COMMENT`: YAML, TOML, shell and PowerShell comments, `#` then a space, also
-  inside a JavaScript string; a private name `#x` has no space) and GitHub release *pages*
+  inside a JavaScript string, since v12 only a multi-line one; a private name `#x` has no space) and GitHub release *pages*
   (`/releases/tag/`, an HTML page; a release asset is `/releases/download/`).
   `@phnx-labs/agents-cli` keeps a YAML template whose `# yaml-language-server: $schema=` URL is
   a raw GitHub file; `lean-ctx-bin` and `phantom-secrets` keep a release page URL for their
@@ -2149,8 +2149,8 @@ Three narrowings from live false positives, each with an inert malicious twin in
 - **`[npx]`** in a file the install code only loads (not one a hook runs or inline hook code)
   counts only when the call runs at load (`Profile.commands`, `lang.at_load`).
   `@jlongo78/agent-spaces`'s postinstall loads `bin/spaces.js`, whose `npx next start` runs only
-  in the CLI's `start` command. Known limit: a loaded file's function that the hook's file calls
-  is not followed across files, so an `npx` there is missed.
+  in the CLI's `start` command. Known limit, closed in v12 (below): a loaded file's function
+  that the hook's file calls was not followed across files, so an `npx` there was missed.
 
 #### v9: form continuity (step 4 W15, 2026-12-19, option P)
 
@@ -2342,8 +2342,8 @@ writes them to `data/links.sqlite` after the stage, in one transaction, and reco
 
 ## Ultrareview of #7 (2026-12-23)
 
-Two findings of the review of step 4 part 3, checked against the step-4 code after the review
-fixes above ([decision 0035](../decisions/0035-install-code-change-not-state.md), addendum
+Findings of the review of step 4 part 3 (1, 2, 4 and 5 here), checked against the step-4 code
+after the review fixes above ([decision 0035](../decisions/0035-install-code-change-not-state.md), addendum
 2026-12-23).
 
 - **What "unchanged" covers: install fingerprint v3** (`FINGERPRINT_VERSION` 3,
@@ -2378,9 +2378,46 @@ fixes above ([decision 0035](../decisions/0035-install-code-change-not-state.md)
   The added noise should be small (a dependency named by install code, a new host in changed
   install code); `notes/step4/review-fixes.md`'s 123 changed releases are the v2 baseline to
   re-measure against.
+- **Where a `#` starts a comment: `npm.install-download` v12** (finding 4). The review's
+  example, a `" # "` string on a minified line hiding the URLs after it, was fixed in v10 (a
+  JavaScript `#` comment ends at the first quote; regression test kept). v10 still blanked a
+  URL in the same one-line string as the `#` (`get(" # https://...".slice(3))`,
+  `"x # https://...".split("# ")[1]`): JavaScript source was masked, not a document. v12
+  (`_hash_comments`) blanks a `#` comment in JavaScript only when no quote precedes the `#` on
+  its line, i.e. on a line of a multi-line string or template the code keeps (a YAML, TOML or
+  shell document); comments of the code itself are blanked already (`code_text`). In a script
+  or a hook command line a `#` inside quotes (`X=" # "; ...`) starts no comment, as in the
+  shell; the v10 test that read `' # '` in a `.sh` as a comment encoded that bug and now
+  expects the download. `@phnx-labs/agents-cli`'s YAML template (a `#` line, or a trailing
+  comment, in a multi-line template) stays blanked.
+- **An `npx` in a helper the install code calls: `npm.install-download` v12** (finding 5). v8
+  (W13d) counted an `npx` in a file the install code only loads when the call runs at that
+  file's load; an exported helper (`module.exports = { start }`) the hook's file calls
+  (`require("./spaces.js").start()`) was dropped. v12 keeps the match when install code may
+  call into the file (`called_into`): another install file loads it and does more than load
+  it (`_only_loads`: a bare `require("./x");` or `import "./x";`, or bound names never used
+  again, is only loading). A call through the module, a bound or destructured name used again,
+  `import * as`, a re-export (`module.exports = require(...)`), a dynamic `import()` and a path
+  the text doesn't hold as one string (`path.join`) all count. W13d's case, a postinstall that
+  binds `bin/spaces.js` and only logs "ready", stays dropped (test with six such loads).
+- Not measured either (findings 4 and 5): v12 only blanks less and drops fewer `npx`
+  matches, so it can add reports, not lose any. The live cases v8 cut
+  (`@phnx-labs/agents-cli`, `@jlongo78/agent-spaces`, as their tests model them) stay cut;
+  any other added noise is unmeasured.
 
 ## Known limits
 
+- `npm.install-download` v12's `called_into` is over-inclusive: install code that calls any
+  export of a loaded file, or uses its module in a function nothing calls, makes every `npx`
+  in that file count, not only the one in the function called (a CLI module whose postinstall
+  calls `cli.setup()` brings in its `start` command's `npx next start`). Not measured: it can
+  only add reports; W13d's live case (`@jlongo78/agent-spaces`, as its test models it) does
+  not call into the loaded file. A file a
+  script runs as a program (`node lib/x.js` from a shell script) is not called into; its top
+  level is what runs (`Profile.commands`), and inline `node -e` code inside a shell script is
+  not read as an importer. In JavaScript a YAML line with a quote before its trailing comment
+  (`name: "x" # see https://...`) is not blanked, and a `#` line of a multi-line template the
+  code slices a URL out of is (a deliberate construction).
 - `npm.install-download` continuity (v11) reads a constant only within one file and only a
   plain string (`const PKG = "..."`); a value built at run time, read from another file or
   from data stays a placeholder, and a host built at run time (`https://${host}/...`) is no
