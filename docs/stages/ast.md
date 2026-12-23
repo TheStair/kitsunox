@@ -360,7 +360,10 @@ blocks: the other blocks' `let n = ...` names, a later `({ violationType: n }) =
 `catch (t) { ... t }` all counted as uses of the constructor. Now a `let` or `const` is looked
 for only in its own block, and a reference is skipped where it names another variable:
 another declaration's name, a nested function's parameter (destructured too) or own
-variable, a nested block's own `let`/`const`, or a `catch` parameter. A variable called only
+variable, a nested block's own `let`/`const`, or a `catch` parameter. (Until extractor v20 a
+nested function's "own variable" included a `let`/`const` in any of its blocks, so a dead
+block could hide a real call; since v20 only a `var` counts function-wide: [Ultrareview of
+#7](#ultrareview-of-7-2026-12-23).) A variable called only
 with short constant code is exempt like the direct call (the brief's "only when the
 constructed body isn't a literal"). Twins that call the same variable with a built body
 (`n(payload)()`, `AF(atob(blob))`, `AF('a', src)`) still count. Tests:
@@ -2342,8 +2345,9 @@ writes them to `data/links.sqlite` after the stage, in one transaction, and reco
 
 ## Ultrareview of #7 (2026-12-23)
 
-Findings of the review of step 4 part 3 (1, 2, 4 and 5 here), checked against the step-4 code
-after the review fixes above ([decision 0035](../decisions/0035-install-code-change-not-state.md), addendum
+Findings of the review of step 4 part 3 (1, 2, 4, 5 and 6 here; 7 in
+[static.md](static.md#callback-canaries-npmcanary-callback-2026-11-13)), checked against the
+step-4 code after the review fixes above ([decision 0035](../decisions/0035-install-code-change-not-state.md), addendum
 2026-12-23).
 
 - **What "unchanged" covers: install fingerprint v3** (`FINGERPRINT_VERSION` 3,
@@ -2404,6 +2408,23 @@ after the review fixes above ([decision 0035](../decisions/0035-install-code-cha
   matches, so it can add reports, not lose any. The live cases v8 cut
   (`@phnx-labs/agents-cli`, `@jlongo78/agent-spaces`, as their tests model them) stay cut;
   any other added noise is unmeasured.
+- **Block-scoped names shadow only in their block: extractor v20** (finding 6). W13g (v12)
+  skipped a reference to a Function-constructor variable that names another variable; for a
+  nested function, `_declares` looked for a `let`/`const` of the same name anywhere in the
+  function's body, nested blocks included, so one dead `if (0) { let F; }` (or a `try {
+  const F = 1 } catch {}`) hid every call of the outer `F` in that function, `F(payload)()`
+  included. v20 counts what JavaScript counts: a parameter or a `var` (also `for (var F
+  ...)`) anywhere in the function; a `let`, `const` or `class` only for references inside its
+  own block (`_block_declares`: a `{ ... }`, a `switch`'s cases, a `for` loop's own `let`/
+  `const`, `for (const F of ...)`). New cuts that follow the same rule: a block's own `class
+  F` and a `for (const F of xs)`/`for (var F in xs)` loop variable (v12 counted neither).
+  W13g's live case (`@little-stack/workflow`'s sandbox, `SANDBOX_GUARD`) still gives no
+  constructor use, and its twins still do. `EXTRACTOR_VERSION` 20: Stage 3's cache scope
+  (`v20`) and the ledger's `stage3` fingerprint move, so every file is re-read once (the
+  review fixes' cold replay took about 55 minutes for 1,178 releases). Not measured: v20 only
+  makes fewer references count as another variable, so it can add uses, not lose any.
+  Known limit: a function declaration in a nested block (`{ function F() {} F(x) }`) and a
+  destructured `let { F } = o` still shadow nothing (as before).
 
 ## Known limits
 

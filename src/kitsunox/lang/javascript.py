@@ -106,7 +106,12 @@ from kitsunox.lang.payloads import payloads
 # 19 (step 4 review fixes): folds are linear (a long `+` chain was quadratic, and a chain that
 #    didn't fold was refolded from each inner `+`); a file nested deeper than tree-sitter's
 #    queries can follow (`lang.cursor.MAX_QUERY_DEPTH`) is not parsed.
-EXTRACTOR_VERSION: Final = 19
+# 20 (ultrareview of #7, 2026-12-23): a `let`, `const` or `class` names another variable
+#    only in its own block (a `{ ... }`, a `switch`'s cases, a `for` loop's own); v12-v19
+#    counted one in any nested block for the whole function, so a dead `if (0) { let F; }`
+#    hid every call of an outer Function-constructor variable `F` in it. A `var` and a
+#    parameter still shadow function-wide.
+EXTRACTOR_VERSION: Final = 20
 
 
 class Extractor:
@@ -1180,8 +1185,10 @@ _BINDING_TYPES: Final = frozenset(
 
 def _declares(function: ts.Node, name: str) -> bool:
     """Whether `function` declares `name` itself: as a parameter (also inside a destructuring
-    pattern or a default), or with `let`/`const`/`var` in its own body (not a nested
-    function's)."""
+    pattern or a default), or with `var` anywhere in its own body (not a nested function's),
+    `for (var name ...)` too. Since extractor v20 a `let`, `const` or `class` counts only for
+    its own block (`_block_declares`): v12-v19 counted one in any nested block function-wide,
+    so a dead `if (0) { let F; }` hid every call of an outer `F` in the function."""
     parameters = function.child_by_field_name("parameters") or function.child_by_field_name(
         "parameter"
     )
@@ -1205,10 +1212,14 @@ def _declares(function: ts.Node, name: str) -> bool:
     stack = [body] if body is not None else []
     while stack:
         node = stack.pop()
-        if node.type == "variable_declarator":
+        if node.type == "variable_declarator" and (
+            node.parent is not None and node.parent.type == "variable_declaration"
+        ):
             declared = node.child_by_field_name("name")
             if declared is not None and declared.type == "identifier" and _text(declared) == name:
                 return True
+        if node.type == "for_in_statement" and _for_in_binds(node, name, ("var",)):
+            return True
         stack.extend(c for c in node.named_children if c.type not in _SCOPES)
     return False
 
@@ -1222,26 +1233,55 @@ def _declarator_name(ref: ts.Node) -> bool:
     )
 
 
+# The nodes a `let`, `const` or `class` names a variable of (`_block_declares`).
+_BLOCKS: Final = frozenset({"statement_block", "switch_body", "for_statement", "for_in_statement"})
+
+
+def _for_in_binds(loop: ts.Node, name: str, kinds: tuple[str, ...]) -> bool:
+    """`for (<kind> name of/in ...)`, with `<kind>` one of `kinds`."""
+    kind, left = loop.child_by_field_name("kind"), loop.child_by_field_name("left")
+    return kind is not None and _text(kind) in kinds and left is not None and _text(left) == name
+
+
 def _block_declares(block: ts.Node, name: str) -> bool:
-    """`block` (`{ ... }`) declares `name` with `let` or `const` of its own."""
-    for statement in block.named_children:
+    """`block` declares `name` with a `let`, `const` or `class` of its own: a statement of a
+    `{ ... }` or of a `switch`'s cases, or a `for` loop's own `let`/`const` (`for (let i ...)`,
+    `for (const k of ...)`). `class` and the loops since extractor v20."""
+    if block.type == "for_in_statement":
+        return _for_in_binds(block, name, ("let", "const"))
+    if block.type == "for_statement":
+        statements = [block.child_by_field_name("initializer")]
+    elif block.type == "switch_body":
+        statements = [
+            s for case in block.named_children for s in case.children_by_field_name("body")
+        ]
+    else:
+        statements = list(block.named_children)
+    for statement in statements:
+        if statement is None:
+            continue
         if statement.type == "lexical_declaration":
             for declarator in statement.named_children:
                 declared = declarator.child_by_field_name("name")
                 if declared is not None and _text(declared) == name:
                     return True
+        elif statement.type == "class_declaration":
+            declared = statement.child_by_field_name("name")
+            if declared is not None and _text(declared) == name:
+                return True
     return False
 
 
 def _shadowed(ref: ts.Node, name: str, scope: ts.Node) -> bool:
     """Whether `ref` (a reference to `name` inside `scope`) names another variable: one of a
-    nested function that declares `name` itself (`_declares`), of a nested block's own `let`
-    or `const`, or a nested `catch (name)`."""
+    nested function that declares `name` itself (a parameter or a `var`, `_declares`), of a
+    nested block's own `let`, `const` or `class` (`_block_declares`), or a nested
+    `catch (name)`."""
     node = ref.parent
     while node is not None and node != scope:
         if node.type in _SCOPES and _declares(node, name):
             return True
-        if node.type == "statement_block" and _block_declares(node, name):
+        if node.type in _BLOCKS and _block_declares(node, name):
             return True
         if node.type == "catch_clause":
             parameter = node.child_by_field_name("parameter")

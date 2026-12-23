@@ -498,6 +498,45 @@ HTTP_METHODS: Final = frozenset({"get", "post", "put", "request"})
 _HTTP_CLIENT: Final = re.compile(
     r"\bhttps?\b|http2|axios|\bgot\b|needle|superagent|undici|\brequest\b", re.IGNORECASE
 )
+# DNS queries other than `lookup` and the `resolve4`-style names above, on something named
+# like DNS (`dns.resolve`, `dns.promises.resolveMx`, `new dns.Resolver()`'s `resolve`, ultrareview
+# of #7): read as a method only, so `Promise.resolve` and a router's `resolve` stay out.
+_DNS_METHOD: Final = re.compile(r"resolve\w*|reverse|lookup\w*")
+_DNS_CLIENT: Final = re.compile(r"\bdns\b|\bResolver\b", re.IGNORECASE)
+# The Node modules `npm.canary-callback`'s `NETWORK_USE` accepts (ultrareview of #7): a call into
+# one of them that runs at load counts (`_module_call`), whatever its name, except the few that
+# only configure, describe or serve (`NOT_NETWORK`).
+NETWORK_MODULES: Final = ("http", "https", "http2", "net", "tls", "dns", "dgram")
+_NETWORK_MODULE: Final = re.compile(
+    r"\(?\s*(?:await\s+)?(?:require|import)\s*\(\s*([\"'`])(?:node:)?(?:"
+    + "|".join(NETWORK_MODULES)
+    + r")(?:/promises)?\1\s*\)\s*\)?(?:\s*\.\s*[\w$]+)*"
+)
+_MODULE_NAME: Final = re.compile(r"(?:node:)?(?:" + "|".join(NETWORK_MODULES) + r")(?:/promises)?")
+MAX_MODULE_TEXT: Final = 100  # bytes of a `require(...)` read as a module's name (`_module_call`)
+NOT_NETWORK: Final = frozenset(
+    {
+        "createServer",
+        "createSecureServer",
+        "createSecureContext",
+        "setDefaultResultOrder",
+        "getDefaultResultOrder",
+        "setServers",
+        "getServers",
+        "isIP",
+        "isIPv4",
+        "isIPv6",
+        "getCiphers",
+        "checkServerIdentity",
+        "validateHeaderName",
+        "validateHeaderValue",
+        "setMaxIdleHTTPParsers",
+        "setDefaultAutoSelectFamily",
+        "getDefaultAutoSelectFamily",
+        "setDefaultAutoSelectFamilyAttemptTimeout",
+        "getDefaultAutoSelectFamilyAttemptTimeout",
+    }
+)
 _NETWORK_QUERY: Final = """
 (call_expression function: (identifier) @name) @call
 (call_expression
@@ -516,6 +555,9 @@ _ALIAS_QUERY: Final = """
 (assignment_expression left: (identifier) @name right: (_) @value)
 (variable_declarator name: (object_pattern) @pattern value: (_) @value)
 """
+_IMPORT_QUERY: Final = """
+(import_statement (import_clause) @clause source: (string (string_fragment) @source))
+"""
 
 
 @cache
@@ -528,6 +570,11 @@ def _alias_queries(language: ts.Language) -> tuple[ts.Query, ts.Query]:
     return ts.Query(language, _ALIAS_QUERY), ts.Query(language, _METHOD_CALLS_QUERY)
 
 
+@cache
+def _import_query(language: ts.Language) -> ts.Query:
+    return ts.Query(language, _IMPORT_QUERY)
+
+
 def _network_name(name: str, target: str | None) -> bool:
     """Whether calling `name` (of `target`, an object's text, if a method) reaches the
     network."""
@@ -537,6 +584,7 @@ def _network_name(name: str, target: str | None) -> bool:
         name in NETWORK_METHODS
         or name in NETWORK_FUNCTIONS
         or (name in HTTP_METHODS and bool(_HTTP_CLIENT.search(target)))
+        or (bool(_DNS_METHOD.fullmatch(name)) and bool(_DNS_CLIENT.search(target)))
     )
 
 
@@ -590,14 +638,94 @@ def _network_aliases(root: ts.Node, language: ts.Language) -> tuple[frozenset[st
     return frozenset(names), values
 
 
+def _module_names(
+    root: ts.Node, language: ts.Language, values: Mapping[str, str]
+) -> frozenset[str]:
+    """The local names bound to a network module (`NETWORK_MODULES`) or to something of one:
+    `const dns = require("dns")`, `const p = require("node:dns").promises`, `const { resolve }
+    = require("dns")`, `import * as dns from "dns"`, `import { get as g } from "https"`;
+    `values` reads a name as what it holds (`const x = require("https"); const { get } = x`).
+    A destructured or imported name in `NOT_NETWORK` is left out."""
+    names: set[str] = set()
+    for name, value in values.items():
+        value = value.strip()
+        if _NETWORK_MODULE.fullmatch(value) and value.rsplit(".", 1)[-1] not in NOT_NETWORK:
+            names.add(name)
+    for _, match in cursor(_alias_queries(language)[0]).matches(root):
+        if "pattern" not in match:
+            continue
+        source = _text(match["value"][0]).strip()
+        if not _NETWORK_MODULE.fullmatch(values.get(source, source)):
+            continue
+        for field in match["pattern"][0].named_children:
+            if field.type == "shorthand_property_identifier_pattern":
+                key, local = _text(field), _text(field)
+            elif field.type == "pair_pattern":
+                key = _text(field.child_by_field_name("key"))
+                local = _text(field.child_by_field_name("value"))
+            else:
+                continue
+            if key not in NOT_NETWORK and re.fullmatch(r"[\w$]+", local):
+                names.add(local)
+    for _, match in cursor(_import_query(language)).matches(root):
+        if not _MODULE_NAME.fullmatch(_text(match["source"][0])):
+            continue
+        stack = list(match["clause"][0].named_children)
+        while stack:
+            node = stack.pop()
+            if node.type == "identifier":
+                names.add(_text(node))  # `import http from`, `* as http`
+            elif node.type == "import_specifier":
+                imported = node.child_by_field_name("name")
+                if _text(imported) not in NOT_NETWORK:
+                    names.add(_text(node.child_by_field_name("alias") or imported))
+            else:
+                stack.extend(node.named_children)
+    return frozenset(names)
+
+
+def _module_call(callee: ts.Node, modules: frozenset[str]) -> bool:
+    """Whether a call of `callee` calls into a network module (`_module_names`): the name of
+    one of its functions (`resolve(h)`), or a method of the module or of something of it
+    (`dns.resolve`, `dns.promises.resolve`, `require("dgram").createSocket`), not one in
+    `NOT_NETWORK`."""
+    if callee.type == "identifier":
+        return _text(callee) in modules
+    if callee.type != "member_expression":
+        return False
+    if _text(callee.child_by_field_name("property")) in NOT_NETWORK:
+        return False
+    node = callee.child_by_field_name("object")
+    while node is not None and node.type == "member_expression":
+        node = node.child_by_field_name("object")
+    if node is None:
+        return False
+    if node.type == "identifier":
+        return _text(node) in modules
+    # `require("dns")`, `(await import("dns"))`: short, so a long chain's root isn't decoded
+    return (
+        node.type in ("call_expression", "parenthesized_expression")
+        and node.end_byte - node.start_byte <= MAX_MODULE_TEXT
+        and bool(_NETWORK_MODULE.fullmatch(_text(node).strip()))
+    )
+
+
 def network_calls(root: ts.Node, language: ts.Language) -> Iterator[ts.Node]:
     """Each call that reaches the network (`NETWORK_FUNCTIONS`, `NETWORK_METHODS`, an HTTP
     client's `HTTP_METHODS`, `new WebSocket`/`XMLHttpRequest`, or a local name bound to one of
     them, `_network_aliases`) and runs at load, in source order. A method, or a function held
-    in an object, runs at load when a call of its name as a method runs (`o.run()`)."""
+    in an object, runs at load when a call of its name as a method runs (`o.run()`).
+
+    Since the ultrareview of #7 (`npm.canary-callback` v4) also: a DNS query on something
+    named like DNS (`dns.resolve`, `resolveMx`, `reverse`, a `Resolver`'s), and any call into a
+    network module the file binds or requires (`_module_names`, `_module_call`): a `dgram`
+    socket, `require("dns").resolve`, an imported `get`. v2-v3 knew only a list of names, so
+    `dns.resolve(id + ".x.y")` or `dgram.createSocket("udp4").send(...)` at load counted as no
+    network call."""
     methods = _alias_queries(language)[1]
     reach = _Reach(root, _queries(language)[1], methods=methods)
     local, values = _network_aliases(root, language)
+    modules = _module_names(root, language, values)
     for _, match in sorted(
         cursor(_network_query(language)).matches(root),
         key=lambda m: m[1]["call"][0].start_byte,
@@ -611,5 +739,8 @@ def network_calls(root: ts.Node, language: ts.Language) -> Iterator[ts.Node]:
         else:
             object_text = _text(target[0])
             network = _network_name(name, values.get(object_text, object_text))
+        if not network and call.type == "call_expression":
+            callee = call.child_by_field_name("function")
+            network = callee is not None and _module_call(callee, modules)
         if network and reach.runs(call):
             yield call

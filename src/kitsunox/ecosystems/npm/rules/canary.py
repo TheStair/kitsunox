@@ -60,11 +60,12 @@ CANARY_HOST: Final = re.compile(
     + r"(?![\w-]))",
     re.IGNORECASE,
 )
-# The code (or command) uses the network: a fetch, an HTTP/DNS/socket module, a browser
-# request API, a download or lookup command.
+# The code (or command) uses the network: a fetch, an HTTP/DNS/socket module (`dns/promises`
+# too, since v4), a browser request API, a download or lookup command.
 NETWORK_USE: Final = re.compile(
     r"(?<![\w$.])fetch\s*\(|\bXMLHttpRequest\b|\bsendBeacon\s*\(|\baxios\b|\bnew\s+WebSocket\b"
-    r"|(?:require\s*\(\s*|import\s*\(\s*|\bfrom\s+)[\"'`](?:node:)?(?:https?|http2|net|tls|dns|dgram)[\"'`]"
+    r"|(?:require\s*\(\s*|import\s*\(\s*|\bfrom\s+)[\"'`](?:node:)?(?:https?|http2|net|tls|dns|dgram)"
+    r"(?:/promises)?[\"'`]"
     r"|\b(?:curl|wget|nslookup|dig|Invoke-WebRequest|Invoke-RestMethod)\b",
 )
 
@@ -114,10 +115,20 @@ class CanaryCallback(BaseRule):
     v3 (step 4 review fixes): `network_at_load` also follows a local name for a network
     function (`const g = https.get; g(u)`, `const { get } = require("https")`) and a method
     called at load (`const o = { run() { fetch(u) } }; o.run()`); v2 missed both, so a probe
-    could hide its load-time call behind one assignment."""
+    could hide its load-time call behind one assignment.
+
+    v4 (ultrareview of #7, 2026-12-23): v2-v3 knew network calls only by a list of names, so
+    several of the modules `NETWORK_USE` accepts had calls that counted as none: a plain
+    `dns.resolve` (and `resolveMx`, `resolveSrv`, `reverse`, a `Resolver`'s), a `dgram`
+    socket's `createSocket(...).send(...)`, an ES-imported `get`. `network_at_load` now also
+    counts a DNS query on something named like DNS and any call into a network module the file
+    binds or requires (`lang.at_load._module_names`), except configuration and servers
+    (`NOT_NETWORK`: `createServer`, `setDefaultResultOrder`, `isIP`, ...). `NETWORK_USE`
+    accepts `dns/promises` (`"dns/promises"` matched no module before). An SDK whose calls
+    sit in functions the user calls still gives nothing."""
 
     id = "npm.canary-callback"
-    version = 3
+    version = 4
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Tiny package that calls a random-id callback host (a probe's canary)"

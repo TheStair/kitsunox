@@ -283,6 +283,45 @@ def test_the_twins_still_reach_the_constructor(code: str) -> None:
     assert {d for c, d in caps(code) if c is C.DYNAMIC_CODE} & FUNCTION_ALIASES
 
 
+# Ultrareview of #7, finding 6 (extractor v20): a `let`/`const`/`class` in a nested block names
+# another variable only in that block; v12-v19 let it hide the outer variable function-wide.
+@pytest.mark.parametrize(
+    "code",
+    [
+        "const F = (() => {}).constructor; function h() { if (0) { let F; } return F(p) }",
+        "const F = (() => {}).constructor; function h() { if (0) { const F = 1 } return F(p) }",
+        "const F = (() => {}).constructor; function h() { if (0) { class F {} } return F(p) }",
+        "const F = (() => {}).constructor; const h = () => { { let F } return F(p) }; h()",
+        "const F = (() => {}).constructor; function h(x) { for (let F = 0;;) {} F(x) }",
+        "const F = (() => {}).constructor; function h(x) { switch (x) { case 1: let F } F(x) }",
+        # a guard-shaped dead block in front of the real call
+        "const AF = (async () => {}).constructor;\n"
+        "function run(src) {\n  try { let AF = null; } catch {}\n  return AF(src)();\n}\n",
+    ],
+)
+def test_a_nested_blocks_let_does_not_hide_the_constructor(code: str) -> None:
+    assert {d for c, d in caps(code) if c is C.DYNAMIC_CODE} & FUNCTION_ALIASES
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # what still names another variable: the block's own `let`/`const`/`class`, a loop's
+        # own, a `switch` case's, and a `var` or parameter anywhere in the function
+        "const F = (() => {}).constructor; function h() { if (1) { let F = 1; run(F) } }",
+        "const F = (() => {}).constructor; function h() { { class F {} run(F) } }",
+        "const F = (() => {}).constructor; function h(xs) { for (const F of xs) run(F) }",
+        "const F = (() => {}).constructor; function h() { for (let F = 0; F < 3; F++) run(F) }",
+        "const F = (() => {}).constructor; function h(x) { switch (x) { case 1: let F; run(F) } }",
+        "const F = (() => {}).constructor; function h() { if (1) { var F = 1 } return run(F) }",
+        "const F = (() => {}).constructor; function h(xs) { for (var F in xs) {} run(F) }",
+        "const F = (() => {}).constructor; function h({ a: F }) { if (1) { run(F) } }",
+    ],
+)
+def test_block_scoped_names_still_name_another_variable(code: str) -> None:
+    assert not {d for c, d in caps(code) if c is C.DYNAMIC_CODE} & FUNCTION_ALIASES
+
+
 def test_references_examined_are_capped() -> None:
     """A minified bundle can name thousands of things `t`: only the first MAX_REFERENCES are
     looked at."""

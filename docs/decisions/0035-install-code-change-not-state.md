@@ -290,3 +290,34 @@ download is costlier than the extra report. Not measured: v12 only blanks less a
 fewer matches, so it can add reports and cannot lose one. Known limits: any call into a
 loaded file brings in all of its `npx` matches; a file a shell script runs as a program is
 judged by its top level only.
+
+## Addendum 2026-12-23: Ultrareview of #7 (block-scoped shadowing, extractor v20; canary network calls, `npm.canary-callback` v4)
+
+No decision note covers the W13 misfire fixes outside the install rules; the review's two
+other cuts that could hide malware rather than noise (findings 6 and 7, W13g and W13f) are
+recorded here with findings 4 and 5.
+
+6. **A nested block's `let` no longer hides a Function-constructor variable.** W13g
+   (extractor v12) skipped references that name another variable, but read a `let`/`const`
+   anywhere in a nested function's body as that function's own, so a dead `if (0) { let F; }`
+   hid `F(payload)()` beside it. **Extractor v20** scopes a `let`, `const` or `class` to its
+   own block (a `switch`'s cases and a `for` loop's own declarations included); a parameter or
+   `var` still shadows function-wide. The live W13g case (`@little-stack/workflow`'s sandbox)
+   stays cut. `EXTRACTOR_VERSION` 20 re-keys Stage 3's cache.
+7. **The canary's at-load test covers every network module `NETWORK_USE` accepts.** v2 (W13f)
+   needed a network call that runs at load, known by a list of names; a plain `dns.resolve`, a
+   `dgram` socket's `send` and an ES-imported `get` were none, so a probe using them was
+   dropped. **`npm.canary-callback` v4** also counts a DNS query on something named like DNS
+   and, the reviewer's fallback, any call at load into a network module the file binds or
+   requires, except configuration and servers (`NOT_NETWORK`); `NETWORK_USE` accepts
+   `dns/promises`. The destructured `require("https")` case was already fixed by v3.
+
+Chosen over adding names one by one (each missing name was a way to hide the call) because
+the rule's other conditions (at most 6 files, a random-id host in loaded code) keep a module
+call at load from being much noise on its own. Not measured: both changes only make more
+references and calls count, so they can add findings and cannot lose one. The live cases
+the cuts were made for (`@little-stack/workflow`, `magpie-blueregion`,
+`magpie-volcano-gateway`, `@messagebird/sdk`, as their tests model them) stay cut. Known
+limits: a function declared in a nested block, or a destructured `let { F }`, still shadows
+nothing; a call into a network module through another file, or through a computed name
+(`dns["res" + "olve"]`), is still not seen.

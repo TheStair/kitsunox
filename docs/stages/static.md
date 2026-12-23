@@ -621,7 +621,7 @@ These rules see a version's registry metadata and its whole extracted tarball (t
 
 | `static.disguised-file` (2026-11-11; v3 step 4 W7, ecosystem-agnostic, `rules/disguised.py`; v4, step 4 review: object files and core dumps are no programs, `.pyd`, `.out`, `.debug` and `.bundle` are programs' names, below) | a native program (ELF, PE with its `PE\0\0` header, Mach-O; not a Java `.class`) under **any** name that isn't a program's (`.node`, `.so(.N)`, `.dylib`, `.dll`, `.exe`, `.elf`, `.bare`, `.wasm`, no extension, or any non-format, non-source name in a platform package); and, under a name that claims a binary format (font, image, audio/video, `.wasm`, native module or program, archive, PDF, `.bin`/`.dat`), a script (JavaScript, shell, PowerShell, Python, batch; also base64-encoded) or an archive under a font/image/media name. Since v3 a magic number clears text only when the format walks to an end. Every file of every version, so a follow-on that still ships the file is flagged; [below](#files-disguised-as-a-binary-format-staticdisguised-file-2026-11-11) | HIGH for a script that uses process execution, the network, credentials or dynamic code, and for a program; MEDIUM for a script a code file names; LOW otherwise and for an archive; INFO for a launcher script under a program name (`.exe`, `.dll`, `.so`, `.dylib`) |
 | `static.format-mismatch` (v2, step 4 W7, ecosystem-agnostic, `rules/format_mismatch.py`; decision 0033; v2, step 4 review: an SVG's namespace URLs are no network use, below) | a real PNG, GIF, JPEG, RIFF, WOFF/WOFF2, sfnt font, ICO, BMP, ZIP, gzip, PDF or WebAssembly file (walked to its real end, `util/formats.py`) with a script, a program or an archive after its end, a broken structure whose bytes are a script, or a script embedded in an image or font; and an SVG document with a `<script>`. Every file of every version, cached by content hash; [below](#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18) | HIGH 5 for a trailing or broken-structure script with capabilities, a trailing program, and an SVG script under a non-markup name; MEDIUM 3 for such a script without capabilities, a trailing archive, a script embedded in an image or font, and an SVG script with capabilities under a markup name; LOW 1 for an SVG script without; INFO for other trailing bytes |
-| `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment; v3, step 4 review: through a local name or a method called at load, below) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
+| `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment; v3, step 4 review: through a local name or a method called at load; v4, ultrareview of #7: any call into a network module, DNS queries, `dns/promises`, below) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
 | `static.channel-follow-on-connect` (2026-11-11, ecosystem-agnostic, `rules/channels.py`) | a WhatsApp library (Baileys fork) that passes a **hardcoded** `\d{15,22}@newsletter` id (a literal, or a variable bound to one in the same file: a constant, an environment default, an array iterated with `for ... of`/`forEach`) as the first argument of `newsletterFollow(...)`, `followNewsletter(...)` or a query call given `.FOLLOW`, inside a `connection.update` listener, a `setTimeout`/`setInterval` or `ev.process` (within 1,200 characters before the call), not behind an `if (... follow ... === true)` opt-in; comments and messages blanked, tests/examples/docs skipped. Every file of every version, so a follow-on that ships the follow unchanged is flagged; [below](#whatsapp-follows-in-unchanged-files-staticchannel-follow-on-connect-2026-11-11) | MEDIUM (weight 3), "unwanted" |
 | `static.host-ip-identity` (2026-11-13, ecosystem-agnostic, `rules/host_ip.py`) | a JSON file (not a lockfile, `tsconfig`, or under tests, examples, docs or `node_modules/`) that sets a host-like key (`host`, `hostname`, `server`, `ip`, `address`, `addr`, `endpoint`, `domain`) to a **bare** public IPv4 address (an optional port, no scheme; not a public resolver or an example address), and one JavaScript/TypeScript file of the package that both builds a URL from a scheme held in a variable (`${scheme}://`, `scheme + "://"`) and reads who runs it (`USER`/`LOGNAME`/`USERNAME`, `os.userInfo()`, `os.hostname()`), comments and messages blanked. Every file of every version; [below](#a-bare-ip-built-into-an-identity-url-statichost-ip-identity-2026-11-13) | MEDIUM (weight 3) |
 | `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`; v2 step 4 W19; v3, step 4 review: a script that exports something is a library, not a hosted page, below) | the registry used as web hosting. **v1** (kept as it was): the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`). **v2**: the package has at most 8 files besides `package.json` that aren't documentation, tests or examples (`util.shipped.non_executing`), and one HTML/JavaScript file of at most 64 KiB among them navigates to an external URL (a literal, or a variable whose declaration holds one, at most 2 declarations away, or a meta refresh), holds a password field and a send step, or `document.write`s a whole page; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
@@ -1544,6 +1544,39 @@ lines and shell scripts run at install, as before. Known limit: a call reached o
 another file's call to this file's function is not seen (`lang.at_load` matches names within
 a file).
 
+**v4: every network module `NETWORK_USE` accepts** (ultrareview of #7, finding 7,
+2026-12-23). `NETWORK_USE` lets a file through on `http`, `https`, `http2`, `net`, `tls`,
+`dns` or `dgram`, but the at-load test knew network calls by a list of names (`lookup`,
+`resolve4`, `resolve6`, `resolveTxt`, `resolveAny`, `resolveCname`, `connect`, an HTTP
+client's `get`/`request`, ...), so a probe that called its host with plain `dns.resolve(...)`
+(or `resolveMx`, `resolveSrv`, `reverse`), sent a UDP packet
+(`dgram.createSocket("udp4").send(...)`) or called an ES-imported `get` counted as calling
+nothing at load and gave no finding. The review's third case (`const { get } =
+require("https")`) was already fixed by v3; a regression test holds it. v4 (in
+`lang.at_load.network_calls`) also counts:
+
+- a DNS query (`resolve*`, `lookup*`, `reverse`) on something named like DNS (`dns`,
+  `dns.promises`, a `Resolver`), read as a method only, so `Promise.resolve` and
+  `path.resolve` stay out;
+- the reviewer's fallback: **any call into a network module the file binds or requires**
+  (`_module_names`: `const dns = require("dns")`, `require("node:dns").promises`, a
+  destructured `{ resolve }`, `import * as`, `import { get as g }`, `await import("dns")`;
+  `_module_call`: the bound name called, a method of it at any depth, or
+  `require("dgram").createSocket(...)` directly), except calls that only configure, describe
+  or serve (`NOT_NETWORK`: `createServer`, `setDefaultResultOrder`, `setServers`, `isIP`,
+  `createSecureContext`, ...). `new https.Agent()` and `new net.Socket()` are no calls (the
+  socket's `connect` is).
+
+`NETWORK_USE` also accepts `dns/promises` (`"node:dns/promises"` matched no module before, so
+a DNS-only probe written that way was dropped before the at-load test). Still nothing: an SDK
+that only configures a network module at load or calls it inside its exported functions
+(`magpie-volcano-gateway`'s shape, tests in `tests/ecosystems/npm/test_canary.py`). Not
+measured: v4 only adds calls, so it can add findings, not lose one; it can fire on a tiny
+package with a random-id host that makes some other module call at load (`dgram`'s
+`createSocket` alone, `http.globalAgent.destroy()`). `lang.taint`'s network sinks are
+unchanged (they share only the name lists, which v4 doesn't touch), so the extractor's
+output is not affected.
+
 ### `exfil-endpoint` v3 and the placeholder rule (2026-10-30, `vm-day1`)
 
 v3 requires real-looking webhook ids: a 17-20-digit Discord snowflake (every real webhook in
@@ -2078,7 +2111,9 @@ without it, and each rule whose findings change has a new version.
 - **Canary calls through a name.** `npm.canary-callback` v3: `lang.at_load.network_calls`
   follows a local name for a network function (`const g = https.get`, `const { get } =
   require("https")`, `axios.post.bind(axios)`, an object's name read as what it holds) and a
-  method called at load (`o.run()`, a class's method on `new C().run()`).
+  method called at load (`o.run()`, a class's method on `new C().run()`). v4 (ultrareview of
+  #7, 2026-12-23) counts any call into a network module and DNS queries
+  ([above](#callback-canaries-npmcanary-callback-2026-11-13)).
 - **Install fingerprint v2.** `funnel.install_fingerprint` also hashes the package.json fields
   the install code (or a tool it runs: `prebuild-install`, `node-pre-gyp`) reads and the
   shipped data files it names (decision 0035's addendum). Gate 2's `install-code:unchanged`

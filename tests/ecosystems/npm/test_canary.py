@@ -129,12 +129,49 @@ def test_an_sdk_host_called_only_by_the_user_gives_nothing() -> None:
         "const https = require('https'); const g = https.get; g(DEFAULT_ROOT);\n",
         "const { get } = require('https'); get(DEFAULT_ROOT);\n",
         "const probe = { run() { return fetch(DEFAULT_ROOT); } }; probe.run();\n",
+        # v4 (ultrareview of #7): every network module `NETWORK_USE` accepts
+        f"const dns = require('dns'); dns.resolve('{GATEWAY}', () => {{}});\n",
+        f"require('dns').resolveTxt('{GATEWAY}', () => {{}});\n",
+        "const dgram = require('dgram');\n"
+        f"dgram.createSocket('udp4').send('hi', 53, '{GATEWAY}');\n",
+        "import { get } from 'node:https';\nget(DEFAULT_ROOT);\n",
+        f"import {{ resolve }} from 'dns/promises';\nawait resolve('{GATEWAY}');\n",
+        "const net = require('net');\nnew net.Socket().connect(443, DEFAULT_ROOT);\n",
     ],
 )
 def test_the_same_host_called_at_load_fires(tail: str) -> None:
     """The malicious twin: the same module calls the host when it is imported."""
     files = package({"core.mjs": SDK + tail.encode()}, {"main": "core.mjs"})
     assert len(fire(files)) == 1
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        # v4: a network module the SDK configures at load, or calls only in its functions
+        "import dns from 'node:dns';\ndns.setDefaultResultOrder('ipv4first');\n",
+        "import https from 'node:https';\nexport const ping = () => https.get(DEFAULT_ROOT);\n",
+        "import { lookup } from 'node:dns/promises';\n"
+        "export async function check() { return lookup(new URL(DEFAULT_ROOT).host); }\n",
+    ],
+)
+def test_an_sdk_that_only_configures_or_wraps_a_network_module_gives_nothing(tail: str) -> None:
+    files = package({"core.mjs": SDK + tail.encode()}, {"main": "core.mjs"})
+    assert fire(files) == []
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        f"import {{ resolve }} from 'dns/promises';\nawait resolve('{HOST}');\n",
+        f"const dns = require('node:dns/promises');\ndns.resolve4('{HOST}').catch(() => {{}});\n",
+        f"const s = require('dgram').createSocket('udp4');\ns.send('ran', 53, '{HOST}');\n",
+    ],
+)
+def test_a_dns_or_udp_only_beacon_fires(code: str) -> None:
+    """v4: a probe whose only network use is a DNS query or a UDP packet (`NETWORK_USE`
+    accepts `dns/promises` since v4)."""
+    assert len(fire(package({"index.js": code.encode()}))) == 1
 
 
 def test_a_host_in_a_comment_gives_nothing() -> None:
@@ -151,5 +188,5 @@ fetch("https://status.example.invalid/ping");
     assert len(fire(package({"index.js": called}))) == 1
 
 
-def test_version_3() -> None:
-    assert CanaryCallback.version == 3
+def test_version_4() -> None:
+    assert CanaryCallback.version == 4
