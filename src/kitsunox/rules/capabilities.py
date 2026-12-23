@@ -135,10 +135,17 @@ class FunctionConstructor(BaseRule):
     function (`(function () {}).constructor("require", body)(require)`). LOW for a function
     literal's constructor otherwise (`Object.getPrototypeOf(async function () {}).constructor`):
     the only way to build an *async* function from text, which code-mode executors and
-    expression compilers use. Measurements: `docs/stages/ast.md`."""
+    expression compilers use. Measurements: `docs/stages/ast.md`.
+
+    v2 (step 4 W13g, 2026-12-19; extractor v12): a variable holding the constructor counts
+    only where it is used with a body that isn't short constant code, and only its own
+    references count (a `let` in its block; not another declaration of the name, a nested
+    function's parameter or variable, or a `catch` parameter). `@little-stack/workflow`'s
+    sandbox takes each function literal's constructor only to block it, in sibling `try`
+    blocks reusing one name."""
 
     id = "code.function-constructor"
-    version = 1
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Reaches the Function constructor through `constructor`"

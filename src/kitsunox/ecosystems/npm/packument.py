@@ -96,6 +96,12 @@ class Packument:
             if version in self.versions and moment is not None:
                 self.publish_times[version] = moment
         self.unpublished = "unpublished" in _dict(root.get("time")) and not self.versions
+        # When the whole package was unpublished (npm's `time.unpublished.time`), if it was.
+        self.unpublished_at = (
+            _parse_time(_dict(_dict(root.get("time")).get("unpublished")).get("time"))
+            if self.unpublished
+            else None
+        )
         # Every version's publish time, including versions no longer listed: npm keeps a
         # version's `time` entry when it takes the package down and replaces its versions
         # (`time.created` and `maintainers` it rewrites). Stage 4 reads it to tell when a
@@ -281,12 +287,18 @@ def is_registry_placeholder(snapshot: VersionSnapshot) -> bool:
     `npm.known-malware.self` to skip them (they hold nothing). Because `stub` and
     the version string can be set by anyone, a staged placeholder only counts if it also has no
     install scripts and no dependencies, i.e. nothing a rule could flag."""
-    publish, manifest = snapshot.publish, snapshot.manifest
+    return registry_placeholder(snapshot.ref.version, snapshot.publish.publisher, snapshot.manifest)
+
+
+def registry_placeholder(version: str, publisher: str | None, manifest: Mapping[str, Any]) -> bool:
+    """`is_registry_placeholder` on a version's parts: its version string, its publisher
+    (`_npmUser.name`) and its manifest. Stage 1's dependency records (`stages/intel.py`) use it
+    on packument manifests without building a snapshot."""
     stub = manifest.get("stub") is True
-    if is_security_holder(snapshot) or (publish.publisher == "npm" and stub):
+    if (publisher == "npm" and version == SECURITY_HOLDER_VERSION) or (publisher == "npm" and stub):
         return True
     inert = not any(manifest.get(k) for k in ("scripts", "dependencies", "optionalDependencies"))
-    return stub and snapshot.ref.version == "0.0.0-stage" and inert
+    return stub and version == "0.0.0-stage" and inert
 
 
 def publish_info(manifest: Mapping[str, Any], published_at: datetime | None) -> PublishInfo:

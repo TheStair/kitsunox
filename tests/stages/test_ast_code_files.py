@@ -51,7 +51,7 @@ def snap(version: str, files: dict[str, bytes]) -> VersionSnapshot:
 
 
 def capabilities_at(tree: dict[str, bytes], path: str) -> set[Capability]:
-    after = read(tree, CapabilityCache(None), NPM).after
+    after = read(tree, CapabilityCache(None), NPM, {}).after
     return {u.use.capability for u in after.uses if u.path == path}
 
 
@@ -68,7 +68,7 @@ def test_required_css_holding_js_gets_a_profile_and_its_capabilities() -> None:
     expected = {Capability.PROCESS, Capability.NETWORK}
     assert capabilities_at(tree, "x.css") == capabilities_at(twin, "x.js")
     assert expected <= capabilities_at(tree, "x.css")
-    reading = read(tree, CapabilityCache(None), NPM)
+    reading = read(tree, CapabilityCache(None), NPM, {})
     assert reading.code == {"x.css": "javascript"}
     assert reading.after.files_parsed == 2
     assert reading.load is not None and "x.css" in {u.path for u in reading.load.uses}
@@ -92,7 +92,7 @@ def test_a_file_a_hook_runs_with_node_is_install_code() -> None:
         "package.json": manifest(scripts={"postinstall": "node setup.foo"}),
         "setup.foo": PAYLOAD,
     }
-    reading = read(tree, CapabilityCache(None), NPM)
+    reading = read(tree, CapabilityCache(None), NPM, {})
     assert reading.install is not None
     assert {u.path for u in reading.install.uses} == {"setup.foo"}
     assert set(reading.install_files) == {"setup.foo"}
@@ -177,7 +177,7 @@ def test_each_file_is_looked_up_once(tmp_path: Path) -> None:
             calls.append((content, language))
             return super().get(content, language)
 
-    reading = read(tree, Counting(None), NPM)
+    reading = read(tree, Counting(None), NPM, {})
     assert reading.install is not None and reading.load is not None
     assert sorted(calls) == sorted([(tree["index.js"], "javascript"), (PAYLOAD, "javascript")])
 
@@ -185,4 +185,4 @@ def test_each_file_is_looked_up_once(tmp_path: Path) -> None:
 def test_without_an_ecosystem_finder_nothing_extra_is_parsed() -> None:
     tree = {"index.js": b'require("./x.css")', "x.css": PAYLOAD}
     assert find_code_files(tree, CapabilityCache(None), None) == {}
-    assert read(tree, CapabilityCache(None), Ecosystem()).code == {}
+    assert read(tree, CapabilityCache(None), Ecosystem(), {}).code == {}

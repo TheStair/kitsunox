@@ -44,7 +44,6 @@ could not read. **Minutes per feed-hour** per stage, from the stages' seconds.
 from __future__ import annotations
 
 import json
-import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -58,14 +57,14 @@ from kitsunox import __version__
 from kitsunox.core.models import Candidate, Persisted, Record, Severity
 from kitsunox.core.run import RESCORE_ORIGINALS, RunManifest
 from kitsunox.core.scoring import REPORT_SEVERITY, at_least
-from kitsunox.ecosystems.npm.packument import is_registry_placeholder, normalize_repository_url
+from kitsunox.ecosystems.npm.packument import is_registry_placeholder
 from kitsunox.evaluation.labels import LabelSet
 from kitsunox.evaluation.replay_copy import LABELS
 from kitsunox.evaluation.replay_run import read_replays
-from kitsunox.stages.correlate import CORRELATE_INFO, FOLLOW_ON, CandidateFile, decide
+from kitsunox.reporting import items as review
+from kitsunox.stages.correlate import CORRELATE_INFO, CandidateFile, decide
 
 LIVE: Final = "live"
-VERSION_TEXT: Final = re.compile(r"\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b")
 LISTED: Final = 200  # added or removed releases listed at most, each way
 
 
@@ -180,30 +179,16 @@ class ReplaySummary(Persisted):
 
 
 def mask_versions(text: str) -> str:
-    return VERSION_TEXT.sub("<v>", text)
+    return review.mask_versions(text)
 
 
 def fingerprint(candidate: Candidate) -> tuple[tuple[str, str, str], ...]:
-    """The deciding-evidence fingerprint: (rule id, path, masked snippet) of every MEDIUM or
-    higher finding's evidence (one entry for a finding without evidence)."""
-    version = candidate.change.new.ref.version
-    items: set[tuple[str, str, str]] = set()
-    for finding in candidate.findings:
-        if not at_least(finding.severity, REPORT_SEVERITY):
-            continue
-        for evidence in finding.evidence or (None,):
-            path = (evidence.path if evidence else None) or ""
-            snippet = (evidence.snippet if evidence else None) or ""
-            snippet = mask_versions(snippet.replace(version, "<v>"))
-            items.add((finding.rule_id, path, snippet))
-    return tuple(sorted(items))
+    """The deciding-evidence fingerprint (`reporting.items.evidence_fingerprint`)."""
+    return review.evidence_fingerprint(candidate.findings, candidate.change.new.ref.version)
 
 
 def repository(candidate: Candidate) -> str | None:
-    repo = candidate.change.new.manifest.get("repository")
-    if isinstance(repo, Mapping):
-        repo = repo.get("url")
-    return normalize_repository_url(repo) if isinstance(repo, str) else None
+    return review.manifest_repository(candidate.change.new.manifest)
 
 
 def _reported(candidate: Candidate) -> bool:
@@ -282,10 +267,7 @@ def _read_one(
             if candidate.change.previous is not None
             else None
         ),
-        follow_on=any(
-            f.rule_id == FOLLOW_ON and at_least(f.severity, REPORT_SEVERITY)
-            for f in candidate.findings
-        ),
+        follow_on=review.is_follow_on(candidate.findings),
     )
     side.fires_reported.update(above_info)
     for rule in above_info:
@@ -293,47 +275,11 @@ def _read_one(
             side.marginal[rule] += 1
 
 
-class _Union:
-    def __init__(self, keys: Iterable[str]) -> None:
-        self.parent = {k: k for k in keys}
-
-    def find(self, key: str) -> str:
-        root = key
-        while self.parent[root] != root:
-            root = self.parent[root]
-        while self.parent[key] != root:
-            self.parent[key], key = root, self.parent[key]
-        return root
-
-    def union(self, a: str, b: str) -> None:
-        ra, rb = self.find(a), self.find(b)
-        if ra != rb:
-            self.parent[max(ra, rb)] = min(ra, rb)
-
-
 def review_items(releases: Mapping[str, Release]) -> dict[str, list[str]]:
-    """M2: the reported releases joined into review items (see the module docstring), as
-    item id (its first release) -> its releases, oldest first."""
-    union = _Union(releases)
-    by_package_day: dict[tuple[str, date], str] = {}
-    by_repo_evidence: dict[tuple[str, date, tuple[tuple[str, str, str], ...]], str] = {}
-    for key in sorted(releases, key=lambda k: (releases[k].run_id, k)):
-        release = releases[key]
-        first = by_package_day.setdefault((release.name, release.day), key)
-        union.union(first, key)
-        if release.repository and release.fingerprint:
-            group = (release.repository, release.day, release.fingerprint)
-            union.union(by_repo_evidence.setdefault(group, key), key)
-        if release.follow_on and release.previous is not None and release.previous in releases:
-            union.union(release.previous, key)
-    items: dict[str, list[str]] = defaultdict(list)
-    for key in releases:
-        items[union.find(key)].append(key)
-    ordered = {}
-    for members in items.values():
-        members.sort(key=lambda k: (releases[k].run_id, k))
-        ordered[members[0]] = members
-    return dict(sorted(ordered.items()))
+    """M2: the reported releases joined into review items (`reporting.items.review_items`,
+    the queue's and the daily summary's unit), as item id (its first release) -> its
+    releases, oldest first."""
+    return review.review_items(releases)
 
 
 def feed_hours(manifests: Mapping[str, RunManifest]) -> dict[str, float]:

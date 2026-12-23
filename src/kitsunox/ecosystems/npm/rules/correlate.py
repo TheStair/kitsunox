@@ -28,6 +28,7 @@ from kitsunox.core.rules import BaseRule
 from kitsunox.core.watchlist import Watchlist
 from kitsunox.ecosystems.npm import semver
 from kitsunox.ecosystems.npm.packument import is_registry_placeholder
+from kitsunox.ecosystems.npm.ranges import max_satisfying, valid_range
 from kitsunox.ecosystems.npm.rules.metadata import (
     declared_only_for_development,
     is_registry_spec,
@@ -362,11 +363,20 @@ def _accounts(change: Change) -> set[str]:
     return accounts
 
 
-def dependency_accounts(record: DependencyRecord, as_of: datetime) -> set[str]:
+def dependency_accounts(
+    record: DependencyRecord, as_of: datetime, *, placeholders: bool = True
+) -> set[str]:
     """A found dependency's accounts: the maintainers and publishers of its versions published
     by `as_of`, else (those versions were taken down) its current top-level maintainers; none if
-    it had no version by `as_of`. npm's own `REGISTRY_ACCOUNTS` are left out."""
-    known = [v for v in record.versions if v.published_at <= as_of]
+    it had no version by `as_of`. npm's own `REGISTRY_ACCOUNTS` are left out. With
+    `placeholders` False, registry placeholders (`DependencyVersion.placeholder`) are not its
+    versions: whoever created a `0.0.0-stage` stub published nothing in it (`fresh-foreign`
+    v5)."""
+    known = [
+        v
+        for v in record.versions
+        if v.published_at <= as_of and (placeholders or not v.placeholder)
+    ]
     if not known:
         return set()
     listed = {a for v in known for a in v.accounts} or set(record.maintainers)
@@ -470,10 +480,20 @@ class FreshForeignDependency(BaseRule):
     is unscoped (`easy-day-js`, `plain-crypto-js`, `aethlong`, `elaverse`). Taking this over
     takes the popular scope's own account, whose new package is then a new package of its own
     in the feed, read by Stages 1-3 like any other.
+
+    v5 (2026-12-19, step 4 W17): a registry placeholder (`DependencyVersion.placeholder`: a
+    `0.0.0-stage` stub, a `0.0.1-security` holder) is not the dependency's work, so its
+    publisher no longer counts as the dependency's author. `postcss-animated-css-plugin` had
+    only a `0.0.0-stage` stub, created by the account that published its wrapper
+    `tailwind-animated-css-plugin@3.2.9` (MAL-2026-22015) 1.9 minutes later; that shared
+    account was all that kept this rule quiet. A dependency with nothing npm could install by
+    `as_of` (only placeholders, or the whole package unpublished by then: `installable`) gives
+    nothing here, as a 404 doesn't: `npm.dependency.missing` (v5) reports it, whoever created
+    the stub. Its age still counts from its first version, placeholder or not.
     """
 
     id = "npm.dependency.fresh-foreign"
-    version = 4  # 2: one finding for every dependency over the lookup limits; "N hours after"
+    version = 5  # 2: one finding for every dependency over the lookup limits; "N hours after"
     severity = Severity.MEDIUM
     weight = 3.0
     title = "New dependency, days old, from unrelated accounts"
@@ -531,14 +551,14 @@ class FreshForeignDependency(BaseRule):
             return None
         if record.status is DependencyStatus.FAILED:
             return self._not_evaluated(dep, "its registry record could not be fetched.")
-        known = [v for v in record.versions if v.published_at <= as_of]
-        if not known:
+        if not installable(record, as_of):  # nothing to install: `npm.dependency.missing`'s
             return None
+        known = [v for v in record.versions if v.published_at <= as_of]
         first = min(known, key=lambda v: (v.published_at, v.version))
         age = published - first.published_at
         if age >= timedelta(days=FRESH_DAYS):
             return None
-        theirs = sorted(dependency_accounts(record, as_of))
+        theirs = sorted(dependency_accounts(record, as_of, placeholders=False))
         if not theirs or not mine:
             whose = "the dependency's" if not theirs else "this package's"
             return self._not_evaluated(
@@ -658,6 +678,23 @@ BUNDLED_REASON: Final = (
     "registry"
 )
 
+MALFORMED_ALIAS_REASON: Final = (
+    "a malformed alias (publish bug): `npm:` names a version or range, not a package"
+)
+
+
+def malformed_alias(spec: str) -> bool:
+    """True for an `npm:` alias whose target is a version or range with no package name
+    (`"@graphql-mesh/utils": "npm:0.108.5"`, a publish tool's bug): `_dependency_name` reads
+    the version as the package name, which the registry doesn't have. A target with a name
+    (`npm:pkg@1.0.0`, `npm:@scope/pkg`) or without a digit (`npm:x`) is not one."""
+    if not spec.startswith("npm:"):
+        return False
+    target = spec.removeprefix("npm:").strip()
+    if target.rfind("@") > 0 or not any(c.isdigit() for c in target):
+        return False
+    return valid_range(target) is not None
+
 
 def bundled_dependencies(manifest: Mapping[str, object]) -> frozenset[str]:
     """The dependency names the manifest bundles (`bundleDependencies`, or the older spelling
@@ -694,10 +731,11 @@ class MissingDependency(BaseRule):
     MEDIUM on its own (not `WEAK_ALONE`): 8 of the 16 wrappers had no other finding, the rest
     only LOW ones.
 
-    Only a 404 counts. A lookup that failed (the network, a malformed record) is `FAILED`, not
-    missing (decision 0009), and one over the lookup limits was never asked; `fresh-foreign`
-    says both were not evaluated. The 404 is the run's recorded answer, so a replay reads the
-    same. All unrelated missing dependencies share one MEDIUM finding, the siblings one INFO.
+    Only a 404 counts (and, since v5, a record npm can't install from). A lookup that failed
+    (the network, a malformed record) is `FAILED`, not missing (decision 0009), and one over
+    the lookup limits was never asked; `fresh-foreign` says both were not evaluated. The 404
+    (or record) is the run's recorded answer, so a replay reads the same. All unrelated
+    missing dependencies share one MEDIUM finding, the siblings one INFO.
 
     v2 (2026-11-11, `docs/proposals/precision-round6-S.md` S6): an alias into JSR's
     npm-compatibility scope (`"x": "npm:@jsr/sevenc-nanashi__utaformatix-ts@^0.4"`, `JSR_SCOPE`)
@@ -710,13 +748,42 @@ class MissingDependency(BaseRule):
     all) is INFO with the reason (`BUNDLED_REASON`): npm installs it from the tarball, never
     from the registry (`faberloom@0.1.8-alpha.1`, `badbot@0.1.0`, both benign: every 404 was
     bundled). Since round 11 P9 a reported release's missing dependency is also carried to its
-    follow-ons (`correlate.FOLLOW_ON_ALONE`), so such a release would have been reported again."""
+    follow-ons (`correlate.FOLLOW_ON_ALONE`), so such a release would have been reported again.
+
+    v4 (2026-12-19, step 4 W13a): an `npm:` alias whose target is a version or range with no
+    package name (`malformed_alias`: `"@graphql-mesh/utils": "npm:0.108.5"`) is INFO with
+    `MALFORMED_ALIAS_REASON`. It is a publish tool's bug: the target is read as a package named
+    `0.108.5`, which is 404. One `@graphql-hive` / `@graphql-mesh` publish on 2026-12-17 made
+    12 reports plus 4 follow-ons. The rule itself keeps MEDIUM for every other unrelated name:
+    it is the Tailwind-campaign rule.
+
+    v5 (2026-12-19, step 4 W17, R13a): a dependency the registry has (`FOUND`) is missing too
+    when npm can't install it as of the run (`uninstallable`): it has no version by `as_of`
+    but registry placeholders (`DependencyVersion.placeholder`: a `0.0.0-stage` stub, a
+    `0.0.1-security` holder) or none at all, the whole package was unpublished by then, or no
+    other version satisfies the declared range (`ranges.max_satisfying`, loose, as npm reads
+    it). The campaign moved from 404s to stubs:
+    `tailwind-animated-css-plugin@3.2.9` (MAL-2026-22015) asked for `^1.0.4` of
+    `postcss-animated-css-plugin`, whose only version was a `0.0.0-stage` stub, and its
+    unlabelled twin `tailwind-animated-css@3.2.7` for `^2.0.3` of `postcss-animated-css`, the
+    same. Neither was reported: the registry answered 200, and `fresh-foreign` was quiet
+    because the stub's creator had published the wrapper. A shared account does not clear
+    this rule: here the same account is the signal. Siblings, JSR, bundled and malformed
+    aliases stay INFO, as for a 404. Measured on the 27 copied live runs of 2026-12-17/18 (674
+    releases with lookups): 30 such edges, the 2 campaign wrappers (MEDIUM) and 28 siblings
+    (INFO); no other finding changed.
+
+    A single version the registry no longer lists still counts as installable (`installable`):
+    the record can't say when it went, and a DataDog evaluation looks packuments up long after
+    their takedown. A whole package unpublished says when (`time.unpublished`). A tag
+    (`latest`, `next`), `*` or an empty range is satisfied by any installable version: the
+    record keeps no dist-tags."""
 
     id = "npm.dependency.missing"
-    version = 3
+    version = 5
     severity = Severity.MEDIUM
     weight = 3.0
-    title = "Depends on a package the registry doesn't have"
+    title = "Depends on a package npm can't install from the registry"
 
     def evaluate_candidate(
         self, candidate: Candidate, ctx: CorrelationContext
@@ -724,44 +791,105 @@ class MissingDependency(BaseRule):
         if ctx.dependencies is None:
             return ()
         change = candidate.change
-        unrelated: list[AddedDependency] = []
-        siblings: list[tuple[AddedDependency, str]] = []
+        unrelated: list[tuple[AddedDependency, str]] = []
+        siblings: list[tuple[AddedDependency, str, str]] = []
         bundled = bundled_dependencies(change.new.manifest)
         for dep in foreign_added_dependencies(change, ctx.watchlist):
-            if ctx.dependencies(dep.target).status is not DependencyStatus.MISSING:
+            record = ctx.dependencies(dep.target)
+            if record.status is DependencyStatus.MISSING:
+                state: str | None = NOT_FOUND
+            elif record.status is DependencyStatus.FOUND:
+                state = uninstallable(record, dep.spec, ctx.as_of)
+            else:  # failed or capped: `fresh-foreign` says it was not evaluated
+                state = None
+            if state is None:
                 continue
-            why = JSR_REASON if dep.target.startswith(JSR_SCOPE) else None
+            why = MALFORMED_ALIAS_REASON if malformed_alias(dep.spec) else None
+            why = why or (JSR_REASON if dep.target.startswith(JSR_SCOPE) else None)
             why = why or (BUNDLED_REASON if dep.key in bundled else None)
             why = why or sibling_reason(dep, change, ctx.watchlist)
             if why is None:
-                unrelated.append(dep)
+                unrelated.append((dep, state))
             else:
-                siblings.append((dep, why))
+                siblings.append((dep, state, why))
         findings = []
         if unrelated:
             findings.append(
                 self.finding(
-                    f"Depends on {_list([f'`{d.target}`' for d in unrelated])}, which the "
-                    "registry did not have when this run looked (HTTP 404), under a name "
-                    "unrelated to this package's. Installing it fails until someone publishes "
-                    "the name, and whoever does decides what runs: a payload published after "
-                    "its wrapper looks like this, and so does a private registry's package (a "
-                    "dependency-confusion exposure).",
-                    *(_dependency_evidence(d) for d in unrelated[:5]),
+                    f"Depends on {_list([f'`{d.target}` ({state})' for d, state in unrelated])}"
+                    ", which npm could not install from the registry when this run looked, "
+                    "under a name unrelated to this package's. Installing it fails until "
+                    "someone publishes a version that fits, and whoever does decides what "
+                    "runs: a payload published after its wrapper looks like this (or one "
+                    "waiting behind a staged-publishing stub), and so does a private "
+                    "registry's package (a dependency-confusion exposure).",
+                    *(_dependency_evidence(d) for d, _ in unrelated[:5]),
                 )
             )
         if siblings:
-            listed = "; ".join(f"`{d.target}`: {why}" for d, why in siblings[:10])
+            listed = "; ".join(f"`{d.target}` ({state}): {why}" for d, state, why in siblings[:10])
             more = f" (+{len(siblings) - 10} more)" if len(siblings) > 10 else ""
             finding = self.finding(
-                f"Depends on {len(siblings)} package(s) the registry did not have when this "
-                f"run looked (HTTP 404) that look like this package's own (or are JSR's, or "
-                f"bundled): {listed}{more}.",
-                *(_dependency_evidence(d) for d, _ in siblings[:5]),
+                f"Depends on {len(siblings)} package(s) that npm could not install from the "
+                "registry when this run looked, and that look like this package's own (or are "
+                f"JSR's, bundled, or malformed aliases): {listed}{more}.",
+                *(_dependency_evidence(d) for d, _, _ in siblings[:5]),
                 severity=Severity.INFO,
             )
             findings.append(finding.model_copy(update={"weight": 0.0}))
         return findings
+
+
+# `npm.dependency.missing`: how a dependency npm can't install looked when the run asked.
+NOT_FOUND: Final = "HTTP 404"
+# Versions listed in a state at most.
+STATE_VERSIONS: Final = 5
+
+
+def installable(record: DependencyRecord, as_of: datetime) -> tuple[str, ...]:
+    """The versions of a found dependency npm could install as of `as_of`, as far as its record
+    shows (oldest first): published by then and not registry placeholders
+    (`DependencyVersion.placeholder`); none when the whole package was unpublished by then. A
+    single version the registry no longer lists still counts: the record can't say when it
+    went (a DataDog evaluation looks packuments up long after their takedown)."""
+    if record.unpublished_at is not None and record.unpublished_at <= as_of:
+        return ()
+    return tuple(
+        v.version for v in record.versions if v.published_at <= as_of and not v.placeholder
+    )
+
+
+def uninstallable(record: DependencyRecord, spec: str, as_of: datetime) -> str | None:
+    """Why npm can't install a found dependency for `spec` as of `as_of` (W17), or None when it
+    can, as far as the record shows:
+    - it has no `installable` version: the whole package was unpublished by `as_of`, every
+      version published by then is a registry placeholder, or there is none;
+    - `spec` (an `npm:` alias's range) is a valid range (loose, as npm reads it) that no
+      installable version satisfies (`ranges.max_satisfying`, prereleases only when the range
+      names one on the same version, as npm).
+    A tag, `*` or an empty range is satisfied by any installable version: without dist-tags the
+    record can't say which one a tag names, and `*` takes `latest`, even a prerelease."""
+    real = installable(record, as_of)
+    if not real:
+        if record.unpublished_at is not None and record.unpublished_at <= as_of:
+            return f"unpublished at {record.unpublished_at.isoformat()}"
+        held = [v.version for v in record.versions if v.published_at <= as_of]
+        if not held:
+            return "no version published by this run's as-of time"
+        return f"only registry placeholders: {_versions(held)}"
+    wanted = _alias_range(spec).strip() if spec.startswith("npm:") else spec.strip()
+    if not wanted or wanted == "*" or valid_range(wanted, loose=True) is None:
+        return None
+    if max_satisfying(real, wanted, loose=True) is not None:
+        return None
+    return f"no version satisfies `{wanted[:60]}`; it has {_versions(real)}"
+
+
+def _versions(versions: Sequence[str]) -> str:
+    """The newest `STATE_VERSIONS` of `versions` (oldest first), with a count of the rest."""
+    shown = ", ".join(v[:40] for v in versions[-STATE_VERSIONS:])
+    more = len(versions) - STATE_VERSIONS
+    return f"{shown} (+{more} earlier)" if more > 0 else shown
 
 
 @dataclass(frozen=True)

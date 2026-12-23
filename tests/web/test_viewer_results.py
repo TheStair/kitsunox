@@ -349,7 +349,7 @@ def test_dashboard_shows_the_headline_review_state_and_freshness(library: Librar
     assert "Behaviour truth, legacy unwanted" in document and "OSV truth (OSV wins" in document
     assert "Recall, malicious (headline)" in document
     assert "Verified malicious: 1" in document
-    assert '<a href="/queue">Review queue: 1 packages</a> (1 versions)' in document
+    assert '<a href="/queue">Review queue: 1 review items</a> (1 packages, 1 versions)' in document
     assert '<a href="/results/sample/2026-11-08">Review sample 2026-11-08</a>: 1 of 2' in document
     assert f'Newest run <a href="/runs/{RUN}">{RUN}</a>' in document
     # "now" is the newest run's as_of (2026-11-09 21:05), never the clock

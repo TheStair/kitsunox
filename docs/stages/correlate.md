@@ -341,6 +341,13 @@ dependency's packument.
   valid semver: a stray key such as `__proto__` is not; this includes versions npm has since
   removed: `Packument.version_times`), the maintainers and publisher of each version still
   listed, and the current top-level maintainers. Rules keep versions published by `as_of`.
+  Since step 4 W17 (2026-12-19) each version also says whether it is a **registry
+  placeholder** (`DependencyVersion.placeholder`: `packument.registry_placeholder`, the test
+  of `is_registry_placeholder`: a `0.0.0-stage` staged-publishing stub or npm's security
+  holder; or any `0.0.1-security`), and the record says when the whole package was
+  unpublished (`unpublished_at`, npm's `time.unpublished.time`), if it was. A placeholder holds
+  nothing to install and is not its creator's work: `npm.dependency.missing` v5 and
+  `fresh-foreign` v5 read them.
 - **Network failures (decision 0009):** a lookup that fails on the network after the fetcher's
   own attempts (`TransientFetchError`) answers `FAILED`, `transient`, for the rest of the pass,
   so the versions depending on it don't each wait out the back-off. After the repository
@@ -388,6 +395,15 @@ dependency's packument.
   (unverified) is a release and stays reported. `vm-day1`: none of the 131 malicious samples
   it fires on is a prerelease. The rule can't see dist-tags, so a dependency-chain attack
   published as a prerelease and tagged `latest` needs its other signals.
+- **Placeholders are nobody's work (`fresh-foreign` v5, 2026-12-19, step 4 W17):** a registry
+  placeholder's accounts no longer count as the dependency's (`dependency_accounts(...,
+  placeholders=False)`), so a stub created by the dependent's account doesn't make a real
+  version published by strangers "the same author". A dependency with nothing installable by
+  `as_of` (only placeholders, or unpublished by then: `installable`) gives nothing here, as a
+  404 doesn't: `npm.dependency.missing` reports it. Its age still counts from its first
+  version, placeholder or not, and `name-embeds-popular` keeps its account check as it was.
+  Live (27 copied runs): no MEDIUM+ change; 16 INFO "not evaluated" notes on
+  `oxstyle@0.0.1`'s unpublished platform builds became `missing`'s INFO.
 - **Established scopes (`fresh-foreign` v4, 2026-11-10, [round 4 C](../proposals/precision-round4-C.md)
   F1):** LOW, weight 1, with a note, when the fresh dependency is in an npm scope that also
   holds a package on the run's watchlist (`@earendil-works/pi-schema` beside a watched
@@ -434,6 +450,47 @@ doesn't exist yet, and until 2026-11-08 a 404 gave no finding, so every such rel
   by `npm.jsr.io` to projects that map the scope there; the npm registry answers 404 for it by
   design. Live: `ichikara@0.1.0` and `@audiflo/ichikara@0.1.0` (both benign, reported only
   through this rule) are no longer reported. No `vm-day1` sample depends on a `@jsr/` name.
+- **Malformed aliases are INFO** (v4, 2026-12-19, step 4 W13a): an `npm:` alias whose
+  target is a version or range with no package name (`"@graphql-mesh/utils": "npm:0.108.5"`,
+  `malformed_alias`) is a publish tool's bug. The version is read as a package named
+  `0.108.5`, which is 404. One `@graphql-hive` / `@graphql-mesh` publish on 2026-12-17 made 12
+  reports and 4 follow-ons this way. Only the target's shape counts: an alias to any name
+  (`npm:@scope/payload@^1.0.4`, `npm:payload`) the registry lacks stays MEDIUM, because this is
+  the Tailwind-campaign rule. A squatter who later publishes a package named `0.108.5` is
+  `fresh-foreign`'s case (the name is then found).
+- **Placeholder-only or unsatisfiable dependencies** (v5, 2026-12-19, step 4 W17, R13a): a
+  dependency the registry has (`FOUND`) is missing too when npm can't install it as of the
+  run (`uninstallable`): by `as_of` it has only registry placeholders (`0.0.0-stage`,
+  `0.0.1-security`) or no version at all, the whole package was unpublished by then, or no
+  other version satisfies the declared range (`ranges.max_satisfying`, loose, prereleases as
+  npm takes them). The finding names each dependency with its state ("HTTP 404", "only
+  registry placeholders: 0.0.0-stage", "unpublished at ...", "no version satisfies `^1.0.4`;
+  it has ..."). The campaign moved from 404s to stubs: `tailwind-animated-css-plugin@3.2.9`
+  (MAL-2026-22015, 2026-12-17) asked for `^1.0.4` of `postcss-animated-css-plugin`, whose only
+  version was a `0.0.0-stage` stub created 1.9 minutes before the wrapper by the wrapper's own
+  account, and `tailwind-animated-css@3.2.7` (same template, unlabelled, still `latest` on
+  npm on 2026-12-18) asked for `^2.0.3` of `postcss-animated-css`, the same shape. The registry
+  answered 200, so v4 saw nothing, and `fresh-foreign` was quiet because the stub's creator
+  had published the wrapper. **A shared account does not clear this rule**: here the same
+  account is the signal. Siblings, JSR, bundled and malformed aliases stay INFO whatever the
+  state. Limits, on purpose:
+  - a single version the registry no longer lists still counts as installable: the record
+    can't say when it went, and a DataDog evaluation looks packuments up long after their
+    takedown (a whole package's unpublish says when, so that one counts from its time);
+  - a tag (`latest`, `next`), `*` or an empty range is satisfied by any installable version:
+    the record keeps no dist-tags;
+  - `npm.undeclared.missing` (Stage 4, a package loaded but not declared) still needs a 404.
+
+  Measured (W17, `/srv/kitsunox/notes/step4/w17.md` on the VM): the dependency rules re-run
+  over every change of the 27 copied runs (2026-12-17 05:18Z to 12-18 06:26Z, 26.15
+  feed-hours; 674 releases with lookups) with each run's recorded lookups, W16 code against
+  W17. 30 edges are newly uninstallable: **2 MEDIUM, both the campaign** (the two wrappers
+  above, each now reported by a full offline analysis, score 0 -> 3), and **28 siblings,
+  INFO** (`oxstyle@0.0.1`'s 8 platform builds, unpublished, in 2 runs; `com.hydrocraft.*` ->
+  `com.unity.*` versions it doesn't have; `metantel-cli` platform builds at its own version).
+  No MEDIUM+ finding was lost. That is 2 review items, 2.1 a day on the 24-run window and 1.8
+  on all 27 runs, both target-campaign releases. DataDog `baseline-1217` with the
+  evaluation's pinned lookups: no MEDIUM+ change on either half (3 INFO-only changes).
 - **Measured** (read-only, every recorded run of 2026-10-28 22:18Z to 11-08 15:32Z, 10.7 days,
   from each run's `correlate-snapshot.json` 404s and `correlate.jsonl`): 121 releases added a
   dependency that was 404 (~11 a day; 234 distinct names were 404), 86 of them only siblings
@@ -479,6 +536,17 @@ loads at module load, from its entry points and the files they load, without dec
 ([ast.md](ast.md)). Stage 4 asks the registry about those names with the same lookup as
 declared dependencies (`NpmDependencyLookup`, its request, its snapshot and its 404 semantics),
 and a 404 is **`npm.undeclared.missing`**, MEDIUM, weight 3, like `npm.dependency.missing`.
+
+Known limit (traced in step 4 W13j, 2026-12-19; not changed): which files "loading" reaches
+comes from `lang.javascript.local_paths`, which counts every `path.join(__dirname, …)` or
+`path.resolve(__dirname, …)` naming a package file as loaded, even when the path is only
+handed to another tool. `@ohos-ports/modern-js-doc-plugin-preview@2.32.1-beta.0` passes
+`dist/virtual-demo.js` to a doc builder that resolves its `import … from "virtual-meta"` as a
+bundler virtual module; it was reported as loading an unpublished `virtual-meta`. Counting a
+joined path only where it reaches `require`, `import` or a process call would change what
+Stage 3 reads for every load- and install-following rule, so it needs its own measurement.
+The other residual report of the 24-run window, `pimbuddy-log@1.0.0` (`require("mt-abstract")`
+at load, a name the registry lacked), is the shape the rule is for.
 
 - **Which names** (`undeclared_lookups`): the finding's (at most 10 per release), minus names in
   the release's own scope (only its members can publish there), watched names (they exist) and
@@ -638,7 +706,13 @@ downloaded and started a payload; only `npm.dependency.non-registry` fired. Sinc
 - **Analysis** (`stages/gitdeps.analyse`): Stage 1's `npm.install-hook`, Stage 2's file rules
   on those files, and Stage 3's code rules, the dependency taken as a new package; for a
   commit bump in the same repository (the previous release pinned a full commit id), as an
-  update of that commit, so unchanged install code is not new. The explanations (`EXPLAINED`:
+  update of that commit, so unchanged install code is not new. The same full commit as the
+  previous release's is compared with itself (v3, step 4 W13b, 2026-12-19): nothing in it is
+  new, so `npm.install-hook` and the other change-based install findings fire only when the
+  repository or the commit changes. `@dimm-city/dc-solo-rpg` 0.5.0 and 0.5.1 kept 0.4.0's pin of
+  `dimm-city/ui` and were each reported for its `prepare` as a new package's hook (MEDIUM 5). A
+  branch, tag or short id is still read as new on every release: the commit it resolved to for
+  the previous release is not recorded. The explanations (`EXPLAINED`:
   build tool, explained shapes, inert hooks, ...) are applied within the dependency.
 - **The rule** `npm.git-dependency` (v1) shows those findings with their own rule ids,
   severities and weights (they score like the release's own install findings), the dependency
@@ -896,6 +970,17 @@ its truth: never in the OSV matrices, and not in the headline when there is no v
   entirely would add 86 ([decision 0028](../decisions/0028-generic-low-cap.md)). A
   `WEAK_ALONE` MEDIUM (weight 3) with three generic LOWs still reaches 6. Reports say when the
   cap applied. The CLI lists reported versions by score.
+- **Which LOW-only rules share the cap** (`core/scoring.LOW_ONLY_MODE`, step 4 W14, owner
+  question 2): `"0028"`, the generic regexes only (above), is the mode switched on. Two
+  others are built, measured and left for the owner: `"J"` caps every LOW-only rule together
+  (stage versions 7-28: LOW findings alone never report), and `"K2"` does the same unless at
+  least two account rules fired (`ACCOUNT_RULES`: `npm.publisher.unfamiliar`,
+  `npm.maintainer.added`, `npm.dormant-revived`, `npm.provenance.githead-dropped`,
+  `npm.publish-method.downgrade`; any finding above INFO), when it is `"0028"`. So a
+  takeover's metadata signals still report under K2, and a LOW sum without them doesn't. No
+  mode scores above `"0028"` (a hypothesis property), so either only removes reports. Gate 1
+  and the funnel's signal bar use the same `score`, so a switch moves them together. Measured
+  costs and gains: [decision 0028, addendum](../decisions/0028-generic-low-cap.md#addendum-2026-12-19-step-4-w14-the-low-only-path-built-as-a-switch).
 
 ## Repository comparison (`stages/repo.py`)
 
@@ -1024,8 +1109,8 @@ with the candidate. Reports label them `Stage 1: intel`.
 | `npm.dependency.known-malware` (v3), *Stage 1* | an added (or re-pointed) runtime dependency, or its `npm:` alias target, is malware in every version per an OSV record published by `as_of`. LOW (weight 1) when the specifier only matches npm's empty `0.0.1-security` holding package (`fs: ^0.0.1-security`, what `npm install fs` writes), or when a Unity (UPM) package (`unity` field) depends on a `com.unity.*` built-in module, which Unity resolves from its own registry while the npm names are malware squats (v3) | HIGH | 5 |
 | `npm.known-malware.self` (v1), *Stage 1* | the package's own OSV `MAL-` record (in the run's label set, published by `as_of`) lists this version, holds it in a range, or calls every version malware; never on a registry placeholder. An all-versions record that doesn't name a release published more than 90 days after it gives an INFO note instead (The package's own record, above) | HIGH | 5 |
 | `npm.combination.revived-with-new-dependency` (v6), *Stage 1* | `npm.dormant-revived` and `npm.dependency.added` both fired, on a release (not a prerelease). LOW (weight 1) when the previous release's publisher publishes this one: the package's own maintainer coming back (v2; since v5 also when maintainers were added, none of whom published it); LOW (weight 1) too when the release carries a provenance attestation (v3) or was published through trusted publishing (v4), starts a new major version (v6), or adds only packages the previous release already declared as dev or peer dependencies (v6) | MEDIUM | 2 |
-| `npm.dependency.fresh-foreign` (v4), *Stage 1* | an added dependency (not the package, its scope or watched) was first published (earliest `time[v]` ≤ `as_of`) less than 7 days before this release, and none of its accounts (maintainers and `_npmUser` of its versions by `as_of`, else its top-level maintainers) is a maintainer or publisher of this release or the previous one. No account data on either side, or a failed lookup: INFO "not evaluated" instead; dependencies over the lookup limits: one INFO for all of them. LOW (weight 1) when this release is a prerelease, which npm installs only when asked for it (v3, [round 3](../proposals/precision-round3.md) X7), and when the dependency's npm scope also holds a package on the run's watchlist (v4, [round 4 C](../proposals/precision-round4-C.md) F1) | MEDIUM | 3 |
-| `npm.dependency.missing`, *Stage 1* | an added dependency (as for `fresh-foreign`) was 404 when the run looked it up, and its name is unrelated to the release's (Missing dependencies, above). INFO, weight 0, when it looks like a sibling: exact specifier equal to the release's version, a name that extends the release's or starts with the same part, or a scope kin to the release's name (watched names never count), and an alias into JSR's `@jsr/` scope (v2) | MEDIUM | 3 |
+| `npm.dependency.fresh-foreign` (v5), *Stage 1* | an added dependency (not the package, its scope or watched) was first published (earliest `time[v]` ≤ `as_of`) less than 7 days before this release, and none of its accounts (maintainers and `_npmUser` of its versions by `as_of` that aren't registry placeholders (v5), else its top-level maintainers) is a maintainer or publisher of this release or the previous one. Nothing installable by `as_of` (only placeholders, or unpublished): no finding, `npm.dependency.missing`'s case (v5). No account data on either side, or a failed lookup: INFO "not evaluated" instead; dependencies over the lookup limits: one INFO for all of them. LOW (weight 1) when this release is a prerelease, which npm installs only when asked for it (v3, [round 3](../proposals/precision-round3.md) X7), and when the dependency's npm scope also holds a package on the run's watchlist (v4, [round 4 C](../proposals/precision-round4-C.md) F1) | MEDIUM | 3 |
+| `npm.dependency.missing` (v5), *Stage 1* | an added dependency (as for `fresh-foreign`) was 404 when the run looked it up, or (v5) npm can't install it as of the run: only registry placeholders or no version by `as_of`, unpublished by then, or no version satisfying the declared range; a shared account doesn't clear it. Its name is unrelated to the release's (Missing dependencies, above). INFO, weight 0, when it looks like a sibling: exact specifier equal to the release's version, a name that extends the release's or starts with the same part, or a scope kin to the release's name (watched names never count), an alias into JSR's `@jsr/` scope (v2), and an `npm:` alias whose target is a version or range with no name, a publish bug (v4) | MEDIUM | 3 |
 | `npm.undeclared.missing` | a package Stage 3's `npm.undeclared-package` names (loaded at module load, not declared; not own scope, watched or a sibling) was 404 when the run looked it up (Undeclared and missing, above). INFO, weight 0, when the lookup failed or was over the limits | MEDIUM | 3 |
 | `npm.dependency.name-embeds-popular`, *Stage 1* | an added unscoped dependency (not watched) is, lowercased without `-_.`, a name with ≥ 1M downloads a month on the watchlist (≥ 5 characters) plus a prefix or suffix of 1-8 characters (`easy-day-js` / `dayjs`); not when its record (already looked up) shares an account with this release (`react-dom-utils` from React's maintainers) | LOW | 1 |
 | `npm.git-dependency` (v2) | a version adds or changes a dependency from outside the registry: the install rules' findings on a GitHub dependency's install code, each with its own rule id, severity and weight and `dep:<name>@<commit12>/` evidence; an INFO summary (commit, scripts npm runs, what the install code uses); an INFO `Not evaluated:` note when it wasn't read (Git dependencies, above) | INFO (its findings: theirs) | 0 |

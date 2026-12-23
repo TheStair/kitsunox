@@ -249,10 +249,18 @@ class InstallScriptChanged(BaseRule):
     v7 (step 4 W3, 2026-12-18): a file is binary code by `util.binary.read_as_binary` (a
     binary format's magic number, or under 70% printable in its first 8 KB, and never a
     source file), not by one NUL byte: a `.js` install file with a NUL byte at the top is read
-    as code, its NUL bytes as spaces, like its twin without them."""
+    as code, its NUL bytes as spaces, like its twin without them.
+
+    v8 (step 4 W13i, 2026-12-19): content-hash file names are volatile (`VOLATILE`: a
+    bundler's `chunk-7TFTN4FI.js`, `[name]-[hash].js`), and a newly run file that is a file
+    the previous install code ran, renamed, is compared with that file (`_renamed_from`): the
+    same bytes is no change, the same but for volatile strings is LOW as before. `@malmhq/malm`
+    0.4.7-0.4.12 (live, 2026-12-17/18) re-hashed its esbuild chunks each release; the
+    postinstall's only change was the names it imports, and each "newly run" chunk was last
+    release's chunk renamed."""
 
     id = "npm.install-script-changed"
-    version = 7
+    version = 8
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Code an install script runs changed"
@@ -264,20 +272,27 @@ class InstallScriptChanged(BaseRule):
         old_version = (change.previous_version or "").encode()
         new_version = change.snapshot.ref.version.encode()
         loaded = loaded_files(change.install_files)
+        renamed = _renamed_from(before, change.install_files)
+        bases = {
+            path: before[renamed[path]] if path in renamed else before.get(path)
+            for path in change.install_files
+        }
         changed = [
             path
             for path, data in sorted(change.install_files.items())
-            if not _same(before.get(path), data, old_version, new_version)
-            and (path not in loaded or _adds_risky(change, path, before.get(path), data))
+            if not _same(bases[path], data, old_version, new_version)
+            and (path not in loaded or _adds_risky(change, path, bases[path], data))
         ]
         if not changed:
             return ()
         since = f" since {change.previous_version}" if change.previous_version else ""
         parts = []
         for path in changed:
-            old = before.get(path)
+            old = bases[path]
             if old is None:
                 parts.append(f"{path} (newly run)")
+            elif path in renamed:
+                parts.append(f"{path} (renamed from {renamed[path]}, volatile strings aside)")
             elif (counted := _counts(old, change.install_files[path])) is None:
                 parts.append(f"{path} (too long to diff)")
             else:
@@ -288,7 +303,7 @@ class InstallScriptChanged(BaseRule):
                 )
                 parts.append(f"{path} (+{counted[0]} -{counted[1]} lines{longest})")
         minor = all(
-            _unremarkable(path, before.get(path), change.install_files[path]) for path in changed
+            _unremarkable(path, bases[path], change.install_files[path]) for path in changed
         )
         kinds = set() if minor else touched(change, changed)
         if not minor and not kinds and names_agent_dir(change.install_files) and user_wide(change):
@@ -303,7 +318,7 @@ class InstallScriptChanged(BaseRule):
             self.finding(
                 f"`npm install` runs code that changed{since}: {', '.join(parts)}." + note,
                 *(
-                    _diff_evidence(path, before.get(path), change.install_files[path])
+                    _diff_evidence(path, bases[path], change.install_files[path])
                     for path in changed[:MAX_FILES_SHOWN]
                 ),
                 severity=None if kinds else Severity.LOW,
@@ -602,12 +617,47 @@ VOLATILE: Final = re.compile(
     r"|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?\b"
     rf"|\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d){_HEX}\b"
     r"|\b20\d{6}(?:\d{2,6})?\b"
+    # v8 (step 4 W13i): a bundler's content-hash file name: esbuild's `chunk-7TFTN4FI.js`
+    # (8 upper-case letters and digits), Rollup and Vite's `[name]-[hash].js` (8 or more
+    # letters, digits, `_` or `-` with a letter and a digit, after a hyphen)
+    r"|(?<=[\w-])-(?:(?<=chunk-)[A-Z0-9]{8}|(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9_-]{8,})"
+    r"(?=\.(?:m?js|cjs|css)\b)"
 )
 URL_HOST: Final = re.compile(r"""https?://([^\s"'`)<>\\/:]+)""", re.IGNORECASE)
 MINOR_NOTE: Final = (
-    " Only version strings, digests, dates or printed messages changed, so the code it runs"
-    " is the same."
+    " Only version strings, digests, dates, content-hash file names or printed messages changed,"
+    " so the code it runs is the same."
 )
+
+
+def _renamed_from(before: Mapping[str, bytes], after: Mapping[str, bytes]) -> dict[str, str]:
+    """v8 (step 4 W13i): each newly run file that is a file the previous install code ran and
+    no longer runs, renamed: in the same folder, with the same extension, the same bytes
+    (line endings aside) or the same but for volatile strings (`_same_but_volatile`; a
+    bundle's chunk imports chunks whose names changed too). The new path maps to the old one;
+    each old file is taken once, an identical one first."""
+    gone = sorted(set(before) - set(after))
+    out: dict[str, str] = {}
+    for path in sorted(set(after) - set(before)):
+        folder, _, name = path.rpartition("/")
+        suffix = name.rpartition(".")[2]
+        candidates = [
+            old
+            for old in gone
+            if old.rpartition("/")[0] == folder
+            and old.rpartition(".")[2] == suffix
+            and old not in out.values()
+            and not read_as_binary(old, before[old])
+        ]
+        new = _lf(after[path])
+        match = next((old for old in candidates if _lf(before[old]) == new), None)
+        if match is None and not read_as_binary(path, after[path]):
+            match = next(
+                (old for old in candidates if _same_but_volatile(_lf(before[old]), new)), None
+            )
+        if match is not None:
+            out[path] = match
+    return out
 
 
 def _unremarkable(path: str, old: bytes | None, new: bytes) -> bool:

@@ -6,7 +6,8 @@
 **Code:** `evaluation/split.py` (the split, the per-half measures, the looks log),
 `evaluation/redecide.py` (`eval redecide`), `evaluation/metrics.py` (`EvalReport.halves`,
 `judge`), `evaluation/harness.py` (`make_split`, `select`, `run_eval`, `run_redecide`),
-`core/scoring.py` (`cap_every_low`, used only by `eval redecide`), `cli.py` (`eval split`,
+`core/scoring.py` (the `mode` of `score`/`combine`, W14; `cap_every_low=True` until then),
+`cli.py` (`eval split`,
 `eval run --subset/--samples-file/--osv-labels/--inspected/--looks-log`, `eval redecide`).
 The replay (W2): `evaluation/replay_copy.py` (`replay copy`),
 `evaluation/replay_run.py` (`replay run`), `evaluation/replay_summary.py` (`replay summary`),
@@ -91,7 +92,8 @@ So a removed Stage 2 finding also changes what Stage 4 does (whether it compares
 repository, what `explained` lowers). Cuts: `--remove RULE[:unchanged]`, `--demote
 RULE[:unchanged]` (`:unchanged`: only where gate 2 found the install code unchanged),
 `--weak RULE` (into `WEAK_ALONE`) and `--low-cap-all` (option J: every LOW-only rule capped
-at 3 together, the stage-7-to-28 cap). It prints, per scope (`tune/malicious`,
+at 3 together, the stage-7-to-28 cap; since W14 the same as `--low-only-mode J`, and
+`--low-only-mode K2` measures the other alternative, decision 0028's addendum). It prints, per scope (`tune/malicious`,
 `held/malicious`, `unsplit/benign`, ...), the samples that stop or start being reported and
 how many of the dropped ones are OSV-labelled. A new detection is not a cut: it needs a real
 `eval run`.

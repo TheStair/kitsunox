@@ -121,13 +121,16 @@ unavailable: ...` with its notes). In order:
 3. `g2:pass:install-code`: the version has install code (`funnel.install_code`: the files its
    install runs, `install_sources`; a hook command in the tarball's `package.json` or in the
    registry's metadata; `binding.gyp` commands), changed or not (owner option B); stratum
-   `unchanged` when the sources, the hook commands (both) and the gyp commands equal the
-   previous release's (option A, measured only). A hook that is only a shell command
+   `unchanged` when its `funnel.install_fingerprint` equals the previous release's (option A,
+   measured only; the one definition Stage 3's `CodeChange.install_unchanged` uses too, step
+   4 W10, [below](#install-code-unchanged-step-4-w10)). A hook that is only a shell command
    (`curl ... | sh`, `npx ...`, `echo ... >> ~/.bashrc`) names no file, yet
-   `npm.install-download`, the always-on forms of `npm.install-persistence` and
-   `npm.install-script-loader` read its command line on every release; until the step-3
-   review it was not counted, and gate 2 dropped such releases although full analysis
-   reported them.
+   `npm.install-script-loader` reads its command line on every release, and
+   `npm.install-download` and `npm.install-persistence` whenever it is new or changed (since
+   v7 and v8, step 4 W11 and W12, [decision 0035](../decisions/0035-install-code-change-not-state.md);
+   before, the download rule and the persistence rule's `agent` and `shell-rc` forms on every
+   release); until the step-3 review it was not counted, and gate 2 dropped such releases
+   although full analysis reported them.
 4. `g2:pass:no-base`: a new package, a previous release unavailable or read partially, or the
    version read partially.
 5. `g2:pass:manifest-entry`: a manifest entry point (`main`, `module`, `exports`, `imports`,
@@ -147,6 +150,38 @@ gate 2 drops nothing: Stage 3 still reads every version Stage 2 wrote. In enforc
 Stage 3 analyses only gate 2's survivors and the drops an audit draw carries on, and Stage 2's
 input also holds the audited gate-1 drops, in batches of their own
 ([triage.md](triage.md#gate-1-decision-0030)).
+
+### Install code unchanged (step 4 W10)
+
+"Install code unchanged" has one definition, `funnel.install_fingerprint(tree, manifest,
+install_entries)`: the SHA-256 of a canonical JSON of the SHA-256 of every install source (the
+files the hooks name, inline `node -e` code, the files those load and the scripts they start),
+the tarball's hook commands (`install_commands`), the commands `binding.gyp` runs
+(`gyp_commands`) and the registry's install hooks for the release. Gate 2's `CodeDiff` and
+Stage 3's `CodeChange.install_unchanged` both compare the fingerprint of a version with its
+`change.previous`'s, and are None when there is nothing to compare: a new package, a previous
+release whose files are unavailable (or read partially for a version read whole, decision
+0021), or install code not read whole.
+
+A partial read keeps its install code first (decision 0021), so it has a fingerprint when the
+install code was all kept: none of the omitted files is a gyp file, and the install sources are
+the same when every omitted file is put back as an empty file (an omitted file named by a hook,
+or loaded or started by install code, changes them). Before W10 every partial read was "no base"
+for this, so the four releases of the step-3 runs whose hooked tarballs are over 32 MB
+(`@exla/rudder` 5.19.2 and 5.19.3, `@strvmarv/total-recall` 4.12.0, `@zogien/native-sdk`
+0.11.1-fork.11) could never be "unchanged" although their install code was. That is why the
+gates' version is 2 (`GATES_VERSION`): such a release can now carry `install-code:unchanged`.
+
+Gate 2 finds the install sources by their names; Stage 3 also follows the files a package runs
+as code under another name (step 4 W8: `require("./payload.css")` from an install script). On
+a release whose install code loads such a file the two can differ, and only Stage 3's sees the
+file; the install rules read Stage 3's. Gate 2's answer is only a stratum (`install-code`
+passes either way). A property test checks that the two agree on random small trees without
+such files (`tests/stages/test_install_fingerprint.py`).
+
+The first reader is `npm.install-download` v7 (step 4 W11,
+[decision 0035](../decisions/0035-install-code-change-not-state.md)): no finding when Stage
+3's flag is True.
 
 ## Partial reads of large hooked versions (decision 0021)
 
@@ -224,7 +259,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 
 | Rule | Looks for | Severity |
 |---|---|---|
-| `static.exfil-endpoint` (v11) | Discord webhooks with a 17-20-digit id, Slack webhooks with `T…/B…` ids (not placeholders such as `123/abc`, `xxx/xxx` or `T00000000`), Telegram bot API, pastebins, request bins, OAST and tunnelling hosts; not a written Telegram placeholder (v4) or a deny list of 3+ services (v5); LOW (weight 1) for a tunnel host with a placeholder label or a host in a list of domains (v6), and for core-js's cited paste `pastebin.com/N21QzeQA`, a host pattern `*.host`, an entry of a newline/tab/comma-separated domain list and an OAST host with a placeholder label (v7); in a file that collects nothing to send (no machine identity, environment dump, directory walk or upload, process, credential store or token literal), also for a Telegram bot API URL with a handed token (`bot${config.token}`), a `webhook.site` mention with no bin id near it and a tunnel's bare suffix or `api.trycloudflare.com` (v8); a `trycloudflare.com` host that is not a quick tunnel's name (`demo.`, `api.`, `a.b.`, `abc-def.`), `pastebin.com/` with no paste or API after it, an ellipsis label, a `/bot,` list entry, a list of three services' names, and a URL written as a UI placeholder or example (`placeholder:`, `example:`, `e.g.`), anywhere (v9); a bare tunnel suffix in a host check or allowed-hosts setting (`endsWith(".trycloudflare.com")`, `allowedHosts: [".ngrok.app"]`), a service named in a parenthesised prose list (`collectors (webhook.site, interact.sh)`) and a host in a JSON catalog with URLs on 20+ hosts, anywhere (v10); a host inside an `example(s)` field's value, anywhere, and the Telegram API prefix assigned to a name on its own in a file that collects nothing (v11) | HIGH |
+| `static.exfil-endpoint` (v12) | Discord webhooks with a 17-20-digit id, Slack webhooks with `T…/B…` ids (not placeholders such as `123/abc`, `xxx/xxx` or `T00000000`), Telegram bot API, pastebins, request bins, OAST and tunnelling hosts; not a written Telegram placeholder (v4) or a deny list of 3+ services (v5); LOW (weight 1) for a tunnel host with a placeholder label or a host in a list of domains (v6), and for core-js's cited paste `pastebin.com/N21QzeQA`, a host pattern `*.host`, an entry of a newline/tab/comma-separated domain list and an OAST host with a placeholder label (v7); in a file that collects nothing to send (no machine identity, environment dump, directory walk or upload, process, credential store or token literal), also for a Telegram bot API URL with a handed token (`bot${config.token}`), a `webhook.site` mention with no bin id near it and a tunnel's bare suffix or `api.trycloudflare.com` (v8); a `trycloudflare.com` host that is not a quick tunnel's name (`demo.`, `api.`, `a.b.`, `abc-def.`), `pastebin.com/` with no paste or API after it, an ellipsis label, a `/bot,` list entry, a list of three services' names, and a URL written as a UI placeholder or example (`placeholder:`, `example:`, `e.g.`), anywhere (v9); a bare tunnel suffix in a host check or allowed-hosts setting (`endsWith(".trycloudflare.com")`, `allowedHosts: [".ngrok.app"]`), a service named in a parenthesised prose list (`collectors (webhook.site, interact.sh)`) and a host in a JSON catalog with URLs on 20+ hosts, anywhere (v10); a host inside an `example(s)` field's value, anywhere, and the Telegram API prefix assigned to a name on its own in a file that collects nothing (v11); a URL in an escaped template with an escaped substitution after it, `\`…\${…}\``, anywhere (v12) | HIGH |
 | `static.webhook-placeholder` | Discord/Slack webhook URLs whose id is a placeholder (`/services/xxx/xxx`, `/webhooks/123/abc`, `T00000000`): what v2 matched and v3 doesn't call an endpoint | MEDIUM (weight 3) |
 | `static.encoded-url` | a whole string literal that is an `http(s)://` or `ws(s)://` URL in base64 (standard or URL-safe) or hex, e.g. `"aHR0cHM6Ly9..."`; the finding shows the decoded URL | MEDIUM (weight 3) |
 | `static.function-require` (v2) | a function compiled from a string with `require` as its first parameter: `new Function("require", body)`, also via `Function.constructor`; LOW (weight 1) for a module wrapper (`"require", "module", "exports", code`) in a file that neither fetches nor decodes anything (v2) | MEDIUM (weight 3) |
@@ -580,7 +615,7 @@ These rules see a version's registry metadata and its whole extracted tarball (t
 
 | `static.disguised-file` (2026-11-11; v3 step 4 W7, ecosystem-agnostic, `rules/disguised.py`) | a native program (ELF, PE with its `PE\0\0` header, Mach-O; not a Java `.class`) under **any** name that isn't a program's (`.node`, `.so(.N)`, `.dylib`, `.dll`, `.exe`, `.elf`, `.bare`, `.wasm`, no extension, or any non-format, non-source name in a platform package); and, under a name that claims a binary format (font, image, audio/video, `.wasm`, native module or program, archive, PDF, `.bin`/`.dat`), a script (JavaScript, shell, PowerShell, Python, batch; also base64-encoded) or an archive under a font/image/media name. Since v3 a magic number clears text only when the format walks to an end. Every file of every version, so a follow-on that still ships the file is flagged; [below](#files-disguised-as-a-binary-format-staticdisguised-file-2026-11-11) | HIGH for a script that uses process execution, the network, credentials or dynamic code, and for a program; MEDIUM for a script a code file names; LOW otherwise and for an archive; INFO for a launcher script under a program name (`.exe`, `.dll`, `.so`, `.dylib`) |
 | `static.format-mismatch` (v1, step 4 W7, ecosystem-agnostic, `rules/format_mismatch.py`; decision 0033) | a real PNG, GIF, JPEG, RIFF, WOFF/WOFF2, sfnt font, ICO, BMP, ZIP, gzip, PDF or WebAssembly file (walked to its real end, `util/formats.py`) with a script, a program or an archive after its end, a broken structure whose bytes are a script, or a script embedded in an image or font; and an SVG document with a `<script>`. Every file of every version, cached by content hash; [below](#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18) | HIGH 5 for a trailing or broken-structure script with capabilities, a trailing program, and an SVG script under a non-markup name; MEDIUM 3 for such a script without capabilities, a trailing archive, a script embedded in an image or font, and an SVG script with capabilities under a markup name; LOW 1 for an SVG script without; INFO for other trailing bytes |
-| `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
+| `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
 | `static.channel-follow-on-connect` (2026-11-11, ecosystem-agnostic, `rules/channels.py`) | a WhatsApp library (Baileys fork) that passes a **hardcoded** `\d{15,22}@newsletter` id (a literal, or a variable bound to one in the same file: a constant, an environment default, an array iterated with `for ... of`/`forEach`) as the first argument of `newsletterFollow(...)`, `followNewsletter(...)` or a query call given `.FOLLOW`, inside a `connection.update` listener, a `setTimeout`/`setInterval` or `ev.process` (within 1,200 characters before the call), not behind an `if (... follow ... === true)` opt-in; comments and messages blanked, tests/examples/docs skipped. Every file of every version, so a follow-on that ships the follow unchanged is flagged; [below](#whatsapp-follows-in-unchanged-files-staticchannel-follow-on-connect-2026-11-11) | MEDIUM (weight 3), "unwanted" |
 | `static.host-ip-identity` (2026-11-13, ecosystem-agnostic, `rules/host_ip.py`) | a JSON file (not a lockfile, `tsconfig`, or under tests, examples, docs or `node_modules/`) that sets a host-like key (`host`, `hostname`, `server`, `ip`, `address`, `addr`, `endpoint`, `domain`) to a **bare** public IPv4 address (an optional port, no scheme; not a public resolver or an example address), and one JavaScript/TypeScript file of the package that both builds a URL from a scheme held in a variable (`${scheme}://`, `scheme + "://"`) and reads who runs it (`USER`/`LOGNAME`/`USERNAME`, `os.userInfo()`, `os.hostname()`), comments and messages blanked. Every file of every version; [below](#a-bare-ip-built-into-an-identity-url-statichost-ip-identity-2026-11-13) | MEDIUM (weight 3) |
 | `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`) | the registry used as web hosting: the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`): a cloaked phishing redirector served from npm's CDNs; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
@@ -815,10 +850,12 @@ changed `lib/sync.js` in almost every release but kept the injected block, so th
 new (`stages.static.ALWAYS_NEW_FORMS`; it is still LOW in documentation and tests), and
 Stage 4 carries a reported release's `inject` match to follow-ons that keep the file byte for
 byte (`FOLLOW_ON_ALONE`: 0.0.22 and 0.0.23 kept 0.0.21's `sync.js`). The other forms are
-unchanged; `hook` stays "not new" because Stage 3's `npm.install-persistence` v7 already
-reports a hook line that writes a start-up file on every version. The two rules differ in what
-they read: `npm.install-persistence` reads only install code (the files the hooks run and the
-hook command lines), on every version, changed or not; `static.shell-startup` reads every file
+unchanged; `hook` stays "not new": a hook command line is install code, which Stage 3's
+`npm.install-persistence` reads (v7: on every version; since v8, step 4 W12, only when the
+install code is new or changed, [decision 0035](../decisions/0035-install-code-change-not-state.md)),
+so the previous release's hook line is not new. The two rules differ in what they read:
+`npm.install-persistence` reads only install code (the files the hooks run and the hook
+command lines), when it is new or changed; `static.shell-startup` reads every file
 Stage 2 reads, including runtime code such as `@atedone`'s `lib/sync.js` (run by the package
 itself, not by a hook), but only contents an update adds. Install code that injects a
 `source` line is seen by both: one report, two findings on the same lines. Measured in the
@@ -1317,9 +1354,22 @@ each, written as a URL, a whole quoted host or a lookup/download command's argum
 code uses the network (`fetch(`, an HTTP/DNS/socket module, `XMLHttpRequest`, `curl`,
 `nslookup`, ...). Not counted: hosts `static.exfil-endpoint` reports, names ending in a file
 extension (`<hash>.worker.js`), documentation and tests (never loaded). MEDIUM, weight 3. A
-marker-only callback is unwanted with the `probe` tag (decision 0015 addendum of 2026-11-08);
-one that also sends the user, host name or files is malicious: the reviewer decides. Measured
-in the proposal (P7).
+marker-only callback is a research probe; one that also sends the user, host name or files is
+malicious: the reviewer decides. Measured in the proposal (P7).
+
+**v2: the call must run at load or install** (step 4 W13f, 2026-12-19). In a JavaScript file
+the rule now needs a network call that runs when the file is loaded or run
+(`lang.javascript.network_at_load`: `fetch`, `axios`, `got`, `needle`, a DNS lookup or
+socket, `get`/`post`/`put`/`request` on something named like an HTTP client, `new
+WebSocket`, or a command that reaches the network, each placed by `lang.at_load`'s reach:
+top-level code and the functions it calls), and the host must not be in a comment. A probe
+phones home on import or install; an SDK's endpoint is called inside a function the user
+calls. Live: `magpie-blueregion` 0.1.1/0.1.2 and `magpie-volcano-gateway` 0.1.3/0.2.0 keep a
+Volcano Engine API gateway host (`<id>.apigateway-cn-beijing.volceapi.com`) as a constant;
+`@messagebird/sdk` 0.174.0/0.175.0 names a SIP trunk host in a doc comment. Hook command
+lines and shell scripts run at install, as before. Known limit: a call reached only through
+another file's call to this file's function is not seen (`lang.at_load` matches names within
+a file).
 
 ### `exfil-endpoint` v3 and the placeholder rule (2026-10-30, `vm-day1`)
 
@@ -1618,6 +1668,22 @@ Measured (full replay, today's verdicts): 1,469 → 1,461 reported, the 8 remove
 (X3 2, X2 2, X1 2, X5 1, X4 1), no positive or unverified version changes; precision
 46.42% → 46.68%. `vm-day1`: none of the 1,881 cluster-rule matches in the 1,202 malicious
 samples where either rule fires changes.
+
+### `exfil-endpoint` v12: a URL in an escaped template (step 4 W13h, 2026-12-19)
+
+`@eggysh/cli` and `@eggysh/core` 0.0.1 (live, 2026-12-18) were HIGH for four lines like
+``fetch(\`https://api.telegram.org/bot\${tgBotToken}/getMe\`, …)`` in
+`dist/blueprints/*.js`: a provisioning script the CLI writes out, held as text in a template
+literal, so its own backticks and substitutions are escaped. The file reads the environment,
+so v8's "collects nothing" path did not apply. v12 adds a LOW (weight 1) path beside v9's
+`_example_value`, not on an install hook's line: the URL's template is opened by an escaped
+backtick (at most 200 characters before it on its line, no unescaped backtick between) and an
+escaped substitution `\${` follows it before any backtick (`_escaped_template`). The same
+call in an unescaped template, an escaped template with a literal token and no substitution,
+and a plain string holding `\${` stay HIGH (`tests/rules/test_static_rules.py`). `@eggysh/core`
+still has its two `static.webhook-placeholder` matches (MEDIUM), which this does not touch.
+Known limit: a package that writes such a script and then runs it (`node -e`, a hook) is
+LOW here; the running is what Stage 3's install and load rules see.
 
 ### `exfil-endpoint` forms checked against the first live day (2026-10-30; no change)
 

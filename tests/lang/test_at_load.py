@@ -2,7 +2,7 @@
 
 import pytest
 
-from kitsunox.lang.javascript import analyse_source
+from kitsunox.lang.javascript import analyse_source, in_comment, network_at_load
 
 
 def at_load(source: bytes, language: str = "javascript") -> list[tuple[str, int]]:
@@ -130,3 +130,32 @@ def test_command_texts_are_kept_once_and_cut() -> None:
     assert len(found) == 2 and len(found[1][0]) == 200
     many = b"\n".join(b'exec("echo %d");' % i for i in range(60))
     assert len(commands(many)) == 50
+
+
+@pytest.mark.parametrize(
+    ("source", "reaches"),
+    [
+        (b"fetch('https://x.example.invalid');", True),
+        (b"const https = require('https'); https.get('https://x.example.invalid');", True),
+        (b"require('dns').lookup('x.example.invalid', () => {});", True),
+        (b"new WebSocket('wss://x.example.invalid');", True),
+        (b"(async () => { await axios.post(u, d); })();", True),
+        (b"require('child_process').execSync('curl -s https://x.example.invalid');", True),
+        (b"async function f() { await fetch(u); }\nf();", True),
+        (b"export async function f() { await fetch(u); }", False),
+        (b"class C { get() { return fetch(u); } }", False),
+        (b"const m = new Map(); m.get('a'); Promise.resolve(1);", False),
+        (b"require('child_process').execSync('git rev-parse HEAD');", False),
+        (b"const url = 'https://x.example.invalid';", False),
+    ],
+)
+def test_network_at_load(source: bytes, reaches: bool) -> None:
+    """Step 4 W13f (`npm.canary-callback` v2): a network call, or a command that reaches the
+    network, that runs when the file is loaded."""
+    assert network_at_load(source, "javascript") is reaches
+
+
+def test_in_comment() -> None:
+    code = b"// see https://a.example.invalid\nconst b = 'https://b.example.invalid';\n"
+    assert in_comment(code, "javascript", code.index(b"a.example"))
+    assert not in_comment(code, "javascript", code.index(b"b.example"))

@@ -399,3 +399,22 @@ def test_via_is_left_out_of_a_report_written_before_the_funnel() -> None:
     new = old.model_copy(update={"via": "audit"})
     assert json.loads(new.model_dump_json())["via"] == "audit"
     assert ReportEntry.model_validate_json(new.model_dump_json()) == new
+
+
+def test_an_entry_names_the_repository_its_own_manifest_names(tmp_path: Path) -> None:
+    """Review items join releases of one repository by the release's own manifest (decision
+    0036), normalised; none named gives None, and the field is left out of the file."""
+    named = candidate("named", True, finding("x", Severity.MEDIUM, 3.0))
+    manifest = {"repository": {"type": "git", "url": "git+https://github.com/o/r.git"}}
+    new = named.change.new.model_copy(update={"manifest": manifest})
+    named = named.model_copy(update={"change": named.change.model_copy(update={"new": new})})
+    plain = candidate("plain", True, finding("x", Severity.MEDIUM, 2.0), url="https://x.invalid/")
+    report = build_report(run_dir(tmp_path, [named, plain]))
+    assert [(e.name, e.repository) for e in report.entries] == [
+        ("named", "https://github.com/o/r"),
+        ("plain", None),  # the packument's top-level repository is not the release's claim
+    ]
+    written = json.loads(report.model_dump_json())["entries"]
+    assert "repository" in written[0] and "repository" not in written[1]
+    # A report written before W16 has no such field and still loads.
+    assert Report.load_json(report.model_dump_json(exclude={"entries": {0: {"repository"}}}))

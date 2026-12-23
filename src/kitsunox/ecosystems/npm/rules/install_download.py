@@ -1,21 +1,43 @@
-"""Install code that downloads code from outside the npm registry (Stage 3).
+"""Install code that changed (or is new) downloads code from outside the npm registry (Stage 3).
 
-The owner's ruling of 2026-11-10 (decision 0015, strict and final): install code (a hook or a
-file it runs; never a command the user starts) that fetches files, scripts or binaries that
-are not in the registry tarball is **unwanted**, whoever hosts them. A vendor's `curl ... |
-bash` installer of another product, a third-party runtime (python-build-standalone, CPython),
-browsers (`playwright install`, `@puppeteer/browsers install` started by the package's own
-hook), models or data from another project, another project's release binary (a wrapper that
-installs Caddy, cloudflared or Mutagen), `pip`, `cargo`, `go` or `gem install`, `npx <package>`
-of a package that isn't a dependency, and **the package's own binary from its own GitHub
-release or CDN** (cargo-dist, goreleaser and similar downloaders), checksum or not. The
-payload is outside the tarball: neither the static rules nor the tarball-vs-repo comparison
-see it. Still benign: the binary in the tarball, the package's own platform packages on the
+Install code (a hook or a file it runs; never a command the user starts) that fetches files,
+scripts or binaries that are not in the registry tarball, whoever hosts them: a vendor's `curl
+... | bash` installer of another product, a third-party runtime (python-build-standalone,
+CPython), browsers (`playwright install`, `@puppeteer/browsers install` started by the
+package's own hook), models or data from another project, another project's release binary (a
+wrapper that installs Caddy, cloudflared or Mutagen), `pip`, `cargo`, `go` or `gem install`,
+`npx <package>` of a package that isn't a dependency, and **the package's own binary from its
+own GitHub release or CDN** (cargo-dist, goreleaser and similar downloaders), checksum or not.
+The payload is outside the tarball: neither the static rules nor the tarball-vs-repo comparison
+see it. Not a download: the binary in the tarball, the package's own platform packages on the
 npm registry (`optionalDependencies`, esbuild-style, also a fallback that fetches such a
 package's tarball from the registry), and a declared dependency's own install script, which
 npm runs by itself and this rule never reads.
 
-The forms (`FORM_TEXT`), each its own so the owner can weigh them apart:
+**Only new or changed install code** (v7, step 4 W11, decision 0035): no finding when
+installing the version runs exactly what installing its previous release ran
+(`CodeChange.install_unchanged is True`: the same `funnel.install_fingerprint` over the install
+files, hook commands, `binding.gyp` commands and the registry's hooks). A new package, a
+version whose previous release couldn't be compared (None) and changed install code (False)
+are read as before. The rule reports a change in what installing the package does, not a state
+it has been in since an earlier release: an unchanged `npx only-allow pnpm` hook was reported
+on every release (72% of the 24-run window's reports were decided by this rule alone, and in
+96.8% of those the install code was the previous release's). Blind spot, recorded in decision
+0035: a payload swapped on the server behind an unchanged URL is not seen (the rule only
+repeated the report before; it never read the payload).
+
+**Form continuity** (v9, step 4 W15, option P): on an update with a base, a finding whose
+forms are only `own`, `prebuilt`, `tool` or `guard` (`CONTINUED_FORMS`) is LOW, weight 1 (not
+in `GENERIC_LOW`), when the previous release's install code already downloaded the same way
+(`continued`): `downloads()` run on the base's install files and manifest finds every one of
+those forms; for `own`, the package's identity (`identity`: its repository URL, its homepage's
+host and the author's and maintainers' names that make a GitHub account `own`) is the previous
+release's; for `tool`, every tool word (`tool_word`: `playwright`, `pip`, `cargo`, ...) was
+there. Not a list of trusted hosts: whoever controls a release sets its `repository`, but not
+the history before it. `fetch`, `downloader`, `npx`, `npm` and `exe`, a new package, a base
+whose install code is unknown and a changed identity stay MEDIUM.
+
+The forms (`FORM_TEXT`), each its own so they can be weighed apart:
 
 - **`fetch`**: a download from a third-party host: a `curl`/`wget`/PowerShell command (in a
   shell script, not one captured into a variable that stays data, v5), or a download URL
@@ -35,8 +57,8 @@ The forms (`FORM_TEXT`), each its own so the owner can weigh them apart:
 - **`npx`**: `npx`, `pnpx`, `bunx`, `pnpm dlx`, `yarn dlx` or `npm exec` of a package that is
   neither the package itself nor a dependency installed with it (`dependencies`,
   `optionalDependencies`, `peerDependencies`, bundled): npx downloads and runs it;
-- **`guard`**: the same for a package-manager guard (`npx only-allow pnpm`), apart because
-  the owner may rule it benign (`GUARDS_COUNT`);
+- **`guard`**: the same for a package-manager guard (`npx only-allow pnpm`), apart so it can
+  be dropped on its own (`GUARDS_COUNT`);
 - **`npm`**: `npm install <name>` of packages that are not dependencies (`98router`'s runtime
   under `~/.9router`).
 
@@ -52,10 +74,10 @@ keeps (a constant, a table of release assets) counts when the install code reach
 network; a command word in a JavaScript string that is only shown or kept as data is no sign
 that it does (v2).
 
-MEDIUM, weight 3, and never explained away: `npm.install-explained` explains the install
-rules only, and since v5 no download shape at all (S2, S6 removed). Only new or changed install
-code counts (`ONLY_WHEN_CHANGED`), as for the other install rules. Measured in
-`docs/stages/ast.md` and `docs/proposals/precision-round6-R.md`."""
+MEDIUM, weight 3 (LOW, weight 1 for form continuity), and never explained away:
+`npm.install-explained` explains the install rules only, and since v5 no download shape at all
+(S2, S6 removed). Measured in `docs/stages/ast.md`, `docs/proposals/precision-round6-R.md` and
+decision 0035."""
 
 from __future__ import annotations
 
@@ -65,22 +87,22 @@ from typing import Any, Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
-from kitsunox.ecosystems.npm.install import inline_blanked
-from kitsunox.ecosystems.npm.rules.install_persistence import SCRIPT_SUFFIXES, code_text
+from kitsunox.ecosystems.npm.install import hook_paths, inline_blanked, virtual_path
+from kitsunox.ecosystems.npm.rules.install_persistence import (
+    SCRIPT_SUFFIXES,
+    code_text,
+    install_change,
+)
 from kitsunox.ecosystems.npm.rules.install_shapes import URL, _home_host, _own_kind, own_repo
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts, snippet
 from kitsunox.lang.javascript import Capability, handed_to_runner, language_for, shown_or_kept
 from kitsunox.lang.shell import fetched_as_data, mask_script_messages
-from kitsunox.stages.ast import CodeChange
+from kitsunox.stages.ast import CodeChange, Profile
 
 MAX_SHOWN: Final = 3
 # POSIX shell scripts, where `lang.shell.fetched_as_data` reads a `curl`/`wget` capture (v5).
 SHELL_SUFFIXES: Final = (".sh", ".bash", ".zsh")
 SNIPPET_RADIUS: Final = 70
-# Every version whose install code downloads counts, changed or not: under the strict ruling
-# each such version is unwanted (measured: +10 unwanted versions, 0 benign more than with
-# only changed install code, `docs/proposals/precision-round6-R.md`).
-ONLY_WHEN_CHANGED: Final = False
 
 # Where a command starts: the start of a string or a line, or after `&&`, `||`, `;`, `|`, `(`,
 # `$(`; a sentence naming one ("Install it with: pip install x") doesn't start a command.
@@ -102,7 +124,7 @@ FETCH_ARGV: Final = re.compile(
 )  # fmt: skip
 # Commands that fetch third-party code themselves. `webdriver-manager update` (v2, round 8 R):
 # Protractor's driver manager downloads chromedriver, geckodriver and the Selenium server
-# from their projects' hosts (`@percy/protractor@2.0.4-beta.0`'s `install` hook, unwanted).
+# from their projects' hosts (`@percy/protractor@2.0.4-beta.0`'s `install` hook).
 _TOOLS: Final = (
     r"(?:(?:npx|pnpx|bunx|pnpm\s+(?:exec|dlx)|yarn(?:\s+dlx)?|npm\s+exec)\s+(?:-\S+\s+)*)?"
     r"(?:(?:@playwright/test|playwright(?:-core|-chromium)?|patchright)\s+install"
@@ -151,9 +173,9 @@ NETWORK_TEXT: Final = re.compile(
 # A template expression in a URL (`https://github.com/${repo()}/releases`): read as one
 # placeholder, so the URL isn't cut at its parenthesis.
 _EXPRESSION: Final = re.compile(r"\$\{[^{}\n]{1,80}\}")
-# A Windows executable or installer started at install (decision 0015, 2026-11-10: "malicious
-# at worst, and unwanted at best"): a `.exe`/`.msi` run by the hook line or a script, `msiexec`,
-# PowerShell's `Start-Process` of one; the shells and `node` that run install code are not.
+# A Windows executable or installer started at install: a `.exe`/`.msi` run by the hook line or
+# a script, `msiexec`, PowerShell's `Start-Process` of one; the shells and `node` that run
+# install code are not.
 # Windows' own tools and the toolchains a build calls are not an installer
 # (`where.exe` to find a binary, `7z.exe` in a `case`, `icacls.exe`, `cargo.exe`).
 _SHELLS: Final = (
@@ -178,6 +200,13 @@ FILE_FALLBACK: Final = re.compile(
 )
 # An `echo` whose quoted message spans lines in a hook command.
 HOOK_ECHO: Final = re.compile(r"""\becho\s+(?:-\w+\s+)*(?:'[^']*'|"(?:[^"\\]|\\.)*")""")
+# A `#` comment (YAML, TOML, shell, PowerShell): `#` at the start of a line or after a space,
+# then a space, to the end of the line. Blanked before the URL form (v8): a `$schema` URL in a
+# YAML comment kept in a JavaScript template is no download. A JavaScript private name (`#x`)
+# has no space after its `#`.
+HASH_COMMENT: Final = re.compile(r"(?:^|(?<=\s))#[ \t][^\n]*", re.MULTILINE)
+# A bare executable name in an `[exe]` match (no directory part).
+_EXE_NAME: Final = re.compile(r"([\w.-]+\.(?:exe|msi))\b", re.IGNORECASE)
 # A runner of a package from the registry, and the package it runs.
 _NPX: Final = r"(?:npx|pnpx|bunx|pnpm\s+dlx|yarn\s+dlx|npm\s+exec|bun\s+x)"
 _PACKAGE: Final = r"(@?[a-z0-9][\w.-]*(?:/[\w.-]+)?)"
@@ -208,7 +237,7 @@ BIN_PACKAGES: Final = {
     "browsers": "@puppeteer/browsers",
 }
 # Package-manager guards (`npx only-allow pnpm`): the same download, reported as their own form
-# (`guard`) so the owner can drop it on its own (`GUARDS_COUNT`).
+# (`guard`) so it can be dropped on its own (`GUARDS_COUNT`).
 GUARDS: Final = frozenset({"only-allow"})
 GUARDS_COUNT: Final = True
 # Packages npm brings with it: `npx node-gyp` needs no download.
@@ -216,7 +245,7 @@ NPM_BUNDLED: Final = frozenset({"node-gyp", "npm", "npx", "corepack"})
 # What a download URL looks like: a release asset or the release API, a raw repository file,
 # an archive, binary or script, a `/dist/` path, a Hugging Face file.
 DOWNLOAD_URL: Final = re.compile(
-    r"/releases/(?:download|latest)\b|/releases\b|//raw\.githubusercontent\.com/"
+    r"/releases/(?:download|latest)\b|/releases\b(?!/tag/)|//raw\.githubusercontent\.com/"
     r"|//codeload\.github\.com/|/archive/|/resolve/"
     r"|\.(?:tar\.gz|tgz|tar\.xz|txz|tar\.bz2|tar|zip|7z|gz|xz|bz2|zst|exe|msi|dmg|pkg|deb|rpm"
     r"|appimage|jar|whl|sh|ps1|bin|node|so|dylib|dll|gguf|onnx|safetensors|wasm|sql)(?:[?#]|$)"
@@ -396,7 +425,9 @@ def hook_text(command: str) -> str:
     return FILE_FALLBACK.sub("", mask_script_messages(text))
 
 
-Found = tuple[str, str, int, str]
+# (form, path, 1-based line, text around it, key): the key is the tool word (`tool_word`) of
+# a `tool` match, empty for the other forms.
+Found = tuple[str, str, int, str, str]
 
 
 def downloads(
@@ -404,10 +435,20 @@ def downloads(
     manifest: Mapping[str, Any],
     name: str,
     network: bool,
+    *,
+    shipped: frozenset[str] | None = None,
+    at_load: Mapping[str, Sequence[tuple[int, str]]] | None = None,
 ) -> list[Found]:
     """What the install code and hook command lines download from outside the npm registry,
-    as (form, path, 1-based line, text around it). `network` is whether the install code
-    reaches the network (URLs it keeps count only then)."""
+    as (form, path, 1-based line, text around it, tool word; `Found`). `network` is whether
+    the install code reaches the network (URLs it keeps count only then).
+
+    `shipped` (the package's file paths) and `at_load` (per install file, the (line, text) of
+    each command that runs when the file is loaded, `Profile.commands`) narrow two forms (v8);
+    None reads as v7 did. An `[exe]` with no directory part (`codex.exe`, found on PATH) counts
+    only when the package ships a file of that name or the install code downloads one. An
+    `[npx]` in a file the install code only loads (not one a hook runs) counts only when it
+    runs at load."""
     texts = {
         path: code_text(path, data)
         for path, data in sorted(install_files.items())
@@ -423,13 +464,33 @@ def downloads(
     network = network or any(
         _network_text(path, text, install_files.get(path)) for path, text in texts.items()
     )
+    entries = hook_paths(manifest)
     for path, text in texts.items():
-        found += _text_downloads(path, text, install_files.get(path), manifest, name, network)
+        loaded_only = (
+            at_load is not None
+            and path in install_files
+            and language_for(path) is not None
+            and not virtual_path(path)
+            and path not in entries
+        )
+        found += _text_downloads(
+            path,
+            text,
+            install_files.get(path),
+            manifest,
+            name,
+            network,
+            at_load=at_load.get(path, ()) if at_load is not None and loaded_only else None,
+            exe=lambda word: exe_runs(word, shipped, texts),
+        )
+
     urls = manifest.get("artifactDownloadUrls")  # cargo-dist's installer downloads these
     if network and isinstance(urls, list):
         for url in urls:
             if isinstance(url, str) and download_source(url, manifest, name) is not None:
-                found.append(("own", "package.json:artifactDownloadUrls", 1, snippet(url) or url))
+                found.append(
+                    ("own", "package.json:artifactDownloadUrls", 1, snippet(url) or url, "")
+                )
                 break
     if network and not any(f[0] in ("fetch", "own") for f in found):
         found += _downloader(texts, install_files)
@@ -484,8 +545,38 @@ def _downloader(texts: Mapping[str, str], install_files: Mapping[str, bytes]) ->
         return []
     for path, text in code.items():
         if match := SINK.search(text):
-            return [("downloader", path, *_where(text, match.start(), match.end()))]
+            return [("downloader", path, *_where(text, match.start(), match.end()), "")]
     return []
+
+
+def exe_runs(word: str, shipped: frozenset[str] | None, texts: Mapping[str, str]) -> bool:
+    """Whether an `[exe]` match (`EXE_COMMAND`'s text) runs a shipped or downloaded program
+    (v8): `msiexec /i` and `Start-Process` always count, so does a name with a directory part
+    (`./setup.exe`, `bin\\x.exe`, `%TEMP%\\x.exe`). A bare name (`codex.exe`, looked up on
+    PATH) counts only when the package ships a file of that name or the install code downloads
+    to one (in a URL path, after `-o`/`--output`/`-OutFile`, in a `createWriteStream` call).
+    Unknown `shipped` (None) counts every name, as v7 did."""
+    word = word.strip().lstrip("\"'`&|;($ \t").strip()
+    if shipped is None or not _EXE_NAME.fullmatch(word) or re.search(r"[/\\]", word):
+        return True
+    bare = word.lower()
+    if any(p.rsplit("/", 1)[-1].lower() == bare for p in shipped):
+        return True
+    named = re.escape(bare)
+    downloaded = re.compile(
+        rf"/{named}\b|(?:-o|-O|--output|-OutFile)\s+[\"']?[^\s\"']*?{named}\b"
+        rf"|createWriteStream\([^)]{{0,200}}{named}",
+        re.IGNORECASE,
+    )
+    return any(downloaded.search(t) for t in texts.values())
+
+
+def _npx_at_load(line: int, package: str, at_load: Sequence[tuple[int, str]]) -> bool:
+    """Whether an `npx` match at `line` is one of the commands that run when its file is loaded
+    (`lang.at_load.commands`): the call starts on that line or up to 3 lines before it, or its
+    text runs the same package with a registry runner."""
+    runner = re.compile(_NPX + r"\b[^\n]*\b" + re.escape(package) + r"\b", re.IGNORECASE)
+    return any(0 <= line - start <= 3 or runner.search(text) for start, text in at_load)
 
 
 def _text_downloads(
@@ -495,12 +586,15 @@ def _text_downloads(
     manifest: Mapping[str, Any],
     name: str,
     network: bool,
+    *,
+    at_load: Sequence[tuple[int, str]] | None = None,
+    exe: Callable[[str], bool] = lambda _: True,
 ) -> list[Found]:
     runs = _runs(path, data, text)
     found: list[Found] = []
 
-    def add(form: str, match: re.Match[str]) -> None:
-        found.append((form, path, *_where(text, match.start(), match.end())))
+    def add(form: str, match: re.Match[str], key: str = "") -> None:
+        found.append((form, path, *_where(text, match.start(), match.end()), key))
 
     shell = path.lower().endswith(SHELL_SUFFIXES)
     for match in FETCH_COMMAND.finditer(text):
@@ -515,7 +609,7 @@ def _text_downloads(
         if source is not None and runs(match.start()):
             add("fetch" if source == "third-party" else "own", match)
     for match in EXE_COMMAND.finditer(text):
-        if language_for(path) is None or runs(match.start()):
+        if (language_for(path) is None or runs(match.start())) and exe(match.group(0)):
             add("exe", match)
     if language_for(path) is not None:
         for match in EXE_VARIABLE.finditer(text):
@@ -523,15 +617,19 @@ def _text_downloads(
                 add("exe", match)
     for match in BROWSER_ARGV.finditer(text):
         if runs(match.start()):
-            add("tool", match)
+            add("tool", match, "playwright")  # Playwright's CLI run by path
     for match in PREBUILT.finditer(text):
         if runs(match.end() - 1):
             add("prebuilt", match)
     for match in (*TOOL.finditer(text), *TOOL_ARGV.finditer(text)):
         if runs(match.end() - 1):
-            add("tool", match)
+            add("tool", match, tool_word(match.group(0)))
     for match in (*NPX.finditer(text), *NPX_ARGV.finditer(text)):
         package = match.group(1)
+        if at_load is not None and not _npx_at_load(
+            text.count("\n", 0, match.start()) + 1, package, at_load
+        ):
+            continue  # v8: in a file the install code only loads, not run at load
         if _foreign_package(package, manifest, name) and runs(match.start(1)):
             form = "guard" if package.lower().split("@")[0] in GUARDS else "npx"
             if form == "npx" or GUARDS_COUNT:
@@ -541,7 +639,8 @@ def _text_downloads(
         if foreign and runs(match.start(1)):
             add("npm", match)
     if network or path.lower().endswith(SCRIPT_SUFFIXES):
-        plain = _EXPRESSION.sub(lambda m: "${" + "x" * (len(m.group(0)) - 3) + "}", text)
+        plain = HASH_COMMENT.sub(lambda m: " " * len(m.group(0)), text)
+        plain = _EXPRESSION.sub(lambda m: "${" + "x" * (len(m.group(0)) - 3) + "}", plain)
         for match in URL.finditer(plain):
             url = match.group(0).rstrip(".,;")
             if DOWNLOAD_URL.search(url):
@@ -574,10 +673,105 @@ def _runs(path: str, data: bytes | None, text: str) -> Callable[[int], bool]:
     return runs
 
 
+# The tool a `tool` match runs, by its word (v9): the first tool name in the match, aliases
+# joined (`@playwright/test`, `playwright-core` -> `playwright`; `pip3`, `python -m pip` ->
+# `pip`; `browsers`, `@puppeteer/browsers` -> `puppeteer`).
+_TOOL_WORD: Final = re.compile(
+    r"(?<![\w.-])(@playwright/test|playwright(?:-core|-chromium)?|patchright"
+    r"|@puppeteer/browsers|puppeteer|browsers|camoufox(?:-js)?|pipx|pip[\d.]*|uv|cargo|go|gem"
+    r"|skills|huggingface-cli|hf|webdriver-manager)(?![\w-])",
+    re.IGNORECASE,
+)
+_TOOL_ALIASES: Final = {
+    "@playwright/test": "playwright",
+    "playwright-core": "playwright",
+    "playwright-chromium": "playwright",
+    "@puppeteer/browsers": "puppeteer",
+    "browsers": "puppeteer",
+    "camoufox-js": "camoufox",
+    "hf": "huggingface-cli",
+}
+
+
+def tool_word(text: str) -> str:
+    """The tool a `TOOL` or `TOOL_ARGV` match runs (`playwright`, `pip`, `cargo`, ...), its
+    aliases joined; the whole match, lower-cased and spaces joined, when no word is found."""
+    match = _TOOL_WORD.search(text)
+    if match is None:
+        return " ".join(text.lower().split())
+    word = match.group(1).lower()
+    if re.fullmatch(r"pip[\d.]*", word):
+        return "pip"
+    return _TOOL_ALIASES.get(word, word)
+
+
+# Forms that a release may keep from its previous release at LOW (v9, option P): downloads of
+# the package's own files, its native prebuilt, a named tool, a package-manager guard. Never
+# `fetch` (a third-party host), `downloader` (a host built at run time), `npx`, `npm` or `exe`.
+CONTINUED_FORMS: Final = frozenset({"own", "prebuilt", "tool", "guard"})
+CONTINUED_WEIGHT: Final = 1.0
+
+
+def repository_url(manifest: Mapping[str, Any]) -> str | None:
+    """The `repository` the manifest declares, as one string to compare: `github:owner/name`
+    for a GitHub repository however it is written (`git+https://...git`, `git@github.com:`,
+    `owner/name` shorthand), otherwise the URL lower-cased without `git+`, its scheme, `.git`
+    and a trailing slash."""
+    repository = manifest.get("repository")
+    url = repository.get("url") if isinstance(repository, dict) else repository
+    if not isinstance(url, str) or not url.strip():
+        return None
+    if (repo := own_repo(manifest)) is not None:
+        return f"github:{repo[0]}/{repo[1]}"
+    text = url.strip().lower()
+    if re.fullmatch(r"(?:github:)?[\w.-]+/[\w.-]+", text):
+        owner, name = text.removeprefix("github:").split("/")
+        return f"github:{owner}/{name.removesuffix('.git')}"
+    text = re.sub(r"^git\+", "", text)
+    text = re.sub(r"^[a-z+]+://(?:[^@/]+@)?", "", text)
+    return text.removesuffix("/").removesuffix(".git")
+
+
+def identity(manifest: Mapping[str, Any]) -> tuple[str | None, str | None, frozenset[str]]:
+    """What makes a download `own` (`download_source`) that a release can change: its declared
+    repository (`repository_url`), its homepage's host, and the author's and maintainers'
+    names (an author's GitHub account is `own`). The scope or name can't change between
+    releases."""
+    return repository_url(manifest), _home_host(manifest), frozenset(_author_names(manifest))
+
+
+def continued(change: CodeChange, found: Sequence[Found]) -> bool:
+    """Whether `found` (the version's downloads) only continues what its previous release's
+    install code already did (v9, option P): every form is one of `CONTINUED_FORMS`; the
+    version has a base (`install_files_before` and `manifest_before`); `downloads()` on the
+    base's install files, manifest and install profile finds every one of the forms; for
+    `own`, the identity (`identity`) is the base's; for `tool`, every tool word was the base's
+    too. Anything else (a new package, no base, another form, a changed identity) is not."""
+    forms = {f[0] for f in found}
+    before = change.install_files_before
+    manifest = change.manifest_before
+    if not forms or not forms <= CONTINUED_FORMS or before is None or manifest is None:
+        return False
+    if "own" in forms and identity(change.snapshot.manifest) != identity(manifest):
+        return False
+    install = change.install_before
+    base = downloads(
+        before,
+        manifest,
+        change.snapshot.ref.name,
+        install is not None and Capability.NETWORK in install.capabilities,
+        at_load=_commands(install),
+    )
+    if not forms <= {f[0] for f in base}:
+        return False
+    tools = {f[4] for f in found if f[0] == "tool"}
+    return tools <= {f[4] for f in base if f[0] == "tool"}
+
+
 class InstallDownload(BaseRule):
-    """Install code downloads files, scripts or binaries from outside the npm registry (module
-    docstring). Added 2026-11-10 (round 6, `docs/proposals/precision-round6-R.md`), for the
-    owner's strict ruling of that day. v2 (2026-11-11, recall round 8 R): the `tool` form
+    """Install code that changed (or is new) downloads files, scripts or binaries from outside
+    the npm registry (module docstring). Added 2026-11-10 (round 6,
+    `docs/proposals/precision-round6-R.md`). v2 (2026-11-11, recall round 8 R): the `tool` form
     takes `webdriver-manager update`.
 
     v3 (2026-11-12, `docs/proposals/precision-round8-P.md` P2): in JavaScript, a `curl`,
@@ -605,32 +799,71 @@ class InstallDownload(BaseRule):
     win ? \\`irm ${INSTALL_PS1_URL} | iex\\` : \\`curl -fsSL ${INSTALL_SH_URL} | sh\\`` and only
     returns it in the lines of a notice; v3 stopped at the assignment, so the `curl` word made
     the code "reach the network" and the raw installer URLs it exports read as downloads. A
-    variable a runner is given, that is exported, or handed on further still counts."""
+    variable a runner is given, that is exported, or handed on further still counts.
+
+    v7 (2026-12-19, step 4 W11, decision 0035): only new or changed install code. No finding
+    when `CodeChange.install_unchanged is True` (W10's `funnel.install_fingerprint`: install
+    files, hook commands, `binding.gyp` commands and registry hooks all the previous
+    release's). v1-v6 reported every version whose install code downloads, changed or not
+    (`ONLY_WHEN_CHANGED` off, and when on it compared the install files only, so a changed
+    hook command with the same files read as unchanged). The text no longer cites the
+    retired "unwanted" ruling (decision 0031).
+
+    v8 (2026-12-19, step 4 W13d): three narrowings from the live false positives, each with a
+    malicious twin that still fires. (1) The URL form skips `#` comments (`HASH_COMMENT`: YAML,
+    TOML, shell) and GitHub release *pages* (`/releases/tag/`, HTML, not an asset):
+    `@phnx-labs/agents-cli` keeps a YAML template whose `# yaml-language-server: $schema=` URL
+    is raw.githubusercontent.com; `lean-ctx-bin` and `phantom-secrets` keep a release page URL
+    for their messages. (2) `[exe]` only for a shipped or downloaded program (`_exe_counts`):
+    `openyida` spawns `codex.exe`, another product's CLI found on PATH. (3) `[npx]` in a file the
+    install code only loads counts only when it runs at load (`Profile.commands`,
+    `lang.at_load`): `@jlongo78/agent-spaces`'s postinstall loads `bin/spaces.js`, whose
+    `npx next start` runs only in the CLI's `start` command. Known limit: a function of a loaded
+    file that the hook's file calls is not followed across files.
+
+    v9 (2026-12-19, step 4 W15, option P): form continuity. On an update with a base, a
+    finding whose forms are only `own`, `prebuilt`, `tool` or `guard` is LOW, weight 1, when
+    the previous release's install code already had every one of them (`continued`: the same
+    `downloads()` on `install_files_before` and `manifest_before`), with the same identity for
+    `own` (repository, homepage host, author names) and the same tool words for `tool`. The
+    install code changed, but not how or from whose host it downloads: `@ekravo/cli`,
+    `@newtjs/newt` and other own-release downloaders were reported on every changed release.
+    `fetch`, `downloader`, `npx`, `npm`, `exe`, a new package and a changed identity stay
+    MEDIUM."""
 
     id = "npm.install-download"
-    version = 6
+    version = 9
     severity = Severity.MEDIUM
     weight = 3.0
-    title = "Install code downloads code from outside the npm registry"
+    title = "Install code that changed (or is new) downloads code from outside the npm registry"
 
     def evaluate_code(self, change: CodeChange) -> Sequence[Finding]:
-        before = change.install_files_before
-        if ONLY_WHEN_CHANGED and before is not None and before == change.install_files:
+        if change.install_unchanged is True:
             return ()
         install = change.install
         network = install is not None and Capability.NETWORK in install.capabilities
         found = downloads(
-            change.install_files, change.snapshot.manifest, change.snapshot.ref.name, network
+            change.install_files,
+            change.snapshot.manifest,
+            change.snapshot.ref.name,
+            network,
+            shipped=change.shipped,
+            at_load=_commands(change.install),
         )
         if not found:
             return ()
-        forms = sorted({form for form, _, _, _ in found}, key=list(FORM_TEXT).index)
+        forms = sorted({f[0] for f in found}, key=list(FORM_TEXT).index)
+        explanation = (
+            f"{TEXT} `npm install` "
+            + "; ".join(FORM_TEXT[form] for form in forms)
+            + f". {install_change(change)}"
+        )
+        low = continued(change, found)
+        if low:
+            explanation += CONTINUED_TEXT.format(previous=change.previous_version)
         return (
             self.finding(
-                "`npm install` "
-                + "; ".join(FORM_TEXT[form] for form in forms)
-                + ". The payload is not in the registry tarball, so no rule reads it: unwanted"
-                " when an install hook does it (decision 0015, 2026-11-10).",
+                explanation,
                 *(
                     Evidence(
                         kind=EvidenceKind.FILE_SPAN,
@@ -639,10 +872,33 @@ class InstallDownload(BaseRule):
                         line_end=line,
                         snippet=f"[{form}] {text}",
                     )
-                    for form, path, line, text in _first_per_form(found)[:MAX_SHOWN]
+                    for form, path, line, text, _ in _first_per_form(found)[:MAX_SHOWN]
                 ),
+                severity=Severity.LOW if low else None,
+                weight=CONTINUED_WEIGHT if low else None,
             ),
         )
+
+
+def _commands(install: Profile | None) -> dict[str, list[tuple[int, str]]]:
+    """Per install file, the (line, text) of the commands that run when it is loaded."""
+    out: dict[str, list[tuple[int, str]]] = {}
+    for found in install.commands if install is not None else ():
+        out.setdefault(found.path, []).append((found.use.line or 0, found.use.detail or ""))
+    return out
+
+
+TEXT: Final = (
+    "Install code that changed (or is new) downloads code from outside the npm registry; the "
+    "payload is not in the tarball."
+)
+
+
+CONTINUED_TEXT: Final = (
+    " Its previous release {previous}'s install code already downloaded the same way (the same "
+    "forms, from the same repository and homepage, with the same tools), so this is LOW: the "
+    "install code changed, not how or from whose host it downloads."
+)
 
 
 FORM_TEXT: Final = {
@@ -657,7 +913,7 @@ FORM_TEXT: Final = {
     "downloader": "downloads a file from a host it builds at run time and unpacks it or makes "
     "it executable",
     "prebuilt": "downloads a native prebuilt (`prebuild-install`, `node-pre-gyp install`)",
-    "exe": "runs a Windows executable or installer (decision 0015: unwanted at best)",
+    "exe": "runs a Windows executable or installer",
     "guard": "has npx download and run a package-manager guard (`only-allow`) that is not one "
     "of its dependencies",
 }

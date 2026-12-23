@@ -75,7 +75,7 @@ outside data, in the order they had in Stage 4, with their code, ids and version
 | `npm.known-malware.self` | the same label set |
 | `npm.combination.revived-with-new-dependency` | Stage 1's `npm.dormant-revived` and `npm.dependency.added` |
 | `npm.dependency.fresh-foreign` | the registry records of added dependencies |
-| `npm.dependency.missing` | the same records (a 404) |
+| `npm.dependency.missing` | the same records (a 404; since v5 also only registry placeholders, unpublished, or no version in the range) |
 | `npm.dependency.name-embeds-popular` | the run's watchlist (and a record when looked up) |
 
 The rules are described in [correlate.md](correlate.md#rules), and the lookups (which names,
@@ -169,7 +169,7 @@ Malicious is the 1,870 DataDog *first* malicious releases (see below).
 | `npm.publish-method.downgrade` (v7): previous release had trusted publishing or provenance, this one has neither. With a co-signal (another Stage 1 rule below fires: install hook, non-registry or added dependency, maintainer added (since v7 only when an added maintainer publishes the release), unfamiliar publisher, suspicious version; a dropped `gitHead` is none since v5; an added dependency alone is none when the previous release came from token CI by the same account, v6): HIGH when watched, MEDIUM weight 3 otherwise. Without: one step lower, MEDIUM weight 3 when watched, LOW weight 1 otherwise. A MEDIUM downgrade reports only beside other signals (`correlate.WEAK_ALONE`). LOW, weight 1, on a prerelease, which npm installs only when asked for (v3) | HIGH / MEDIUM / LOW | 0.18% | 15.4% | n/a | 107 / n/a |
 | `npm.dependency.non-registry` (v10): new dependency from git/URL/GitHub shorthand/`file:`; not for a protocol npm can't fetch (v3); LOW, weight 1, for a local path and for SheetJS's own CDN, `https://cdn.sheetjs.com/` (v4), and for uWebSockets.js's GitHub repository at a tag or branch (v10, owner); LOW, weight 1, on an update whose previous release already took this dependency from the same account, or names that GitHub account as its repository, unless the new reference is a commit id or pull-request ref (v5); LOW, weight 1, for the registry's own tarball of another package in the dependent's npm scope (v6); LOW, weight 1, for a spec npm reads as a local path (`@scope/name@1.0.0`, `./x`: v7); LOW, weight 1, on an update whose previous release took this dependency from the same account *and* names that GitHub account as its repository, also for a commit (v8) | MEDIUM | 0.05% A, 0.30% B | 7.3% | 1.8% | 44 / 12 |
 | `npm.version.suspicious` (v6): major ≥ 90, CalVer exempt (v2), a major that is a date (`YYYYMM`, `YYYYMMDD`) exempt (v3), a year major with a 0 or month-day minor and a `YYMM` major exempt (v4), a release that declares another package at its own major exempt (v5); LOW, weight 1, when published by trusted publishing or with a provenance attestation (v6) | MEDIUM | 0.01% A, 0.21% B | 0% | 12.2% | 0 / 6 |
-| `npm.publisher.unfamiliar`: publisher not a previous maintainer (v2: LOW) | LOW | 2.57% | 7.5% | n/a | 10 / n/a |
+| `npm.publisher.unfamiliar` (v3): publisher not a previous maintainer (v2: LOW); nothing when the release was published by trusted publishing *with* a provenance attestation (v3, step 4 W14: moving to CI through OIDC is the opposite of a takeover) | LOW | 2.57% | 7.5% | n/a | 10 / n/a |
 | `npm.dependency.added` | LOW | | | | |
 | `npm.maintainer.added` | LOW | | | | |
 | `npm.dormant-revived`: more than 365 days since the previous release | LOW | | | | |
@@ -417,6 +417,27 @@ residual risk; LOW keeps the number in the score and in front of a reviewer.
 `npm.publisher.unfamiliar` started at MEDIUM. It caused about 90% of Stage 1's benign
 forwarding (team members often publish without being listed as maintainers) but caught only 10
 samples on its own, so v2 makes it LOW.
+
+`npm.publisher.unfamiliar` v3 (step 4 W14, 2026-12-19): no finding when the release was
+published by trusted publishing with a provenance attestation (`trusted_ci`:
+`trusted_publisher` and `has_provenance`, both the registry's record). Such a release was
+built and published by the repository's CI through OIDC, so its publisher is the CI identity
+(`GitHub Actions`), which is never a listed maintainer: the rule read every move to CI as a
+new publisher. In the 24-run live window (2026-12-17/18) 13 of the 14 reported releases
+carrying it were published by `GitHub Actions`; 11 had provenance. Trusted publishing
+*without* provenance (`@agentgates/cli`, a private repository) still fires, as the brief
+asked. Measured on top of W13: the 24-run window loses **11 releases** (201 → 190, 11
+packages: `@mastra/*` feature builds, `@respan/instrumentation-*`, `baori`, `scimverify`, ...,
+each a LOW-only score of 6 that the publisher's point made). On the offline replay of the four
+step-3 runs the rule fires on 79 versions instead of 282, and one report goes
+(`byrote@0.2.1`, score 6 → 5: M1 184.8 → 178.8 a day, M2 155 → 149). DataDog: 6 malicious
+samples were published this way (hijacked CI workflows) and none changes outcome; removing the
+rule everywhere drops 0 samples. The modes of the LOW-only path measured with it: decision
+0028's addendum. **Recall risk:** a hijacked CI
+workflow publishes through trusted publishing too; this rule never separated that from an
+ordinary move to CI, and its code (Stages 2-3) and the repository comparison are what see it.
+The previous release's publisher doesn't matter: a person before and CI now is the move the
+exemption is for.
 
 ## Evaluation
 

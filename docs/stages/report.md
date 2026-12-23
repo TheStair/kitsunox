@@ -79,17 +79,32 @@ of the newest one and writes:
 
 | File | What |
 |---|---|
-| `queue.json` | Canonical `Queue`: the runs read, unreadable reports left out, and one `QueueEntry` per package |
-| `index.md` | The queue as a table: rank, package, score, severity, versions (each linking to its page in the run that reported it), rules with the number of versions they fired on |
+| `queue.json` | Canonical `Queue` (schema 2): the runs read, unreadable reports left out, and one `QueueEntry` per review item |
+| `index.md` | The queue as a table: rank, day, packages, score, severity, versions (each linking to its page in the run that reported it most strongly; a follow-on marked "follow-on of X"), rules with the number of versions they fired on |
 
-- **One entry per package.** Its score and severity are the highest among its versions. Its
-  versions are listed newest first. Each rule counts how many of its reported versions it
-  fired on.
+- **One entry per review item** (step 4 W16, [decision 0036](../decisions/0036-review-item-unit.md);
+  until then one entry per package). `reporting/items.py` joins reported releases by three
+  links: the releases of one package first reported on one UTC day; a follow-on (a MEDIUM
+  `correlate.follow-on`) with its parent, the previous release of its package, when the parent
+  is in the queue; and, on one day, the releases of one repository (the release's own
+  manifest, normalised: `ReportEntry.repository`) with identical, non-empty deciding-evidence
+  fingerprints ((rule, path, snippet with versions masked) of every MEDIUM+ finding). The
+  repository alone never joins anything. An entry has an id (its first release), a day (the
+  day of the run that first reported it), its packages (the highest-scoring version's first)
+  and, when it spans packages, the repository. Its score and severity are the highest among
+  its versions; its versions are listed newest first, each with its package. Each rule counts
+  how many of its versions it fired on. This is the replay's M2 unit (`replay summary`); the
+  queue also lists audit-only draws, which M2 counts apart.
+- **A follow-on whose parent is not in the queue** (outside the window, or given a verdict) is
+  an entry of its own, still marked as a follow-on. `correlate.follow-on` stays a MEDIUM
+  finding that reports the release on its own: only where it is shown changes.
+- **Verdicts stay per version** (one form a version, or one form per package of an entry
+  covering that package's listed versions: the server takes one package a form).
 - **Each version once**, from its *strongest* sighting (severity, then score; the earliest run
   on a tie). An overlapping later run may have known more, for example a tag pushed since or a
   new label set, and a missed attack costs more than a false positive. Evaluation datasets keep
   the earliest sighting instead: that choice is about labels.
-- **Ordered** by score, then severity, then name.
+- **Ordered** by score, then severity, then the lead package's name, then day and id.
 - **Deterministic:** the window ends at the newest report's `as_of`, not the clock. The same
   reports give the same bytes (`test_queue_is_byte_stable`).
 - **Untrusted text** is escaped as in the run reports (`test_untrusted_names_cannot_break_the_table`).
@@ -129,10 +144,17 @@ of the newest one and writes:
 live evaluation built by the end of it:
 
 - **Collection:** ticks (crashed, with failed steps, offline), runs and how many have a
-  report, runs not chained, releases seen, versions reported, disk free (last tick, lowest).
-- **Reported versions:** each version once, at its highest score, highest first: score,
-  severity, run and rank, up to five rule ids, and one evidence line (the top rule's finding
-  title, path and line, and the first line of its evidence). At most 50, then how many more.
+  report, runs not chained, releases seen, what was reported as **M1 and M2 side by side**
+  (releases, and review items: [decision 0036](../decisions/0036-review-item-unit.md)), disk
+  free (last tick, lowest). Releases that join an item of an earlier day (a follow-on of an
+  earlier report, and what joins it) count in M1, not M2, and are said so; releases only an
+  audit draw reported (decision 0030) count in neither. A release the last run of the day
+  before already reported counts again (the runs overlap by 15 minutes).
+- **Review items:** each item once, by its highest-scoring release (each version once, at its
+  highest score), highest first: score, severity, run and rank, up to five rule ids, one
+  evidence line (the top rule's finding title, path and line, and the first line of its
+  evidence), then the item's other releases (follow-ons marked), at most 10. At most 50
+  items, then how many more; then the audit-only draws.
 - **OSV-labelled releases not reported:** the live evaluation's headline and its misses with
   an OSV id, those labelled since the build before first ("new"). At most 30.
 

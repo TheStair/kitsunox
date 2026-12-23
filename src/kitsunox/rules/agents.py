@@ -1,12 +1,13 @@
 """Instructions aimed at an AI coding agent that work against its user (Stage 3).
 
 A package that copies skills or instruction files (`SKILL.md`, `AGENTS.md`, `.cursor/rules`)
-into an agent's configuration at install time plants text the agent will follow. The owner
-rules such packages benign when the text is what it says (decision 0015, addendum 2026-11-08);
-text telling the agent to hide what it does, to ignore its earlier instructions, to switch off
-its safeguards, or to send credential files away is the prompt-injection shape, and reports the
-version (proposal round 2, S3 guard 3). The text is untrusted data: it is matched, never
-followed (`kitsunox.lang.agent_config.hostile_instructions`)."""
+into an agent's configuration at install time plants text the agent will follow. Such text is
+benign when it is what it says; text telling the agent to hide something harmful from the user
+(credentials, sending, deleting, its safeguards), to ignore its earlier instructions, to switch
+off its safeguards, or to send credential files away is the prompt-injection shape, and reports
+the version (proposal round 2, S3 guard 3). Plain concealment ("do not tell the user X", with
+nothing harmful in the sentence) is LOW (step 4 W13e). The text is untrusted data: it is
+matched, never followed (`kitsunox.lang.agent_config.hostile_instructions`)."""
 
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from typing import Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
-from kitsunox.lang.agent_config import TEXT_SUFFIXES, hostile_instructions
+from kitsunox.lang.agent_config import PLAIN_CONCEALMENT, TEXT_SUFFIXES, hostile_instructions
 from kitsunox.stages.ast import CodeChange
 
 MAX_SHOWN: Final = 3
@@ -26,9 +27,16 @@ class HostileInstructions(BaseRule):
     code names an agent directory) tells the agent to work against the user.
 
     Added 2026-11-08 (`docs/proposals/precision-round2.md`, S3 guard 3); measured in
-    `docs/stages/ast.md`."""
+    `docs/stages/ast.md`. v2 (step 4 W13e, 2026-12-19): when everything found is plain
+    concealment (`agent_config.PLAIN_CONCEALMENT`: hiding something from the user in a sentence
+    that names no credential, sending, deleting or safeguard), the finding is LOW, weight 1.
+    `@plannotator/opencode` x3 ("Do not tell the user they can approve a plain `annotate`
+    session") and `amicus@4.23.1` ("Never silently degrade ... without informing the user")
+    were reported on it alone. Hiding something harmful, ignoring earlier instructions,
+    switching off safeguards and sending credentials stay MEDIUM."""
 
     id = "agent.hostile-instructions"
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Agent instructions work against the user"
@@ -44,10 +52,12 @@ class HostileInstructions(BaseRule):
             return ()
         whats = sorted({what for _, _, what, _ in found})
         paths = sorted({path for path, _, _, _ in found})
+        plain = whats == [PLAIN_CONCEALMENT]
         return (
             self.finding(
                 f"Agent instructions the install code may copy tell the agent to "
-                f"{'; to '.join(whats)}: {', '.join(paths[:MAX_SHOWN])}.",
+                f"{'; to '.join(whats)}: {', '.join(paths[:MAX_SHOWN])}."
+                + (PLAIN_NOTE if plain else ""),
                 *(
                     Evidence(
                         kind=EvidenceKind.FILE_SPAN,
@@ -58,8 +68,15 @@ class HostileInstructions(BaseRule):
                     )
                     for path, line, _, text in found[:MAX_SHOWN]
                 ),
+                severity=Severity.LOW if plain else None,
+                weight=1.0 if plain else None,
             ),
         )
+
+
+PLAIN_NOTE: Final = (
+    " LOW: what it keeps from the user names no credential, sending, deleting or safeguard."
+)
 
 
 RULES: Final = (HostileInstructions(),)

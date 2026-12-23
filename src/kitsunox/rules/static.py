@@ -178,9 +178,15 @@ class ExfilEndpoint(RegexRule):
     # field (`_in_example`: an OpenAPI document's sample webhook log), and v8's handed
     # Telegram token written over two statements, the API's prefix assigned to a name on its
     # own (`BASE_URL='https://api.telegram.org/bot',`), only in a file that collects nothing.
+    # v12 (step 4 W13h, 2026-12-19): LOW, weight 1, not on an install hook's line, for a URL
+    # in an escaped template with an escaped substitution (`\`https://api.telegram.org/bot
+    # \${token}/getMe\``, `_escaped_template`): code this package writes out as text (a
+    # blueprint of a script it generates), not a call it makes. `@eggysh/cli` and
+    # `@eggysh/core` 0.0.1 (live, 2026-12-18) were HIGH for four such lines. An unescaped
+    # template (`\`…/bot${token}/send\``) is unchanged.
 
     id = "static.exfil-endpoint"
-    version = 11
+    version = 12
     severity = Severity.HIGH
     weight = 5.0
     title = "Known exfiltration endpoint"
@@ -231,6 +237,8 @@ class ExfilEndpoint(RegexRule):
                 return QUICK_TUNNEL_NOTE
             if _example_value(match, _host_span(match)[0]):
                 return EXAMPLE_NOTE
+            if _escaped_template(match):
+                return TEMPLATE_NOTE
             if _in_example(match.string, _host_span(match)[0]):
                 return EXAMPLE_SCOPE_NOTE
             if _host_check(match):
@@ -664,6 +672,31 @@ def _example_value(match: re.Match[str], at: int) -> bool:
     text = match.string
     lo = max(text.rfind("\n", 0, at) + 1, at - 120)
     return _EXAMPLE_LEAD.search(text, lo, at) is not None
+
+
+# v12 (exfil-endpoint, step 4 W13h): a URL inside a template literal written escaped, as
+# code held in another template (`\`https://host/bot\${token}/getMe\``), with an escaped
+# substitution after it before the template closes: the text of a script the package writes
+# out, not a call it makes.
+_ESCAPED_OPENER: Final = re.compile(r"\\`(?:[^`\n\\]|\\[^`])*$")
+_ESCAPED_REST: Final = re.compile(r"(?:[^`\n\\]|\\[^`$])*\\\$\{")
+TEMPLATE_NOTE: Final = (
+    " In an escaped template (`\\`…\\${…}\\``): the text of code this package writes out,"
+    " not a call it makes."
+)
+
+
+def _escaped_template(match: re.Match[str]) -> bool:
+    """Whether the match's URL sits in an escaped template on its line: an escaped backtick
+    opens it (at most 200 characters before, no unescaped backtick between) and an escaped
+    `\\${` follows it before any backtick."""
+    text = match.string
+    at = _host_span(match)[0]
+    lo = max(text.rfind("\n", 0, at) + 1, at - 200)
+    return (
+        _ESCAPED_OPENER.search(text, lo, at) is not None
+        and _ESCAPED_REST.match(text, match.end(), match.end() + 400) is not None
+    )
 
 
 # Round 7 (X3; `exfil-endpoint` v11, `hardcoded-ip` v8): a URL anywhere inside the value of an

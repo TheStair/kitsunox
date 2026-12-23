@@ -59,7 +59,7 @@ def lines(message: Message) -> list[str]:
     return out
 
 
-def test_tick_update_is_brief_and_groups_versions_by_package() -> None:
+def test_tick_update_is_brief_and_groups_releases_into_review_items() -> None:
     run = manifest()
     current = report(
         run.run_id,
@@ -74,12 +74,11 @@ def test_tick_update_is_brief_and_groups_versions_by_package() -> None:
     assert lines(message) == [
         "# 🦊 Kitsunox tick · 2026-10-29 21:05 UTC · 42 min",
         "Run `20261029T210500Z-npm`: 4,812 versions",
-        "**4 to review**.",
-        "🔴 HIGH: 2",
-        "🟠 MEDIUM: 2",
-        r"Top packages: 🔴 **evil\-pkg** · score 14, HIGH, 2 versions",
-        r"Top packages: 🔴 **lightdash\-cli** · score 11, HIGH, 2 versions",
-        "Caught up: `20261029T200500Z-npm`: 1 to review",
+        "**2 review items (4 releases)** to review.",
+        "🔴 HIGH: 2",  # items by their highest severity
+        r"Top review items: 🔴 **evil\-pkg** · score 14, HIGH, 2 releases",
+        r"Top review items: 🔴 **lightdash\-cli** · score 11, HIGH, 2 releases",
+        "Caught up: `20261029T200500Z-npm`: 1 review item (1 release)",
         "⚠️ Failed: prune",
         "-- Details: data/logs/collect.log, or journalctl -u kitsunox-collect",
     ]
@@ -108,7 +107,10 @@ def test_offline_unchained_and_failed_stages_are_said_plainly() -> None:
             Tick(manifest=manifest(), reports=(uncompared,)), started=T0, elapsed=timedelta(0)
         )
     )
-    assert shown[2:4] == ["**0 to review**.", "7 not compared with their repo (network, outage)."]
+    assert shown[2:4] == [
+        "**0 review items (0 releases)** to review.",
+        "7 not compared with their repo (network, outage).",
+    ]
     both = report(
         manifest().run_id,
         correlation={
@@ -312,11 +314,11 @@ def test_the_daily_summary_counts_a_version_two_runs_reported_once() -> None:
         "Runs: 2",
         "Versions checked: 25,000",
         "# Flagged that day",
-        "**3 versions to review**, in 2 packages.",
+        "**2 review items (3 releases)**, in 2 packages.",
         "🔴 HIGH: 1",
-        "🟠 MEDIUM: 2",
-        r"Top packages: 🔴 **evil\-pkg** · score 16, HIGH",
-        r"Top packages: 🟠 **lightdash\-cli** · score 9, MEDIUM, 2 versions",
+        "🟠 MEDIUM: 1",
+        r"Top review items: 🔴 **evil\-pkg** · score 16, HIGH",
+        r"Top review items: 🟠 **lightdash\-cli** · score 9, MEDIUM, 2 releases",
         "# Needs attention",
         r"🛑 1 crashed: ValueError at x\.py\:1 x1",
         "🛑 Coverage gap: **1 run not chained** on to the run before: releases between them "
@@ -453,16 +455,17 @@ def test_the_daily_summary_shows_the_queue_as_it_is_now() -> None:
         since=T0 - timedelta(days=7),
         runs=(),
         skipped=(),
+        items=420,
         packages=398,
         versions=529,
-        by_severity={"medium": 267, "high": 131},
+        by_severity={"medium": 289, "high": 131},
         entries=(),
     )
     review = render_daily(DAY, ticks_of_a_day()[:1], [], [], queue)[1]
     assert lines([review]) == [
         "# Review",
-        "📥 **398 packages awaiting review** (529 versions)",
-        "by their highest severity: 🔴 131 HIGH · 🟠 267 MEDIUM",
+        "📥 **420 review items awaiting a verdict** (398 packages, 529 versions)",
+        "by their highest severity: 🔴 131 HIGH · 🟠 289 MEDIUM",
     ]
 
 

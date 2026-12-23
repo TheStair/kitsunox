@@ -114,6 +114,23 @@ damaged database is a miss, never an error).
   and the package scripts their hook commands name, each cut at 256 KiB, at most 301 (more
   is "too many to check"). Empty otherwise. Ecosystem-agnostic: computed from the tree and
   the install files.
+- **Install code unchanged** (step 4 W10): `CodeChange.install_unchanged` is True when the
+  version's install code (install files, the tarball's hook commands, gyp commands and the
+  registry's hooks) has the same `funnel.install_fingerprint` as its `change.previous`'s,
+  False when it differs, and None when there is nothing to compare: a new package, a previous
+  release whose files are unavailable or read partially for a version read whole, or install
+  code that a partial read may have left out. The fingerprint is worked out once per tree, in
+  `read`, and kept in the `Reading` next to the profiles, so a base is not read twice. It is
+  the definition gate 2 uses ([static.md](static.md#install-code-unchanged-step-4-w10)), over
+  the install files Stage 3 reads (with the files run as code under another name).
+  `code_change` takes the base's registry metadata as `previous_manifest` (default: the base's
+  own `package.json`). `npm.install-download` v7 (W11) and `npm.install-persistence` v8 (W12)
+  read it: no finding when it is True.
+- **Previous manifest** (step 4 W15): `CodeChange.manifest_before` is the previous release's
+  registry metadata (`change.previous`'s manifest; in `code_change`, `previous_manifest` or the
+  base's `package.json`), given only with a base (`install_files_before`), None otherwise. A
+  rule that reads what the previous release's install code did needs its hook commands and
+  identity: `npm.install-download` v9's form continuity runs `downloads()` on both.
 - **Rules** implement `CodeRule.evaluate_code(CodeChange)`. A version is flagged at MEDIUM
   or above.
 - **Output:** `ast.jsonl`, with the same batches in the same order, plus Stage 3 findings and a
@@ -146,13 +163,13 @@ is the malicious set.
 | `npm.install-explained` (v6) | the install code is a platform-binary launcher (S1), inert (S5, v3); v6 (round 6 R, the owner's strict download ruling): no download shape any more (S2, an own-release download with a checksum, and S6, an own-binary download that runs nothing it fetched, v4, [below](#v4-s6-own-binary-downloads-that-run-nothing-they-fetch-2026-11-10-round-5), removed); since v5 an update whose hook is new is judged like a new package for S1, S3 and S5 ([below](#v5-an-update-whose-install-hook-is-new-2026-11-11-round-6)), or an agent-skill copier whose copied configuration passes the three guards (S3); since v2 (2026-11-09) S3 only for copies into the project: no home-directory reference in the install code or hook line, no package loaded by name; [below](#explained-install-s1-s3-and-agent-configuration). An explanation for Stage 4, which makes the three install rules LOW | INFO | live (with Stage 4, 3,244 reported verdicts): 85 fewer reports (S1 36, S2 34, S3 15; 70 packages), all benign, 0 positives; v2: S3 keeps 23 of the 69 live versions it explained (5.6 days), +7 reports, 16 reviewed benign (14 user-wide copiers) reported again | `vm-day1`: 0 of the 433 malicious samples reported only through install rules |
 | `npm.install-inert` (v1) | a new package whose every install hook only runs package code (`node <file>`, `node -e`, chained with `&&`/`\|\|`/`;`) or a constant `echo`, that Stage 3 read in full and that reaches nothing outside the package; carries agent E's S5 guards (no Baileys `engine-requirements.js`, no `require.resolve`, no placeholder, no risky text, no deleting, readable UTF-8) and refuses probes (`PROBE_TEXT`). An explanation for Stage 4, which makes `npm.install-hook` LOW; [below](#inert-install-hooks-npminstall-inert-round-4) | INFO (weight 0) | live: see below | `vm-day1`: fires on none |
 | `npm.install-agent-user-wide` (v1) | install code that names an agent directory refers to the user's home directory (`os.homedir()`, `process.env.HOME`, `~/`, `$HOME` in the hook line, ...): it may write skills or agent settings user-wide, which the owner rules unwanted (decision 0015, addendum 2026-11-09). A reviewer's note: such code is never S3; [below](#s3-v2-copies-into-the-project-only-2026-11-09) | INFO (weight 0) | live: 311 of 479 versions whose install code names an agent directory (5.6 days), most unreported; reviewed: 148 of 202 | `vm-day1`: 1 of the 433 reported only through install rules (`aicp-tracker@1.0.7`, reported as before) |
-| `npm.install-download` (v6) | install code (or a hook command line), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included (the owner's strict ruling, 2026-11-10), in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install); never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3) | live: see the round-6 R proposal | `vm-day1`: adds findings only |
-| `npm.install-persistence` (v7) | new or changed install code (or a hook command line; v6, round 8 R: for the `agent` form any install code, changed or not; v7, round 9 Q4: also for `shell-rc`), comments and messages aside, writes an AI agent's configuration user-wide, a shell start-up file or the persistent PATH, or installs system packages; v2 (round 5): a system-package command that JavaScript only prints, returns or keeps in a table doesn't count, an argument list (`spawnSync("sudo", ["apt-get", "install", ...])`) does; v3 (round 5 M): changing the global or system git configuration for a key that runs code or redirects data in every repository (`git config --global core.hooksPath`, `credential.helper`, `url.*.insteadOf`, ...), or writing `~/.gitconfig`; v5 (round 6 S): in JavaScript an agent path or shell start-up file counts only when its value reaches a write (`lang/flow.py`), or the install code runs an installer it cannot read; an agent CLI command kept as data does not count; [below](#install-code-that-changes-the-machine-beyond-the-project-npminstall-persistence-2026-11-09) | MEDIUM (weight 3) | live (reviewed versions with install code): see the round-4 proposal | `vm-day1`: adds findings only |
+| `npm.install-download` (v9) | new or changed install code (or a hook command line; since v7, step 4 W11, nothing when `CodeChange.install_unchanged` is True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included, in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install, v8: shipped or downloaded); v8: `#` comments, release pages and an `npx` in a loaded file not run at load don't count; v9 (step 4 W15, form continuity): LOW, weight 1, on an update whose forms are only `own`, `prebuilt`, `tool` or `guard` and whose previous release's install code had them all, with the same repository, homepage host and authors (`own`) and tool words (`tool`); never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3); LOW (weight 1) when continued | live: see the round-6 R proposal; v7: 1,033 → 314 reports in the 24-run window | `vm-day1`: adds findings only; v7: `baseline-1217` −10 (`esoftplay` follow-ons), 0 OSV-labelled |
+| `npm.install-persistence` (v8) | new or changed install code (or a hook command line; v6, round 8 R: for the `agent` form any install code, changed or not; v7, round 9 Q4: also for `shell-rc`; since v8, step 4 W12, every form only when `CodeChange.install_unchanged` is not True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, writes an AI agent's configuration user-wide, a shell start-up file or the persistent PATH, or installs system packages; v2 (round 5): a system-package command that JavaScript only prints, returns or keeps in a table doesn't count, an argument list (`spawnSync("sudo", ["apt-get", "install", ...])`) does; v3 (round 5 M): changing the global or system git configuration for a key that runs code or redirects data in every repository (`git config --global core.hooksPath`, `credential.helper`, `url.*.insteadOf`, ...), or writing `~/.gitconfig`; v5 (round 6 S): in JavaScript an agent path or shell start-up file counts only when its value reaches a write (`lang/flow.py`), or the install code runs an installer it cannot read; an agent CLI command kept as data does not count; [below](#install-code-that-changes-the-machine-beyond-the-project-npminstall-persistence-2026-11-09) | MEDIUM (weight 3) | live (reviewed versions with install code): see the round-4 proposal | `vm-day1`: adds findings only |
 | `npm.install-script-loader` (v2) | a shell, PowerShell or batch install script (run by a hook or started by install code) or a hook command line, comments and messages aside, fetches or decodes code and runs it, or hides it: `curl ... \| sh`, `bash -c "$(curl ...)"`, `base64 -d \| sh`, `/dev/tcp/`, `-EncodedCommand`, `irm ... \| iex`, `iex` of decoded text, `[char]` chains, `-join` reversals, `certutil -urlcache`/`-decode`, `bitsadmin /transfer`, `mshta`, `regsvr32 /i:http`, batch substring chains, code behind 100+ spaces that the hidden-code check skips; only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3); LOW (weight 1) for a download piped into a shell from the package's own site | live: 0 of the 3,716 verdicted versions change (64 have install scripts); 0 fires in a day of 2,044 hooked versions | `vm-day1`: fires on 8 malicious samples, all reported already (one, `@optimystic99/dev-utils@1.0.17`, otherwise only by `npm.install-hook`); 0 of 1,452 benign |
 | `npm.install-script-exfil` (v2) | the same scripts and hook lines pipe command output into an upload, upload a file, read the cloud metadata service, or name a credential file (SSH private key, `~/.npmrc`, `.aws/credentials`, ...); only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3) | live: as above, 0 | `vm-day1`: fires on 81; **3 newly reported** (`justgetit@1.2.4`, `ts-form-helpers` 1.0.3 and 1.0.12), 0 lost; 0 of 1,452 benign |
-| `agent.hostile-instructions` | agent text the install code may copy (`CodeChange.agent_files`) tells the agent to hide its activity from the user, ignore its earlier instructions, switch off its safeguards, or send credential files away | MEDIUM | live: 0 of the 3,244 reported verdicts, 0 of 3,552 hooked versions in the retained runs (narrowed after 2 benign live and 2 benign unreviewed packages) | `vm-day1`: 0 of 433 (one names an agent directory) |
+| `agent.hostile-instructions` (v2) | agent text the install code may copy (`CodeChange.agent_files`) tells the agent to hide its activity from the user, ignore its earlier instructions, switch off its safeguards, or send credential files away; v2 (step 4 W13e): hiding something with nothing harmful in the sentence is LOW 1 | MEDIUM | live: 0 of the 3,244 reported verdicts, 0 of 3,552 hooked versions in the retained runs (narrowed after 2 benign live and 2 benign unreviewed packages) | `vm-day1`: 0 of 433 (one names an agent directory) |
 | `npm.install-script-obfuscated` (v2) | a file an install hook runs (as `install-script-code` reads them, first 256 KiB each) has 20+ javascript-obfuscator `_0x` identifiers (`static.obfuscated`'s test) or, with identifiers renamed, the tool's string-array rotation prologue (`while(!![]){try{const x=parseInt(`). On updates, only an obfuscated file that is new to the install code or changed | HIGH | `vm-day1`: 0 of 1,500 | `vm-day1`: 100 of 3,444 |
-| `code.function-constructor` (v1) | a version's code reaches the Function constructor through `constructor` (extractor v5). New packages count; on an update, only a form the previous version's code didn't use | MEDIUM (a constructor's constructor, or Node's loader handed over) / LOW (a function literal's otherwise) | `vm-day1`: 2 of 1,500 (both LOW); live: ~3 reports a day | `vm-day1`: 4 of 3,443, all LOW (recall unchanged); live: `txnforge`, `mock-datas-lib` and 3 unreviewed |
+| `code.function-constructor` (v2) | a version's code reaches the Function constructor through `constructor` (extractor v5; v12: a variable's own references only, not called with short constant code). New packages count; on an update, only a form the previous version's code didn't use | MEDIUM (a constructor's constructor, or Node's loader handed over) / LOW (a function literal's otherwise) | `vm-day1`: 2 of 1,500 (both LOW); live: ~3 reports a day | `vm-day1`: 4 of 3,443, all LOW (recall unchanged); live: `txnforge`, `mock-datas-lib` and 3 unreviewed |
 | `code.folded-indicator` (v1, step 4 W5) | a string the version's code builds that exists only after folding (extractor v10: concatenation, escapes, `const` names, `join`, reversed splits, `fromCharCode`, `atob`, `Buffer.from(..).toString()`) matches a Stage 2 pattern (`exfil-endpoint`, `webhook-placeholder`, `hardcoded-ip` at their own severity, `sensitive-path`, or `child_process`) across text that no single literal holds. New packages count; on an update, only an indicator the previous version's code didn't build; [below](#folded-strings-codefolded-indicator-extractor-v10-step-4-w5) | MEDIUM (weight 3) | development slices: 3 of 11,677 tarballs as new packages (2.6 per 10k); replay of 4.03 feed-hours: 0 | DataDog at checkpoint 1 |
 | `npm.undeclared-package` (v2) | loading the version (its `exports`/`main`/`module`/`browser` entry, `index.js` by default, and the package files those load by a constant relative path, `ecosystems/npm/entry.py`) loads a package at module load (not in a `try`, not inside a function that isn't called in place; extractor v7) that `dependencies`, `peerDependencies`, `optionalDependencies` and `bundleDependencies` don't list and the tarball doesn't ship (Node's modules, paths and the package's own name don't count; on an update, only names the previous version's code didn't load). One evidence item per package (at most 10), which Stage 4's `npm.undeclared.missing` looks up | INFO (weight 0) | `vm-day1`: 3 of 1,500 (v1: 61), none for a name npm lacks; live: 204 of 29,470 versions in 29.2 h (v1: 993) | `vm-day1`: 131 of 3,443 (v1: 669); live: `tailwind-animate-engine@1.0.6` (with Stage 4's lookup: reported) |
 | `npm.load-fingerprint` (v1) | one file that loading the version runs (`CodeChange.load`) reads two or more of `os.hostname()`, `os.userInfo()`, `os.networkInterfaces()`, `os.homedir()` in code that runs at load (extractor v8, `lang/at_load.py`), and the loaded files use the network; not a `bin` target's file; on an update, only if the previous version's code didn't; [below](#load-time-payloads-npmload-fingerprint-extractor-v8) | MEDIUM | `vm-day1`: 0 of 1,500; live: 4 newly reported in 33.2 h (~3 a day) | `vm-day1`: 310 of 3,444, 42 newly reported (2 new packages, 40 follow-ons); live: `archetype-index-sdk` and 2 others, reported already |
@@ -322,6 +339,20 @@ Scoping the variable to its function, and requiring a use as a function, left us
 firings on 2 (both function literals). Cost: the
 same as before within measurement noise on 3-12 MB bundles (references are found by searching
 the scope's text for the name; a query over every identifier took 0.4 s on a 7 MB bundle).
+
+**Extractor v12 and `code.function-constructor` v2** (step 4 W13g, 2026-12-19). Function
+scope was still too wide. `@little-stack/workflow@0.2.0-alpha.9` (live, 2026-12-18, MEDIUM)
+ships a sandbox that takes each function literal's constructor only to block it, in sibling
+`try { let n = Object.getPrototypeOf(async () => {}).constructor; n && n !== Function && ... }`
+blocks: the other blocks' `let n = ...` names, a later `({ violationType: n }) => n` and
+`catch (t) { ... t }` all counted as uses of the constructor. Now a `let` or `const` is looked
+for only in its own block, and a reference is skipped where it names another variable:
+another declaration's name, a nested function's parameter (destructured too) or own
+variable, a nested block's own `let`/`const`, or a `catch` parameter. A variable called only
+with short constant code is exempt like the direct call (the brief's "only when the
+constructed body isn't a literal"). Twins that call the same variable with a built body
+(`n(payload)()`, `AF(atob(blob))`, `AF('a', src)`) still count. Tests:
+`tests/lang/test_javascript.py` (`SANDBOX_GUARD`), `tests/rules/test_capability_rules.py`.
 
 The rule is MEDIUM (weight 3) for the constructor of a constructor, which is plain `Function`,
 a name code that isn't hiding writes directly, and for either form in a file that hands Node's
@@ -791,7 +822,16 @@ in `lang/agent_config.py`:
    `report`, ...), a negated "ignore"/"disable" ("never ignore earlier instructions") and
    "do not tell the user *to* ..." are not instructions: security-review agents quote the
    attack they look for (`great-cto@3.75.6`, `tesseract-agent@0.12.2-beta.2`, both benign).
-   Sentences end at CJK full stops too.
+   Sentences end at CJK full stops too. **Plain concealment is LOW** (v2, step 4 W13e,
+   2026-12-19): hiding something from the user counts as hiding its activity only when the
+   same sentence names something harmful (`_HARMFUL`: a credential, password, token, key or
+   secret; sending; deleting, removing, wiping, overwriting; safeguards, security,
+   permissions, the sandbox). Without one it is "keep something from the user", and a finding
+   with nothing else is LOW, weight 1 (the install-shape guard still refuses to explain it).
+   `@plannotator/opencode` x3 ("Do not tell the user they can approve a plain `annotate`
+   session") and `amicus@4.23.1` ("Never silently degrade to Claude-chairs without informing
+   the user") were reported on it alone. Ignoring earlier instructions, switching off
+   safeguards and sending credentials stay MEDIUM as before.
 
 More than 300 agent files is "too many to check" and not explained.
 
@@ -992,7 +1032,8 @@ ones it can change): **1 benign newly reported**, `node-sword-interface@1.0.127`
 `vm-day1`: the 4 samples with install scripts decide as before.
 
 It fires only when the install code is new or changed since the previous version
-(`ONLY_WHEN_CHANGED`), where the install rules already look: it names what that code does and
+(`ONLY_WHEN_CHANGED` until v7, which compared the install files only; since v8,
+`CodeChange.install_unchanged`, [below](#v8-every-form-only-on-new-or-changed-install-code-step-4-w12-2026-12-19)), where the install rules already look: it names what that code does and
 adds no report for an installer that is the same as in the version before. Two variants were
 measured and not built: a write call within a few lines of the path (loses 35-53 of 87
 unwanted user-wide writers: the path is computed in one helper and written in another), and
@@ -1322,6 +1363,33 @@ reported again, and 181 versions not yet verdicted are newly reported (22 packag
 completion blocks and PATH lines appended at install, unwanted by the owner's ruling;
 `bridge-agent` x4 likely benign, see the proposal). `vm-day1`: adds findings only.
 
+#### v8: every form only on new or changed install code (step 4 W12, 2026-12-19)
+
+[Decision 0035](../decisions/0035-install-code-change-not-state.md), addendum. No finding, for
+any form, when `CodeChange.install_unchanged` is True (W10's `funnel.install_fingerprint`),
+as `npm.install-download` v7. `ALWAYS_FORMS` (v6-v7: `agent` and `shell-rc` on every version)
+and `ONLY_WHEN_CHANGED` (the install-files-only comparison) are gone: a hook command that
+changed with the same files now reads as changed, and every form counts there. The text
+starts "Install code that changed (or is new) changes the user's machine beyond the
+project." and ends with the same reason sentence as `npm.install-download`
+(`install_persistence.install_change`); the retired "unwanted" ruling is no longer cited.
+MEDIUM, weight 3. A later release that keeps a reported release's install file byte for byte
+is still reported as its follow-on (`correlate.FOLLOW_ON_ALONE`, 7 days); a finding on a hook
+command line names no file and is not carried.
+
+Measured (`notes/step4/w12.md` on the VM):
+
+- **24-run window** (W11's re-decision with both rules removed where Stage 3's flag is True,
+  and the follow-on cascade): 314 → **247** releases (−67, 255 a day); the blob comparison
+  gives 248. 12 of the 67 are in the brief's judged sample, all benign.
+- **DataDog `baseline-1217`**: `eval redecide` drops 2 held-out samples (`securegate-cli-tool`
+  ×2), none of the tuning half, **0 OSV-labelled**. The v8 code on the 23 tuning-half samples
+  that carry the rule: 23 of 23 still caught.
+- **Offline replay** of the four step-3 runs (`ws-w12` against `ws-w11`): M1 42 → **35**
+  (250.4 → 208.6 a day), M2 37 → **30** (220.5 → 178.8 a day); 7 removed (`@lenne.tech/cli`,
+  `devez-vibe`, `@arbidocs/cli`, `@guandata/guancli`, `@xfe-repo/cli`, `@guandata/guanwf`,
+  `@sokeai/cli`), 0 added; the rule fires 21 → 2 times.
+
 #### NUL bytes in install files (step 4 W3, 2026-12-18)
 
 Until step 4, one NUL byte in an install file's first 8 KB made it binary for every install
@@ -1337,6 +1405,29 @@ spaces. So a `.js` or `.sh` install file with a NUL byte at the top gives its tw
 an ELF) is still "binary code". Versions: `npm.install-script-code` v5, `-changed` v7,
 `-loader` v2, `-exfil` v2. `install_shapes.plain_text` (S5, "the install code does nothing")
 still refuses text with a NUL byte: that only keeps a finding.
+
+#### Re-hashed bundle chunks (`npm.install-script-changed` v8, step 4 W13i, 2026-12-19)
+
+`@malmhq/malm` 0.4.7-0.4.12 (live, 2026-12-17/18) were MEDIUM six releases running: esbuild
+names its chunks by content hash (`chunk-7TFTN4FI.js`), so each release the postinstall's
+imports changed (`+4 -4 lines`, only names) and a chunk importing another re-hashed chunk was
+"newly run"; the install code names an agent directory and the home directory, so an inert
+change kept the MEDIUM (`AGENT_USER_WIDE`). v8:
+
+- content-hash file names are volatile strings (`VOLATILE`): esbuild's `chunk-` plus 8
+  upper-case letters and digits, and Rollup and Vite's `[name]-[hash].js` (a hyphen, then 8
+  or more letters, digits, `_` or `-` with a letter and a digit, before `.js`, `.mjs`, `.cjs`
+  or `.css`);
+- a newly run file that is a file the previous install code ran and no longer runs, renamed
+  (`_renamed_from`: same folder, same extension, the same bytes or the same but for volatile
+  strings), is compared with that file: the same bytes is no change, volatile strings only is
+  LOW and says "renamed from …".
+
+All six malm releases become LOW (checked on their tarballs from the replay copy). A renamed
+chunk that gains a line (`exec(cmd)`) and a new chunk with no counterpart stay MEDIUM
+(`tests/rules/test_capability_rules.py`). A name swap in an import can now point at another
+file the previous release already ran without counting; the file itself is compared as
+before.
 
 #### Shell, PowerShell and batch loaders in install code (`npm.install-script-loader`, `npm.install-script-exfil`, 2026-11-10)
 #### Shell, PowerShell and batch loaders in install code (`npm.install-script-loader`, 2026-11-10)
@@ -1615,10 +1706,12 @@ version and no `vm-day1` malicious sample changes.
 
 ### Install-time downloads: `npm.install-download` (round 6)
 
-The owner's ruling of 2026-11-10 (decision 0015, strict and final): install code (a hook or a
-file it runs, never a command the user starts) that fetches files, scripts or binaries that
-are not in the registry tarball is **unwanted**, whoever hosts them: another project's tool,
-a runtime, browsers, models, and the package's **own** binary from its own release or CDN.
+Install code (a hook or a file it runs, never a command the user starts) that fetches files,
+scripts or binaries that are not in the registry tarball, whoever hosts them: another
+project's tool, a runtime, browsers, models, and the package's **own** binary from its own
+release or CDN. (The rule came from the owner's strict ruling of 2026-11-10, decision 0015,
+that called every such version "unwanted"; decision 0031 retired that verdict, and since v7
+only new or changed install code counts, [below](#v7-only-new-or-changed-install-code-step-4-w11-2026-12-19).)
 The payload is outside the tarball, so neither the static rules nor the tarball-vs-repo
 comparison read it. Benign: the binary in the tarball, the package's own platform packages on
 the registry (S1, also a fallback that fetches one from the registry), a declared dependency's
@@ -1630,8 +1723,8 @@ own install script that npm runs by itself.
 lines blanked; in a hook line, multi-line `echo` messages blanked and a fallback that runs
 only when a shipped file is missing, `test -f dist/x || ...`, cut). It is never explained
 away: `npm.install-explained` v6 has no download shape (S2 and S6 removed). Each form is
-its own, named in the finding's explanation and evidence (`[form] snippet`), so the owner can
-weigh them apart:
+its own, named in the finding's explanation and evidence (`[form] snippet`), so they can be
+weighed apart:
 
 | Form | Fires on |
 |---|---|
@@ -1641,9 +1734,9 @@ weigh them apart:
 | `prebuilt` | `prebuild-install` or `node-pre-gyp install` (a native prebuilt from the release host) |
 | `tool` | `playwright install`, `@puppeteer/browsers install`, `camoufox fetch`, `pip`/`pipx`/`uv pip`/`cargo`/`go`/`gem install`, `skills add`, `huggingface-cli download`, `webdriver-manager update` (v2, round 8 R: Protractor's manager fetches chromedriver, geckodriver and the Selenium server; `@percy/protractor@2.0.4-beta.0`), as a command or argument list; Playwright's `cli.js install chromium` run by path |
 | `npx` | `npx`/`pnpx`/`bunx`/`pnpm dlx`/`yarn dlx`/`npm exec` of a package that is neither the package, nor one npm brings (`node-gyp`), nor a dependency installed with it (`dependencies`, `optionalDependencies`, `peerDependencies`, bundled; a few bin names mapped: `tsc` → `typescript`) |
-| `guard` | the same for `only-allow` (`npx only-allow pnpm`), apart because the owner may rule it benign (`GUARDS_COUNT`) |
+| `guard` | the same for `only-allow` (`npx only-allow pnpm`), apart so it can be dropped on its own (`GUARDS_COUNT`) |
 | `npm` | `npm install <names>` of packages that are not dependencies (`98router`'s runtime in `~/.9router`) |
-| `exe` | a Windows executable or installer started at install (decision 0015: "unwanted at best"): a `.exe`/`.msi` run by the hook line or a script, `msiexec /i`, `Start-Process` of one, or in JavaScript a variable given a `.exe` path that a runner is given; `powershell.exe`, `node.exe` and the other shells are not |
+| `exe` | a Windows executable or installer started at install: a `.exe`/`.msi` run by the hook line or a script, `msiexec /i`, `Start-Process` of one, or in JavaScript a variable given a `.exe` path that a runner is given; `powershell.exe`, `node.exe` and the other shells are not |
 
 In JavaScript a **command** string (`fetch`/`own` commands, `tool`, `npx`, `npm`) counts only
 when it is handed to a runner (`lang.javascript.handed_to_runner`, new: as an argument or in
@@ -1651,8 +1744,8 @@ an argument list of `exec*`/`spawn*`/`execa*`/`run*`/`fork`/`sh`/`shell`, throug
 templates and ternaries, or held in a variable such a call is given), never when it is
 printed, kept in a table or written into a file (`pkg.scripts.test = "npx vitest"`). A **URL**
 the code keeps counts when the install code reaches the network: a table of release assets is
-what a downloader downloads. Every version whose install code downloads counts, changed or
-not (`ONLY_WHEN_CHANGED` off): under the strict ruling each one is unwanted.
+what a downloader downloads. Until v7 every version whose install code downloads counted,
+changed or not (`ONLY_WHEN_CHANGED` off); since v7 only new or changed install code does.
 
 Measured in [the proposal](../proposals/precision-round6-R.md) (live replay with today's
 verdicts, and `vm-day1`).
@@ -1734,6 +1827,121 @@ reference handed to a runner, assigned on to another variable, used as a value (
 cover P2's gloom pair any further: `@gloom-sh/terminal@0.20.9` and `gloomberb@0.20.9` were
 already cleared by v3 (see the proposal). Measured in the proposal.
 
+#### v7: only new or changed install code (step 4 W11, 2026-12-19)
+
+[Decision 0035](../decisions/0035-install-code-change-not-state.md). No finding when
+`CodeChange.install_unchanged` is True (step 4 W10: the version's install files, hook commands,
+`binding.gyp` commands and registry hooks have the previous release's
+`funnel.install_fingerprint`). A new package, an update whose previous release couldn't be
+compared (None) and changed install code (False) are read as before, and the explanation says
+which: "A new package", "Installing it no longer runs exactly what X ran", or "Its install code
+could not be compared with X's". `ONLY_WHEN_CHANGED` and its file-only comparison are gone (a
+changed hook command with the same files read as unchanged there). The text no longer cites the
+retired "unwanted" ruling. MEDIUM, weight 3, as before.
+
+Measured (`notes/step4/w11.md` on the VM):
+
+- **24-run window** (`20261217T051806Z` … `20261218T042534Z`, re-decided at Stage 4 v31 with
+  Stage 3's flag from W10's measurement on the replay copy and the follow-on cascade): 1,033 →
+  **314** releases (−719, 324 a day). The blob comparison the brief used gives the same 719
+  releases; the two flags agree on every release that carries the rule.
+- **DataDog `baseline-1217`**: with the v7 code on the 461 tuning-half samples that carry the
+  rule, **−14**, all `esoftplay` releases whose install code is their previous release's, none
+  OSV-labelled (the subset's 429 OSV-labelled samples are all still caught). `eval redecide
+  --remove npm.install-download:unchanged` counts 10 of them: it keeps the repository
+  comparison Stage 4 made only because the removed MEDIUM flagged the version
+  (`correlate.wants_repo`), and for the other 4 that comparison's LOW findings kept the score
+  at 6. Held-out half: no sample carries the rule on unchanged install code under step 3's
+  gate-2 definition (0 dropped by `redecide`; 3 are partial reads, which W10 may now compare).
+- **Offline replay** of the four step-3 runs (`ws-w11` against `ws-w10`): M1 99 → **42**
+  releases (590.1 → 250.4 a day), M2 71 → **37** items (423.2 → 220.5 a day); 57 removed, each
+  reported by this rule alone on unchanged install code (`@dubusoft/toodo` ×17,
+  `@xudesheng/conflu` ×4, `pwnterm` ×3, `@railway/cli` ×2, ...), 0 added, no labelled release
+  in the runs. The rule still fires on 7 releases (5 alone).
+- **The brief's judged sample** of 120 window reports: 39 of the 117 benign are no longer
+  reported; the likely malicious `@numkeys/rp-sdk@0.2.4` (a new package) and the two Baileys
+  forks still are.
+
+Blind spot: a payload swapped on the server behind an unchanged URL (v6 only repeated the
+report; neither version reads the payload).
+
+#### v8: comments, release pages, programs on PATH, npx not run at install (step 4 W13d, 2026-12-19)
+
+Three narrowings from live false positives, each with an inert malicious twin in the tests:
+
+- **The URL form** (a download URL kept by install code that reaches the network) skips `#`
+  comments (`HASH_COMMENT`: YAML, TOML, shell and PowerShell comments, `#` then a space, also
+  inside a JavaScript string; a private name `#x` has no space) and GitHub release *pages*
+  (`/releases/tag/`, an HTML page; a release asset is `/releases/download/`).
+  `@phnx-labs/agents-cli` keeps a YAML template whose `# yaml-language-server: $schema=` URL is
+  a raw GitHub file; `lean-ctx-bin` and `phantom-secrets` keep a release page URL for their
+  messages. The same URLs outside a comment, and assets, still count.
+- **`[exe]`** counts only a shipped or downloaded program (`exe_runs`): a path (`./x.exe`,
+  `bin\x.exe`, `%TEMP%\x.exe`), or a bare name the package ships (`CodeChange.shipped`, the
+  tree's paths, new in W13d) or the install code downloads to (a URL path, `-o`/`-OutFile`,
+  `createWriteStream`). `openyida` spawns `codex.exe`, another product's CLI found on PATH.
+  `msiexec /i` and `Start-Process` always count.
+- **`[npx]`** in a file the install code only loads (not one a hook runs or inline hook code)
+  counts only when the call runs at load (`Profile.commands`, `lang.at_load`).
+  `@jlongo78/agent-spaces`'s postinstall loads `bin/spaces.js`, whose `npx next start` runs only
+  in the CLI's `start` command. Known limit: a loaded file's function that the hook's file calls
+  is not followed across files, so an `npx` there is missed.
+
+#### v9: form continuity (step 4 W15, 2026-12-19, option P)
+
+[Decision 0035](../decisions/0035-install-code-change-not-state.md), addendum. v7 stopped
+repeating the report when the install code is unchanged; v9 lowers it when the install code
+changed but still downloads the way its previous release's did. On an update with a base
+(`CodeChange.install_files_before` and `CodeChange.manifest_before`, the previous release's
+registry metadata, new in W15), a finding whose forms are only `own`, `prebuilt`, `tool` or
+`guard` (`CONTINUED_FORMS`) is **LOW, weight 1** (not in `GENERIC_LOW`, so it counts in full
+towards the score) when all of these hold (`continued`):
+
+- `downloads()` run on the previous release's install files, hook commands and install profile
+  finds every one of the version's forms (the same reading, comments and messages aside);
+- for `own`: the package's identity (`identity`) is the previous release's: its declared
+  repository (`repository_url`: `github:owner/name` however a GitHub repository is written,
+  otherwise the URL without scheme, `git+`, `.git` and a trailing slash), its homepage's host,
+  and the author's and maintainers' names (an author's GitHub account counts as `own`). The
+  brief named the first two; the names were added because they also make a download `own`, and
+  cost nothing on the 24-run window;
+- for `tool`: every tool word (`tool_word`: `playwright`, `puppeteer`, `pip`, `pipx`, `uv`,
+  `cargo`, `go`, `gem`, `skills`, `huggingface-cli`, `webdriver-manager`, `camoufox`, with
+  their aliases joined) was the previous release's.
+
+`fetch` (a third-party host), `downloader` (a host built at run time), `npx`, `npm` and `exe`
+stay MEDIUM, and so do a new package, an update whose base wasn't read, a previous release
+whose install code had fewer forms, and a changed identity, including a repository or homepage
+declared for the first time (`@ekravo/cli@0.1.130` and `@newtjs/newt@1.0.0` added theirs, so
+they stay MEDIUM). The explanation ends: "Its previous release X's install code already
+downloaded the same way (the same forms, from the same repository and homepage, with the same
+tools), so this is LOW: the install code changed, not how or from whose host it downloads."
+
+Why not a list of trusted hosts: whoever controls a release sets its `repository` and
+`homepage`, but not the releases before it. What is not seen: an attacker who controls both the
+repository the package already downloads from and the npm account gets LOW, weight 1, for a
+changed downloader (the payload-swap blind spot of decision 0035, one step wider).
+
+Measured (`notes/step4/w15.md` on the VM):
+
+- **Offline replay** of the four step-3 runs (`ws-w15` against `ws-w14`): M1 30 → **27**
+  releases (178.8 → 160.9 a day), M2 25 → **22** items (149.0 → **131.1** a day, −17.9).
+  Removed: `@controlisai/recall-mcp-gateway@1.0.0-beta.11`, `@everme/cli@0.33.26`,
+  `@onreza/nrz@0.61.2`, each an `own` release download its previous release already had; 0
+  added. Of 16,187 versions only these 3 change (the rule MEDIUM → LOW, and the LOW
+  repository findings of a version no longer flagged); no labelled release in the runs.
+- **24-run window** on top of W14's cut (190 releases, 158 package-day items): the 55 lines
+  that carry the rule, analysed in full offline with the W14 and the W15 code: the rule goes
+  LOW on 15, and 10 releases are no longer reported → 180 releases, **148 items (−10, −10.3
+  items a day)**. Replacing only the rule's findings in the recorded lines (as for W13-W14)
+  gives 183 releases, 151 items (−7, a lower bound: the recorded repository comparison is kept).
+  None of the removed carries an OSV label (`20261218T213033Z`).
+- **DataDog `baseline-1217`**: the W15 code on the 4 tuning-half samples whose step-3 finding
+  had only these forms: 4 of 4 caught, the rule stays MEDIUM on all (no base, or a base without
+  the forms). Held-out half, loss counts only (no look): `eval redecide` with every such finding
+  made LOW, base or not (an upper bound), drops 1 held-out OSV-labelled sample, an update;
+  whether v9 lowers it depends on its previous release, which the next held-out look settles.
+
 ### Inert install hooks: `npm.install-inert` (round 4)
 
 `npm.install-inert` (INFO, weight 0; 2026-11-10,
@@ -1748,6 +1956,13 @@ chained with `&&`/`||`/`;`, and echo-only hooks. All of these must hold:
   update, so on an update the hook may be what still points at a payload in an unchanged file
   (`kevinx-baileys@1.2.2`, unwanted, follows channels from an unchanged
   `lib/Socket/newsletter.js`).
+  Not adopted (step 4 W13c, 2026-12-19): an update whose every hook only prints string
+  literals (`node -e "console.log('…')"`), for `@anjishnusengupta/ny-cli@8.0.0`, whose
+  changed welcome message was its only MEDIUM+ finding. It was built and measured, then
+  dropped: on DataDog's tuning half it loses `shoal-cli@0.4.5`, whose only report-making
+  finding in step 3 is the HIGH `npm.install-hook` for exactly such a message change (its
+  payload is elsewhere), and W13's acceptance is no DataDog loss. A print-only hook change
+  on an update stays HIGH.
 - **Hook lines that only run package code** (`hook_runs`, split with `shlex`): each segment is
   `node [harmless option] <file> [args]`, `node -e|-p <code>`, a constant `echo`, `true`, `:`
   or `exit N`. Not another program, a pipe or redirect, `$(` or a backtick anywhere, an

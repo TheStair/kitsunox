@@ -100,10 +100,14 @@ def _named(dependency: SourceDependency) -> str:
 
 class GitDependencyCode(BaseRule):
     """See the module docstring. v1 (2026-11-12, round 10 G). v2 (owner, 2026-11-12): a GitHub
-    dependency the version keeps unchanged is read too (`stages.gitdeps.wanted`)."""
+    dependency the version keeps unchanged is read too (`stages.gitdeps.wanted`). v3 (step 4
+    W13b, 2026-12-19): a dependency pinned at the same full commit as in the previous release
+    is compared with that commit (`stages.gitdeps.base_commit`), so its install code is no
+    longer read as a new package's: only a changed repository or commit gives `npm.install-hook`
+    and the other change-based install findings (`@dimm-city/dc-solo-rpg` x3 on 2026-12-17)."""
 
     id = "npm.git-dependency"
-    version = 2
+    version = 3
     severity = Severity.INFO
     weight = 0.0
     title = "Git dependency's install code"

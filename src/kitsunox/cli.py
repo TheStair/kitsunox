@@ -45,6 +45,7 @@ from kitsunox.core.run import (
     record_watchlist,
     replay_ingest,
 )
+from kitsunox.core.scoring import LOW_ONLY_MODE, LOW_ONLY_MODES, LowOnlyMode
 from kitsunox.core.watchlist import MONTHLY_CUTOFF
 from kitsunox.deploy import (
     DATA_DIR,
@@ -653,8 +654,8 @@ def queue_cmd(
     days: Annotated[int, typer.Option(min=1)] = DEFAULT_KEEP_DAYS,
 ) -> None:
     """Write the review queue: every run's report over the last DAYS before the newest one,
-    one entry per package (queue/queue.json and queue/index.md). `collect` does this after
-    each tick."""
+    one entry per review item (queue/queue.json and queue/index.md; decision 0036). `collect`
+    does this after each tick."""
     data = DataDir(data_dir)
     with data.lock():
         queue = build_queue(data, NPM, days=days)
@@ -663,7 +664,8 @@ def queue_cmd(
             raise typer.Exit(code=2)
         directory = write_queue(data, queue)
     typer.echo(
-        f"{queue.packages} packages ({queue.versions} versions) to review from "
+        f"{queue.items} review items ({queue.packages} packages, {queue.versions} versions) "
+        "to review from "
         f"{len(queue.runs)} runs; by highest severity: {queue.by_severity}"
     )
     if queue.skipped:
@@ -1097,6 +1099,20 @@ class VariantChoice(StrEnum):
     FUNNEL = "funnel"
 
 
+class LowOnlyChoice(StrEnum):
+    D0028 = "0028"
+    J = "J"
+    K2 = "K2"
+
+
+def _low_only_mode(choice: LowOnlyChoice | None, cap_all: bool) -> LowOnlyMode:
+    """`--low-only-mode`, or `J` for `--low-cap-all`; the two must agree."""
+    if cap_all and choice not in (None, LowOnlyChoice.J):
+        raise ValueError("--low-cap-all is --low-only-mode J")
+    wanted = "J" if cap_all else choice.value if choice is not None else LOW_ONLY_MODE
+    return next(m for m in LOW_ONLY_MODES if m == wanted)
+
+
 @eval_app.command("redecide")
 def eval_redecide(
     name: str,
@@ -1116,8 +1132,16 @@ def eval_redecide(
         typer.Option(help="Add RULE to WEAK_ALONE: its MEDIUM no longer reports alone."),
     ] = None,
     low_cap_all: Annotated[
-        bool, typer.Option(help="Cap every LOW-only rule together at 3 (option J).")
+        bool,
+        typer.Option(help="Cap every LOW-only rule together at 3 (option J; --low-only-mode J)."),
     ] = False,
+    low_only_mode: Annotated[
+        LowOnlyChoice | None,
+        typer.Option(
+            help="Which LOW-only rules share the cap: 0028 (as built), J (all) or K2 (all "
+            "unless two account rules fired)."
+        ),
+    ] = None,
     variant: Annotated[
         VariantChoice, typer.Option(help="Re-decide `full` (shadow) or `funnel` (enforce).")
     ] = VariantChoice.FULL,
@@ -1139,7 +1163,7 @@ def eval_redecide(
                 + [Cut.parse("demote", r) for r in demote or []]
             ),
             weak=frozenset(weak or ()),
-            low_cap_all=low_cap_all,
+            low_only_mode=_low_only_mode(low_only_mode, low_cap_all),
         )
         result, path = run_redecide(
             DataDir(data_dir),

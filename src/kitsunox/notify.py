@@ -48,9 +48,10 @@ from pydantic import ValidationError
 from kitsunox.core.models import Persisted, Record, Severity
 from kitsunox.core.run import RunManifest
 from kitsunox.evaluation.live import LogLine
+from kitsunox.reporting.items import Reported, reported
 from kitsunox.reporting.markdown import strip_controls
 from kitsunox.reporting.queue import Queue
-from kitsunox.reporting.report import Report, ReportEntry
+from kitsunox.reporting.report import Report
 from kitsunox.reporting.verdicts import (
     Verdict,
     VerdictRecord,
@@ -64,7 +65,7 @@ from kitsunox.util.files import atomic_write
 
 WEBHOOK_ENV: Final = "KITSUNOX_DISCORD_WEBHOOK"
 MAX_NAME: Final = 80
-TOP_PACKAGES: Final = 5
+TOP_ITEMS: Final = 5
 # Discord's embed limits, with a little room: 4,096 per description, 1,024 per field value,
 # 25 fields per embed, 6,000 characters per message.
 MAX_DESCRIPTION: Final = 4000
@@ -300,8 +301,9 @@ def render_daily(
 ) -> Message:
     """The day's ticks and reports, reviewers' verdicts (the running tally, and how many were
     recorded that day) and the review queue as it is now, as up to four embeds: health, what
-    was flagged, review, and what needs attention. A version two overlapping runs both reported
-    counts once, at its highest score."""
+    was flagged, review, and what needs attention. What was flagged is counted as releases (M1)
+    and review items (M2, `reporting.items`, decision 0036): a version two overlapping runs
+    both reported counts once, at its highest score."""
     today = [t for t in ticks if t.started.date() == day]
     runs = [t for t in today if t.run_id is not None]
     crashed = [t for t in today if t.crashed]
@@ -333,14 +335,8 @@ def render_daily(
             ],
         )
     ]
-    best: dict[tuple[str, str], ReportEntry] = {}
-    for report in reports:
-        for entry in report.entries:
-            key = (entry.name, entry.version)
-            if key not in best or entry.score > best[key].score:
-                best[key] = entry
     if reports:
-        embeds.append(_flagged("Flagged that day", list(best.values())))
+        embeds.append(_flagged("Flagged that day", reported(reports)))
     review = _review(day, verdicts, queue, live)
     if review is not None:
         embeds.append(review)
@@ -470,7 +466,8 @@ def render_tick(tick: Tick, *, started: datetime, elapsed: timedelta) -> Message
             description += "\n⚠️ No report this tick (a stage failed, see the log)."
             colour = RED
         else:
-            description += f"\n**{current.reported:,} to review**."
+            found = reported([current])
+            description += f"\n**{_items_text(found)}** to review."
             uncompared, outage = current.network_uncompared()
             if uncompared:
                 description += (
@@ -481,10 +478,12 @@ def render_tick(tick: Tick, *, started: datetime, elapsed: timedelta) -> Message
             if failed:
                 why = "network, outage" if outage else "network"
                 description += f"\n{failed:,} dependency lookups failed ({why})."
-            fields += _severity_fields(current.by_severity)
-            top = _top_packages(current.entries)
+            fields += _severity_fields(
+                Counter(i.severity.value for i in (*found.items, *found.joined))
+            )
+            top = _top_items(found)
             if top:
-                fields.append(_field("Top packages", top, inline=False))
+                fields.append(_field("Top review items", top, inline=False))
     if tick.disk_low:
         description += f"\n🛑 Disk low: work skipped ({_gb_text(tick.disk_lowest)} free at worst)."
         colour = RED
@@ -495,7 +494,7 @@ def render_tick(tick: Tick, *, started: datetime, elapsed: timedelta) -> Message
         fields.append(
             _field(
                 "Caught up",
-                _lines([f"`{r.run_id}`: {r.reported:,} to review" for r in caught_up]),
+                _lines([f"`{r.run_id}`: {_items_text(reported([r]))}" for r in caught_up]),
                 inline=False,
             )
         )
@@ -664,21 +663,32 @@ def _field(name: str, value: str, *, inline: bool = True) -> Field:
     return {"name": name, "value": _cut(value, MAX_FIELD) or "-", "inline": inline}
 
 
-def _flagged(title: str, entries: Sequence[ReportEntry]) -> Embed:
-    """Versions to review, by severity, and the top packages."""
-    by_severity = Counter(e.severity.value for e in entries)
-    packages = len({e.name for e in entries})
+def _flagged(title: str, found: Reported) -> Embed:
+    """Releases (M1) and review items (M2) to review, items by severity, and the top items."""
+    items = (*found.items, *found.joined)
+    by_severity = Counter(i.severity.value for i in items)
     fields = _severity_fields(by_severity)
-    top = _top_packages(entries)
+    top = _top_items(found)
     if top:
-        fields.append(_field("Top packages", top, inline=False))
-    worst = max((e.severity for e in entries), key=_SEVERITY_ORDER.index, default=None)
+        fields.append(_field("Top review items", top, inline=False))
+    worst = max((i.severity for i in items), key=_SEVERITY_ORDER.index, default=None)
+    joined = sum(len(i.releases) for i in found.joined)
     return _embed(
         title,
-        f"**{len(entries):,} {_plural(len(entries), 'version')} to review**, "
-        f"in {packages:,} {_plural(packages, 'package')}.",
+        f"**{_items_text(found)}**, in {found.packages:,} "
+        f"{_plural(found.packages, 'package')}."
+        + (f"\n{joined:,} more joined items of earlier days (follow-ons)." if joined else ""),
         SEVERITY_COLOUR[worst] if worst is not None else GREEN,
         fields,
+    )
+
+
+def _items_text(found: Reported) -> str:
+    """`3 review items (5 releases)`: M2, then M1 (and audit-only draws, counted in neither)."""
+    audit = f", {len(found.audit):,} audit-only" if found.audit else ""
+    return (
+        f"{found.m2:,} review {_plural(found.m2, 'item')} "
+        f"({found.m1:,} {_plural(found.m1, 'release')}{audit})"
     )
 
 
@@ -694,8 +704,9 @@ def _review(
     lines = []
     if queue is not None:
         lines.append(
-            f"📥 **{queue.packages:,} {_plural(queue.packages, 'package')} awaiting review** "
-            f"({queue.versions:,} {_plural(queue.versions, 'version')})"
+            f"📥 **{queue.items:,} review {_plural(queue.items, 'item')} awaiting a verdict** "
+            f"({queue.packages:,} {_plural(queue.packages, 'package')}, "
+            f"{queue.versions:,} {_plural(queue.versions, 'version')})"
         )
         marks = _severity_marks(queue.by_severity)
         if marks:
@@ -738,23 +749,26 @@ def _by_rank(by_severity: Mapping[str, int]) -> list[tuple[str, int]]:
     )
 
 
-def _top_packages(entries: Sequence[ReportEntry]) -> str:
-    """The highest-scoring packages, each once, one per line: a package releasing many flagged
-    versions in the window is one item, with the version count."""
-    best: dict[str, tuple[float, str, int]] = {}
-    for entry in entries:
-        score, severity, count = best.get(entry.name, (float("-inf"), "", 0))
-        if entry.score > score:
-            score, severity = entry.score, entry.severity.value
-        best[entry.name] = (score, severity, count + 1)
-    ranked = sorted(best.items(), key=lambda kv: (-kv[1][0], kv[0]))[:TOP_PACKAGES]
-    return _lines(
-        [
-            f"{SEVERITY_MARK.get(severity, '⚪')} **{escape(name)}** · score {score:g}, "
-            f"{escape(severity.upper())}{f', {count} versions' if count > 1 else ''}"
-            for name, (score, severity, count) in ranked
-        ]
-    )
+def _top_items(found: Reported) -> str:
+    """The highest-scoring review items, one per line: the item's highest-scoring release,
+    and how many releases (and packages) it holds."""
+    ranked = sorted((*found.items, *found.joined), key=lambda i: (-i.score, i.earlier, i.key))
+    lines = []
+    for item in ranked[:TOP_ITEMS]:
+        lead = item.lead.entry
+        severity = item.severity.value
+        count, packages = len(item.releases), len(item.packages)
+        more = (
+            f", {count} releases" + (f" of {packages} packages" if packages > 1 else "")
+            if count > 1
+            else ""
+        )
+        earlier = ", joins an earlier day's item" if item.earlier else ""
+        lines.append(
+            f"{SEVERITY_MARK.get(severity, '⚪')} **{escape(lead.name)}** · score "
+            f"{item.score:g}, {escape(severity.upper())}{more}{earlier}"
+        )
+    return _lines(lines)
 
 
 def _lines(lines: Sequence[str], limit: int = MAX_FIELD) -> str:

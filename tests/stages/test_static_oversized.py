@@ -339,4 +339,4 @@ def test_gate2_sees_a_hookless_partial_read_as_partial() -> None:
         [TarEntry("package/package.json", manifest()), TarEntry("package/logo.png", png)]
     )
     tree = stream_tar_gz([tarball], PARTIAL_POLICY, strip_components=1).tree()
-    assert code_facts(tree).partial
+    assert code_facts(tree, {}).partial

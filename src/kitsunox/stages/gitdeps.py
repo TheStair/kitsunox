@@ -300,6 +300,7 @@ def analyse(
         install_sources,
         before.ref.version if before is not None else None,
         build_commands=gyp_commands,
+        previous_manifest=before.manifest if before is not None else None,
     )
     findings += [f for rule in CODE_RULES for f in rule.evaluate_code(code)]
     declared = scripts(snapshot.manifest)
@@ -362,9 +363,12 @@ class _Slot:
 
 def base_commit(change: Change, name: str, spec: GitHubSpec) -> str | None:
     """The commit the previous release pinned for the same dependency, when it pinned one by
-    full id in the same repository (a commit bump): the dependency's code is then compared
-    with it, as an update is with its previous release. A tag or branch then is not used: it
-    resolves to today's commit, not the one installed then."""
+    full id in the same repository (a commit bump, or the same commit): the dependency's code
+    is then compared with it, as an update is with its previous release. The same commit is
+    compared with itself, so nothing in it is new (step 4 W13b: `@dimm-city/dc-solo-rpg` 0.5.0
+    and 0.5.1 kept 0.4.0's pin and each was reported for its `prepare` as a new package's
+    hook). A tag or branch then is not used: it resolves to today's commit, not the one
+    installed then."""
     if change.previous is None:
         return None
     before = runtime_dependencies(change.previous.manifest).get(name)
@@ -541,7 +545,10 @@ class NpmGitDependencyLookup:
             why = "no package.json at that commit: npm can't install it"
             return found.model_copy(update={"unavailable": why})
         before = None
-        if base is not None and base != commit:
+        if base == commit:
+            # The commit the previous release pinned: its code, unchanged (step 4 W13b).
+            before = files
+        elif base is not None:
             try:
                 before = self._files(spec, base)
             except TransientFetchError as exc:

@@ -13,8 +13,8 @@ from kitsunox.evaluation.ledger import LIVE_DIR
 from kitsunox.evaluation.live import LiveReport, LogLine, Missed, live_paths
 from kitsunox.notify import MAX_TICK_LINES, TICKS_FILE, TickRecord, append_tick
 from kitsunox.reporting.daily import (
+    MAX_ITEMS,
     MAX_MISSES,
-    MAX_VERSIONS,
     _entry_lines,
     complete_days,
     day_inputs,
@@ -111,7 +111,7 @@ def test_a_day_counts_ticks_runs_releases_reports_and_disk(tmp_path: Path) -> No
     assert "  - failed steps: queue x1" in text
     assert "- Runs: 3, 2 with a report; **1 not chained**" in text
     assert "- Releases seen: 15,000 (3 packages skipped on the network" in text
-    assert "- Reported: 2 versions in 2 packages" in text
+    assert "- Reported: 2 releases (M1) in 2 review items (M2), 2 packages" in text
     assert "- Disk free: 896.0 GB at the last tick (lowest 895.0 GB)" in text
     assert text.count("`a@1.0.0`") == 1
     assert f"`a@1.0.0`: score 11, high (run `{run_id(1)}`, rank 1)" in text
@@ -123,7 +123,7 @@ def test_a_day_counts_ticks_runs_releases_reports_and_disk(tmp_path: Path) -> No
 def test_a_day_without_ticks_says_collection_was_down(tmp_path: Path) -> None:
     text = render_day(tmp_path, DAY)
     assert "- No tick ran: collection was down or not scheduled." in text
-    assert "## Reported versions\n\nNone." in text
+    assert "## Review items\n\nNone." in text
 
 
 def test_a_day_older_than_the_tick_log_says_its_tick_data_is_gone(tmp_path: Path) -> None:
@@ -147,7 +147,10 @@ def test_a_day_older_than_the_tick_log_says_its_tick_data_is_gone(tmp_path: Path
     write_report(tmp_path, make_report(run_id(3), report_entry(1, "a", "1.0.0", 9, Severity.HIGH)))
     text = render_day(tmp_path, DAY)
     assert "- Ticks: not known: tick data is no longer kept for this day (the tick log" in text
-    assert "- Runs: 1, 1 with a report\n" in text and "- Reported: 1 version in 1 package" in text
+    assert (
+        "- Runs: 1, 1 with a report\n" in text
+        and "- Reported: 1 release (M1) in 1 review item (M2), 1 package" in text
+    )
     assert "Ticks: 0" not in text
     # The day the log starts in, part-way through: said so.
     text = render_day(tmp_path, start.date())
@@ -195,12 +198,12 @@ def test_today_so_far_names_its_time(tmp_path: Path) -> None:
 def test_the_list_is_capped_and_says_how_many_were_left_out(tmp_path: Path) -> None:
     entries = [
         report_entry(i, f"p{i:03d}", "1.0.0", 100 - i * 0.5, Severity.LOW)
-        for i in range(1, MAX_VERSIONS + 8)
+        for i in range(1, MAX_ITEMS + 8)
     ]
     write_report(tmp_path, make_report(run_id(3), *entries))
     text = render_day(tmp_path, DAY)
-    assert f"Highest score first; the first {MAX_VERSIONS} of {MAX_VERSIONS + 7}." in text
-    assert "... and 7 more versions left out of this list." in text
+    assert f"Highest score first; the first {MAX_ITEMS} of {MAX_ITEMS + 7}." in text
+    assert "... and 7 more items left out of this list." in text
     assert "`p050@1.0.0`" in text and "`p051@1.0.0`" not in text
     assert len(text.encode()) < 40_000
 
@@ -464,3 +467,42 @@ def test_complete_days() -> None:
     assert complete_days(ticks, today, back=2) == [date(2026, 12, 12), date(2026, 12, 13)]
     assert complete_days(ticks, date(2026, 12, 10), back=7) == []  # the first day isn't over
     assert complete_days([], today, back=7) == []
+
+
+def test_a_day_counts_releases_m1_and_review_items_m2_side_by_side(tmp_path: Path) -> None:
+    """Step 4 W16 (decision 0036): one package's releases of the day are one item, a
+    follow-on joins its parent's item (an earlier day's: counted in M1, not in M2), and
+    an audit-only draw is counted in neither."""
+    append_tick(tmp_path / "state", tick(0))
+
+    def follow_on(entry: ReportEntry, previous: str) -> ReportEntry:
+        carried = Finding(
+            rule_id="correlate.follow-on",
+            rule_version=2,
+            severity=Severity.MEDIUM,
+            weight=3.0,
+            title="Same flagged code as a reported earlier release",
+            explanation="e",
+        )
+        return with_findings(entry, carried).model_copy(update={"previous_version": previous})
+
+    write_report(
+        tmp_path,
+        make_report(
+            run_id(0),
+            report_entry(1, "kx", "1.0.1", 9, Severity.HIGH),
+            report_entry(2, "kx", "1.0.2", 7, Severity.HIGH),
+            follow_on(report_entry(3, "old", "2.0.1", 6, Severity.MEDIUM), "2.0.0"),
+            report_entry(4, "drawn", "1.0.0", 3, Severity.MEDIUM).model_copy(
+                update={"via": "audit"}
+            ),
+        ),
+    )
+    text = render_day(tmp_path, DAY)
+    assert "- Reported: 3 releases (M1) in 1 review item (M2), 2 packages" in text
+    assert "  - 1 of the releases belong to items of earlier days" in text
+    assert "  - plus 1 only an audit draw reported (decision 0030), counted in neither" in text
+    assert "  - with 1 more release: `kx@1.0.2`" in text
+    assert "  - part of an item of an earlier day (a follow-on of an earlier report)" in text
+    assert "Reported only by an audit draw (decision 0030; not counted in M1 or M2):" in text
+    assert text.index("`kx@1.0.1`") < text.index("`old@2.0.1`") < text.index("`drawn@1.0.0`")

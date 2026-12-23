@@ -47,9 +47,9 @@ def forms(code: bytes, path: str = "setup.js") -> list[str]:
     ],
 )
 def test_user_wide_agent_configuration(code: bytes) -> None:
-    """Owner, 2026-11-09: install code writing skills, hooks, settings or MCP servers into
-    user-wide agent locations is unwanted (`@josetra/wacon`, `@karajan-family/code`,
-    `@ciandt-flow/flow-ai-obs`'s minified `dist/setup.js`)."""
+    """Install code writing skills, hooks, settings or MCP servers into user-wide agent
+    locations (`@josetra/wacon`, `@karajan-family/code`, `@ciandt-flow/flow-ai-obs`'s minified
+    `dist/setup.js`)."""
     assert forms(code) == ["agent"]
 
 
@@ -88,7 +88,7 @@ def test_v5_reading_agent_configuration_is_not_writing_it(code: bytes) -> None:
 
 
 def test_v5_an_installer_the_analysis_cannot_read_counts() -> None:
-    """`wkappbot-code@0.3.11` (unwanted): its postinstall runs its own CLI's `install`, which
+    """`wkappbot-code@0.3.11`: its postinstall runs its own CLI's `install`, which
     is not an install file, and names `~/.claude` only to read it (`unfollowed_installer`)."""
     code = (
         b"const home = os.homedir();\nif (existsSync(join(home, '.claude'))) remote = true;\n"
@@ -98,7 +98,7 @@ def test_v5_an_installer_the_analysis_cannot_read_counts() -> None:
 
 
 def test_v5_a_shell_rc_name_that_reaches_a_write() -> None:
-    """`coding-friend-cli@1.43.0` (unwanted): `getRcPath()` returns `join(home, ".zshrc")`,
+    """`coding-friend-cli@1.43.0`: `getRcPath()` returns `join(home, ".zshrc")`,
     and `ensureShellCompletion()`, hundreds of lines on, writes the completion block to it."""
     far = b"\n".join(b"const pad%d = %d;" % (i, i) for i in range(120))
     code = (
@@ -111,9 +111,8 @@ def test_v5_a_shell_rc_name_that_reaches_a_write() -> None:
 
 
 def test_shell_rc_path_and_system_packages() -> None:
-    """Owner, 2026-11-09: shell rc edits (`@xfe-repo/cli`, `tfv`), persistent PATH changes
-    (`@visual-z/xeno`) and system package installs (`streamgrab`, `@ohos-ports/zerox`) by an
-    install hook are unwanted."""
+    """Shell rc edits (`@xfe-repo/cli`, `tfv`), persistent PATH changes (`@visual-z/xeno`) and
+    system package installs (`streamgrab`, `@ohos-ports/zerox`) by an install hook."""
     rc = b"fs.appendFileSync(path.join(os.homedir(), '.zshrc'), line)\n"
     assert forms(rc) == ["shell-rc"]
     windows = b"execSync(`[Environment]::SetEnvironmentVariable('PATH', '${p}', 'User')`)\n"
@@ -142,7 +141,7 @@ def test_naming_a_package_manager_is_not_running_one(code: bytes) -> None:
 
 
 def test_an_agents_own_cli_installing_user_wide() -> None:
-    """`anolisa-tokenless@0.9.3` (unwanted): its install script runs `claude plugin install`."""
+    """`anolisa-tokenless@0.9.3`: its install script runs `claude plugin install`."""
     assert forms(b'"$CLAUDE_BIN" plugin marketplace add "$SRC"\n', "install.sh") == ["agent"]
     assert forms(b"claude mcp add --scope user kx -- node s.js\n", "install.sh") == ["agent"]
     assert forms(b'spawnSync("claude", ["plugin", "install", id])\n') == ["agent"]
@@ -185,41 +184,106 @@ def test_the_rule_reports_each_form_once_with_evidence() -> None:
     assert RULE.evaluate_code(hooked({"setup.js": b"run()\n"})) == ()
 
 
-def test_unchanged_install_code_counts_for_agent_installs_not_path_or_packages() -> None:
-    """v6 (round 8 R): the `agent` form counts on every version whose install code does it
-    (`@aswless_854771076/ai_short_studio_cli@0.1.236`, unwanted: an unchanged postinstall that
-    copies skills into `~/.codex/skills`); `path` and `system-package` need new or changed
-    install code."""
-    agent = b'const home = os.homedir()\nfs.cpSync(src, path.join(home, ".codex", "skills"))\n'
-    (finding,) = RULE.evaluate_code(hooked({"setup.js": agent}, base=True))
-    assert finding.rule_version == 7
-    assert [(e.path, e.line_start) for e in finding.evidence] == [("setup.js", 2)]
-    both = agent + b'execSync("sudo apt-get install -y git-lfs")\n'
-    (finding,) = RULE.evaluate_code(hooked({"setup.js": both}, base=True))
-    assert "user-wide configuration" in finding.explanation
-    assert "installs system packages" not in finding.explanation
-    assert [(e.path, e.line_start) for e in finding.evidence] == [("setup.js", 2)]
-    system = b'execSync("sudo apt-get install -y git-lfs")\n'
-    assert RULE.evaluate_code(hooked({"setup.js": system}, base=True)) == ()
-    path = b'execSync("setx PATH \\"%PATH%;C:\\\\kx\\"")\n'
-    assert RULE.evaluate_code(hooked({"setup.js": path}, base=True)) == ()
+def updated(
+    before: dict[str, bytes],
+    after: dict[str, bytes],
+    hook_before: str = "node setup.js",
+    hook_after: str = "node setup.js",
+) -> CodeChange:
+    """`kx@1.0.1` (`after`, `hook_after`) against `kx@1.0.0` (`before`, `hook_before`)."""
 
+    def tree(files: dict[str, bytes], hook: str) -> dict[str, bytes]:
+        return {"package.json": json.dumps({"scripts": {"postinstall": hook}}).encode(), **files}
 
-def test_unchanged_install_code_counts_for_shell_startup_writes() -> None:
-    """v7 (round 9 Q4): the `shell-rc` form counts on unchanged install code too. `botmux`
-    3.59.2-3.59.5 (unwanted) append a PATH line to the user's shell start-up files from a
-    global install's postinstall that is the same in every release."""
-    rc = b"echo 'export PATH=\"$HOME/.kx/bin:$PATH\"' >> ~/.bashrc\n"
-    (finding,) = RULE.evaluate_code(hooked({"install.sh": rc}, "sh install.sh", True))
-    assert finding.rule_version == 7
-    assert "shell start-up files" in finding.explanation
-    js = (
-        b"const home = os.homedir()\nconst rc = path.join(home, '.zshrc')\n"
-        b"fs.appendFileSync(rc, 'export PATH=\"$HOME/.kx/bin:$PATH\"\\n')\n"
+    snap = VersionSnapshot(
+        ref=PackageVersionRef(ecosystem="npm", name="kx", version="1.0.1"),
+        publish=PublishInfo(),
+        manifest={"scripts": {"postinstall": hook_after}},
     )
-    assert RULE.evaluate_code(hooked({"setup.js": js}, base=True)) != ()
-    read = b"const home = os.homedir()\nconst rc = fs.readFileSync(path.join(home, '.zshrc'))\n"
-    assert RULE.evaluate_code(hooked({"setup.js": read}, base=True)) == ()
+    return code_change(
+        snap, tree(after, hook_after), tree(before, hook_before), CACHE, install_sources, "1.0.0"
+    )
+
+
+AGENT = b'const home = os.homedir()\nfs.cpSync(src, path.join(home, ".codex", "skills"))\n'
+ZSHRC = b"fs.appendFileSync(path.join(home, '.zshrc'), 'export PATH=\"$HOME/.kx/bin:$PATH\"\\n')\n"
+SYSTEM = b'execSync("sudo apt-get install -y git-lfs")\n'
+PATH = b'execSync("setx PATH \\"%PATH%;C:\\\\kx\\"")\n'
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        AGENT,  # v6-v7 counted this on unchanged code (`ALWAYS_FORMS`)
+        b"const home = os.homedir()\n" + ZSHRC,  # v7 likewise (`shell-rc`)
+        SYSTEM,
+        PATH,
+    ],
+)
+def test_v8_unchanged_install_code_gives_nothing(code: bytes) -> None:
+    """v8 (step 4 W12): no form counts when installing the version runs exactly what its
+    previous release ran (`install_unchanged is True`); v6-v7 kept `agent` and `shell-rc`."""
+    assert RULE.evaluate_code(hooked({"setup.js": code})) != ()  # fires with no base
+    change = hooked({"setup.js": code}, base=True)
+    assert change.install_unchanged is True
+    assert RULE.evaluate_code(change) == ()
+    script = b"echo 'export PATH=\"$HOME/.kx/bin:$PATH\"' >> ~/.bashrc\n"
+    assert RULE.evaluate_code(hooked({"install.sh": script}, "sh install.sh")) != ()
+    assert RULE.evaluate_code(hooked({"install.sh": script}, "sh install.sh", True)) == ()
+    # A hook that is only a command line, the same in both releases.
+    rc = "echo 'source ~/.kx/env' >> ~/.zshrc"
+    assert RULE.evaluate_code(hooked({}, rc)) != ()
+    change = hooked({}, rc, True)
+    assert change.install_unchanged is True
+    assert RULE.evaluate_code(change) == ()
+
+
+def test_v8_an_agent_installer_that_adds_a_zshrc_write_fires() -> None:
+    """The brief's pair: the unchanged agent installer gives nothing; the same installer with a
+    newly added `~/.zshrc` write is changed install code, and every form it does counts."""
+    assert RULE.evaluate_code(updated({"setup.js": AGENT}, {"setup.js": AGENT})) == ()
+    change = updated({"setup.js": AGENT}, {"setup.js": AGENT + ZSHRC})
+    assert change.install_unchanged is False
+    (finding,) = RULE.evaluate_code(change)
+    assert (finding.rule_id, finding.rule_version, finding.severity, finding.weight) == (
+        "npm.install-persistence",
+        8,
+        Severity.MEDIUM,
+        3.0,
+    )
+    assert "user-wide configuration" in finding.explanation
+    assert "shell start-up files" in finding.explanation
+    assert [(e.path, e.line_start) for e in finding.evidence] == [
+        ("setup.js", 2),
+        ("setup.js", 3),
+    ]
+    assert finding.explanation.startswith(
+        "Install code that changed (or is new) changes the user's machine beyond the project."
+    )
+    assert finding.explanation.endswith("Installing it no longer runs exactly what 1.0.0 ran.")
+    assert "nwanted" not in finding.explanation + finding.title
+    assert "0015" not in finding.explanation
+
+
+def test_v8_a_changed_hook_command_with_the_same_files_counts_every_form() -> None:
+    """v1-v7 compared the install files only: a changed hook command with the same files read
+    as unchanged and kept `agent` and `shell-rc` only. W10's fingerprint covers the hook
+    commands, so `system-package` and `path` count too."""
+    files = {"setup.js": AGENT + SYSTEM + PATH}
+    change = updated(files, files, "node setup.js", "node setup.js && node setup.js --again")
+    assert change.install_unchanged is False
+    (finding,) = RULE.evaluate_code(change)
+    for text in ("user-wide configuration", "installs system packages", "PATH persistently"):
+        assert text in finding.explanation
+
+
+def test_v8_a_new_package_or_no_base_reads_in_full() -> None:
+    """None (no base) and a new package count like changed install code; the text says why."""
+    (finding,) = RULE.evaluate_code(hooked({"setup.js": AGENT}))  # no base tree
+    assert finding.explanation.endswith("could not be compared with 1.0.0's.")
+    new = hooked({"setup.js": AGENT}).model_copy(update={"previous_version": None})
+    (finding,) = RULE.evaluate_code(new)
+    assert finding.explanation.endswith("A new package: no earlier release to compare with.")
 
 
 def test_script_text_keeps_its_lines() -> None:
@@ -276,7 +340,7 @@ def test_a_command_string_only_shown_or_kept_as_data_is_not_an_install(code: byt
         b'execSync(p === "darwin" ? "brew install x" : "sudo apt-get install -y x")\n',
         b'const cmd = "sudo apt-get install -y ghostscript";\nexecSync(cmd)\n',
         b'console.log(execSync("brew install x").toString())\n',  # printed, but run first
-        # `gebangautoupload@1.1.4`, `streamgrab@1.3.4` (unwanted): argument lists
+        # `gebangautoupload@1.1.4`, `streamgrab@1.3.4`: argument lists
         b'warn("Install: brew install python");\nrun("sudo", ["apt-get", "install", "-y", "x"])\n',
         b"const r = spawnSync('brew', ['install', ...packages], { stdio: 'inherit' })\n",
         # `free-anthropic-claude@5.0.3` (vm-day1): a command string in an argument list
@@ -291,7 +355,7 @@ def test_a_command_the_install_code_may_run_still_counts(code: bytes) -> None:
 @pytest.mark.parametrize(
     ("code", "path"),
     [
-        # `signoff-cli`, `dsh-signoff` (unwanted, owner 2026-11-10): `lib/bootstrap.js`
+        # `signoff-cli`, `dsh-signoff`: `lib/bootstrap.js`
         (b'spawnSync("git", ["config", "--global", "core.hooksPath", d], {})\n', "b.js"),
         (b"execSync('git config --global core.hooksPath ~/.kx/hooks')\n", "b.js"),
         (b"execSync(`git config --system credential.helper ${helper}`)\n", "b.js"),
@@ -309,8 +373,8 @@ def test_a_command_the_install_code_may_run_still_counts(code: bytes) -> None:
     ],
 )
 def test_changing_the_global_git_configuration(code: bytes, path: str) -> None:
-    """v3 (owner, 2026-11-10: a silent system or user setting change at install is unwanted):
-    a global or system git setting that runs code or redirects data in every repository."""
+    """v3: a global or system git setting that runs code or redirects data in every
+    repository."""
     assert forms(code, path) == ["git-config"]
 
 
@@ -413,6 +477,6 @@ def test_the_hook_command_line_changing_git_globally() -> None:
 def test_the_rule_names_the_git_change() -> None:
     code = b'spawnSync("git", ["config", "--global", "core.hooksPath", dir])\n'
     (finding,) = RULE.evaluate_code(hooked({"setup.js": code}))
-    assert finding.rule_version == 7
+    assert finding.rule_version == 8
     assert "global git configuration" in finding.explanation
     assert finding.evidence[0].path == "setup.js"

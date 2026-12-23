@@ -35,6 +35,7 @@ from kitsunox.core.models import (
 )
 from kitsunox.core.run import RunManifest
 from kitsunox.core.scoring import GENERIC_LOW, GENERIC_LOW_CAP, combine, score
+from kitsunox.reporting.items import manifest_repository
 from kitsunox.stages.correlate import CORRELATE_INFO, CandidateFile
 from kitsunox.stages.correlate import STAGE_ID as CORRELATE_STAGE
 from kitsunox.stages.repo import ReleaseSource
@@ -125,6 +126,14 @@ class ReportEntry(Record):
         description="How enforce mode would reach this report (`StageDecision.via`, decision "
         "0030): through the funnel, the follow-on pass, or only an audit draw. None: Stage 4 "
         "ran before the funnel.",
+    )
+    repository: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The repository the release's own manifest names, normalised "
+        "(`reporting.items.manifest_repository`): review items join releases of one "
+        "repository with identical deciding evidence (decision 0036). None: none named, or a "
+        "report written before step 4 W16.",
     )
 
 
@@ -227,12 +236,13 @@ def write_report(run_dir: Path, report: Report) -> Path:
 def score_rule(entry: ReportEntry) -> str:
     """How `entry.score` adds up, in words: the cap on LOW findings is named when it applied.
     A report written before the cap (Stage 4 version 7) has the plain sum; one written from
-    version 7 to 28 capped every rule with only LOW findings, not just the generic ones."""
+    version 7 to 28 capped every rule with only LOW findings, not just the generic ones, as
+    `scoring.LOW_ONLY_MODE` `J` does (and `K2` without two account signals)."""
     plain = "Each rule counts once, at its largest weight"
     if sum(t.weight for t in entry.score_terms) <= entry.score:
         return f"{plain}."
-    terms = ((t.rule_id, t.severity == Severity.LOW, t.weight) for t in entry.score_terms)
-    if math.isclose(combine(terms), entry.score):
+    terms = [(t.rule_id, t.severity == Severity.LOW, t.weight) for t in entry.score_terms]
+    if math.isclose(combine(terms, mode="0028"), entry.score):
         generic = ", ".join(sorted(GENERIC_LOW))
         return (
             f"{plain}; the generic Stage 2 rules ({generic}) with only LOW findings together "
@@ -297,6 +307,7 @@ def _entry(rank: int, candidate: Candidate) -> ReportEntry:
         stages=tuple(stage_of(f.rule_id) for f in findings),
         links=_links(candidate),
         via=_stage4(candidate).via,
+        repository=manifest_repository(new.manifest),
     )
 
 

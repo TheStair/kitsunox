@@ -29,6 +29,7 @@ from kitsunox.core.models import (
 )
 from kitsunox.core.run import DataDir, RunManifest
 from kitsunox.core.watchlist import WatchEntry, Watchlist
+from kitsunox.ecosystems.npm.packument import Packument
 from kitsunox.ecosystems.npm.registry import packument_key, packument_url
 from kitsunox.ecosystems.npm.rules.correlate import INTEL_RULE_IDS, INTEL_RULES
 from kitsunox.evaluation.labels import AffectedRange, LabelSet, MalwareLabel
@@ -47,6 +48,7 @@ from kitsunox.stages.intel import (
     TRIAGE_INFO,
     NpmDependencyLookup,
     dependency_cap,
+    dependency_record,
     intel,
     registry_records,
     run_watchlist,
@@ -260,6 +262,61 @@ def test_dependency_lookup_replays_byte_identically(tmp_path: Path, router: Rout
     recorded_json = json.loads(correlate_json)
     recorded_json["intel"]["dependency_lookups"]["requests"] = 0
     assert json.loads((tmp_path / "run" / CORRELATE_INFO).read_bytes()) == recorded_json
+
+
+def test_a_stub_only_dependency_is_missing_end_to_end(tmp_path: Path, router: Router) -> None:
+    """Step 4 W17: the registry answers 200 with only a `0.0.0-stage` stub, created by the
+    dependent's own account. Stage 1 reports it as missing (it was FOUND, v4 saw nothing),
+    Stage 4 reports the version, and a replay of the recorded lookup reads the same."""
+    stamp = (DEP_AS_OF - timedelta(hours=2)).isoformat()
+    router.add_json(
+        packument_url("payload-dep"),
+        {
+            "name": "payload-dep",
+            "maintainers": [{"name": "me"}],
+            "time": {"created": stamp, "modified": stamp, "0.0.0-stage": stamp},
+            "versions": {
+                "0.0.0-stage": {
+                    "name": "payload-dep",
+                    "version": "0.0.0-stage",
+                    "stub": True,
+                    "_npmUser": {"name": "me"},
+                    "maintainers": [{"name": "me"}],
+                }
+            },
+        },
+    )
+    candidates = [dependent("wrapper", "payload-dep")]
+    recorded, snapshot, info = run_dependencies(tmp_path, candidates, router.client())
+    assert (info["found"], info["missing"]) == (1, 0)
+    (result,) = recorded
+    (found,) = (f for f in result.findings if f.rule_id == "npm.dependency.missing")
+    assert found.severity is Severity.MEDIUM and found.rule_version == 5
+    assert "`payload-dep` (only registry placeholders: 0.0.0-stage)" in found.explanation
+    assert not any(f.rule_id == "npm.dependency.fresh-foreign" for f in result.findings)
+    assert result.history[-1].forwarded
+    replayed, _, _ = run_dependencies(tmp_path, candidates, offline(), snapshot=snapshot)
+    assert replayed == recorded
+
+
+def test_an_unpublished_dependency_records_when() -> None:
+    """Step 4 W17: npm keeps an unpublished package's version times and says when it went."""
+    when = "2026-12-18T02:10:50.808Z"
+    times: dict[str, Any] = {
+        "created": "2026-12-18T02:06:34.053Z",
+        "0.0.1": "2026-12-18T02:09:14.026Z",
+        "unpublished": {"time": when, "versions": ["0.0.1"]},
+    }
+    doc: dict[str, Any] = {"name": "gone", "time": times}
+    record = dependency_record(Packument(doc, expected_name="gone"))
+    assert record.unpublished_at == datetime(2026, 12, 18, 2, 10, 50, 808000, tzinfo=UTC)
+    assert [(v.version, v.accounts, v.placeholder) for v in record.versions] == [
+        ("0.0.1", (), False)
+    ]
+    listed = {**doc, "versions": {"0.0.1": {"name": "gone"}}}
+    assert dependency_record(Packument(listed, expected_name="gone")).unpublished_at is None
+    broken = {**doc, "time": {**times, "unpublished": "yes"}}
+    assert dependency_record(Packument(broken, expected_name="gone")).unpublished_at is None
 
 
 def test_dependency_network_failure_is_not_evaluated(tmp_path: Path, router: Router) -> None:

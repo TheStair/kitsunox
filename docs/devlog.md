@@ -2,6 +2,361 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W17: a dependency npm can't install is missing, stub or not
+
+**Stage(s):** Stage 1 intel (`npm.dependency.missing` v5, `npm.dependency.fresh-foreign` v5,
+the dependency record).
+**Context:** The one live OSV-labelled miss in the step-4 window,
+`tailwind-animated-css-plugin@3.2.9` (MAL-2026-22015), was the Tailwind-wrapper campaign again,
+with one change: its payload `postcss-animated-css-plugin` was not a 404 but a `0.0.0-stage`
+staged-publishing stub, created by the wrapper's own account 1.9 minutes earlier. The registry
+answered 200, so `npm.dependency.missing` saw a package that exists, and `fresh-foreign` saw
+the same account on both sides and stayed quiet. `^1.0.4` could never be installed. Its
+unlabelled twin `tailwind-animated-css@3.2.7` had the same shape and was still `latest`.
+
+### Decisions
+- **"Missing" means "npm can't install it", not "404".** A found dependency counts when, by
+  the run's `as_of`, it has only registry placeholders or nothing, was unpublished as a whole,
+  or has no version in the declared range (`ranges.max_satisfying`, loose, as npm). Same rule
+  id, version 5: it is the same detection (a wrapper waiting for its payload), refined.
+- **A shared account doesn't clear it.** That is what hid the live miss; the same account
+  creating the stub and the wrapper is the campaign's signature, not an alibi.
+- **Placeholders are nobody's work** (`fresh-foreign` v5): their accounts no longer count as
+  the dependency's, and a dependency with nothing installable is left to `missing`, as a 404
+  is. `name-embeds-popular` keeps its account check as it was (out of scope; `missing` covers
+  that case).
+- **The record gains a placeholder flag** (`DependencyVersion.placeholder`, the brief's
+  contract change) **and `DependencyRecord.unpublished_at`** (not in the brief): a wholly
+  unpublished package lists no version but keeps its version times, and only npm's
+  `time.unpublished.time` says whether that happened before `as_of`. Without it, the
+  `oxstyle` sibling edges (unpublished platform builds) were invisible, and counting every
+  unlisted version as gone would fire in DataDog evaluations, which look packuments up
+  months after the takedown.
+- **What it can't see, on purpose:** a tag (`latest`) is satisfied by any installable
+  version (no dist-tags in the record); a single unlisted version still counts as installable
+  (no time for its removal); Stage 4's `npm.undeclared.missing` still needs a 404.
+
+### Evaluation snapshot
+- 27 copied runs (26.15 feed-hours, 674 releases with dependency lookups), the dependency
+  rules re-run with each run's recorded lookups, W16 against W17: 30 newly uninstallable
+  edges, **2 MEDIUM (both Tailwind wrappers, now reported: score 0 -> 3 in a full offline
+  analysis) and 28 siblings INFO** (the brief's 28). 0 MEDIUM+ lost.
+- Cost: 2 items, 2.1 a day on the 24-run window, 1.8 on all 27 runs (brief: <= 2), both the
+  target campaign. Four step-3 runs: 0.
+- DataDog `baseline-1217` (pinned lookups): no MEDIUM+ change on either half; tuning-half gain
+  0, loss 0. The DataDog lookups were pinned long after the attacks, so this rule's DataDog
+  gain can't be measured there (the design said so).
+
+### Open questions / next steps
+- The window figure is 2.08 items a day against a budget of 2, carried by the campaign itself;
+  one more benign placeholder edge a day would cost a report. Watch it after deploy.
+- Notes: `/srv/kitsunox/notes/step4/w17.md` (VM).
+
+## 2026-12-19: step 4 W16: the review item is what the reviewer counts
+
+**Stage(s):** Report (queue, daily summary, notifications, viewer); no detection change.
+**Context:** Step 4 measures noise as M2, review items a day, and the replay counted it since
+W2, but the queue grouped by package over 7 days, the daily summary listed versions, and
+Discord said "N versions to review". The brief's item W16 makes the review item the unit
+everyone sees ([decision 0036](decisions/0036-review-item-unit.md)).
+
+### Decisions
+- **One joining module.** `reporting/items.py` holds the fingerprint, the repository and the
+  union-find the replay already used (moved out of `replay_summary.py`, which now calls it),
+  plus `reported()`, which counts a set of reports as M1 and M2. The queue, the daily
+  summary, the tick and daily notifications and the viewer use it, so an item in the queue is
+  an item in M2.
+- **The repository comes from the release's own manifest** (`ReportEntry.repository`, new and
+  optional), not `links.repository`, which falls back on the packument's top-level value.
+  Older reports have none and join by package, day and follow-on only.
+- **The queue is schema 2:** one entry per item, with its day, packages and (when it spans
+  packages) repository; each version names its package and, for a follow-on, the version it
+  repeats. Verdict forms stay per version, and the package-wide form becomes one form per
+  package: the server's "one form, one package" check stays as it was.
+- **A day's summary counts a follow-on of an earlier day's report on that day** (it is in M1,
+  not M2, and said so). A MEDIUM follow-on is only ever given when its parent was reported, so
+  a parent missing from the day's reports was reported earlier.
+
+### Challenges
+- **Two honest counts on the same runs.** The four step-3 runs at W15 give 22 items in the
+  replay (131.1 a day), and the queue over the same reports gives 22 too. Read as one day's
+  summary they give 14 new items: 13 of their 27 releases are follow-ons of releases reported
+  before the first of the four runs. The replay counts what its window can see (an upper bound
+  at its first run); the daily summary attributes it to the parent's day. Both are written down
+  so the numbers aren't compared with each other.
+
+### Evaluation snapshot
+- No finding, score or decision changed: `replay summary ws-w15 --against ws-w14` with the W16
+  code is identical to W15's, field by field (timings aside).
+- M1 and M2 side by side, replay of the four step-3 runs: **160.9 releases and 131.1 items a
+  day** (brief: about 150-200 and 105-135 without J: met).
+- 24-run window at W15's cut: 180 releases (185.8 a day) -> 148 package-day items -> 145 with
+  follow-ons -> **140 items, 144.5 a day** with the repository fold (fingerprints from the live
+  evidence of the rules the cut kept: an approximation). Above the brief's 105-135 by 9.5 a day.
+
+### Open questions / next steps
+- Checkpoint 2 (full replay, full DataDog run): if M2 stays over 100, the levers (J, K2, W)
+  and their measured costs go to the owner. Notes: `/srv/kitsunox/notes/step4/w16.md` (VM).
+
+## 2026-12-19: step 4 W14: the LOW-only path (`npm.publisher.unfamiliar` v3, owner question 2)
+
+**Stage(s):** Stage 1 (`npm.publisher.unfamiliar` v3), Stage 4 scoring (`LOW_ONLY_MODE`).
+**Context:** Decision 0028 (step 3, the owner's request) lets LOW findings outside the generic
+Stage 2 regexes count in full, so a takeover's metadata signals can report together. In the
+24-run window those LOW-only reports were mostly CI releases: 13 of the 14 reports carrying
+`npm.publisher.unfamiliar` were published by `GitHub Actions` through trusted publishing,
+whose publisher is never a listed maintainer. The design offered two wider levers, J (cap
+every LOW-only rule, as before 0028) and K2 (keep 0028 only with two account signals), for the
+owner to choose.
+
+### Decisions
+- **v3: no finding on trusted publishing with provenance.** Both are the registry's record; a
+  stolen token can make neither. Trusted publishing without provenance (`@agentgates/cli`)
+  still fires, as the brief asks. The previous release's publisher doesn't matter.
+- **0028 stays; J and K2 are one constant, `scoring.LOW_ONLY_MODE`, not switched.** `score`
+  and `combine` take the mode (the old `cap_every_low` flag became mode `J`), `eval redecide
+  --low-only-mode` measures it, and a hypothesis property holds `J <= mode <= 0028`. K2 counts
+  an account rule at any severity above INFO, so a MEDIUM downgrade is a signal too.
+- **Measured with real replays per mode**, not only re-decisions: the mode also moves gate 1
+  and the funnel's signal bar, which a re-decision of Stage 4 alone would miss. The replay
+  used frozen copies of the tree with the constant set to each mode, and warm Stage 2/3
+  caches from `ws-w13` (W14 changes neither stage).
+
+### Challenges
+- **DataDog has hijacked-CI samples.** 6 malicious samples (2 tuning, 4 held out) were
+  published by trusted publishing with provenance and carry this rule. None changes outcome:
+  removing the rule everywhere drops 0 samples, and gate 1 re-run without it loses none.
+  Provenance stays a baseline signal, not an all-clear (threat model).
+- **Float order.** The new properties compare scores summed in different orders (weights such
+  as 0.3); the explore profile found a last-bit difference in the existing 0028 property too.
+  Comparisons now allow 1e-9.
+
+### Evaluation snapshot
+- 24-run window on top of W13 (201 releases, 207.5 a day): v3 **190 (-11)**; then J 149
+  (-41), K2 168 (-22). Without v3, J -52 and K2 -22 (the brief: about -45 and -22). None of
+  the removed releases carries an OSV label.
+- Replay of the four step-3 runs: v3 removes `byrote@0.2.1`, **M1 184.8 -> 178.8, M2 155 ->
+  149 a day**; the rule fires on 79 versions instead of 282. J and K2 change no further report there (the runs' one LOW-only report is
+  v3's), but move the shadow gates of 81 and 63 unreported versions.
+- DataDog (step 3's dump, W11/W12 cuts): v3 0 lost; J and K2 each 4 tuning-half `esoftplay`
+  follow-ons, 0 held out, 0 OSV-labelled.
+
+### Open questions / next steps
+- Owner question 2: switch to K2 (-22 window releases, about -23 a day; keeps the takeover
+  shape) or J (-41, about -42 a day; drops it), or keep 0028. A switch should also bump
+  `correlate.STAGE_VERSION` and the gates' fingerprint: both decide with `score`. Notes: `/srv/kitsunox/notes/step4/w14-low-only.md` (VM).
+
+## 2026-12-19: step 4 W13: misfire fixes, one rule at a time
+
+**Stage(s):** Stages 1-4 (one rule per commit: `npm.dependency.missing` v4,
+`npm.git-dependency` v3, `npm.install-download` v8, `agent.hostile-instructions` v2,
+`npm.canary-callback` v2, `code.function-constructor` v2 with extractor v12,
+`static.exfil-endpoint` v12, `npm.install-script-changed` v8).
+**Context:** After W11/W12 the remaining repeat reports were single rules misfiring on one
+shape each (a publish bug, an unchanged git pin, a documentation comment, an SDK constant,
+a sandbox that blocks `AsyncFunction`, a script template, re-hashed bundle chunks). Each fix
+has a fixture from the live false positive and an inert malicious twin that still fires.
+
+### Decisions
+- **a**: an `npm:` alias whose target parses as a version or range (`npm:^0.108.5`) is INFO
+  "malformed alias (publish bug)"; the Tailwind-campaign rule itself is not demoted.
+- **b**: a git dependency pinned to the commit the previous release pinned is compared with
+  itself (no second fetch), so its hook is not "new".
+- **d**: `# ` comments masked, `/releases/tag/` pages are not downloads, `[exe]` only for a
+  shipped or downloaded path (`CodeChange.shipped`), `[npx]` only on the install path.
+- **e**: concealment needs a harmful object (credentials, safeguards, sending, deleting);
+  plain "don't tell the user X" is LOW, weight 1.
+- **f**: in JavaScript the callback must be reached by a network call that runs at load
+  (`lang.at_load.network_calls`), and the host must not be in a comment.
+- **g**: the live cause was not a literal body but misattributed references: a `let` in
+  sibling `try` blocks, a destructured arrow parameter and a `catch` parameter with the same
+  name all counted as uses of the constructor. Block scope and shadowing now apply, and a
+  variable called only with short constant code is exempt like the direct call.
+- **h**: a URL inside an escaped template with an escaped `\${` (code the package writes out
+  as text) takes the LOW path beside `_example_value`.
+- **i**: content-hash chunk names are volatile, and a renamed newly run file is compared with
+  the file it replaced.
+- **j**: traced both residual `npm.undeclared.missing` reports. `pimbuddy-log@1.0.0` is the
+  shape the rule is for (an unpublished name required at load): no change.
+  `@ohos-ports/modern-js-doc-plugin-preview` has a cause (`local_paths` counts a
+  `path.join(__dirname, …)` handed to a doc builder as a load), but the fix changes what
+  Stage 3 reads for every load- and install-following rule; left as an open issue.
+
+### Challenges
+- **c lost a DataDog sample.** Making `npm.install-hook` LOW for an update whose hooks only
+  print (`ny-cli@8.0.0`) dropped `shoal-cli@0.4.5` on the tuning half: its only report-making
+  finding is the HIGH hook for exactly such a message change. Found by the real-code run on
+  the 1,144 tuning samples that carry a W13 rule.
+  - **Resolution:** c dropped (kept on the local branch `w13-with-c`); a print-only hook
+    change on an update stays HIGH. Re-run without c, `shoal-cli@0.4.5` is caught again.
+  - **Why it worked:** c's gain was one release in 24 runs; the acceptance is no DataDog loss.
+- **Offline measurement gaps.** Six window releases had no tarball or git archive in the
+  replay copy; @plannotator/opencode ×4 (e) and dc-solo-rpg 0.5.0/0.5.1 (b) are modelled from
+  their recorded evidence (the plannotator sentence checked against the v2 function).
+- **A malicious sample lost a finding (not a report).** `os-ulid-void@3.0.2` (DataDog) lost
+  its `[exe]` install-download finding: `wscript.exe` run by a logon scheduled task is a PATH
+  program, as the brief asked. It stays caught (install-script-code, repo HIGH); the line is
+  logon persistence, which `npm.install-persistence` does not cover yet.
+
+### Removed / abandoned
+- **W13c (`npm.install-inert` v2, print-only update hooks)**: built, tested, measured, then
+  dropped for the DataDog loss above.
+
+### Evaluation snapshot
+- 24-run window, on top of W12's cut (247 releases): **−46 releases (255.0 → 207.5 a day),
+  14 packages**; by part a −25, b −2, d 0, e −5, f −6, g −1, h −1, i −6; 0 added.
+- Offline replay of the four step-3 runs against W12: M1 35 → 31 (209 → 185 a day), M2 30 →
+  26 (179 → 155 a day), 4 removed (g, e, i, h), 0 added, no labelled release.
+- DataDog: tuning half **0 lost** to W13 (1,128 of 1,144 carriers caught; the 15 others are
+  W11's 14 esoftplay and c's `shoal-cli`, now restored); held-out **0** by a redecide bound
+  (no look); 0 OSV-labelled. Details: `notes/step4/w13.md` on the VM.
+
+### Open questions / next steps
+- The `path.join` load-following cause behind j; logon persistence (`schtasks /sc ONLOGON`)
+  in `npm.install-persistence`; checkpoint 2 replays all copied runs.
+
+## 2026-12-19: step 4 W12: `npm.install-persistence` reports a change too
+
+**Stage(s):** Stage 3 (`ecosystems/npm/rules/install_persistence.py`, v8).
+**Context:** After W11 the second-largest repeat source was `npm.install-persistence`, whose
+`agent` and `shell-rc` forms fired on every version that ships an agent-skill installer or a
+shell-completion postinstall, changed or not (`ALWAYS_FORMS`, from the retired "unwanted"
+ruling). Option E of the brief: the same input as W11, W10's `install_unchanged`.
+
+### Decisions
+- **No finding, any form, when `CodeChange.install_unchanged is True`** ([decision 0035,
+  addendum](decisions/0035-install-code-change-not-state.md)). `ALWAYS_FORMS` and the
+  file-only `ONLY_WHEN_CHANGED` deleted: a hook command that changed with the same files was
+  "unchanged" to v7 and now counts with every form (0 such cases on the replay).
+- **One reason sentence for both install rules** (`install_persistence.install_change`, which
+  `npm.install-download` now imports; its text is the same, so no version bump there).
+- **Text rewritten** without "unwanted" or the 0015 ruling, in the rule, its comments and its
+  tests.
+
+### Challenges
+- **The brief's acceptance numbers disagree.** "−57 ± 5 releases (about 256 a day)": its own cut
+  table gives 314 → 248 (−66), which is 256 a day; −57 is W11's count on the four-run replay.
+  Measured −67 (247, 255 a day): met against the table and the per-day figure, missed against
+  "−57 ± 5" as written. Reported both ways, nothing tuned.
+- **Hook-only persistence is not carried as a follow-on.** Its evidence path is
+  `package.json:scripts.<hook>` (a file span), which the follow-on lookup never finds among the
+  tarball's files. Since v8 such a hook repeated unchanged is reported only on the release that
+  added it. Left for Stage 4 (not this rule's change).
+
+### Evaluation snapshot
+- 24-run window: 314 → 247 releases (−67; 324 → 255 a day). 12 of them were in the judged
+  sample, all benign.
+- Offline replay of the four step-3 runs against W11: M1 42 → 35 (250 → 209 a day), M2 37 →
+  30 (221 → 179 a day), 7 removed, 0 added.
+- DataDog: held-out −2 (`securegate-cli-tool`, by redecide: loss counts, no look), tuning half
+  0 (23 of 23 carriers still caught with the v8 code), 0 OSV-labelled. Details:
+  `notes/step4/w12.md` on the VM.
+
+### Open questions / next steps
+- W13's misfire fixes next; checkpoint 2 replays all copied runs.
+
+## 2026-12-19: step 4 W11: `npm.install-download` reports a change, not a state
+
+**Stage(s):** Stage 3 (`ecosystems/npm/rules/install_download.py`, v7).
+**Context:** `npm.install-download` fired on every version whose install code downloads, changed
+or not, under the retired "unwanted" ruling (decision 0015, retired by 0031). In the 24-run
+window it alone decided 72% of reports, and in 96.8% of those the install code was the
+previous release's (316 reports from one `npx only-allow pnpm` burst). Option A of the brief:
+fire only on new or changed install code, by W10's single definition.
+
+### Decisions
+- **No finding when `CodeChange.install_unchanged is True`** ([decision
+  0035](decisions/0035-install-code-change-not-state.md)). None (no base, a partial base, install
+  code not read whole) and False read as before; a new package too. The explanation says which.
+- **`ONLY_WHEN_CHANGED` deleted** with its file-only comparison: it would have read a hook whose
+  command changed (`npx only-allow pnpm` → `npx evil-pkg`) with the same files as unchanged.
+  W10's fingerprint covers hook commands, registry hooks and gyp commands.
+- **Dropped, not demoted to LOW**: the evidence is on the report of the release that added or
+  changed the download; a LOW would still feed the generic LOW score and the queue.
+- **Text rewritten** without "unwanted" or the 0015 ruling (module, `exe` form, title).
+
+### Challenges
+- **`eval redecide` undercounts this cut (10 vs 14 on DataDog).** It re-decides with the
+  stored repository comparison, but Stage 4 compares the repository only for a flagged version
+  (`correlate.wants_repo`); without the install-download MEDIUM, four more `esoftplay` releases
+  lose their `repo.*` LOW findings and drop to score 4.
+  - **Resolution:** measured with the real code on the tuning half (`eval run --subset tune`
+    on the 461 samples carrying the rule): −14, all `esoftplay`, 0 OSV-labelled. Noted for
+    W12/W13, which plan to use redecide for removals.
+- **The 24-run baseline replay was never run** (W2 open issue), so the 24-run acceptance is a
+  re-decision of the window's reports with Stage 3's flag, not a replay.
+
+### Evaluation snapshot
+- 24-run window: 1,033 → 314 reported releases (−719, 1,066 → 324 a day); identical to the
+  brief's blob-comparison estimate, release for release.
+- Offline replay of the four step-3 runs against W10: M1 99 → 42 (590 → 250 a day), M2 71 →
+  37 (423 → 221 a day), 57 removed, 0 added.
+- DataDog: tuning half −14 (`esoftplay`), 0 OSV-labelled; held-out: no sample carries the rule
+  on unchanged install code under step 3's gate-2 definition (3 partial reads unknown; no look).
+  Details: `notes/step4/w11.md` on the VM.
+
+### Open questions / next steps
+- Blind spot (decision 0035): a payload swapped behind an unchanged URL is not seen; v6 only
+  repeated the report and never read the payload either.
+- W12 does the same for `npm.install-persistence`'s `ALWAYS_FORMS`.
+
+## 2026-12-19: step 4 W10: one definition of "install code unchanged"
+
+**Stage(s):** the funnel (`stages/funnel.py`: `install_fingerprint`, gate 2's `CodeDiff`),
+Stage 2's gate wiring (`stages/static.py`), Stage 3 (`stages/ast.py`:
+`CodeChange.install_unchanged`), the evaluation's gate inputs (`funnel_eval`, `redecide`).
+**Context:** W11 and W12 cut `npm.install-download` and `npm.install-persistence` to new or
+changed install code. They need one answer to "is this release's install code its previous
+release's?", computed where the rules run. Gate 2's `install-code:unchanged` stratum can't be
+read for it: gate 2 returns `signal` first, so the stratum is missing on exactly the releases
+that have other signals. No rule reads the new field yet; no finding changes.
+
+### Decisions
+- **`funnel.install_fingerprint(tree, manifest, install_entries)`**: the SHA-256 of the install
+  sources' hashes, the tarball's hook commands, the gyp commands and the registry's hooks.
+  Gate 2's `code_diff` and Stage 3 both compare fingerprints; Stage 3 works the base's out once
+  and keeps it in its `Reading` next to the profiles. None: a new package, no base (unavailable,
+  or read partially for a version read whole: decision 0021 unchanged), or install code not
+  read whole.
+- **A partial read has a fingerprint when its install code was all kept** (changed from the
+  brief, which said a partial base gives None). The trace of the brief's no-base cases showed
+  every one (`@exla/rudder` 5.19.2 and 5.19.3, `@strvmarv/total-recall` 4.12.0,
+  `@zogien/native-sdk` 0.11.1-fork.11) was a hooked package over 32 MB read partially, version
+  and base both, not a missing base: nothing to fetch. Decision 0021 keeps hook-named files
+  first, so the install code is usually there. The test that it all is: no omitted gyp file, and
+  the install sources don't change when the omitted files are put back as empty files. The
+  gates' version goes to 2, since such a release can now carry `install-code:unchanged`.
+- **Stage 3's install sources, not gate 2's, are the rules'.** Stage 3 also follows files run as
+  code under another name (W8); gate 2 can't (it parses no package code beyond the install
+  files). They agree on every one of the 1,174 live releases measured, and a property test
+  checks them on random trees without such files; a test pins the one way they differ.
+
+### Challenges
+- **Partial re-packs can't be served offline any more** (`PARTIAL_POLICY` 4 since W6). The
+  measurement served the copied runs' policy-1 re-packs by setting the policy version to 1 in
+  the measuring script only.
+- **Two disagreements with the blob comparison**, both explained: `@zhuan-ai/zhuanspec` 2.21.1
+  added a `prepare` script, which an install from the registry doesn't run (the blob comparison
+  counted it); `elanous` 0.4.18 is a partial read whose install script loads two files the read
+  left out, so it is None rather than "unchanged".
+
+### Evaluation snapshot
+- Against `fp/codediff.jsonl` (1,020 rows, 991 releases of the 24-run reports): Stage 3 agrees
+  on 1,014 (99.41%), 971 of the 973 with a base (99.79%); the other 4 have no recorded files.
+- No-base among install-code updates: 1 of 210 in the four step-3 runs (0.48%;
+  `mta-gtfs-static`, whose hook names zips the partial read omitted), 0 of the 76 reported
+  (was 4 of 71), 6 of 925 among the 24-run reports (0.65%). Partial reads: 108 of 113
+  install-code updates now get an answer (104 of them "unchanged").
+- Offline replay of the four step-3 runs against W9: M1 99 -> 99, M2 71 -> 71, 0 added, 0
+  removed; findings, decisions and gate codes identical on all 16,187 versions (the partial
+  reads whose stratum can change are refused offline since W6, so the replay can't show them).
+  Details: `notes/step4/w10.md` on the VM.
+
+### Open questions / next steps
+- W11 and W12 read `CodeChange.install_unchanged`. Its blind spot is decision 0035's: a payload
+  swapped on the server behind an unchanged URL, and install code beyond the follower's limits
+  (20 files, two levels) or reached through a computed path.
+
 ## 2026-12-19: step 4 W9: encoded volume (`static.encoded-blob` v3)
 
 **Stage(s):** Stage 2 (`util/encoded.py` new: segments and the shared decoder;

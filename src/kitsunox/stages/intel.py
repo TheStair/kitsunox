@@ -50,7 +50,12 @@ from kitsunox.core.models import Candidate, PackageBatch, Window
 from kitsunox.core.rules import RuleContext, rules_fingerprint
 from kitsunox.core.run import TRIAGE_SNAPSHOT, DataDir, RunManifest
 from kitsunox.core.watchlist import Watchlist
-from kitsunox.ecosystems.npm.packument import Packument, publish_info
+from kitsunox.ecosystems.npm.packument import (
+    SECURITY_HOLDER_VERSION,
+    Packument,
+    publish_info,
+    registry_placeholder,
+)
 from kitsunox.ecosystems.npm.registry import REGISTRY_URL, NpmEcosystem, packument_key
 from kitsunox.ecosystems.npm.rules.correlate import (
     INTEL_RULES,
@@ -370,21 +375,31 @@ class NpmDependencyLookup:
 
 def dependency_record(packument: Packument) -> DependencyRecord:
     """Every version with a publish time, oldest first, with the accounts its manifest names
-    (none for a version the registry no longer lists)."""
+    (none for a version the registry no longer lists) and whether it is a registry placeholder
+    (`DependencyVersion.placeholder`, step 4 W17: `registry_placeholder`, the test of
+    `is_registry_placeholder`, or any `0.0.1-security`, listed or not), and when the whole
+    package was unpublished, if it was."""
     versions = []
     for version, moment in packument.version_times.items():
         manifest = packument.versions.get(version)
         accounts: tuple[str, ...] = ()
+        placeholder = version == SECURITY_HOLDER_VERSION
         if manifest is not None:
             info = publish_info(manifest, moment)
             accounts = tuple(sorted({*info.maintainers, *filter(None, [info.publisher])}))
-        versions.append(DependencyVersion(version=version, published_at=moment, accounts=accounts))
+            placeholder = placeholder or registry_placeholder(version, info.publisher, manifest)
+        versions.append(
+            DependencyVersion(
+                version=version, published_at=moment, accounts=accounts, placeholder=placeholder
+            )
+        )
     versions.sort(key=lambda v: (v.published_at, v.version))
     return DependencyRecord(
         name=packument.name,
         status=DependencyStatus.FOUND,
         versions=tuple(versions),
         maintainers=packument.maintainers,
+        unpublished_at=packument.unpublished_at,
     )
 
 

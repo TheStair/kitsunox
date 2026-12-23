@@ -16,8 +16,9 @@ The cuts:
   either with `:unchanged` acts only where gate 2 found the install code unchanged
   (`GateInputs.install_unchanged`, the definition the brief's options A and E use);
 - `weak RULE` adds a rule to `WEAK_ALONE` (its MEDIUM no longer reports on its own);
-- `low_cap_all` caps every LOW-only rule together at `GENERIC_LOW_CAP` (option J,
-  `scoring.combine(cap_every_low=True)`).
+- `low_only_mode` decides with another `scoring.LOW_ONLY_MODE` (`J`: every LOW-only rule
+  capped together at `GENERIC_LOW_CAP`; `K2`: the same unless two account rules fired; step 4
+  W14).
 
 Stage 1's own decision (before gate 1) stays as recorded, so for the `funnel` variant a removed
 Stage 1 finding does not change gate 1; the `full` variant has no gate after gate 1.
@@ -39,9 +40,11 @@ from pydantic import Field
 
 from kitsunox.core.models import Candidate, Change, Finding, Persisted, Record, Severity
 from kitsunox.core.scoring import (
+    LOW_ONLY_MODE,
     REPORT_SCORE,
     REPORT_SEVERITY,
     WEAK_ALONE,
+    LowOnlyMode,
     at_least,
     score,
 )
@@ -94,16 +97,20 @@ class Cuts:
 
     cuts: tuple[Cut, ...] = ()
     weak: frozenset[str] = field(default_factory=frozenset)
-    low_cap_all: bool = False
+    low_only_mode: LowOnlyMode = LOW_ONLY_MODE
+
+    @property
+    def other_mode(self) -> bool:
+        return self.low_only_mode != LOW_ONLY_MODE
 
     @property
     def empty(self) -> bool:
-        return not self.cuts and not self.weak and not self.low_cap_all
+        return not self.cuts and not self.weak and not self.other_mode
 
     @property
     def labels(self) -> tuple[str, ...]:
         out = [str(c) for c in self.cuts] + [f"weak {r}" for r in sorted(self.weak)]
-        return (*out, *(["low-cap-all"] if self.low_cap_all else []))
+        return (*out, *([f"low-only-mode {self.low_only_mode}"] if self.other_mode else []))
 
     def findings(self, findings: Iterable[Finding], unchanged: bool) -> tuple[Finding, ...]:
         out: list[Finding] = []
@@ -130,10 +137,10 @@ class Cuts:
         return row.model_copy(update=update)
 
     def reports(self, findings: Iterable[Finding]) -> bool:
-        """Stage 4's report decision on these findings, with the extra weak rules and LOW cap.
-        Without either it is `correlate.decide`'s own."""
+        """Stage 4's report decision on these findings, with the extra weak rules and the
+        LOW-only mode. Without either it is `correlate.decide`'s own."""
         found = tuple(findings)
-        if not self.weak and not self.low_cap_all:
+        if not self.weak and not self.other_mode:
             return decide(found).forwarded
         weak = WEAK_ALONE | self.weak
         severe = any(
@@ -141,7 +148,7 @@ class Cuts:
             and (f.rule_id not in weak or at_least(f.severity, Severity.HIGH))
             for f in found
         )
-        return severe or score(found, cap_every_low=self.low_cap_all) >= REPORT_SCORE
+        return severe or score(found, mode=self.low_only_mode) >= REPORT_SCORE
 
     def candidate(self, candidate: Candidate, unchanged: bool) -> Candidate:
         """Stage 4's output with its own findings cut too, decided again."""
@@ -156,7 +163,8 @@ class Cuts:
 
 def install_unchanged(row: SampleRow) -> bool:
     """Gate 2 read the sample and its base, and their install code is the same."""
-    return row.gate2 is not None and row.gate2.missing is None and row.gate2.install_unchanged
+    gate2 = row.gate2
+    return gate2 is not None and gate2.missing is None and gate2.install_unchanged is True
 
 
 class Redecider:

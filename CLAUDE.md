@@ -137,7 +137,7 @@ uv run kitsunox samples datadog --intent 2000      # DataDog malware samples (en
 uv run kitsunox eval build <name> && uv run kitsunox eval run <name> --predictor stage1-rules
 uv run kitsunox eval split <name>                  # step 4 tuning / held-out halves (decision 0032); then eval run --subset tune|held,
                                                    # --samples-file, --osv-labels, --inspected; held-out samples need --looks-log + --look-note
-uv run kitsunox eval redecide <name> --remove RULE[:unchanged] [--demote ...] [--weak ...] [--low-cap-all]   # cuts re-decided from the full dump
+uv run kitsunox eval redecide <name> --remove RULE[:unchanged] [--demote ...] [--weak ...] [--low-cap-all] [--low-only-mode 0028|J|K2]   # cuts re-decided from the full dump
 uv run kitsunox replay copy --data-dir DATA --to COPY   # step 4 W2: copy finished runs out for offline replays (read-only on DATA)
 uv run kitsunox replay run --copy COPY --to WS --label NAME --tier sample --next 1   # one copied run re-scored offline
 uv run kitsunox replay summary WS [--against BASE_WS] --out FILE.json   # M1/M2, rules, added/removed, labels (decision 0032)
@@ -147,7 +147,7 @@ uv run kitsunox static <run_id>                    # Stage 2 on a triaged run (f
 uv run kitsunox ast <run_id>                       # Stage 3 on a run Stage 2 processed
 uv run kitsunox correlate <run_id>                 # Stage 4: correlation, repo comparison, score
 uv run kitsunox report <run_id>                    # report.json + Markdown queue (data/runs/<id>/report/)
-uv run kitsunox queue                              # review queue across runs, by package (data/queue/)
+uv run kitsunox queue                              # review queue across runs, one entry per review item (decision 0036; data/queue/)
 uv run kitsunox report daily 2026-12-17            # one UTC day's summary to stdout (collect pushes them, decision 0026)
 uv run kitsunox takedowns                          # npm takedowns seen in the feed (flags only, decision 0016)
 uv run kitsunox view                               # local web viewer on 127.0.0.1:8000: queue, runs, verdicts (docs/viewer.md)

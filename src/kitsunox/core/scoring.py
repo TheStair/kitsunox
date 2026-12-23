@@ -12,6 +12,12 @@ how the number was reached, and the evaluation reads the same constants.
             + min(sum(LOW-only rules in GENERIC_LOW), GENERIC_LOW_CAP)
             + sum(other LOW-only rules)
 
+  That is the `"0028"` value of `LOW_ONLY_MODE`, the one switched on. Two others are built and
+  measured for the owner (step 4 W14), not switched: `"J"` caps every LOW-only rule together
+  at `GENERIC_LOW_CAP` (stage versions 7-28), and `"K2"` does so unless at least
+  `K2_ACCOUNT_SIGNALS` of the account rules (`ACCOUNT_RULES`) fired, when it is `"0028"`.
+  Neither ever scores above `"0028"`.
+
 - **Severe:** a finding at `REPORT_SEVERITY` or above reports a version on its own, unless its
   rule is in `WEAK_ALONE` and the finding is below HIGH.
 
@@ -21,7 +27,7 @@ Every term is a named rule, so the number can always be explained.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Final
+from typing import Final, Literal
 
 from kitsunox.core.models import Finding, Severity
 
@@ -57,6 +63,31 @@ GENERIC_LOW: Final = frozenset(
     }
 )
 GENERIC_LOW_CAP: Final = 3.0
+# Which LOW-only rules share the cap (owner question 2 of step 4, W14). Decision 0028 stays,
+# as the owner asked in step 3: `"0028"`, only `GENERIC_LOW`. The two alternatives are built
+# so they can be measured (`eval redecide --low-only-mode`, replays) and switched with this
+# one constant, never by default:
+# - `"J"`: every LOW-only rule shares the cap, as stage versions 7-28 did. LOW findings alone
+#   never report.
+# - `"K2"`: as `"J"`, unless at least `K2_ACCOUNT_SIGNALS` account rules fired (any finding
+#   above INFO), when it is `"0028"`: a takeover's metadata signals together still report,
+#   other LOW-only sums don't.
+# Measured on the 24-run window, the offline replay and DataDog: decision 0028
+# addendum.
+LowOnlyMode = Literal["0028", "J", "K2"]
+LOW_ONLY_MODES: Final[tuple[LowOnlyMode, ...]] = ("0028", "J", "K2")
+LOW_ONLY_MODE: Final[LowOnlyMode] = "0028"
+# Who publishes, and how: the signals of an account takeover (decision 0028's shape).
+ACCOUNT_RULES: Final = frozenset(
+    {
+        "npm.publisher.unfamiliar",
+        "npm.maintainer.added",
+        "npm.dormant-revived",
+        "npm.provenance.githead-dropped",
+        "npm.publish-method.downgrade",
+    }
+)
+K2_ACCOUNT_SIGNALS: Final = 2
 # MEDIUM findings that don't report a version on their own, only through the score or beside
 # another MEDIUM:
 # - an unwatched package published by hand after CI releases (242 versions in two live days,
@@ -75,28 +106,41 @@ def at_least(severity: Severity, threshold: Severity) -> bool:
     return SEVERITY_ORDER.index(severity) >= SEVERITY_ORDER.index(threshold)
 
 
-def combine(terms: Iterable[tuple[str, bool, float]], *, cap_every_low: bool = False) -> float:
+def caps_every_low(rules: Iterable[str], mode: LowOnlyMode) -> bool:
+    """Whether every LOW-only rule shares `GENERIC_LOW_CAP` for a version whose rules (those
+    with a finding above INFO) are `rules`: always under `"J"`, never under `"0028"`, and under
+    `"K2"` when fewer than `K2_ACCOUNT_SIGNALS` of them are `ACCOUNT_RULES`."""
+    if mode == "0028":
+        return False
+    if mode == "J":
+        return True
+    return len(ACCOUNT_RULES.intersection(rules)) < K2_ACCOUNT_SIGNALS
+
+
+def combine(terms: Iterable[tuple[str, bool, float]], *, mode: LowOnlyMode | None = None) -> float:
     """The score of per-rule terms: `(rule id, whether all its findings are LOW, its largest
     weight)`, one per rule, INFO-only rules left out. `score` builds them from findings; the
-    report rebuilds the number from its own terms with it. `cap_every_low` caps every LOW-only
-    rule together, as stage versions 7-28 did (option J; only `eval redecide` measures it)."""
+    report rebuilds the number from its own terms with it. `mode` is which LOW-only rules share
+    the cap (`LOW_ONLY_MODE` when None)."""
+    listed = list(terms)
+    every = caps_every_low((rule for rule, _, _ in listed), mode or LOW_ONLY_MODE)
     above_low: list[float] = []
     generic_low: list[float] = []
     other_low: list[float] = []
-    for rule, low_only, weight in terms:
+    for rule, low_only, weight in listed:
         if not low_only:
             above_low.append(weight)
-        elif cap_every_low or rule in GENERIC_LOW:
+        elif every or rule in GENERIC_LOW:
             generic_low.append(weight)
         else:
             other_low.append(weight)
     return sum(above_low) + min(sum(generic_low), GENERIC_LOW_CAP) + sum(other_low)
 
 
-def score(findings: Iterable[Finding], *, cap_every_low: bool = False) -> float:
+def score(findings: Iterable[Finding], *, mode: LowOnlyMode | None = None) -> float:
     """Each rule once, at its largest weight; INFO findings count nothing; the generic LOW-only
-    rules (`GENERIC_LOW`) together count at most `GENERIC_LOW_CAP` (with `cap_every_low`, every
-    LOW-only rule does; see `combine`)."""
+    rules (`GENERIC_LOW`) together count at most `GENERIC_LOW_CAP` (under `mode`, or
+    `LOW_ONLY_MODE`, possibly every LOW-only rule; see `combine`)."""
     weights: dict[str, float] = {}
     above_low: set[str] = set()
     for f in findings:
@@ -106,8 +150,7 @@ def score(findings: Iterable[Finding], *, cap_every_low: bool = False) -> float:
         if f.severity != Severity.LOW:
             above_low.add(f.rule_id)
     return combine(
-        ((rule, rule not in above_low, weight) for rule, weight in weights.items()),
-        cap_every_low=cap_every_low,
+        ((rule, rule not in above_low, weight) for rule, weight in weights.items()), mode=mode
     )
 
 

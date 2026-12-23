@@ -344,6 +344,53 @@ def test_a_commit_bump_is_compared_with_the_pinned_commit(tmp_path: Path, router
     assert f"compared with {B[:12]}, the commit the previous release pinned" in summary.explanation
 
 
+SVELTE_UI = {
+    "package.json": json.dumps(
+        {
+            "name": "@dimm-city/ui",
+            "version": "0.1.0",
+            "scripts": {"prepare": "svelte-kit sync && svelte-package"},
+        }
+    ).encode(),
+    "src/index.js": b"export const ui = 1;\n",
+}
+
+
+def test_the_same_pinned_commit_is_not_new(tmp_path: Path, router: Router) -> None:
+    """Step 4 W13b (`@dimm-city/dc-solo-rpg` 0.5.0, 0.5.1): the release keeps the previous
+    release's pin, so the dependency's `prepare` is not a new package's hook any more. It was
+    MEDIUM 5 on every release. v3; read once (no second archive)."""
+    serve_repo(router, "dimm-city/ui", SVELTE_UI, A)
+    spec = {"@dimm-city/ui": f"github:dimm-city/ui#{A}"}
+    (result,), snapshot = run_all(tmp_path, [release(spec, previous=spec)], router.client())
+    assert "npm.install-hook" not in rules(result), rules(result)
+    summary = next(f for f in result.findings if f.rule_id == "npm.git-dependency")
+    assert summary.rule_version == 3
+    assert f"compared with {A[:12]}, the commit the previous release pinned" in summary.explanation
+    archives = [e for e in snapshot.entries.values() if "codeload" in e.url]
+    assert len(archives) == 1
+    # The release that adds the pin still reports the hook.
+    (added,), _ = run_all(tmp_path / "added", [release(spec, previous={})], router.client())
+    assert rules(added)["npm.install-hook"] is Severity.MEDIUM
+
+
+@pytest.mark.parametrize("moved", ["commit", "repository"])
+def test_a_changed_pin_still_reads_the_hook(tmp_path: Path, router: Router, moved: str) -> None:
+    """The malicious twin: the same name moved to another commit that adds an install hook, or
+    to another repository at the same commit, is read as before."""
+    serve_repo(router, "o/d", DECODER, A)
+    clean = {**DECODER, "package.json": json.dumps({"name": "inert-decoder"}).encode()}
+    router.add_bytes(
+        archive_url("o/d", B), make_tar_gz(TarEntry(f"d-{B}/{p}", c) for p, c in clean.items())
+    )
+    serve_repo(router, "evil/d", DECODER, A)
+    before = {"d": f"github:o/d#{B}"} if moved == "commit" else {"d": f"github:o/d#{A}"}
+    after = {"d": f"github:o/d#{A}"} if moved == "commit" else {"d": f"github:evil/d#{A}"}
+    (result,), _ = run_all(tmp_path, [release(after, previous=before)], router.client())
+    assert "npm.install-hook" in rules(result)
+    assert "npm.install-script-code" in rules(result)
+
+
 def test_the_run_cap_is_deterministic(tmp_path: Path, router: Router) -> None:
     serve_repo(router, "o/d", DECODER)
     serve_repo(router, "o/e", DECODER)

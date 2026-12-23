@@ -1,8 +1,8 @@
-"""Install code that changes the user's machine beyond the project (Stage 3).
+"""Install code that changed (or is new) changes the user's machine beyond the project (Stage 3).
 
 `npm install` runs install hooks unattended, often in CI and containers, with the user's
-privileges. The owner rules these install-time behaviours **unwanted** (decision 0015,
-addenda of 2026-11-09), harmless as what they install may be:
+privileges. Install code that reaches beyond the project is reported, harmless as what it
+installs may be, because a payload uses the same moves to stay on the machine:
 
 - **`agent`**: writing an AI coding agent's configuration user-wide (`~/.claude/`,
   `~/.codex/`, `~/.cursor/`, a user `mcp.json`, Claude Desktop's config), so every agent
@@ -13,8 +13,7 @@ addenda of 2026-11-09), harmless as what they install may be:
   `HKCU\\Environment` key, `/etc/paths.d`, `/etc/profile.d`);
 - **`system-package`**: installing system packages (`sudo apt-get install -y`, `dnf`,
   `brew`, `winget`, `choco`, ...): root-level changes during `npm install`;
-- **`git-config`** (v3, the owner's 2026-11-10 ruling: a silent system or user setting change at
-  install is unwanted): changing the user's **global or system git configuration** for a key
+- **`git-config`** (v3): changing the user's **global or system git configuration** for a key
   that decides what git runs or where it sends data in every repository on the machine
   (`git config --global core.hooksPath ~/.x/hooks`, `credential.helper`, `url.*.insteadOf`,
   ...; `GIT_KEYS`), or writing `~/.gitconfig`. A project's own setting (`git config
@@ -26,13 +25,20 @@ and those they load), plus the hook command lines, with comments and messages ma
 (`lang.javascript.mask_comments_and_messages`; `#`/`REM` comments and `echo` lines in shell
 files): a path in a help text, a comment or an error message is not a write. It is a static
 test of what the code names, not of what it reaches: a write behind an interactive prompt or a
-`npm_config_global` check counts too (the owner rules global-only writes unwanted as well).
+`npm_config_global` check counts too.
 
-MEDIUM, weight 3: install code that does one of these is reported for what it does. Only new
-or changed install code counts (`ONLY_WHEN_CHANGED`), as for the other install rules, except
-for the `agent` form (`ALWAYS_FORMS`, v6) and the `shell-rc` form (v7), which count on every
-version. Measured
-in `docs/stages/ast.md` and `docs/proposals/precision-round4-A.md`."""
+**Only new or changed install code** (v8, step 4 W12, decision 0035), every form alike: no
+finding when installing the version runs exactly what installing its previous release ran
+(`CodeChange.install_unchanged is True`: the same `funnel.install_fingerprint` over the install
+files, hook commands, `binding.gyp` commands and the registry's hooks). A new package, a
+version whose previous release couldn't be compared (None) and changed install code (False)
+are read in full. The rule reports a change in what installing the package does. A later
+release that keeps a reported release's install file byte for byte is carried by the follow-on
+rule (`correlate.FOLLOW_ON_ALONE`, 7 days); evidence on a hook command line
+(`package.json:scripts.<hook>`) names no file, so it is not carried.
+
+MEDIUM, weight 3. Measured in `docs/stages/ast.md`, `docs/proposals/precision-round4-A.md` and
+decision 0035."""
 
 from __future__ import annotations
 
@@ -131,8 +137,8 @@ SYSTEM_PACKAGE: Final = re.compile(
     re.MULTILINE,
 )
 # v2: the same install command as an argument list: `spawnSync("sudo", ["apt-get", "install",
-# "-y", ...])`, `run("brew", ["install", "ffmpeg"])` (`streamgrab@1.3.4`, `gebangautoupload@1.1.4`,
-# unwanted: their only command strings are messages).
+# "-y", ...])`, `run("brew", ["install", "ffmpeg"])` (`streamgrab@1.3.4`, `gebangautoupload@1.1.4`:
+# their only command strings are messages).
 SYSTEM_PACKAGE_ARGV: Final = re.compile(
     r"""["'`](?:sudo["'`]\s*,\s*\[\s*(?:["'`]-\w+["'`]\s*,\s*)*["'`])?"""
     r"(?:apt-get|apt|aptitude|dnf|yum|zypper|apk|pacman|brew|port|winget|choco|scoop|snap)"
@@ -149,25 +155,6 @@ _SHELL_STARTUP: Final = ShellStartup()
 SCRIPT_SUFFIXES: Final = (".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd")
 
 
-# Fire only for install code that is new or changed since the previous version (a new
-# package, a changed or newly run install file), where the install rules already look: the
-# rule names what such code does, and adds no report for an installer that is the same as in
-# the previous version. False fires on every version whose install code does it (measured in
-# `docs/proposals/precision-round4-A.md`: more unwanted versions reported, and more benign).
-ONLY_WHEN_CHANGED: Final = True
-# v6 (2026-11-11, recall round 8 R, `docs/proposals/recall-round8-R.md`): the forms that count
-# on every version whose install code does them, changed or not. A user-wide agent install runs
-# on every `npm install` of every release that ships it, and the owner rules each such release
-# unwanted (`@aswless_854771076/ai_short_studio_cli@0.1.236`: its postinstall, unchanged since
-# 0.1.235, copies skills into `~/.codex/skills`, found by the label-blind daily sample).
-# v7 (2026-11-12, round 9 Q4, `docs/proposals/precision-round9-Q.md`): `shell-rc` too. `botmux`
-# 3.59.2-3.59.5 (unwanted) append a PATH line to the shell start-up files on every global
-# install from an unchanged postinstall. `path` and `system-package` stay changed-only: on
-# unchanged code they add 21 benign versions (round 8 R: `glimmervoid` x17, a PATH help text
-# in a bundled chunk; `agentiqa` x4, an install hint) for no positive.
-ALWAYS_FORMS: Final = frozenset({"agent", "shell-rc"})
-
-
 class InstallPersistence(BaseRule):
     """The install code (or an install hook's command line) writes an AI agent's user-wide
     configuration, a shell start-up file, the persistent PATH, or installs system packages
@@ -177,18 +164,17 @@ class InstallPersistence(BaseRule):
     command string that JavaScript install code only shows or keeps as data (printed advice, a
     per-distribution table, a returned hint) is not an install (`_system_package`); the same
     command as an argument list (`spawnSync("sudo", ["apt-get", "install", ...])`) now counts,
-    which keeps the two unwanted installers whose only command strings are messages.
+    which keeps the two installers whose only command strings are messages.
 
     v3 (2026-11-10, round 5, `docs/proposals/precision-round5-M.md`): the `git-config` form
     (`_git_config`): install code that changes the global or system git configuration for a
     key that runs code or redirects data in every repository (`signoff-cli`, `dsh-signoff`:
-    `spawnSync("git", ["config", "--global", "core.hooksPath", dir])`, unwanted by the owner's
-    2026-11-10 ruling).
+    `spawnSync("git", ["config", "--global", "core.hooksPath", dir])`).
 
     v4 (2026-11-10, owner): `GIT_KEYS` narrowed to hooks, templates, ssh, credential helpers,
     URL rewrites and includes; settings a development tool commonly makes for itself (editor,
     pager, diff and merge tools, signing program, proxies, `!` aliases, `safe.directory=*`)
-    are benign by the owner's ruling and no longer count. None fired on live data.
+    no longer count. None fired on live data.
 
     v5 (2026-11-11, round 6, `docs/proposals/precision-round6-S.md`): in JavaScript install
     code, the `agent` form needs the value naming the agent's user-wide location to reach a
@@ -209,37 +195,39 @@ class InstallPersistence(BaseRule):
     matched as before; the `git-config` form is unchanged.
 
     v6 (2026-11-11, recall round 8 R, `docs/proposals/recall-round8-R.md`): the `agent` form
-    (`ALWAYS_FORMS`) counts on every version whose install code does it, changed or not; the
-    other forms still need new or changed install code (`ONLY_WHEN_CHANGED`).
+    counted on every version whose install code did it, changed or not (`ALWAYS_FORMS`); the
+    other forms needed new or changed install files (`ONLY_WHEN_CHANGED`).
 
     v7 (2026-11-12, round 9 Q4, `docs/proposals/precision-round9-Q.md`): the `shell-rc` form
-    joins `ALWAYS_FORMS`. `botmux` 3.59.2-3.59.5 (unwanted: a global install's postinstall
-    appends a PATH line to `~/.zshrc`/`~/.bashrc`/the login file) had unchanged install code
-    and were reported only by an accidental `npm.install-download` hit, which round 8 P2
-    (`npm.install-download` v3) rightly removed."""
+    joined `ALWAYS_FORMS` (`botmux` 3.59.2-3.59.5: a global install's postinstall, the same in
+    each release, appends a PATH line to `~/.zshrc`/`~/.bashrc`/the login file).
+
+    v8 (2026-12-19, step 4 W12, decision 0035): only new or changed install code, every form
+    alike (`ALWAYS_FORMS` is gone). No finding when `CodeChange.install_unchanged is True`
+    (W10's `funnel.install_fingerprint`: install files, hook commands, `binding.gyp` commands
+    and registry hooks all the previous release's). v1-v7 compared the install files only
+    (`ONLY_WHEN_CHANGED`), so a changed hook command with the same files read as unchanged and
+    kept only the `agent` and `shell-rc` forms; it now reads as changed, every form counting.
+    The text no longer cites the retired "unwanted" ruling (decision 0031)."""
 
     id = "npm.install-persistence"
-    version = 7
+    version = 8
     severity = Severity.MEDIUM
     weight = 3.0
-    title = "Install code changes the user's machine beyond the project"
+    title = "Install code that changed (or is new) changes the user's machine beyond the project"
 
     def evaluate_code(self, change: CodeChange) -> Sequence[Finding]:
-        before = change.install_files_before
-        unchanged = ONLY_WHEN_CHANGED and before is not None and before == change.install_files
-        if unchanged and not ALWAYS_FORMS:
+        if change.install_unchanged is True:
             return ()
         found = persistence(change.install_files, scripts(change.snapshot.manifest))
-        if unchanged:  # v6: unchanged install code counts for `ALWAYS_FORMS` only
-            found = [item for item in found if item[0] in ALWAYS_FORMS]
         if not found:
             return ()
         forms = sorted({form for form, _, _, _ in found})
         return (
             self.finding(
-                "`npm install` "
+                f"{TEXT} `npm install` "
                 + "; ".join(FORM_TEXT[form] for form in forms)
-                + ". Unwanted when an install hook does it (decision 0015).",
+                + f". {install_change(change)}",
                 *(
                     Evidence(
                         kind=EvidenceKind.FILE_SPAN,
@@ -252,6 +240,19 @@ class InstallPersistence(BaseRule):
                 ),
             ),
         )
+
+
+TEXT: Final = "Install code that changed (or is new) changes the user's machine beyond the project."
+
+
+def install_change(change: CodeChange) -> str:
+    """Why `change`'s install code counts as new or changed (it is not
+    `install_unchanged is True`), for the install rules' explanations."""
+    if change.previous_version is None:
+        return "A new package: no earlier release to compare with."
+    if change.install_unchanged is False:
+        return f"Installing it no longer runs exactly what {change.previous_version} ran."
+    return f"Its install code could not be compared with {change.previous_version}'s."
 
 
 FORM_TEXT: Final = {
@@ -397,9 +398,9 @@ def _system_package(path: str, data: bytes | None, text: str) -> re.Match[str] |
 # v3: git configuration keys that decide, for every repository, what git runs as hooks (the
 # hooks directory, templates that carry hooks) or how and where it connects and sends
 # credentials (ssh command, credential helpers, URL rewrites), or that pull in another
-# configuration file (`include`). Owner 2026-11-10: keys a development tool commonly sets for
-# itself (editor, pager, diff and merge tools, signing program, proxies, aliases,
-# `safe.directory`) are benign and not listed.
+# configuration file (`include`). Keys a development tool commonly sets for itself (editor,
+# pager, diff and merge tools, signing program, proxies, aliases, `safe.directory`) are not
+# listed (owner, 2026-11-10).
 GIT_KEYS: Final = (
     r"core\.(?:hooksPath|sshCommand)|init\.templateDir"
     r"|credential\.(?:[^\s\"'`=]+\.)?helper"

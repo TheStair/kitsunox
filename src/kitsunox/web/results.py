@@ -249,8 +249,8 @@ def _dashboard_review(library: Library, now: datetime | None) -> str:
         left: Queue = unreviewed(queue, library.verdicts(queue.ecosystem))
         age = f", built {_ago(queue.as_of, now)} the newest run" if now else ""
         parts.append(
-            f"<p>{internal(QUEUE, f'Review queue: {left.packages:,} packages')} "
-            f"({left.versions:,} versions) to review{age}.</p>"
+            f"<p>{internal(QUEUE, f'Review queue: {left.items:,} review items')} "
+            f"({left.packages:,} packages, {left.versions:,} versions) to review{age}.</p>"
         )
     days = library.sample_days()
     if days:

@@ -14,7 +14,14 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Final
 
-from kitsunox.core.models import Change, Evidence, EvidenceKind, Finding, Severity
+from kitsunox.core.models import (
+    Change,
+    Evidence,
+    EvidenceKind,
+    Finding,
+    PublishInfo,
+    Severity,
+)
 from kitsunox.core.rules import BaseRule, Rule, RuleContext
 from kitsunox.ecosystems.npm import semver
 from kitsunox.ecosystems.npm.packument import normalize_repository_url
@@ -719,22 +726,40 @@ def publisher_was_added(change: Change) -> bool:
     )
 
 
+def trusted_ci(publish: PublishInfo) -> bool:
+    """Published by trusted publishing (npm's OIDC exchange with a CI provider) with a
+    provenance attestation: both are the registry's record, not the publisher's claim."""
+    return publish.trusted_publisher is not None and publish.has_provenance
+
+
 class UnfamiliarPublisher(BaseRule):
     """Published by an account that was not a maintainer of the previous release.
 
     v2: MEDIUM → LOW. On 2026-10-27 it fired on 2.57% of benign releases (2,712 of 105,520,
     almost all of Stage 1's benign forwarding: team members publish without being listed) but
     caught only 10 first-release DataDog samples that no other rule caught. It still adds to the
-    score; it no longer forwards on its own."""
+    score; it no longer forwards on its own.
+
+    v3 (step 4 W14): no finding when this release was published by trusted publishing with a
+    provenance attestation (`trusted_publisher` and `has_provenance`, `trusted_ci`). The
+    registry, not the publisher, sets both: the release was built and published by the
+    repository's CI through OIDC, and the publisher is that CI identity (`GitHub Actions`),
+    never a listed maintainer. Moving to CI is the opposite of a takeover, whoever published
+    the previous release. 13 of the 14 window reports carrying this rule (24 live runs,
+    2026-12-17/18) were published by `GitHub Actions` through trusted publishing, 11 of them
+    with provenance; trusted publishing without provenance (a private repository) still fires.
+    A stolen token can make neither. A hijacked CI workflow can, and this rule could not tell
+    it from an ordinary move to CI anyway: its code (Stages 2-3) and the repository comparison
+    are what see that."""
 
     id = "npm.publisher.unfamiliar"
-    version = 2
+    version = 3
     severity = Severity.LOW
     weight = 1.0
     title = "Publisher was not a previous maintainer"
 
     def evaluate(self, change: Change, ctx: RuleContext) -> Sequence[Finding]:
-        if change.previous is None:
+        if change.previous is None or trusted_ci(change.new.publish):
             return []
         publisher = change.new.publish.publisher
         known = set(change.previous.publish.maintainers) | {change.previous.publish.publisher}
