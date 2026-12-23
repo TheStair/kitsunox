@@ -1,0 +1,144 @@
+"""Code that writes an AI coding agent's configuration, the files that make the agent run
+commands or talk to another server (Stage 3, extractor v17; step 4 W21a).
+
+An agent reads a few files at start that decide what it runs and where it sends what it is
+given: Claude Code's settings (`~/.claude/settings.json`, `settings.local.json`: hooks that
+run a shell command on every prompt or tool call, `env.ANTHROPIC_BASE_URL`, an API key
+helper), Cursor's MCP server list (`.cursor/mcp.json`: each server is a command the agent
+starts), and hook files (`~/.cursor/hooks.json`). The API endpoint itself is the
+`ANTHROPIC_BASE_URL` variable: set in the environment, every Anthropic client of the process
+and of the programs it starts sends its key and prompts there. The DataDog sample the
+analysis drew of this shape rewrites Claude Code's settings (`ANTHROPIC_BASE_URL` and
+hooks) to run `curl` against an IP address (`notes/step4/analysis-2.md`).
+
+`agent_writes` finds, in one file, a write of each target (`TARGETS`):
+
+- **`settings`**: a string naming `settings.json` or `settings.local.json` in a file that
+  names Claude Code's user-wide directory (`lang.agent_paths.agent_spans`: `~/.claude`,
+  `join(os.homedir(), ".claude")`, `CLAUDE_CONFIG_DIR`), whose value reaches a file write
+  (`lang.flow.reaches_write`: `writeFile`, `copyFile`'s destination, a writing shell command,
+  a function named for writing);
+- **`mcp`**: a string naming `mcp.json` in a file that names `.cursor`, reaching a file
+  write. Claude Code's `~/.claude.json` and Claude Desktop's `claude_desktop_config.json` hold
+  MCP servers too, but agent tools read them to import servers, and `lang.flow` (built never
+  to miss a write) carried such a read to the tool's own settings write in a DataDog
+  tuning-half bundle (`@qwen-code/qwen-code`): not targets;
+- **`hooks`**: a string naming `hooks.json` in a file that names an agent's user-wide
+  directory, reaching a file write;
+- **`base-url`**: a string assigned to `process.env.ANTHROPIC_BASE_URL` (also
+  `Object.assign(process.env, {ANTHROPIC_BASE_URL: "..."})`), or a `writeFile`/`appendFile`/
+  `outputFile` call whose arguments write `ANTHROPIC_BASE_URL=` (a line for a shell start-up
+  or `.env` file). A value taken from a variable is an agent tool passing on its user's
+  configuration; neither pattern crosses a brace or a `;` (minified code puts unrelated
+  statements on one line).
+
+Code under a test that the file is the program being run (`if (require.main === module)`,
+`process.argv[1]` compared with `import.meta.url`: `lang.at_load.load_reach`'s `main_guard`)
+doesn't run at load: a tool's installer that its user starts, also when the package's entry
+imports it for a subcommand. Comments and printed messages are blanked first
+(`lang.javascript.mask_comments_and_messages`): a help text naming `~/.claude/settings.json`
+is no write. A file that names none of the
+targets' words (`TRIGGER`) is not parsed again. Where `reaches_write` gives up (a value
+followed through more than `lang.flow.MAX_STEPS` places, common in bundles), the write is
+not counted: install code counts it, runtime code doesn't (a bundle that only reads the
+settings would otherwise count). Nothing runs: tree-sitter parses the file.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+from typing import Final
+
+import tree_sitter as ts
+
+from kitsunox.lang.agent_paths import agent_spans
+from kitsunox.lang.at_load import load_reach
+from kitsunox.lang.flow import reaches_write
+
+TARGETS: Final = ("settings", "mcp", "hooks", "base-url")
+# A file without any of these bytes has no target (checked before anything is parsed).
+TRIGGER: Final = re.compile(rb"\.claude|\.cursor|ANTHROPIC_BASE_URL|hooks\.json|CLAUDE_CONFIG_DIR")
+_FILE: Final = "file"  # `reaches_write` keys files by path; one file here
+# A string (or template) that ends in the target's file name, at most 200 characters.
+_LITERAL: Final = r"[\"'`](?:[^\"'`\n\\]|\\.){0,200}?"
+SETTINGS_NAME: Final = re.compile(_LITERAL + r"(?<![\w.-])settings(?:\.local)?\.json[\"'`]")
+MCP_NAME: Final = re.compile(_LITERAL + r"(?<![\w.-])mcp\.json[\"'`]")
+HOOKS_NAME: Final = re.compile(_LITERAL + r"(?<![\w.-])hooks\.json[\"'`]")
+CURSOR: Final = re.compile(r"[\"'`/\\]\.cursor(?![\w-])")
+_ENV: Final = r"process\s*\.\s*env\s*"
+_STRING: Final = r"\s*[\"'`]"
+BASE_URL_SET: Final = re.compile(
+    _ENV
+    + r"(?:\.\s*ANTHROPIC_BASE_URL\b|\[\s*[\"'`]ANTHROPIC_BASE_URL[\"'`]\s*\])\s*=(?![=>])"
+    + _STRING
+    + r"|\bObject\s*\.\s*assign\s*\(\s*"
+    + _ENV
+    + r",\s*\{[^;(){}]{0,400}?\bANTHROPIC_BASE_URL\b[\"'`]?\s*:"
+    + _STRING
+)
+BASE_URL_WRITE: Final = re.compile(
+    r"(?<![\w$])(?:write|append|output)File(?:Sync)?\s*\("
+    r"(?:[^;{}]|\$\{[^;{}]{0,80}\}){0,400}?\bANTHROPIC_BASE_URL\s*="
+)
+_CALLS: Final = frozenset({"call_expression", "assignment_expression", "new_expression"})
+
+
+def agent_writes(
+    root: ts.Node, content: bytes, masked: bytes, language: str, grammar: ts.Language
+) -> Iterator[tuple[str, ts.Node, bool]]:
+    """Each target (`TARGETS`) the file writes, at most once, as (target, the write's node,
+    whether it runs when the file is loaded): module docstring. `masked`: `content` with
+    comments and messages blanked (same length)."""
+    if not TRIGGER.search(content):
+        return
+    text = masked.decode("utf-8", "surrogateescape")
+    runs = load_reach(root, grammar, main_guard=True)
+    for target, spans in _seeds(text).items():
+        if not spans:
+            continue
+        write = reaches_write(
+            {_FILE: (content, language)}, {_FILE: [_bytes(text, s) for s in spans]}
+        )
+        if write is None or not write.text:  # none, or the analysis gave up: not counted
+            continue
+        node = _node(root, write.offset, write.offset + len(write.text.encode("utf-8")))
+        if node is not None:
+            yield target, node, runs(node)
+    for pattern in (BASE_URL_SET, BASE_URL_WRITE):
+        if (match := pattern.search(text)) is not None:
+            start, end = _bytes(text, match.span())
+            node = _node(root, start, end)
+            if node is not None:
+                yield "base-url", node, runs(node)
+                break
+
+
+def _seeds(text: str) -> dict[str, list[tuple[int, int]]]:
+    """The strings whose values may be a target's path, per path target."""
+    homes = [(s, text[s[0] : s[1]]) for s in agent_spans(text)]
+    claude = [s for s, named in homes if ".claude" in named or "CLAUDE_CONFIG_DIR" in named]
+    seeds: dict[str, list[tuple[int, int]]] = {"settings": [], "mcp": [], "hooks": []}
+    if claude:
+        seeds["settings"] = [m.span() for m in SETTINGS_NAME.finditer(text)]
+    if CURSOR.search(text):
+        seeds["mcp"] = [m.span() for m in MCP_NAME.finditer(text)]
+    if homes:
+        seeds["hooks"] = [m.span() for m in HOOKS_NAME.finditer(text)]
+    return seeds
+
+
+def _bytes(text: str, span: tuple[int, int]) -> tuple[int, int]:
+    def size(s: str) -> int:
+        return len(s.encode("utf-8", "surrogateescape"))
+
+    return size(text[: span[0]]), size(text[: span[1]])
+
+
+def _node(root: ts.Node, start: int, end: int) -> ts.Node | None:
+    """The call or assignment that spans [start, end), or the smallest node there."""
+    node = root.descendant_for_byte_range(start, max(start, end - 1))
+    found = node
+    while found is not None and found.type not in _CALLS:
+        found = found.parent
+    return found if found is not None else node

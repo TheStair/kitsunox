@@ -49,6 +49,17 @@ from typing import Final
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
+from kitsunox.lang.agent_paths import (
+    AGENT_HOME_VARIABLE,
+    AGENT_PATH,
+    XDG_AGENT,
+    XDG_HOME,
+    agent_spans,
+    home_joined,
+)
+from kitsunox.lang.agent_paths import HOME_CALL as _HOME_CALL
+from kitsunox.lang.agent_paths import OVERRIDE as _OVERRIDE
+from kitsunox.lang.agent_paths import SEP as _SEP
 from kitsunox.lang.flow import Write, reaches_write, unfollowed_installer
 from kitsunox.lang.javascript import (
     language_for,
@@ -64,59 +75,6 @@ from kitsunox.stages.ast import CodeChange
 MAX_SHOWN: Final = 3
 SNIPPET_RADIUS: Final = 70
 
-# The directories (under the home directory) and files AI coding agents keep their user-wide
-# configuration in. `.claude.json` is Claude Code's own user file.
-_AGENT: Final = (
-    r"\.(?:claude|agents|codex|cursor|gemini|windsurf|opencode|qwen|kiro|qoder|openclaw|trae"
-    r"|codeium|roo|cline|augment|copilot|factory|crush|goose|aider|kilocode|junie|hermes"
-    r"|workbuddy|zcode|dsh)(?![\w-])"
-    r"|\.config[/\\]+(?:opencode|crush|goose|github-copilot)(?![\w-])"
-)
-# A home-directory expression: `os.homedir()` (also minified, `l.homedir()`, `(0, os.homedir)()`),
-# `process.env.HOME`/`USERPROFILE` (also `["HOME"]`).
-_HOME_CALL: Final = (
-    r"(?:[\w$]+\s*\.\s*)?homedir\s*\)?\s*\(\s*\)"
-    r"|process\s*\.\s*env\s*(?:\.\s*(?:HOME|USERPROFILE)\b|\[\s*[\"'`](?:HOME|USERPROFILE)[\"'`]\s*\])"
-)
-_SEP: Final = r"\s*,\s*[\"'`]"
-# A caller's override in front of the home expression: `join(options.home ?? homedir(), ...)`.
-_OVERRIDE: Final = r"(?:[\w$.?]+\s*(?:\?\?|\|\|)\s*)?"
-# The next argument of a `join`/`resolve` names an agent directory, also in a choice
-# (`join(homedir(), target === "codex" ? ".codex" : ".agents", "skills")`).
-_AGENT_ARG: Final = r"\s*,[^,()\n]{0,60}?[\"'`](?:" + _AGENT + ")"
-# A path written out under the home directory, or joined to a home expression.
-AGENT_PATH: Final = re.compile(
-    r"[\"'`]~[/\\]+(?:" + _AGENT + ")"
-    r"|\$\{?HOME\}?[/\\]+(?:" + _AGENT + ")"
-    r"|%USERPROFILE%[/\\]+(?:" + _AGENT + ")"
-    r"|\$env:USERPROFILE[/\\]+(?:" + _AGENT + ")"
-    r"|\$\{\s*(?:" + _HOME_CALL + r")\s*\}[/\\]+(?:" + _AGENT + ")"
-    r"|(?:join|resolve)\s*\(\s*"
-    + _OVERRIDE
-    + r"(?:"
-    + _HOME_CALL
-    + r")(?:\s*\|\|\s*[\"'`]{2})?"
-    + _AGENT_ARG
-    + r"|(?:join|resolve)\s*\(\s*(?:"
-    + _HOME_CALL
-    + r")"
-    + _SEP
-    + r"(?:Library|AppData|\.config)"
-    r"[^\"'`]{0,40}[\"'`](?:\s*,\s*[\"'`][^\"'`]{0,40}[\"'`]){0,3}\s*,\s*[\"'`](?:Claude|Code)[\"'`]"
-    r"|claude_desktop_config\.json"
-)
-# A variable given the home directory: `const home = os.homedir()`, `let e = l.homedir()`,
-# `const HOME = process.env.HOME || os.homedir()`.
-HOME_VARIABLE: Final = re.compile(
-    r"(?:\b(?:const|let|var)\s+|[,{]\s*)([\w$]+)\s*[=:]\s*(?:"
-    + _HOME_CALL
-    + r"|(?:[\w$]+\.)?(?:get)?[Hh]ome(?:[Dd]ir(?:ectory)?)?\s*\(\s*\))"
-)
-# An agent's own user-wide configuration directory, from its environment variable.
-AGENT_HOME_VARIABLE: Final = re.compile(
-    r"(?:\benv\s*\.\s*|\benv\s*\[\s*[\"'`]|\$\{?|%)"
-    r"(?:CLAUDE_CONFIG_DIR|CODEX_HOME|GEMINI_CLI_HOME|CURSOR_CONFIG_DIR|OPENCODE_CONFIG_DIR)\b"
-)
 # Changing PATH for good.
 PERSISTENT_PATH: Final = re.compile(
     r"SetEnvironmentVariable\s*\(\s*[\"'](?:Path|PATH)[\"'][^\n]{0,300}?[\"'](?:User|Machine)[\"']"
@@ -325,26 +283,6 @@ RC_FILE: Final = re.compile(
     r"|Microsoft\.PowerShell_profile\.ps1"
 )
 _HOME_WORD: Final = re.compile(r"homedir|\bHOME\b|USERPROFILE|ZDOTDIR")
-
-
-def agent_spans(text: str) -> list[tuple[int, int]]:
-    """Every expression in `text` that names an AI agent's user-wide configuration (the
-    expressions `_agent_path` finds the first of, except an agent CLI's install command)."""
-    spans = [m.span() for m in AGENT_PATH.finditer(text)]
-    if XDG_HOME.search(text):
-        spans += [m.span() for m in XDG_AGENT.finditer(text)]
-    spans += [m.span() for m in AGENT_HOME_VARIABLE.finditer(text)]
-    names = sorted({m.group(1) for m in HOME_VARIABLE.finditer(text)}, key=len, reverse=True)
-    if names:
-        home = "(?:this\\.)?(?:" + "|".join(re.escape(n) for n in names) + ")"
-        agent = "(?:" + _AGENT + ")"
-        joined = re.compile(
-            rf"(?:join|resolve)\s*\(\s*{_OVERRIDE}{home}{_AGENT_ARG}"
-            rf"|\$\{{\s*{home}\s*\}}[/\\]+{agent}"
-            rf"|(?<![\w$.]){home}\s*\+\s*[\"'`][/\\]+{agent}"
-        )
-        spans += [m.span() for m in joined.finditer(text)]
-    return sorted(set(spans))
 
 
 def _javascript(
@@ -557,17 +495,6 @@ def _opt_in_only(
     )
 
 
-# The XDG config home (`$XDG_CONFIG_HOME`, else `~/.config`) and an agent that keeps its
-# user configuration there (`join(configHome, "opencode", "skills")`).
-XDG_AGENT: Final = re.compile(
-    r"(?:join|resolve)\s*\([^()\n]{0,80},\s*[\"'`](?:opencode|crush|goose|github-copilot)[\"'`]"
-)
-XDG_HOME: Final = re.compile(
-    r"XDG_CONFIG_HOME[\s\S]{0,400}?(?:join|resolve)\s*\(\s*(?:" + _HOME_CALL + r")[^()\n]{0,60}?"
-    r"[\"'`]\.config[\"'`]"
-)
-
-
 # An agent's own CLI installing into its user configuration: `claude plugin install`,
 # `claude plugin marketplace add` (user scope by default), `claude mcp add --scope user`,
 # `codex mcp add` (`~/.codex/config.toml`); also through a variable holding the CLI
@@ -600,17 +527,8 @@ def _agent_path(text: str) -> re.Match[str] | None:
         return match
     if match := AGENT_HOME_VARIABLE.search(text):
         return match
-    names = sorted({m.group(1) for m in HOME_VARIABLE.finditer(text)}, key=len, reverse=True)
-    if not names:
-        return None
-    home = "(?:this\\.)?(?:" + "|".join(re.escape(n) for n in names) + ")"
-    agent = "(?:" + _AGENT + ")"
-    return re.search(
-        rf"(?:join|resolve)\s*\(\s*{_OVERRIDE}{home}{_AGENT_ARG}"
-        rf"|\$\{{\s*{home}\s*\}}[/\\]+{agent}"
-        rf"|(?<![\w$.]){home}\s*\+\s*[\"'`][/\\]+{agent}",
-        text,
-    )
+    joined = home_joined(text)
+    return joined.search(text) if joined is not None else None
 
 
 def code_text(path: str, data: bytes) -> str:

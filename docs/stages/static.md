@@ -271,6 +271,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 | `static.dynamic-code` | `eval(`, `new Function(`, `vm.runIn*` (excluding the common `Function("return this")` polyfill) | LOW (v2; was MEDIUM) |
 | `static.obfuscated` (v2) | many `_0x`-style identifiers (javascript-obfuscator output); LOW (weight 1) in Emscripten glue with fewer than 100 such names and no obfuscator string array (v2) | MEDIUM |
 | `static.npm-publish` | npm token use or `npm publish` from code (worm behaviour). Stage 3's `npm.publish-at-load` (MEDIUM) reports the command when it runs at load or install | LOW (v2; was MEDIUM) |
+| `static.self-publish` (step 4 W18, `rules/self_publish.py`) | in one JavaScript or TypeScript file: a command runner (`exec`, `execSync`, `spawn`, `spawnSync`, `execFile(Sync)`, `execa`, `execaSync`, `execaCommand(Sync)`) whose first argument publishes (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`, as a command string or a program with `publish` first in its argument array), a `package.json` write (`writeFile*`, `writeJson*`, `outputFile*`, `outputJson*` and the string), and a package's `.name =` set, or `.version =` set with a random value (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`) and a timer or endless loop; whether anything loads the file or not. One match per file; [below](#self-publishing-code-staticself-publish-step-4-w18-2026-12-19) | MEDIUM (weight 3) |
 | `static.process-exec` | `child_process` | LOW |
 | `static.nul-in-source` (step 4 W3) | a NUL byte in a source or script file's first 8 KB (the file is read anyway, NUL bytes as spaces); kept only for a source file; [below](#binary-or-text-and-nul-bytes-staticnul-in-source-step-4-w3-2026-12-18) | LOW (weight 1, in `GENERIC_LOW`) |
 | `static.network` | `http`, `https`, `net`, `dns`, `dgram` modules | LOW |
@@ -618,7 +619,7 @@ These rules see a version's registry metadata and its whole extracted tarball (t
 | `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
 | `static.channel-follow-on-connect` (2026-11-11, ecosystem-agnostic, `rules/channels.py`) | a WhatsApp library (Baileys fork) that passes a **hardcoded** `\d{15,22}@newsletter` id (a literal, or a variable bound to one in the same file: a constant, an environment default, an array iterated with `for ... of`/`forEach`) as the first argument of `newsletterFollow(...)`, `followNewsletter(...)` or a query call given `.FOLLOW`, inside a `connection.update` listener, a `setTimeout`/`setInterval` or `ev.process` (within 1,200 characters before the call), not behind an `if (... follow ... === true)` opt-in; comments and messages blanked, tests/examples/docs skipped. Every file of every version, so a follow-on that ships the follow unchanged is flagged; [below](#whatsapp-follows-in-unchanged-files-staticchannel-follow-on-connect-2026-11-11) | MEDIUM (weight 3), "unwanted" |
 | `static.host-ip-identity` (2026-11-13, ecosystem-agnostic, `rules/host_ip.py`) | a JSON file (not a lockfile, `tsconfig`, or under tests, examples, docs or `node_modules/`) that sets a host-like key (`host`, `hostname`, `server`, `ip`, `address`, `addr`, `endpoint`, `domain`) to a **bare** public IPv4 address (an optional port, no scheme; not a public resolver or an example address), and one JavaScript/TypeScript file of the package that both builds a URL from a scheme held in a variable (`${scheme}://`, `scheme + "://"`) and reads who runs it (`USER`/`LOGNAME`/`USERNAME`, `os.userInfo()`, `os.hostname()`), comments and messages blanked. Every file of every version; [below](#a-bare-ip-built-into-an-identity-url-statichost-ip-identity-2026-11-13) | MEDIUM (weight 3) |
-| `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`) | the registry used as web hosting: the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`): a cloaked phishing redirector served from npm's CDNs; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
+| `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`; v2 step 4 W19) | the registry used as web hosting. **v1** (kept as it was): the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`). **v2**: the package has at most 8 files besides `package.json` that aren't documentation, tests or examples (`util.shipped.non_executing`), and one HTML/JavaScript file of at most 64 KiB among them navigates to an external URL (a literal, or a variable whose declaration holds one, at most 2 declarations away, or a meta refresh), holds a password field and a send step, or `document.write`s a whole page; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
 | `static.silent-native-load` (v2, 2026-11-13, npm, `ecosystems/npm/rules/native_load.py`; v2, step 4 W5: escapes decoded) | a file that loading or installing the package runs (`load_sources`, `install_sources`) requires a shipped `.node` addon by a relative path, as a statement of its own (its exports unused), inside a `try` whose `catch` is empty (comments only; tree-sitter, so nesting and `if`/`else` inside the `try` are fine), and the package has no `binding.gyp`, no `prebuilds/`, no `gypfile` or `binary` field and no prebuilt-binary loader dependency (`node-gyp-build`, `prebuild-install`, `node-pre-gyp`, `bindings`, ...); [below](#a-bundled-addon-loaded-silently-staticsilent-native-load-2026-11-13) | MEDIUM (weight 3) |
 
 On 1,069 live versions (run `20261028T004851Z-npm`), declared and real size matched exactly
@@ -1149,6 +1150,96 @@ Known limits: custom alphabets, encryption and text decoded by code (XOR, lookup
 not decoded; 63-character pieces without a chain between them are not segments; E2 is a
 file-level proxy, not a flow (W20's flows are).
 
+### Self-publishing code (`static.self-publish`, step 4 W18, 2026-12-19)
+
+The largest family of DataDog misses at step 3 is self-publishing spam (the analysis' R1):
+next to an ordinary package sits an `auto.js` that, when its author runs it, picks a random
+name from a word list (`packageData.name = `${randomName}-riris``) or a random version,
+rewrites `package.json`, runs `exec("npm publish --access public")` and does it again on a
+timer. OSV labels every copy malicious. Nothing loads the file (no `main`, no hook, no `bin`),
+so Stage 3's `npm.publish-at-load`, which reads only code that runs when the package is loaded
+or installed ([stages/ast.md](ast.md#self-publishing-at-load-or-install-npmpublish-at-load-extractor-v9)),
+never sees it, and Stage 2's `static.npm-publish` and `static.process-exec` are LOW and share
+the generic cap: every such sample scored 2 and stopped at `g3:below-gate`.
+
+**Rule** (`rules/self_publish.py`, MEDIUM 3, one finding per file at the publish call). In one
+file, all three of the conjunction the design measured (`scratch-step4/design/r1_dd.py`):
+
+1. a command runner (`exec`, `execSync`, `spawn`, `spawnSync`, `execFile`, `execFileSync`,
+   `execa`, `execaSync`, `execaCommand`, `execaCommandSync`) whose first argument publishes:
+   a string literal holding the publish command (`PUBLISH_COMMAND`, shared with
+   `npm.publish-at-load`: `npm`/`pnpm`/`bun [flags] publish`, `yarn [npm] publish`; not `npm
+   run publish`; `cd dir && npm publish` counts), or the program `npm` (`pnpm`, `bun`,
+   `yarn`) with `publish` first in its argument array after at most three flags;
+2. the file writes `package.json`: a `writeFile*`, `writeJson*`, `outputFile*` or
+   `outputJson*` call, and the string `package.json`;
+3. it sets a package's `.name` (or `["name"]`), or it sets `.version` and also draws a random
+   value (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`) and runs
+   on a timer or in an endless loop (`setInterval`, `setTimeout`, `while (true)`, `for (;;)`).
+
+Release scripts publish too, but they publish the version they are given (argv, CI) once. The
+one live file the design found with the first two parts and a version write
+(`@ohos-ports/ali-dedicated`'s `script/publish.cjs`) has neither a name write nor a random
+value in a loop. Only JavaScript and TypeScript files count (`SelfPublish.EXTENSIONS`):
+Stage 2's path step drops the match in any other file (`stages.static._scoped`, with
+`static.nul-in-source`'s source-file scope), so a changelog or README quoting the whole shape
+gives nothing. The rest is as for every file rule: "not new" when the previous release's file
+matched too (the line numbers in the explanation are masked), LOW in a documentation or test
+path nothing loads. The rule reports a version on its own (not `WEAK_ALONE`).
+
+**Measured** (`notes/step4/w18.md`; each tarball or sample read as a new package, through
+Stage 2's path step):
+
+| Set | Fires |
+|---|---|
+| DataDog `baseline-1217`, step 3's 125 misses holding `npm publish` | **117** (tune 23, held-out 94; 109 OSV-labelled): every one of the prototype's 117, the same counts as its conjunction in every half |
+| DataDog, all 3,444 malicious samples | 178 (tune 50, held-out 128); 61 of them caught by step 3 already |
+| DataDog benign samples (879 of 1,306 readable offline) | 0 |
+| development slices (11,677 tarballs, 1,722,730 files) | **0** (at most 3 in 11,677 at 95%) |
+| live, the brief's 1,953 versions with `static.npm-publish` (25 runs) | **0** |
+| live, every run on disk (60 runs, 58.6 feed-hours, 4,314 such versions) | 2: `@glittering0717/ai-browser@3.5.0` and `@glittering0717/bface@3.5.0` |
+
+The two live fires are one release script (`scripts/release.cjs`, run as `npm run release`):
+after publishing, it packs the package, sets the copy's `name` to the package's old name (a
+constant) and publishes it again, so that old documentation's `npx` lines still work. A
+benign shape the conjunction can't tell from a renaming worm; one review item (same
+repository, same evidence, same day), 0.4 items a day. DataDog tuning half with the code
+(`eval run --subset tune`, 57 samples): 23 of step 3's misses caught (22 OSV-labelled), none
+lost. The held-out half is in `notes/step4/w18.md` (aggregates only). Offline replay of the
+four step-3 runs: no fire, M1 and M2 unchanged (27 releases, 22 items).
+
+### Code hidden in invisible characters (`static.invisible-unicode`, step 4 W21b, 2026-12-20)
+
+Unicode's variation selectors (U+FE00-U+FE0F and U+E0100-U+E01EF, 256 code points) change how
+the character before them is drawn and are drawn as nothing themselves: an editor, a diff and
+a code review show a run of them as an empty string. The GlassWorm family (2025) hides its
+code this way: each selector stands for one byte (U+FE00-U+FE0F for 0-15, U+E0100-U+E01EF for
+16-255), and a few visible lines decode the run and run it. The step-4 misses analysis read
+one DataDog sample of the shape (the analysis' R8, `@aifabrix/miso-client@4.7.2`,
+`eval(Buffer.from(s(`...`)).toString("utf-8"))` with 9,123 selectors in a template literal);
+gate 1 dropped it at step 3, so no rule read it.
+
+**Rule** (`rules/invisible.py`, MEDIUM 3, one finding per file at the longest run): a run of at
+least 16 variation selectors in a row (`MIN_RUN`), in a JavaScript or TypeScript file
+(`InvisibleUnicode.EXTENSIONS`; Stage 2's path step drops the match in any other file, as for
+`static.self-publish`). Text uses one selector after a character (an emoji's U+FE0F); no
+writing system needs a run. The snippet shows the run's length and the first 48 bytes it
+decodes to (other bytes as `\xNN`), so the reviewer sees what the screen hides; the rule
+decodes for display only and runs nothing. It reports a version on its own.
+
+**Measured** (`notes/step4/w21.md`; each tarball or sample read as a new package, through
+Stage 2's path step):
+
+| Set | Fires |
+|---|---|
+| DataDog tuning half (1,725 malicious) | 3, all OSV-labelled: 2 of step 3's misses (`@aifabrix/miso-client@4.7.2`, the analysis' sample, and `@iflow-mcp/watercrawl-watercrawl-mcp@1.3.4`, one no design note inspected), 1 caught (`rabbitmq-sdk@1.2.0`) |
+| DataDog benign (886 readable) | 0 |
+| development slices (11,677 tarballs) | 0 |
+| offline replay of four step-3 runs | 0 |
+
+With the pipeline (`eval run --subset tune`): `watercrawl-mcp` is caught (score 3 -> 6), 0
+lost; `miso-client` stays a miss because gate 1 drops it before Stage 2 reads a file.
+
 ### A bare IP built into an identity URL (`static.host-ip-identity`, 2026-11-13)
 
 `@atedone/workspace-context` 0.0.23-0.0.25 (live, malicious) keep their server out of every
@@ -1226,9 +1317,86 @@ harm is to whoever opens the page, not to whoever installs it.
   `@accounter/client`'s alphas (agent M).
 - **`vm-day1`**: see the [proposal](../proposals/gap-fixes-round11-N1.md).
 
-**Limits:** a redirector that only decodes (base64, XOR) instead of decrypting, or reads its
-target from the URL fragment, is not this rule's shape; a page shipped beside a library
+**Limits (v1):** a redirector that only decodes (base64, XOR) instead of decrypting, or reads
+its target from the URL fragment, is not this rule's shape; a page shipped beside a library
 (more than 5 files, or not the entry) is not read as the package's purpose.
+
+#### Version 2: the hosted page (step 4 W19, 2026-12-19)
+
+At step 3 the rule fired on no DataDog miss. The misses analysis found phishing and redirect
+pages it didn't see (`notes/step4/analysis-2.md`): `uniswappols` and `1uniswapinterface` (a
+fake "Security Check" page whose `script.js` sends the visitor to a constant URL after a
+checkbox), the beamglea `redirect-*` packages (a 7-line script for a page elsewhere to load
+from unpkg, `finalUrl = urlPath + "#" + email; window.location.href = finalUrl`), `m0m0x01d`
+(a meta refresh) and `govo` (a Microsoft sign-in page written by a `.js` file). v1 missed them
+all for the same three reasons: the entry was a `.js` file, there was no decrypt step, or the
+package had more than 5 files. The design measured the hosted-page shape on 9,655 live
+tarballs: 3 hits, all bundles of 0.7-1.4 MB, and 0 with a 64 KB cap (`design-6.md`, D8).
+
+v2 keeps v1's template as it was and adds the hosted page. The package has at most 8 files
+besides `package.json` that aren't documentation, tests or examples (`util.shipped.
+non_executing`, Stage 2's own test, moved out of `stages/static.py` so the npm rule can use
+it; the files a partial read left out count too), and one HTML or JavaScript file of at most
+64 KiB among them does one of these:
+
+- **navigates to an external URL**: `location.replace(`/`assign(`, `location.href =`,
+  `window.location =` (or `top`, `self`, `parent`, `document`), or a `<meta
+  http-equiv="refresh">`, whose value starts with a literal `http(s)://` or `//` URL, or with a
+  variable whose `const`/`let`/`var` declaration in the same file does, at most 2 declarations
+  away (`value_head`). External means not `localhost` and not a loopback, private or reserved
+  address, and a host with a dot; a host built with `${...}` isn't one;
+- **holds a password field and sends off the page's host** in the same file:
+  `type="password"` and EmailJS, the Telegram bot API, a Discord webhook or a form service
+  (Formspree, Getform, FormSubmit, Web3Forms), or a form `action`, `fetch(`, `$.post(`,
+  `$.ajax({url:`, `axios.post(`, `sendBeacon(`, an `XMLHttpRequest` POST or `.action =` whose
+  URL is external (a literal, or a variable holding one, as above). A page served from a CDN
+  has no server of its own, so a relative or computed send (`action="/login"`,
+  `fetch(apiUrl)`) is an application's page, served by that application. The first version of
+  W19 counted any send; the live scan then fired on four such pages (a CLI's local web UI, an
+  OAuth approval page, an API console's token field, a password-protected page), all with a
+  relative or computed send, and the send test was narrowed on that live evidence;
+- **writes a whole page**: `document.write(` (or `writeln`) of a literal, or a variable holding
+  one, that starts `<!DOCTYPE html` or `<html`.
+
+MEDIUM, weight 3, one finding per version naming the file, every step found in it and the
+target host; the evidence is the navigation (and the declaration holding the URL), the
+password field and the send step, or the write.
+
+**Measured** (`notes/step4/w19.md`):
+
+- **DataDog `baseline-1217`, rule level** (every sample read as the rule reads it): fires on
+  4 tuning-half samples, all step-3 misses and all OSV-labelled: `1uniswapinterface@1.1.2`,
+  `uniswappols@1.0.4`, `m0m0x01d@1.0.3` and the beamglea `redirect-n95xyv@1.0.0` (the second
+  declaration is what catches it; the prototype missed it). Held-out half (aggregates only,
+  contaminated: the shape was designed from both halves): 7 fires, 6 of them step-3 misses,
+  all OSV-labelled, `govo@1.0.1` among them. 0 of 881 readable benign samples (the prototype
+  fired on 1, `@badag/vite@0.0.0`). v1 fires on no DataDog sample.
+- **Development slices** (11,677 tarballs, 1.72M files): 0 (<= 3/11,677 at 95%). The
+  prototype, without the cap and with its looser navigation test, fired on 9: four bundles of
+  168 KB-1.6 MB that v2's cap leaves out (a web UI, two admin bundles with a sign-in form, a
+  Vite adapter), and five SDK or tool files where a URL constant only appears in the
+  navigated expression (v2 needs the value to start with it). Real libraries can count as
+  small: `@pprogroup/drop-in-checkout` ships 285 files but 3 besides type declarations and
+  source maps, so the file size cap carries most of the weight.
+- **Live** (the design's set: every tarball in the 64 runs on disk, `20261217T051806Z` ..
+  `20261219T193435Z`, with `sha256(url) % 16` in {3, 11} and at most 3 MB declared; 20,082
+  tarballs, a superset of the design's 9,655): 0. The first W19 build, which counted any send
+  step, fired on 4 here (above); the prototype fires on 4 others (bundles and SDKs).
+- **Tuning half with the code** (`eval run --subset tune`, the 4 samples): **+4 caught, all
+  OSV-labelled**, 0 lost; each reported by this rule alone (score 3, MEDIUM). All 4 are
+  inspected samples (named in the design's outputs).
+- **Offline replay** of the four step-3 runs (`ws-w19` against `ws-w18`): M1 27 -> 27, M2
+  22 -> 22, 0 added, 0 removed; the rule fires on no version there. It is an artifact rule,
+  never cached, so the Stage 2 cache stays warm after deploy.
+
+**Limits (v2):** the target must be in the file: a URL taken from the query string (an open
+redirect, `m0m0x01d@1.0.0`), fetched, decoded or built from pieces isn't seen (v1's template
+covers the fetched-and-decrypted one); a declaration three variables away, a property
+(`config.url`) or a function's return value isn't followed; a page or script over 64 KiB, or a
+package with more than 8 files besides its documentation, is not read as a hosted page (a
+phishing page inside a real application is not this rule's shape); a password form whose
+send step is in another file isn't put together; `document.write` of an escaped page
+(`unescape('%3C...')`) isn't decoded; a service-worker proxy (`opiumbest`) is not this shape.
 
 ### Code handed `require` after decoding (`static.decoded-function`, 2026-11-13)
 
@@ -1839,6 +2007,15 @@ the blob. Evaluation tarballs live in their own store and are not pruned.
   files in `kiokuko-dsh`'s partial reads) reads under 70% printable and is skipped too, unless
   named as code. On the development slices 9 files that were read became binary (PDF.js
   cmaps, Kotlin build caches, signatures), none of them with a finding.
+- `static.self-publish` reads one file with regular expressions: a publisher split over two
+  files (the runner in one, the `package.json` rewrite in another), a command built from
+  pieces (`"npm " + "publish"`, a variable), a registry `PUT` or `libnpmpublish`, or a name
+  set by `Object.assign` is not seen. A release script that republishes the package under a
+  fixed second name fires (live: `@glittering0717/*`' legacy alias, step 4 W18).
+- `static.invisible-unicode` (step 4 W21b) counts variation selectors only, in JavaScript and
+  TypeScript files: a payload in other invisible code points (tags U+E0000-U+E007F,
+  zero-width spaces and joiners, Hangul fillers), in runs shorter than 16, in a `.json` or
+  `.md` file the code reads, or decoded by code in another file is not seen.
 - File rules see one file: an opt-in set in another file (`lexzymods-baileys`) or a start-up
   file named in one file and written in another (`@atedone` 0.0.13 on) isn't put together.
 - Regular expressions don't understand code: a URL in a comment and one in a `fetch` look the

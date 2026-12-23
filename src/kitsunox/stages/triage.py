@@ -14,16 +14,25 @@ tarball stages. A change is forwarded, in this order of reasons, if:
 6. it is a small update: at most `SMALL_UPDATE_BYTES` declared (2026-11-08). Payloads in small
    packages don't grow them by 64 KiB (`@atedone/workspace-context` added its shell start-up
    persistence in 2.3 KiB), and reading every small update costs little: ~16k versions and
-   ~0.15 GB of tarballs a day (`docs/proposals/prefreeze-recall.md`).
+   ~0.15 GB of tarballs a day (`docs/proposals/prefreeze-recall.md`);
+7. it is an update of a *young* package (step 4 W22, owner question 5, default on): the
+   package's first release was published at most `YOUNG_DAYS` before this one (`young_age`).
+   Gate 1 dropped 173 of the DataDog misses, 169 of them updates with no hook, and 75 of the
+   173 were releases of packages at most 7 days old; live, such updates are ~14% of gate 1's
+   drops (~5,400 reads a day). When the package was first released is the registry's `time`
+   record, so it needs the packument Stage 0 fetched: `triage_run` gets it as `first_release`
+   (`RecordedFirstReleases`, from the run's `snapshot.json`; no network). Without one the route
+   is off.
 
-Reasons 3 to 6 route code to Stage 2 that has no metadata signal (the "hybrid" policy chosen
+Reasons 3 to 7 route code to Stage 2 that has no metadata signal (the "hybrid" policy chosen
 on 2026-10-27; numbers in `docs/stages/static.md`). The decision and its reason are recorded on
 the candidate, so per-stage metrics can be computed.
 
-`triage()` is a pure function of the change and `as_of`. Since step 3 (W4, decision 0029)
-`triage_run` also runs Stage 1's intel after it when given one (`stages/intel.py`: known
-malware, provenance and the dependency rules, with the label set, the watchlist and registry
-lookups), so Stage 1 as a whole is no longer a pure function of `changes.jsonl` and `as_of`.
+`triage()` is a pure function of the change, `as_of` and the `first_release` lookup. Since
+step 3 (W4, decision 0029) `triage_run` also runs Stage 1's intel after it when given one
+(`stages/intel.py`: known malware, provenance and the dependency rules, with the label set,
+the watchlist and registry lookups), so Stage 1 as a whole is no longer a pure function of
+`changes.jsonl` and `as_of`.
 Since W5 (decision 0030) the forward decision is gate 1's (`gated`, `stages/funnel.gate1`): a
 signal from the metadata or intel findings, the routes above, an incomplete intel lookup, or a
 batch sibling; `flagged` stays the metadata rules'. In shadow mode it drops nothing the routes
@@ -38,7 +47,10 @@ version.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
+from compression import zstd
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
 
@@ -53,10 +65,20 @@ from kitsunox.core.models import (
 from kitsunox.core.rules import Rule, RuleContext, run_rules
 from kitsunox.core.scoring import SEVERITY_ORDER as SEVERITY_ORDER
 from kitsunox.core.scoring import at_least as at_least
+from kitsunox.ecosystems.npm.packument import Packument
+from kitsunox.ecosystems.npm.registry import packument_key
 from kitsunox.ecosystems.npm.rules.metadata import RULES as NPM_RULES
 from kitsunox.ecosystems.npm.rules.metadata import has_install_hook
-from kitsunox.stages.funnel import TEST_SALT, FunnelMode, batch_sibling, gate1, recorded
+from kitsunox.stages.funnel import (
+    TEST_SALT,
+    YOUNG_REASON,
+    FunnelMode,
+    batch_sibling,
+    gate1,
+    recorded,
+)
 from kitsunox.stages.ingest import changes_file, read_changes, write_jsonl
+from kitsunox.util.http import BlobStore, FetchError, Snapshot
 
 STAGE_ID: Final = "triage"
 DEFAULT_THRESHOLD: Final = Severity.MEDIUM
@@ -68,6 +90,12 @@ SMALL_UPDATE_BYTES: Final = 64 * 1024
 SMALL_UPDATE: Final = "small update"
 BATCH_SIBLING: Final = "batch sibling"  # the reason of a version read only as a batch sibling
 RULES_BY_ECOSYSTEM: Final[dict[str, Sequence[Rule]]] = {"npm": NPM_RULES}
+# Reason 7 (step 4 W22): an update of a package first released at most this long before it.
+YOUNG_DAYS: Final = 7
+# Package name -> when its first version was published (`Packument.first_release`), None when
+# unknown. Stage 1 asks only for updates no other reason routes and whose previous release is
+# itself at most `YOUNG_DAYS` older (`young_age`).
+FirstRelease = Callable[[str], datetime | None]
 
 
 def triage(
@@ -77,8 +105,10 @@ def triage(
     threshold: Severity = DEFAULT_THRESHOLD,
     forward_watched: bool = True,
     route_code: bool = True,
+    first_release: FirstRelease | None = None,
 ) -> Candidate:
-    """`route_code=False` turns off reasons 3 to 6 (Stage 1 measured on its own)."""
+    """`route_code=False` turns off reasons 3 to 7 (Stage 1 measured on its own);
+    `first_release`: reason 7's lookup (None: reason 7 is off)."""
     findings = run_rules(RULES_BY_ECOSYSTEM[change.new.ref.ecosystem], change, ctx)
     flagged = sorted({f.rule_id for f in findings if at_least(f.severity, threshold)})
     watched = bool(change.popularity and change.popularity.watched)
@@ -87,7 +117,7 @@ def triage(
     elif watched and forward_watched:
         reason = "watched package"
     else:
-        reason = code_route(change) if route_code else None
+        reason = code_route(change, first_release) if route_code else None
     decision = StageDecision(
         stage=STAGE_ID,
         forwarded=reason is not None,
@@ -97,8 +127,9 @@ def triage(
     return Candidate(change=change, findings=findings, history=(decision,))
 
 
-def code_route(change: Change) -> str | None:
-    """Why a change with no metadata signal should still have its code read, if it should."""
+def code_route(change: Change, first_release: FirstRelease | None = None) -> str | None:
+    """Why a change with no metadata signal should still have its code read, if it should.
+    Reason 7 (`young_age`) comes last and needs `first_release`."""
     if change.previous is None:
         return "new package"
     if has_install_hook(change.new.manifest):
@@ -110,7 +141,89 @@ def code_route(change: Change) -> str | None:
         return f"unpacked size grew by {new - old} bytes"
     if new <= SMALL_UPDATE_BYTES:
         return SMALL_UPDATE
+    age = young_age(change, first_release)
+    if age is not None:
+        return f"{YOUNG_REASON}: first release {_days(age)} before"
     return None
+
+
+def young_age(change: Change, first_release: FirstRelease | None) -> timedelta | None:
+    """How long before this update its package's first version was published, when that is at
+    most `YOUNG_DAYS` (inclusive); None otherwise: a new package (reason 3), no lookup, a
+    release or first release with no time. The previous release is an earlier publish (Stage
+    0's diff base), so the first release is no later than it: an update whose previous release
+    is already older than `YOUNG_DAYS` is not young, and its packument is never looked up."""
+    if change.previous is None or first_release is None:
+        return None
+    published = change.new.publish.published_at
+    if published is None:
+        return None
+    window = timedelta(days=YOUNG_DAYS)
+    before = change.previous.publish.published_at
+    if before is not None and published - before > window:
+        return None
+    first = first_release(change.new.ref.name)
+    if first is None or first > published:
+        return None
+    age = published - first
+    return age if age <= window else None
+
+
+def _days(age: timedelta) -> str:
+    return f"{age.total_seconds() / 86_400:.1f} days"
+
+
+class RecordedFirstReleases:
+    """Reason 7's `FirstRelease` for a recorded run: each package's first release from the
+    packument Stage 0 fetched for it (`snapshot`: the run's `snapshot.json`; the bodies in
+    `store`). It reads the disk only, never the network, so a re-score decides as the tick did
+    while the packuments are kept (decision 0023: 3 days). A package with no packument recorded
+    (gone: a 404), or whose body is gone or unreadable, is unknown (None): it is not routed by
+    this reason, and `stats` counts it. One answer per name, kept for the run."""
+
+    def __init__(self, store: BlobStore, snapshot: Snapshot) -> None:
+        self.store = store
+        self.snapshot = snapshot
+        self.known: dict[str, datetime | None] = {}
+        self.unknown: dict[str, str] = {}
+
+    def __call__(self, name: str) -> datetime | None:
+        if name not in self.known:
+            self.known[name] = self._first(name)
+        return self.known[name]
+
+    def _first(self, name: str) -> datetime | None:
+        entry = self.snapshot.entries.get(packument_key(name))
+        if entry is None or entry.status != 200:
+            self.unknown[name] = "not recorded"
+            return None
+        try:
+            packument = Packument(json.loads(self.store.get(entry.sha256)), expected_name=name)
+        except FileNotFoundError:
+            self.unknown[name] = "body not stored"
+            return None
+        except (FetchError, ValueError, zstd.ZstdError) as exc:
+            self.unknown[name] = type(exc).__name__
+            return None
+        first = packument.first_release()
+        if first is None:
+            self.unknown[name] = "no time"
+        return first
+
+    def stats(self) -> dict[str, object]:
+        """What `triage.json` records: packages looked up, and the unknown ones by reason."""
+        reasons: dict[str, int] = {}
+        for reason in self.unknown.values():
+            reasons[reason] = reasons.get(reason, 0) + 1
+        return {"looked_up": len(self.known), "unknown": dict(sorted(reasons.items()))}
+
+
+def recorded_first_releases(store: BlobStore, run_dir: Path) -> RecordedFirstReleases | None:
+    """`RecordedFirstReleases` over the run's Stage 0 snapshot; None for a run without one."""
+    path = run_dir / "snapshot.json"
+    if not path.exists():
+        return None
+    return RecordedFirstReleases(store, Snapshot.load(path))
 
 
 def _unpacked_size(snapshot: VersionSnapshot) -> int | None:
@@ -167,15 +280,19 @@ def triage_run(
     intel: IntelStep | None = None,
     salt: bytes = TEST_SALT,
     mode: FunnelMode = "shadow",
+    first_release: FirstRelease | None = None,
 ) -> tuple[tuple[Candidate, ...], tuple[PackageBatch, ...]]:
-    """Triage every change of a recorded run. Writes `triage.jsonl` (one Candidate per change,
-    in the run's change order) and `batches.jsonl` (the forwarded PackageBatches, by package).
+    """Triage every change of a recorded run (`first_release`: reason 7's lookup). Writes
+    `triage.jsonl` (one Candidate per change, in the run's change order) and `batches.jsonl`
+    (the forwarded PackageBatches, by package).
     `ctx.as_of` should be the run's `as_of`. `intel` (Stage 1's intel, decision 0029) adds its
     findings to the triaged candidates first. Then gate 1 (`gated`, decision 0030) decides
     what Stage 2 reads, over the metadata and intel findings together; `salt` is the audit
     draw's (`DataDir.audit_salt`). In enforce `mode` the gate-1 drops an audit draw carries on
     are batches too (`batch_audited`), in package order with the others."""
-    candidates = tuple(triage(c, ctx) for c in read_changes(changes_file(run_dir)))
+    candidates = tuple(
+        triage(c, ctx, first_release=first_release) for c in read_changes(changes_file(run_dir))
+    )
     if intel is not None:
         candidates = tuple(intel(candidates))
     candidates = gated(candidates, salt)

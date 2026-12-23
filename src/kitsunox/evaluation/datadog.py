@@ -134,6 +134,21 @@ def parse_sample_path(path: str) -> tuple[Shape, str, str, date | None]:
     return CATEGORIES[category], name, version, discovered
 
 
+def sample_packument(archive: bytes, name: str) -> Packument:
+    """The packument a DataDog sample zip holds (its one `package_info*` member), decrypted
+    and parsed as data; ValueError when there isn't exactly one."""
+    tree = extract_zip(
+        archive,
+        limits=SAMPLE_LIMITS,
+        password=ZIP_PASSWORD,
+        include=lambda p: p.rsplit("/", 1)[-1].startswith("package_info"),
+    )
+    if len(tree.files) != 1:
+        raise ValueError(f"expected one package_info file, found {len(tree.files)}")
+    (raw,) = tree.files.values()
+    return Packument(json.loads(raw), expected_name=name)
+
+
 def _malicious_versions(fetcher: HttpFetcher, commit: str) -> dict[str, frozenset[str] | None]:
     """Package -> malicious versions; None means every version."""
     response = fetcher.get(f"{RAW_URL}/{commit}/samples/npm/manifest.json", immutable=True)
@@ -160,16 +175,7 @@ def _convert(
     response = fetcher.get(f"{RAW_URL}/{commit}/samples/npm/{path}", immutable=True)
     if not response.ok:
         raise FetchError(f"HTTP {response.status}")
-    tree = extract_zip(
-        response.body,
-        limits=SAMPLE_LIMITS,
-        password=ZIP_PASSWORD,
-        include=lambda p: p.rsplit("/", 1)[-1].startswith("package_info"),
-    )
-    if len(tree.files) != 1:
-        raise ValueError(f"expected one package_info file, found {len(tree.files)}")
-    (raw,) = tree.files.values()
-    packument = Packument(json.loads(raw), expected_name=name)
+    packument = sample_packument(response.body, name)
     if version not in packument.versions:
         raise ValueError(f"version {version} not in package_info")
     if is_registry_placeholder(packument.snapshot(version)):

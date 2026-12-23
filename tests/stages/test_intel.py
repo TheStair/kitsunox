@@ -547,9 +547,17 @@ def test_dependency_output_does_not_depend_on_thread_timing(tmp_path: Path, rout
         )
         assert info["still_failing"] == 1 and info["capped"] == 2
         outputs.add((directory / "run" / "correlate.jsonl").read_bytes())
-        infos.add((directory / "run" / CORRELATE_INFO).read_bytes())
+        infos.add(untimed((directory / "run" / CORRELATE_INFO).read_bytes()))
         infos.add((directory / "run" / TRIAGE_INFO).read_bytes())
     assert len(outputs) == 1 and len(infos) == 2  # one `correlate.json`, one `triage.json`
+
+
+def untimed(correlate_info: bytes) -> bytes:
+    """`correlate.json` without its funnel's running times (decision 0030: they differ between
+    re-runs; Stage 4's own crossed a 0.1 s rounding step on a loaded machine)."""
+    info = json.loads(correlate_info)
+    info["funnel"].pop("timings")
+    return json.dumps(info, sort_keys=True).encode()
 
 
 def test_run_watchlist_is_the_recorded_one(tmp_path: Path) -> None:

@@ -463,6 +463,9 @@ def test_stage1_records_its_intel_and_stage4_copies_it(tmp_path: Path, registry:
     assert intel["watchlist"] == first.watchlist_id
     assert intel["dependency_lookups"]["still_failing"] == 0
     assert Snapshot.load(run_dir / TRIAGE_SNAPSHOT).entries == {}  # nothing to look up
+    # Gate 1's `young` route (step 4 W22) read first releases from Stage 0's packuments.
+    assert set(intel["young"]) == {"looked_up", "unknown"}
+    assert intel["young"]["unknown"] == {}
     correlation = json.loads((run_dir / "correlate.json").read_bytes())
     assert correlation["intel"] == intel and correlation["known_bad"] == intel["known_bad"]
 

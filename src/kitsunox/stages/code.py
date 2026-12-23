@@ -14,6 +14,7 @@ from kitsunox.ecosystems.npm.code_files import code_files
 from kitsunox.ecosystems.npm.entry import load_sources
 from kitsunox.ecosystems.npm.install import gyp_commands, install_sources
 from kitsunox.ecosystems.npm.registry import NpmEcosystem
+from kitsunox.ecosystems.npm.rules.download_exec import RULES as NPM_DOWNLOAD_EXEC_RULES
 from kitsunox.ecosystems.npm.rules.install_code import RULES as NPM_CODE_RULES
 from kitsunox.ecosystems.npm.rules.install_download import RULES as NPM_DOWNLOAD_RULES
 from kitsunox.ecosystems.npm.rules.install_inert import RULES as NPM_INERT_RULES
@@ -21,16 +22,25 @@ from kitsunox.ecosystems.npm.rules.install_loader import RULES as NPM_LOADER_RUL
 from kitsunox.ecosystems.npm.rules.install_persistence import RULES as NPM_PERSISTENCE_RULES
 from kitsunox.ecosystems.npm.rules.install_shapes import RULES as NPM_SHAPE_RULES
 from kitsunox.ecosystems.npm.rules.load_time import RULES as NPM_LOAD_RULES
+from kitsunox.ecosystems.npm.rules.shipped_exe import RULES as NPM_SHIPPED_EXE_RULES
 from kitsunox.ecosystems.npm.rules.undeclared import RULES as NPM_UNDECLARED_RULES
+from kitsunox.rules.agent_write import RULES as AGENT_WRITE_RULES
 from kitsunox.rules.agents import RULES as AGENT_RULES
 from kitsunox.rules.capabilities import RULES as GENERIC_CODE_RULES
+from kitsunox.rules.decoded import RULES as DECODED_RULES
 from kitsunox.rules.folded import RULES as FOLDED_RULES
+from kitsunox.rules.load_exfil import RULES as LOAD_EXFIL_RULES
+from kitsunox.rules.remote_eval import RULES as REMOTE_EVAL_RULES
 from kitsunox.stages.ast import CodeRule, record_ast
 from kitsunox.stages.funnel import FunnelMode
 
 CODE_RULES: Final[tuple[CodeRule, ...]] = (
     *GENERIC_CODE_RULES,
     *FOLDED_RULES,
+    *DECODED_RULES,
+    *REMOTE_EVAL_RULES,
+    *LOAD_EXFIL_RULES,
+    *AGENT_WRITE_RULES,
     *AGENT_RULES,
     *NPM_CODE_RULES,
     *NPM_SHAPE_RULES,
@@ -40,6 +50,8 @@ CODE_RULES: Final[tuple[CodeRule, ...]] = (
     *NPM_INERT_RULES,
     *NPM_UNDECLARED_RULES,
     *NPM_LOAD_RULES,
+    *NPM_DOWNLOAD_EXEC_RULES,
+    *NPM_SHIPPED_EXE_RULES,
 )
 
 

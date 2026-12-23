@@ -2,6 +2,300 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-20: step 4 W22: gate 1 reads updates of young packages
+
+**Stage(s):** Stage 1 (gate 1, `stages/triage.py`, `stages/funnel.py`).
+**Context:** gate 1 dropped 173 of step 3's 581 DataDog misses before any file was read,
+almost all updates without a hook that grew by less than 64 KiB. Most attacker packages are
+days old when their follow-up releases come. Owner question 5 (default on): route updates
+of packages first published at most 7 days earlier.
+
+### Decisions
+- **The first release comes from the packument Stage 0 already recorded**, read from disk
+  (`RecordedFirstReleases` over the run's `snapshot.json`), not from a new field on `Change`.
+  A field would have changed every `changes.jsonl` line and broken `ingest replay`'s
+  byte-identity on every recorded run; Stage 1 reading Stage 0's recorded packuments needs no
+  request and leaves Stage 0's output alone. It also works on the copied runs of the replay.
+- **Registry times, not publisher data.** The earliest `time` entry of any version, including
+  one taken down since: a publisher can't make a package look older.
+- **Last of the routes.** `young` is tried after `small`, so no version that was routed
+  before changes its code; only former drops do (and former batch siblings whose package now
+  passes on its own).
+- **No lookup when it can't matter.** The previous release is an earlier publish, so an
+  update whose previous release is already more than 7 days old is not young; its packument
+  is never read. Unknown (no packument, body pruned) is not routed, and `triage.json` counts it.
+- **Gates version 3**, so the `gates` fingerprint changes. The ledger's `s1` gains `young`.
+
+### Challenges
+- **The replay can't read what the tick never fetched.** Gate 1 dropped these versions, so
+  their tarballs are mostly not in the copy (refused requests 1,551 -> 2,602). The replay
+  measures how many are read; the cost and the findings were measured separately by fetching
+  one run's 234 newly read versions and their bases from npm into scratch and running Stages 2
+  and 3 on them.
+- **DataDog catches are an upper bound.** npm no longer serves 29 of the 33 tuning-half
+  samples' previous releases, so every file counts as new.
+
+### Evaluation snapshot
+- DataDog: the route passes 75 of the 173 gate-1 misses (tune 33, held 42; held-out look 5,
+  aggregates only). On the tuning half 17 of the 33 are then reported (15 OSV-labelled).
+- Live (offline replay, four step-3 runs): 871 of 7,007 gate-1 drops read (12.4%, ~5,190 a
+  day); M1 and M2 unchanged (27 releases, 22 items). On `20261218T042534Z`, 234 of 1,648
+  (14.2%); none passes gate 3; 287 MB and 124 CPU-seconds, about 2 minutes per feed-hour,
+  about 32.6 in all with W6 (estimate, <= 45).
+- Numbers: `/srv/kitsunox/notes/step4/w22.md`, decision
+  [0030, W22 addendum](decisions/0030-funnel-gates-and-audit-sample.md#addendum-step-4-w22-the-young-route).
+
+### Open questions / next steps
+- Confirm the tick time on the first live ticks after deploy (not measured in a real tick).
+- A re-score of a run older than 3 days loses the route (its packuments are pruned).
+- The held half's catches through the route are for the next checkpoint.
+
+## 2026-12-20: step 4 W21: three small rules (agent configuration, invisible code, shipped programs)
+
+**Stage(s):** Stage 2 (`static.invisible-unicode`) and Stage 3 (extractor v17-v18,
+`code.agent-config-write`, `code.shipped-exe-run`).
+**Context:** the misses analysis left three small families with a clear shape and no rule:
+code that rewrites an AI agent's configuration from the code `require` runs (R6), code hidden
+in Unicode variation selectors (R8, GlassWorm), and a compiled program the package ships under
+no platform's name and runs or copies (R7). The brief asked for one MEDIUM rule each, an inert
+fixture each, 0 development-slice hits and at most one review item a day on the replay. One
+commit each (a-c).
+
+### Decisions
+- **a. `code.agent-config-write`** reuses `npm.install-persistence`'s agent home expressions
+  (moved to `lang/agent_paths.py`) and `lang.flow.reaches_write`, but only code that runs at
+  load counts: a command-line tool's `setup` command is not the shape. Where `lang.flow` gives
+  up, runtime code counts no write (install code does).
+- **a. The brief's targets only.** The first build also counted Claude Code's `~/.claude.json`
+  and Claude Desktop's MCP lists; on the DataDog tuning half it fired twice on an agent CLI
+  (`@qwen-code/qwen-code`) that reads them to import servers, and `lang.flow` carried the
+  read to the tool's own settings write. `ANTHROPIC_BASE_URL` now needs a string value, and
+  its patterns no longer cross a brace or `;` (a minified `Object.assign(process.env, f())`
+  matched a later list naming the variable).
+- **a. A main-module test is not load.** On the slices the frozen code fired on an MCP
+  server's installer (`@privacyscrubber/mcp-server`): the entry imports `install.js` for its
+  `install` subcommand, and `install.js` runs the installer under `if (isMain)`
+  (`process.argv[1]` against `import.meta.url`). `lang.at_load.load_reach` gained an opt-in
+  `main_guard` (`require.main === module`, `import.meta.main`, `process.argv[1]` compared
+  with the file's own name; not negated); only `agent_writes` uses it, so the W20 flows keep
+  their behaviour.
+- **b. `static.invisible-unicode`** counts runs of 16+ variation selectors in JavaScript and
+  TypeScript files (Stage 2's path step drops it elsewhere) and shows what the run decodes to.
+- **c. `code.shipped-exe-run`: platform naming, not a name list.** `os`/`cpu`, a platform
+  word in the package name or anywhere in the program's path, a Windows program's own name
+  (`.exe`) or a macOS bundle (`.app/`) clears a program. The first build read platform words
+  in directories only and cleared no `.exe`: the replay's run 022423Z then got 4 added review
+  items (`newt-linux-x64`, three Windows installers, a tray program's `.exe`), 24 a day
+  against a budget of 1.
+- **c. A program named as another program's argument is data** (`codesign --verify X`),
+  unless that program is a shell or launcher: the slices' one hit (`hybrid-vault`, two
+  betas). The command is read from the call's text (`ProgramUse.snippet`), so the extractor
+  and its cache didn't change again.
+
+### Challenges
+- **Three measurement passes.** Each narrowing above came after a measurement had started;
+  every pass ran with frozen code, and the final numbers are from the third pass (replay,
+  DataDog tuning half, development slices; about 8 hours of machine time between ticks). The
+  last two changes (the main-module test, a program handed to another program) only remove
+  fires, so the slices' hits were judged again with the final code instead of a fourth pass;
+  the replay and the DataDog results stand as they are.
+- **Minified code puts several calls on one line.** `apollo-ms`'s two runner calls share a
+  line; the first build deduplicated calls by (file, line, kind) and lost the second. The key
+  now holds the call's strings and text.
+- **Escapes in identifiers.** `llm-oracle` writes `f\u0073.copyFileSync(...)`; names are now
+  read as JavaScript reads them.
+
+### Evaluation snapshot
+- DataDog tuning half, rule level: 0 / 3 / 3 fires (agent-config / invisible / shipped), all
+  OSV-labelled; benign 0 of 886. Pipeline (`eval run --subset tune`): **+2, 0 lost**
+  (`watercrawl-mcp`, `react-query-core-utils`); three others are dropped by gate 1.
+- Development slices 0 / 0 / 1 of 11,677 tarballs with the final rules (the frozen code 1 / 0 / 3). Replay: M1 27, M2 22 (131.1 a day), as W20 shipped; no W21 rule
+  fires. Stage 3 cold 20.05 minutes per feed-hour (+28%).
+
+### Open questions / next steps
+- **`code.shipped-exe-run` misses the brief's "0 development-slice hits" by one**
+  (`@safetech/inheriti-cli`, a CLI that starts the window helper it ships, with no `os`
+  field): the rule's own shape. It ships MEDIUM on its replay budget (0 items) and its one
+  tuning-half gain (`react-query-core-utils`, lost as LOW); the owner may demote it.
+- The replay is no longer an independent check for `code.shipped-exe-run` (its first build's
+  benign items set the platform naming). A week of live findings should confirm it.
+- Gate 1 drops three of the five step-3 misses the rules catch at rule level before any file
+  is read (`miso-client`, `apollo-ms`, `llm-oracle`), as for W20's `load-exfil`.
+- `code.agent-config-write` has no tuning-half sample: its one known sample is held out.
+
+## 2026-12-20: step 4 W20: Stage 3 flows (decoded payloads, download-exec, remote eval, load exfiltration)
+
+**Stage(s):** Stage 3 (extractor v13-v16; `lang/payloads.py`, `lang/taint.py`, four rules).
+**Context:** the misses analysis found DataDog samples whose harm is a short path inside one
+file: a base64 literal decoded into `eval` (`math-utils-gava`), `curl ... -o x; chmod +x x;
+./x` in runtime code or a `bin` target (`internallib_*`, `mgc`), `axios.get(...)` whose
+response is `eval`ed (`snore-log`), `process.env` posted at load. No Stage 2 pattern or
+capability delta separates these from ordinary code. W20 is a series, one commit each; each
+rule ships MEDIUM only within its budget of review items a day.
+
+### Decisions
+- **a. `code.decoded-payload`**: the arguments of `eval`, `Function`, `vm`, `_compile`, a
+  command runner and `require` are decoded (a literal through W9's decoder, or a folded
+  `atob`/`fromCharCode`/`Buffer.from`) and the decoded text read with W5's indicators and the
+  extractor. MEDIUM, HIGH at load. Ships MEDIUM (replay 0, dev slices 0).
+- **b. `code.download-exec`**: `install_download`'s command patterns over every runner
+  command in load code and `bin` targets, only new command texts. **A download alone is not a
+  form** (the brief listed `FETCH_COMMAND`): a fetch must be piped to a shell, or saved and
+  then run or made executable (`chmod` only with an executable mode), or be an `npm install`
+  of non-dependencies. Ships MEDIUM (replay 0, dev slices 2).
+- **c, d: a narrower follower than `lang.flow`.** `lang.flow` is built never to miss a file
+  write: started at every `fetch` of a bundle it reached every `Function` (8 of the first
+  2,911 dev-slice tarballs, all benign). `lang/taint.py` subclasses it with narrowings, each
+  from a benign dev-slice hit: objects carry a value but property names are not followed
+  through the file, unknown calls stop it (`CARRYING_CALLS` carry), at most 4 bindings and
+  6,000 steps a file, assignments bind where the name is declared (minified scopes), one- and
+  two-letter function names are not followed, a secret in an authorization header is a client
+  calling its API, public keys are not secrets. `lang.flow` gained four hooks whose defaults
+  keep its behaviour.
+- **c. `code.remote-eval` ships LOW (weight 1).** The replay added one review item
+  (`@ohos-ports/anyproxy`, a proxy whose rule loader downloads a rule file and `require`s it,
+  benign, the shape itself): 6 a day against a budget of 1. As LOW that item's score is 5,
+  under `REPORT_SCORE`. Its one pipeline gain (`snore-log`, score 4 as MEDIUM) is lost with it.
+- **d. `code.load-exfil` ships MEDIUM** on the brief's measure (replay 0 against 2 a day),
+  though the development slices give 8 benign tarballs (below).
+
+### Challenges
+- **Speed.** The first `remote_evals` took 104 s on one bundle: `_Flow.references` searched
+  the whole text for each name. A word index built once per file, a shared function index and
+  a step budget brought the whole tarball from 126 s to 9.4 s. A regex for a name's declaring
+  scope then backtracked without end on large DataDog samples (a faulthandler traceback in the
+  scan); it was replaced by an index of each function's declarations from one tree walk.
+- **The scratch Stage 3 cache is keyed by extractor version only**, so every reading change
+  during development needed the cache deleted before a measurement.
+- **The development slices read every tarball as new.** `load-exfil`'s 8 hits are all
+  updates whose earlier release most likely has the same flow (then the rule is silent), but
+  the replay's 4 feed-hours are too short to bound a rule of 2 a day either way.
+
+### Evaluation snapshot
+- DataDog tuning half, rule level (new packages): fires 7 / 15 / 17 / 260, step-3 misses
+  2 / 9 / 3 / 6; benign 0 of 882. Pipeline (`eval run --subset tune`): **+9, 0 lost** against
+  step 3's dump (decoded 1, download-exec 8, remote-eval 0 as LOW); 4 of the 9 uninspected.
+- Development slices 0 / 2 / 4 / 8 of 11,677 tarballs, all benign. Replay: M2 unchanged as
+  shipped (+1 item with remote-eval MEDIUM).
+- Stage 3 cold: 15.72 minutes per feed-hour (10.43 at W13): +51% on new files.
+
+### Open questions / next steps
+- `load-exfil`'s benign shapes: host name in telemetry, an API key in a header named
+  `X-...-Api-Key`, `os.homedir()` in a local path handed to a function named `fetch`. A week of
+  live findings should decide whether it stays MEDIUM.
+- Not caught: a decoder the file defines itself (the pino clones), a download done in
+  JavaScript then run (`magala`), values kept in `this.x` or handed through a helper, flows
+  across files.
+
+## 2026-12-19: step 4 W19: the hosted page (`static.html-redirector` v2)
+
+**Stage(s):** Stage 2 (an npm artifact rule, `ecosystems/npm/rules/hosted_page.py`).
+**Context:** npm's CDNs serve a package's files as web pages, so a package can be a phishing
+page that never runs on a developer's machine. v1 (2026-11-13) caught one template (fetch,
+decrypt, redirect, HTML entry, at most 5 files) and fired on no DataDog miss. The misses
+analysis found the others: fake "Security Check" pages whose `script.js` redirects to a
+constant (`uniswappols`, `1uniswapinterface`), the beamglea `redirect-*` one-line scripts, a
+meta refresh (`m0m0x01d`) and a sign-in page written by a `.js` file (`govo`). The design's
+prototype (`r10.py`) fired on 4 misses and on 3 live bundles, 0 with a 64 KB cap.
+
+### Decisions
+- **v1's template kept exactly; the hosted page added** under the same id (version 2), MEDIUM
+  3: at most 8 files besides `package.json` that aren't documentation, tests or examples, and
+  one HTML/JS file of at most 64 KiB that navigates to an external URL, holds a password field
+  and sends it off the page's host, or `document.write`s a whole page.
+- **"One variable hop" read as at most two declarations.** The beamglea scripts build
+  `finalUrl = urlPath + "#" + email` and navigate to `finalUrl`: one hop never reaches the
+  literal, and the design note says the hop was meant for them. With two, the tuning-half
+  `redirect-n95xyv@1.0.0` is caught (the prototype missed it); the dev slices stay at 0.
+- **The navigated value must start with the URL** (a literal or a variable holding one),
+  not merely contain a URL constant somewhere: the prototype's looser test fired on 5 benign
+  SDK and tool files in the dev slices.
+- **Documentation is `stages/static.non_executing`, moved to `util/shipped.py`** so the npm
+  rule shares Stage 2's own definition without importing Stage 2 (no behaviour change).
+- **A credential send has to leave the page's host.** The first build counted any send step
+  (the brief's list: a form `action`, `fetch`, ...). The live scan (the design's set, 20,082
+  tarballs) then fired on 4 benign pages: a CLI's local web UI, an OAuth approval page, an API
+  console's bearer-token field, a password-protected page, all with a relative or computed
+  send. A page served from a CDN has no server of its own, so only a send to an external URL
+  (or to EmailJS, a Telegram bot, a Discord webhook, a form service) counts. The change was
+  made on live benign evidence alone; every measurement was then repeated with the final code.
+
+### Challenges
+- **Real libraries look small.** `@pprogroup/drop-in-checkout` ships 285 files, 3 of them not
+  type declarations or source maps, so the 8-file test alone doesn't separate a library from a
+  page; the 64 KiB file cap does most of the work (the prototype's 9 dev-slice fires include 4
+  bundles of 168 KB-1.6 MB).
+
+### Evaluation snapshot
+- DataDog, rule level: 4 tuning-half step-3 misses, all OSV-labelled; held-out (aggregates,
+  look 3, not one of the three; contaminated) 7 fires, 6 misses, all OSV-labelled, `govo`
+  among them. 0 of 881 readable benign samples. The brief's ">= 4": met (10 misses in all).
+- Tuning half with the code: +4, 0 lost (OSV-labelled missed 156 → 152 against step 3).
+- Dev slices 0 of 11,677; live 0 of 20,082 (the brief's "0 of 9,655": met); replay of the
+  four step-3 runs: M1 27 → 27, M2 22 → 22, no fire (<= 1 item a day: met).
+
+### Open questions / next steps
+- Not seen: a target taken from the query string or fetched in plain text, a page over 64 KiB,
+  a form whose send is in another file, an escaped `document.write`, a service-worker proxy
+  (`opiumbest`). The 4 tuning-half gains are all inspected samples, so the tune gain without
+  them is 0.
+
+## 2026-12-19: step 4 W18: self-publishing code, loaded or not (`static.self-publish`)
+
+**Stage(s):** Stage 2 (a new file rule, `rules/self_publish.py`).
+**Context:** The largest family of DataDog misses at step 3 is self-publishing spam: an
+`auto.js` next to an ordinary package picks a random name from a word list (or a random
+version), rewrites `package.json`, runs `npm publish` and does it again on a timer. Nothing
+loads the file, so `npm.publish-at-load` (Stage 3, load and install code only) can't see it,
+and Stage 2's `npm-publish` + `process-exec` are capped LOWs: 125 step-3 misses hold `npm
+publish`, all at `g3:below-gate` with score 2. The design measured a three-part conjunction
+on them (`r1_dd.py`): 117 hits, 0 of the 1,953 live versions with `static.npm-publish`.
+
+### Decisions
+- **The brief's conjunction, as a Stage 2 file rule on every JavaScript or TypeScript file**
+  (MEDIUM 3, one finding per file, reports on its own): a runner whose first argument
+  publishes, a `package.json` write, and a `.name` set, or a `.version` set with a random
+  value and a timer or loop. Stage 2 reads every new file, loaded or not, which is the point.
+- **The publish command is the one `npm.publish-at-load` already used**, moved to
+  `rules/self_publish.PUBLISH_COMMAND` and imported by Stage 3 (no behaviour change there):
+  `pnpm`/`bun`/`yarn` publishes count too, `npm run publish` doesn't, and a command string
+  counts wherever the publish sits in it (`cd dir && npm publish`), not only at its start as
+  in the prototype. Also counted: `spawn("npm", ["publish", ...])`, `["name"] =`, fs-extra's
+  `outputJson*`. On every set measured this gives exactly the prototype's counts.
+- **JavaScript and TypeScript only, applied by Stage 2's path step** (`stages.static._scoped`,
+  beside `nul-in-source`'s source-file scope): the rule sees text, not paths, and its cached
+  results are by content; a changelog quoting the whole shape is dropped there.
+- **Usual demotions kept:** "not new" when the previous release's file matched (line numbers
+  masked), LOW in a documentation or test path nothing loads. Not `ALWAYS_NEW`: the spam picks
+  a new name each time, so a previous release rarely exists.
+- **The live false positive kept, not tuned away.** Outside the brief's window, the rule fires
+  on `@glittering0717/ai-browser@3.5.0` and `bface@3.5.0`: a release script that republishes
+  the packed package under its old name (a constant) so old `npx` lines still work. Requiring
+  a generated name (the design's earlier Stage 3 idea) would clear it, but a regex can't tell
+  a constant from a generated value, and the cost is one item in 58.6 feed-hours.
+
+### Evaluation snapshot
+- DataDog, rule level (each sample as a new package): **117 of the 117** prototype hits
+  (109 OSV-labelled), 178 malicious samples in all (61 caught already), 0 of 879 readable
+  benign samples.
+- Tuning half with the code (`eval run --subset tune`, 57 samples): **+23 caught, 22
+  OSV-labelled, 0 lost** (19 without inspected samples): recall 87.13% → 88.46%, OSV-labelled
+  missed 156 → 134 (10.08% → 8.66%).
+- Held-out half, rule level, aggregates only (logged as look 2, not one of the three; the
+  rule was designed from both halves, so this is contaminated): 94 of step 3's 359 held misses,
+  87 OSV-labelled; 76 (70) without inspected samples. If they report as the tuning half's
+  did, held OSV-labelled missed 260 → 173 (16.93% → 11.26%).
+- Development slices: 0 of 11,677 tarballs. Live: 0 of the brief's 1,953; 2 of 4,314 in all
+  60 runs on disk (1 item, 0.4 a day). Replay of the four step-3 runs (`ws-w18` against `ws-w15`): M1 27 → 27, M2 22 → 22,
+  0 added, 0 removed; no fire there. Stage 2 runs cold once after deploy (4.64 min per
+  feed-hour on the replay, warm 0.55).
+
+### Open questions / next steps
+- The worm family that publishes the user's *other* packages (CanisterWorm, Shai-Hulud) runs
+  from install or load code and is `npm.publish-at-load`'s or the install rules'; this rule
+  is for a publisher nothing runs. A publisher split over two files, or built from pieces, is
+  not seen.
+
 ## 2026-12-19: step 4 W17: a dependency npm can't install is missing, stub or not
 
 **Stage(s):** Stage 1 intel (`npm.dependency.missing` v5, `npm.dependency.fresh-foreign` v5,

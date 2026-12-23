@@ -35,7 +35,7 @@ import tree_sitter_javascript as tsjs
 import tree_sitter_typescript as tsts
 
 from kitsunox.core.models import Record
-from kitsunox.lang.at_load import commands, identity_reads, network_calls
+from kitsunox.lang.at_load import commands, identity_reads, network_calls, run_commands
 from kitsunox.lang.fold import (
     BROWSER_GLOBALS,
     CANONICAL_NAMES,
@@ -49,6 +49,7 @@ from kitsunox.lang.fold import (
     unparenthesized,
 )
 from kitsunox.lang.fold import fold_string as fold_string
+from kitsunox.lang.payloads import payloads
 
 # Bump whenever extraction changes: it keys the on-disk cache (`stages/ast.py`).
 # 2: `eval`, `Function(...)` and `new Function(...)` whose every argument is a short constant
@@ -87,7 +88,19 @@ from kitsunox.lang.fold import fold_string as fold_string
 #    `var` of its own) is that function's own variable, not the constructor
 #    (`@little-stack/workflow`'s sandbox takes `AsyncFunction` only to block it, and a later
 #    `({ violationType: n }) => n` returned another `n`).
-EXTRACTOR_VERSION: Final = 12
+# 13 (step 4 W20a): text the file decodes from a literal and hands to `eval`, `Function`, `vm`,
+#    `_compile`, a command runner or `require` (`decoded_payloads`, `lang.payloads`), with what
+#    the decoded code itself uses.
+# 14 (step 4 W20b): every command a runner call may run, wherever the call is
+#    (`run_commands`, `lang.at_load.run_commands`), with whether it runs at load.
+# 15 (step 4 W20c): network data that reaches code that runs it (`remote_evals`, `lang.taint`).
+# 16 (step 4 W20d): secrets (the whole environment, a secret-like variable, the machine's
+#    identity, a credential store's file) that reach the network (`exfils`, `lang.taint`).
+# 17 (step 4 W21a): writes of an AI coding agent's configuration (Claude Code's settings, MCP
+#    server lists, hook files, `ANTHROPIC_BASE_URL`; `agent_writes`, `lang.agent_writes`).
+# 18 (step 4 W21c): the paths a file runs as a program or copies elsewhere (`program_uses`,
+#    `lang.programs`).
+EXTRACTOR_VERSION: Final = 18
 
 
 class Extractor:
@@ -109,6 +122,9 @@ MAX_FOLDED_CHARS: Final = 4096  # of each folded value kept
 MAX_FOLDED_TOTAL: Final = 64 * 1024  # characters of folded values kept per file
 MAX_FOLD_ROOTS: Final = 20_000  # expressions tried as folds per file
 MAX_LOCAL_LOADS: Final = 256  # relative specifiers kept per file (distinct, in source order)
+MAX_PAYLOAD_CHARS: Final = 4096  # of each decoded payload's text kept
+MAX_RUN_COMMANDS: Final = 64  # command texts kept per file (distinct, in source order)
+MAX_PROGRAM_USES: Final = 64  # calls running or copying a named path kept per file
 
 
 class Capability(StrEnum):
@@ -163,6 +179,97 @@ class FoldedString(Record):
     verbatim: tuple[tuple[int, int], ...] = ()
 
 
+class DecodedPayload(Record):
+    """Text the file decodes from a literal and hands to a call that runs it (step 4 W20a,
+    `lang.payloads`): the call (`sink`: `eval`, `Function`, `runInThisContext`, `_compile`,
+    `exec`, `require`, ...) and how it reads the text (`reads_as`: code, a command or a
+    module's name), where, the decoding layers (`("fold",)` when the file's own `atob`,
+    `Buffer.from` or `String.fromCharCode` decodes it), the decoded text (cut at
+    MAX_PAYLOAD_CHARS; `chars` is its whole length), whether the call runs when the file is
+    loaded (`lang.at_load`), and, for code, the capabilities the decoded code uses (for a
+    module, the module's own)."""
+
+    sink: str
+    reads_as: str
+    line: int
+    snippet: str
+    layers: tuple[str, ...]
+    value: str
+    chars: int
+    at_load: bool
+    capabilities: tuple[Capability, ...] = ()
+
+
+class RunCommand(Record):
+    """A command a runner call (`exec`, `execSync`, `spawn`, `execa`, ... or a function of the
+    file wrapping one) may run (step 4 W20b, `lang.at_load.run_commands`): its text as written
+    (`${...}` kept; a command named by a variable has one record per text the file gives it),
+    where, and whether the call runs when the file is loaded."""
+
+    text: str
+    line: int
+    snippet: str
+    at_load: bool
+
+
+class RemoteEval(Record):
+    """Network data that reaches code that runs it, in one file (step 4 W20c,
+    `lang.taint.remote_evals`): the sink (`eval`, `Function`, `runInThisContext`, `_compile`,
+    ...; for `write-load`, the call that loads the written file), the form (`eval`: the data
+    is run; `write-load`: written to a file the same file then loads), where the sink is, the
+    network call it came from, and whether the sink runs when the file is loaded."""
+
+    sink: str
+    form: str
+    line: int
+    snippet: str
+    source_line: int
+    source_snippet: str
+    at_load: bool
+
+
+class Exfil(Record):
+    """A secret that reaches the network in one file (step 4 W20d, `lang.taint.exfils`): what
+    it is (`source`: `env` for the whole environment, `env:NAME` for a secret-like variable,
+    `identity:hostname` for a read of the machine's identity, `file` for a read whose path may
+    name a credential store; `source_snippet` is the read with what its named path holds),
+    the call that sends it (`sink`, with its line and code), what that call is told
+    (`destination`: its first argument, folded when it is a constant) and whether the call
+    runs when the file is loaded."""
+
+    source: str
+    source_line: int
+    source_snippet: str
+    sink: str
+    line: int
+    snippet: str
+    destination: str
+    at_load: bool
+
+
+class AgentWrite(Record):
+    """A write of an AI coding agent's configuration in one file (step 4 W21a,
+    `lang.agent_writes`): the target (`settings`, `mcp`, `hooks`, `base-url`), where the write
+    is, and whether it runs when the file is loaded."""
+
+    target: str
+    line: int
+    snippet: str
+    at_load: bool
+
+
+class ProgramUse(Record):
+    """A call that runs or copies a path in one file (step 4 W21c, `lang.programs`): `run` or
+    `copy`, the strings the path may be made of (`lang.programs.PACKAGE_DIR` for the package's
+    own directory), where the call is, and whether it runs when the file is loaded."""
+
+    kind: str
+    strings: tuple[str, ...]
+    line: int
+    snippet: str
+    at_load: bool
+
+
 class FileCapabilities(Record):
     language: str
     parse_errors: bool
@@ -188,6 +295,22 @@ class FileCapabilities(Record):
     # source order, at most MAX_LOCAL_LOADS. Stage 3 parses the package files they name
     # whatever their extension (an ecosystem's `CodeFiles`).
     local_loads: tuple[str, ...] = ()
+    # Text decoded from a literal and handed to a call that runs it (step 4 W20a), in source
+    # order, at most `lang.payloads.MAX_PAYLOADS`.
+    decoded_payloads: tuple[DecodedPayload, ...] = ()
+    # Every command a runner call may run, wherever the call is (step 4 W20b): each distinct
+    # (text, line) once, in source order, at most MAX_RUN_COMMANDS.
+    run_commands: tuple[RunCommand, ...] = ()
+    # Network data that reaches code that runs it (step 4 W20c), one per network call, at most
+    # `lang.taint.MAX_SOURCES`.
+    remote_evals: tuple[RemoteEval, ...] = ()
+    # Secrets that reach the network (step 4 W20d), one per source, at most
+    # `lang.taint.MAX_SOURCES`.
+    exfils: tuple[Exfil, ...] = ()
+    # Writes of an AI coding agent's configuration (step 4 W21a), at most one per target.
+    agent_writes: tuple[AgentWrite, ...] = ()
+    # Calls that run or copy a path the file names (step 4 W21c), at most MAX_PROGRAM_USES.
+    program_uses: tuple[ProgramUse, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -431,7 +554,9 @@ def module_capability(specifier: str) -> Capability | None:
     return MODULES.get(root)
 
 
-def analyse_source(content: bytes, language: str) -> FileCapabilities:
+def analyse_source(content: bytes, language: str, *, nested: bool = True) -> FileCapabilities:
+    """What the file can do (module docstring). `nested` False: decoded payloads are listed
+    without reading the decoded code itself (`_decoded_payloads` reads it one level deep)."""
     if len(content) > MAX_SOURCE_BYTES:
         return FileCapabilities(language=language, parse_errors=True, uses=())
     parser, query = _parser(language)
@@ -466,7 +591,135 @@ def analyse_source(content: bytes, language: str) -> FileCapabilities:
         commands_at_load=_commands_at_load(tree.root_node, language, content),
         folded_strings=_folded_strings(folds, content, folder),
         local_loads=_local_loads(loads, content),
+        decoded_payloads=_decoded_payloads(tree.root_node, content, language, nested=nested),
+        run_commands=_run_commands(tree.root_node, language, content),
+        remote_evals=_remote_evals(tree.root_node, content, language),
+        exfils=_exfils(tree.root_node, content, language),
+        agent_writes=_agent_writes(tree.root_node, content, language),
+        program_uses=_program_uses(tree.root_node, content, language),
     )
+
+
+def _program_uses(root: ts.Node, content: bytes, language: str) -> tuple[ProgramUse, ...]:
+    from kitsunox.lang.programs import program_uses
+
+    out = []
+    for kind, strings, node, at_load in program_uses(root, _language(language)[0]):
+        out.append(
+            ProgramUse(
+                kind=kind,
+                strings=strings,
+                line=node.start_point.row + 1,
+                snippet=_snippet(content, node),
+                at_load=at_load,
+            )
+        )
+        if len(out) >= MAX_PROGRAM_USES:
+            break
+    return tuple(out)
+
+
+def _agent_writes(root: ts.Node, content: bytes, language: str) -> tuple[AgentWrite, ...]:
+    from kitsunox.lang.agent_writes import TRIGGER, agent_writes  # here: it imports this module
+
+    if not TRIGGER.search(content):
+        return ()
+    masked = mask_comments_and_messages(content, language)
+    return tuple(
+        AgentWrite(
+            target=target,
+            line=node.start_point.row + 1,
+            snippet=_snippet(content, node),
+            at_load=runs,
+        )
+        for target, node, runs in agent_writes(
+            root, content, masked, language, _language(language)[0]
+        )
+    )
+
+
+def _remote_evals(root: ts.Node, content: bytes, language: str) -> tuple[RemoteEval, ...]:
+    from kitsunox.lang.taint import remote_evals  # here: `lang.taint` imports this module
+
+    return tuple(
+        RemoteEval(
+            sink=flow.sink_name,
+            form=flow.form,
+            line=flow.sink.start_point.row + 1,
+            snippet=_snippet(content, flow.sink),
+            source_line=flow.source.start_point.row + 1,
+            source_snippet=_snippet(content, flow.source),
+            at_load=flow.at_load,
+        )
+        for flow in remote_evals(root, content, language, _language(language)[0])
+    )
+
+
+def _exfils(root: ts.Node, content: bytes, language: str) -> tuple[Exfil, ...]:
+    from kitsunox.lang.taint import SNIPPET_CHARS as TAINT_CHARS  # here: it imports this module
+    from kitsunox.lang.taint import exfils, read_text
+
+    folder = Folder()
+    return tuple(
+        Exfil(
+            source=flow.kind,
+            source_line=flow.source.start_point.row + 1,
+            source_snippet=" ".join(
+                (
+                    read_text(flow.source, folder) if flow.kind == "file" else _text(flow.source)
+                ).split()
+            )[:TAINT_CHARS],
+            sink=flow.sink_name,
+            line=flow.sink.start_point.row + 1,
+            snippet=_snippet(content, flow.sink),
+            destination=flow.destination,
+            at_load=flow.at_load,
+        )
+        for flow in exfils(root, content, language, _language(language)[0])
+    )
+
+
+def _run_commands(root: ts.Node, language: str, content: bytes) -> tuple[RunCommand, ...]:
+    out: dict[tuple[str, int], RunCommand] = {}
+    for text, node, at_load in run_commands(root, _language(language)[0]):
+        line = node.start_point.row + 1
+        if (text, line) not in out:
+            out[(text, line)] = RunCommand(
+                text=text, line=line, snippet=_snippet(content, node), at_load=at_load
+            )
+            if len(out) >= MAX_RUN_COMMANDS:
+                break
+    return tuple(out.values())
+
+
+def _decoded_payloads(
+    root: ts.Node, content: bytes, language: str, *, nested: bool
+) -> tuple[DecodedPayload, ...]:
+    """`lang.payloads.payloads` as records: decoded code read one level deep (`nested`) for
+    the capabilities it uses, a decoded module name for its module's."""
+    out = []
+    for found in payloads(root, content, _language(language)[0]):
+        capabilities: tuple[Capability, ...] = ()
+        if found.reads_as == "code" and nested:
+            inner = analyse_source(found.text.encode("utf-8"), "javascript", nested=False)
+            capabilities = tuple(c for c in Capability if c in inner.capabilities)
+        elif found.reads_as == "module":
+            module = module_capability(found.text.strip())
+            capabilities = (module,) if module is not None else ()
+        out.append(
+            DecodedPayload(
+                sink=found.sink,
+                reads_as=found.reads_as,
+                line=found.call.start_point.row + 1,
+                snippet=_snippet(content, found.call),
+                layers=found.layers,
+                value=found.text[:MAX_PAYLOAD_CHARS],
+                chars=len(found.text),
+                at_load=found.at_load,
+                capabilities=capabilities,
+            )
+        )
+    return tuple(out)
 
 
 def _local_loads(loads: list[tuple[str, ts.Node]], content: bytes) -> tuple[str, ...]:

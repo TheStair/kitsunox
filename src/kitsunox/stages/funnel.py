@@ -10,7 +10,8 @@ gates are defined first and wired into the stages afterwards (shadow mode, then 
 - **One bar:** `signal(findings)`, any finding at MEDIUM or above (`WEAK_ALONE` included), or a
   score (`core.scoring.score`) of at least `GATE_SCORE`. Every gate passes a version with it.
 - **Gate 1** (Stage 1, after the intel rules): the bar, then Stage 1's own routes (decision
-  0008, unchanged), then an incomplete intel lookup, then a batch sibling (set when the
+  0008; since step 4 W22 also `young`, an update of a package first released at most 7 days
+  before it), then an incomplete intel lookup, then a batch sibling (set when the
   batches are formed). Anything else drops: `no-signal`, stratum `low` (a LOW finding) or
   `clean`.
 - **Gate 2** (Stage 2): the bar, then install code (any, changed or not: owner option B; a
@@ -94,6 +95,9 @@ ROUTES: Final[Mapping[str, str]] = {
     "small update": "small",
 }
 GROWN_REASON: Final = "unpacked size grew"
+# Step 4 W22 (owner question 5, default on): an update of a package whose first release is at
+# most `triage.YOUNG_DAYS` days older than it (`triage.young_age`); its reason starts with this.
+YOUNG_REASON: Final = "young package"
 
 # Every code, by gate and verb, with the strata it may carry (None: no stratum). The order of
 # a gate's pass codes is the order it tries them in.
@@ -106,6 +110,7 @@ CODES: Final[Mapping[tuple[Gate, Verb], Mapping[str, tuple[str | None, ...]]]] =
         "grown": (None,),
         "size-unknown": (None,),
         "small": (None,),
+        "young": (None,),
         "intel-incomplete": (None,),
         "batch-sibling": (None,),
     },
@@ -140,8 +145,9 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 
 # The gate definitions' version, in the `gates` fingerprint (`gates_fingerprint`): 1 is step 3's
 # shadow funnel (W5); 2 (step 4 W10): gate 2's `install-code:unchanged` is `install_fingerprint`'s,
-# so a release read partially whose install code was read whole can carry it.
-GATES_VERSION: Final = 2
+# so a release read partially whose install code was read whole can carry it; 3 (step 4 W22):
+# gate 1's `young` route.
+GATES_VERSION: Final = 3
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -242,6 +248,8 @@ def route_code(reason: str) -> str | None:
     None for a reason that is not a route (`rules: ...`, `no signal`)."""
     if reason.startswith(GROWN_REASON):
         return "grown"
+    if reason.startswith(YOUNG_REASON):
+        return "young"
     return ROUTES.get(reason)
 
 

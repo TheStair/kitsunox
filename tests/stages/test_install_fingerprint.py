@@ -251,8 +251,8 @@ def test_a_partial_read_has_a_fingerprint_only_when_its_install_code_was_all_kep
 
 
 def test_gate2_gives_unchanged_to_a_partial_read_whose_install_code_was_kept() -> None:
-    """Gates version 2: before W10 a partial read had no `unchanged` stratum at all."""
-    assert funnel.GATES_VERSION == 2
+    """Gates version 2 on: before W10 a partial read had no `unchanged` stratum at all."""
+    assert funnel.GATES_VERSION >= 2
     hooked = tree({"postinstall": "node setup.js"}, **{"setup.js": SETUP})
     release, previous = snap("1.0.1"), snap("1.0.0")
     candidate = Candidate(change=Change(new=release, previous=previous))

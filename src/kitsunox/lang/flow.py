@@ -196,20 +196,27 @@ class _Flow:
                 if _text(parent.child_by_field_name("operator")) not in _FLOW_OPERATORS:
                     return None
             elif kind in ("member_expression", "subscript_expression"):
-                if parent.child_by_field_name("object") != node:
+                if parent.child_by_field_name("object") != node or not self.member(parent):
                     return None
             elif kind == "call_expression":
                 if parent.child_by_field_name("function") != node:
                     return None  # an argument is under `arguments`, never here
+                self.called(path, parent)
             elif kind == "pair" or node.type == "shorthand_property_identifier":
                 if kind == "pair" and parent.child_by_field_name("value") != node:
                     return None
                 key = parent.child_by_field_name("key") if kind == "pair" else node
+                if not self.through_property(_text(key).strip("\"'`")):
+                    return None
                 self.bind_property(_text(key).strip("\"'`"))
                 literal = parent.parent if kind == "pair" else parent
-                if literal is None or literal.parent is None or literal.parent.type != "arguments":
+                if literal is None or literal.parent is None:
+                    return None
+                if literal.parent.type != "arguments" and not self.carries_objects():
                     return None
                 parent = literal  # an options object handed to a call: `install({dir: x})`
+            elif kind == "object" and self.carries_objects():
+                pass  # `{...value}`: the object holds it
             elif kind == "arguments":
                 call = parent.parent
                 if call is None:
@@ -250,6 +257,27 @@ class _Flow:
                 return None
             node = parent
         return None
+
+    def through_property(self, name: str) -> bool:
+        """Whether the value goes on as the property `name` of an object literal (here:
+        always; `lang.taint` stops a secret sent as an authorization header)."""
+        return True
+
+    def carries_objects(self) -> bool:
+        """Whether an object literal holding the value carries it on (here: only an options
+        object handed to a call; a property's other reads are followed by name instead;
+        `lang.taint` follows the object, and no property by name)."""
+        return False
+
+    def member(self, member: ts.Node) -> bool:
+        """Whether a property of the value carries it (here: always; `lang.taint` drops an
+        environment variable read from the whole environment)."""
+        return True
+
+    def called(self, path: str, call: ts.Node) -> None:
+        """The value is the callee, or what a method is called on (`value.on("data", cb)`):
+        nothing to follow here; a subclass may follow the callbacks the call is given
+        (`lang.taint`)."""
 
     def call(self, call: ts.Node, index: int) -> str:
         """What a call does with its argument at `index`: "write", "stop", "container" (it
