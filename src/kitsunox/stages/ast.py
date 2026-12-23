@@ -10,6 +10,11 @@ Per-file results are a pure function of (content, language, extractor version), 
 cached on disk by content hash; like Stage 2, a file seen in any earlier version or package is
 not parsed again. See `docs/stages/ast.md`.
 
+A file is parsed by its name (`language_for`), and also (step 4 W8) when the package runs it
+as code under another name: what its code loads (`require("./s.css")`), what its install
+hooks run (`node setup.foo`) and its entry points, as an ecosystem's `CodeFiles` says
+(`ecosystems.npm.code_files`).
+
 In the funnel's enforce mode (decision 0030) Stage 3 analyses only the versions gate 2 passed or
 an audit draw carried on; every other version passes through unchanged, with no Stage 3
 decision (its previous release is still loaded when a later version diffs against it).
@@ -21,6 +26,7 @@ import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol
 
@@ -42,6 +48,7 @@ from kitsunox.lang.javascript import (
     EXTRACTOR_VERSION,
     Capability,
     FileCapabilities,
+    FoldedString,
     PackageLoad,
     Use,
     analyse_source,
@@ -97,12 +104,18 @@ class PathPackage(Record):
     load: PackageLoad
 
 
+class PathFolded(Record):
+    path: str
+    folded: FoldedString
+
+
 class Profile(Record):
     """Capabilities of one version's code, with where each is used (paths sorted); the
     packages its own files load by name (not files under `node_modules/`), the packages
     it ships under `node_modules/`, the reads of the machine's identity that run when a
-    file is loaded (`FileCapabilities.identity_at_load`), and the commands that run then
-    (`FileCapabilities.commands_at_load`)."""
+    file is loaded (`FileCapabilities.identity_at_load`), the commands that run then
+    (`FileCapabilities.commands_at_load`), and the strings that exist only after folding
+    (`FileCapabilities.folded_strings`, step 4 W5)."""
 
     uses: tuple[PathUse, ...] = ()
     files_parsed: int = 0
@@ -111,6 +124,7 @@ class Profile(Record):
     bundled: frozenset[str] = frozenset()
     identity: tuple[PathUse, ...] = ()
     commands: tuple[PathUse, ...] = ()
+    folded_strings: tuple[PathFolded, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -120,39 +134,88 @@ class Profile(Record):
         return tuple(u for u in self.uses if u.use.capability == capability)
 
 
-def profile(tree: Tree, cache: CapabilityCache, *, paths: frozenset[str] | None = None) -> Profile:
-    """The profile of `tree`, or of only `paths` within it (e.g. an install script's files)."""
+# Package files that run as code under a name `language_for` doesn't read, with the grammar to
+# parse them (step 4 W8; npm: `ecosystems.npm.code_files.code_files`). The second argument
+# gives a file's relative loads: (path, content, grammar) -> `FileCapabilities.local_loads`.
+CodeFiles = Callable[[Tree, Callable[[str, bytes, str], Sequence[str]]], Mapping[str, str]]
+Parsed = dict[tuple[str, str], FileCapabilities]  # one tree's results by (path, grammar)
+
+
+def _parse(
+    cache: CapabilityCache, parsed: Parsed | None, path: str, content: bytes, language: str
+) -> FileCapabilities:
+    """`cache.get`, kept in `parsed` (one version's files) so that each file is looked up
+    once however many of the version's profiles read it."""
+    if parsed is None:
+        return cache.get(content, language)
+    key = (path, language)
+    if key not in parsed:
+        parsed[key] = cache.get(content, language)
+    return parsed[key]
+
+
+def find_code_files(
+    tree: Tree, cache: CapabilityCache, find: CodeFiles | None, parsed: Parsed | None = None
+) -> dict[str, str]:
+    """The files of `tree` that run as code under another name (`CodeFiles`); none without
+    `find`."""
+    if find is None:
+        return {}
+    return dict(
+        find(
+            tree,
+            lambda path, content, language: (
+                _parse(cache, parsed, path, content, language).local_loads
+            ),
+        )
+    )
+
+
+def profile(
+    tree: Tree,
+    cache: CapabilityCache,
+    *,
+    paths: frozenset[str] | None = None,
+    code: Mapping[str, str] | None = None,
+    parsed: Parsed | None = None,
+) -> Profile:
+    """The profile of `tree`, or of only `paths` within it (e.g. an install script's files).
+    `code`: files parsed whatever their name, with their grammar (`find_code_files`); `parsed`:
+    results already looked up for this version (`_parse`)."""
     uses: list[PathUse] = []
     identity: list[PathUse] = []
     commands: list[PathUse] = []
+    folded: list[PathFolded] = []
     packages: list[PathPackage] = []
     bundled: set[str] = set()
-    parsed = errors = 0
+    count = errors = 0
     for path in sorted(tree):
         if paths is not None and path not in paths:
             continue
         vendored = bundled_package(path)
         if vendored is not None:
             bundled.add(vendored)
-        language = language_for(path)
+        language = language_for(path) or (code.get(path) if code else None)
         if language is None:
             continue
-        result = cache.get(tree[path], language)
-        parsed += 1
+        result = _parse(cache, parsed, path, tree[path], language)
+        count += 1
         errors += result.parse_errors
         uses.extend(PathUse(path=path, use=use) for use in result.uses)
         identity.extend(PathUse(path=path, use=use) for use in result.identity_at_load)
         commands.extend(PathUse(path=path, use=use) for use in result.commands_at_load)
+        folded.extend(PathFolded(path=path, folded=f) for f in result.folded_strings)
         if vendored is None:
             packages.extend(PathPackage(path=path, load=load) for load in result.packages)
     return Profile(
         uses=tuple(uses),
-        files_parsed=parsed,
+        files_parsed=count,
         files_with_errors=errors,
         packages=tuple(packages),
         bundled=frozenset(bundled),
         identity=tuple(identity),
         commands=tuple(commands),
+        folded_strings=tuple(folded),
     )
 
 
@@ -213,22 +276,72 @@ class CodeRule(Protocol):
     def evaluate_code(self, change: CodeChange) -> Sequence[Finding]: ...
 
 
+class SourcesOf(Protocol):
+    """Package files (and inline code under virtual paths) a tree runs for some purpose, as
+    path -> code. `code`: the tree's files that run as code under another name, with their
+    grammar (`CodeFiles`); they are read and followed as code."""
+
+    def __call__(
+        self, files: Tree, code: Mapping[str, str] | None = None, /
+    ) -> Mapping[str, bytes]: ...
+
+
 # What an install script runs, as path -> code: the files its command names, and code it passes
 # inline (an ecosystem's choice of virtual path). `ecosystems.npm.install.install_sources`.
-InstallEntries = Callable[[Tree], Mapping[str, bytes]]
+InstallEntries = SourcesOf
 # The commands a tree's build files run at install, besides its hooks (an ecosystem's choice:
 # `ecosystems.npm.install.gyp_commands`).
 BuildCommands = Callable[[Tree], Sequence[str]]
 # The files of a tree that loading the package runs: its entry points and the package files
 # they load (an ecosystem's choice: `ecosystems.npm.entry.load_sources`).
-LoadEntries = Callable[[Tree], Mapping[str, bytes]]
+LoadEntries = SourcesOf
 MAX_INSTALL_FILE_BYTES: Final = 256 * 1024  # of each install file kept for the diff
 
 
-def install_files(tree: Tree, install_entries: InstallEntries | None) -> dict[str, bytes]:
-    """The code `tree`'s install hooks run, each cut at MAX_INSTALL_FILE_BYTES."""
-    sources = install_entries(tree) if install_entries else {}
-    return {path: bytes(sources[path][:MAX_INSTALL_FILE_BYTES]) for path in sorted(sources)}
+@dataclass(frozen=True)
+class Reading:
+    """One version's code as Stage 3 reads it: its profile, its install code's profile and
+    files (each cut at MAX_INSTALL_FILE_BYTES), the profile of what loading it runs, and the
+    files it parses under names `language_for` doesn't read (`find_code_files`)."""
+
+    after: Profile
+    install: Profile | None
+    install_files: dict[str, bytes]
+    load: Profile | None
+    code: dict[str, str]
+
+
+@dataclass(frozen=True)
+class Ecosystem:
+    """An ecosystem's choices for Stage 3 (`InstallEntries`, `LoadEntries`, `CodeFiles`)."""
+
+    install_entries: InstallEntries | None = None
+    load_entries: LoadEntries | None = None
+    code_files: CodeFiles | None = None
+
+
+def read(tree: Tree, cache: CapabilityCache, ecosystem: Ecosystem, *, load: bool = True) -> Reading:
+    """`tree` as Stage 3 reads it (`Reading`; `load` False: no load profile, for a base). Each
+    file is looked up once (`_parse`), and the install sources are worked out once."""
+    parsed: Parsed = {}
+    code = find_code_files(tree, cache, ecosystem.code_files, parsed)
+    given = code or None
+    sources = ecosystem.install_entries(tree, given) if ecosystem.install_entries else {}
+    paths = (
+        frozenset(ecosystem.load_entries(tree, given))
+        if load and ecosystem.load_entries
+        else frozenset()
+    )
+    return Reading(
+        after=profile(tree, cache, code=code, parsed=parsed),
+        install=profile(sources, cache, code=code, parsed=parsed) if sources else None,
+        install_files={
+            path: bytes(sources[path][:MAX_INSTALL_FILE_BYTES]) for path in sorted(sources)
+        },
+        # the load profile reads real package files only, so `paths`
+        load=profile(tree, cache, paths=paths, code=code, parsed=parsed) if paths else None,
+        code=code,
+    )
 
 
 def analyse_batch(
@@ -240,6 +353,7 @@ def analyse_batch(
     install_entries: InstallEntries | None = None,
     build_commands: BuildCommands | None = None,
     load_entries: LoadEntries | None = None,
+    code_files: CodeFiles | None = None,
     threshold: Severity = DEFAULT_THRESHOLD,
     salt: bytes = TEST_SALT,
     mode: FunnelMode = "shadow",
@@ -259,8 +373,9 @@ def analyse_batch(
     `threshold`. `salt`: the audit draw's. In enforce `mode` a version an earlier gate stopped
     (`funnel.stage4_exit`: a drop no audit draw carries on, or no files) is not analysed and
     passes through as it came, with no Stage 3 decision; it is loaded only as a later
-    version's previous release."""
-    profiles: dict[str, tuple[Profile, Profile | None, dict[str, bytes]]] = {}
+    version's previous release. `code_files`: the ecosystem's `CodeFiles` (step 4 W8)."""
+    ecosystem = Ecosystem(install_entries, load_entries, code_files)
+    readings: dict[str, Reading] = {}
     unavailable: set[str] = set()
 
     def load(snapshot: VersionSnapshot) -> None:
@@ -268,11 +383,7 @@ def analyse_batch(
         if isinstance(tree, Unavailable):
             unavailable.add(snapshot.ref.version)
             return
-        profiles[snapshot.ref.version] = (
-            profile(tree, cache),
-            _install_profile(tree, cache, install_entries),
-            install_files(tree, install_entries),
-        )
+        readings[snapshot.ref.version] = read(tree, cache, ecosystem, load=False)
 
     if batch.base is not None:
         load(batch.base)
@@ -285,16 +396,16 @@ def analyse_batch(
         previous = candidate.change.previous
         if (
             previous is not None
-            and previous.ref.version not in profiles
+            and previous.ref.version not in readings
             and previous.ref.version not in unavailable
             and not partial_base(trees, snapshot, previous)
         ):
             load(previous)
-        before, install_before, files_before = (
-            profiles.get(previous.ref.version, (None, None, None))
-            # A base read partially is no base for a version read whole (decision 0021).
+        # A base read partially is no base for a version read whole (decision 0021).
+        base = (
+            readings.get(previous.ref.version)
             if previous and not partial_base(trees, snapshot, previous)
-            else (None, None, None)
+            else None
         )
         tree = trees(snapshot)
         if isinstance(tree, Unavailable):
@@ -306,21 +417,14 @@ def analyse_batch(
             )
             updated.append(_gated(_with(candidate, (), decision), salt))
             continue
-        after = profile(tree, cache)
-        install = _install_profile(tree, cache, install_entries)
-        files = install_files(tree, install_entries)
-        change = CodeChange(
-            snapshot=snapshot,
-            before=before,
-            after=after,
-            install=install,
-            install_before=install_before,
-            install_files=files,
-            install_files_before=files_before,
-            previous_version=previous.ref.version if previous else None,
-            build_commands=tuple(build_commands(tree)) if build_commands else (),
-            agent_files=agent_files(tree, files),
-            load=_load_profile(tree, cache, load_entries),
+        reading = read(tree, cache, ecosystem)
+        change = _change(
+            snapshot,
+            tree,
+            reading,
+            base,
+            previous.ref.version if previous else None,
+            build_commands,
         )
         findings = tuple(f for rule in rules for f in rule.evaluate_code(change))
         flagged = sorted({f.rule_id for f in findings if at_least(f.severity, threshold)})
@@ -331,8 +435,31 @@ def analyse_batch(
             flagged=bool(flagged),
         )
         updated.append(_gated(_with(candidate, findings, decision), salt))
-        profiles[snapshot.ref.version] = (after, install, files)
+        readings[snapshot.ref.version] = reading
     return batch.model_copy(update={"versions": tuple(updated)})
+
+
+def _change(
+    snapshot: VersionSnapshot,
+    tree: Tree,
+    reading: Reading,
+    base: Reading | None,
+    previous_version: str | None,
+    build_commands: BuildCommands | None,
+) -> CodeChange:
+    return CodeChange(
+        snapshot=snapshot,
+        before=base.after if base else None,
+        after=reading.after,
+        install=reading.install,
+        install_before=base.install if base else None,
+        install_files=reading.install_files,
+        install_files_before=base.install_files if base else None,
+        previous_version=previous_version,
+        build_commands=tuple(build_commands(tree)) if build_commands else (),
+        agent_files=agent_files(tree, reading.install_files),
+        load=reading.load,
+    )
 
 
 def code_change(
@@ -344,41 +471,19 @@ def code_change(
     previous_version: str | None = None,
     build_commands: BuildCommands | None = None,
     load_entries: LoadEntries | None = None,
+    code_files: CodeFiles | None = None,
 ) -> CodeChange:
     """The `CodeChange` for one version against one base (evaluation uses this directly)."""
-    files = install_files(tree, install_entries)
-    return CodeChange(
-        snapshot=snapshot,
-        before=profile(base_tree, cache) if base_tree is not None else None,
-        after=profile(tree, cache),
-        install=_install_profile(tree, cache, install_entries),
-        install_before=(
-            _install_profile(base_tree, cache, install_entries) if base_tree is not None else None
-        ),
-        install_files=files,
-        install_files_before=(
-            install_files(base_tree, install_entries) if base_tree is not None else None
-        ),
-        previous_version=previous_version,
-        build_commands=tuple(build_commands(tree)) if build_commands else (),
-        agent_files=agent_files(tree, files),
-        load=_load_profile(tree, cache, load_entries),
+    ecosystem = Ecosystem(install_entries, load_entries, code_files)
+    base = read(base_tree, cache, ecosystem, load=False) if base_tree is not None else None
+    return _change(
+        snapshot,
+        tree,
+        read(tree, cache, ecosystem),
+        base,
+        previous_version,
+        build_commands,
     )
-
-
-def _load_profile(
-    tree: Tree, cache: CapabilityCache, load_entries: LoadEntries | None
-) -> Profile | None:
-    """The profile of the files loading the package runs (real package files, so `paths`)."""
-    paths = frozenset(load_entries(tree)) if load_entries else frozenset()
-    return profile(tree, cache, paths=paths) if paths else None
-
-
-def _install_profile(
-    tree: Tree, cache: CapabilityCache, install_entries: InstallEntries | None
-) -> Profile | None:
-    sources = install_entries(tree) if install_entries else {}
-    return profile(sources, cache) if sources else None
 
 
 def _with(
@@ -408,6 +513,7 @@ def ast_run(
     install_entries: InstallEntries | None = None,
     build_commands: BuildCommands | None = None,
     load_entries: LoadEntries | None = None,
+    code_files: CodeFiles | None = None,
     workers: int = 8,
     salt: bytes = TEST_SALT,
     mode: FunnelMode = "shadow",
@@ -429,6 +535,7 @@ def ast_run(
                     install_entries=install_entries,
                     build_commands=build_commands,
                     load_entries=load_entries,
+                    code_files=code_files,
                     salt=salt,
                     mode=mode,
                 ),
@@ -448,6 +555,7 @@ def record_ast(
     install_entries: InstallEntries | None = None,
     build_commands: BuildCommands | None = None,
     load_entries: LoadEntries | None = None,
+    code_files: CodeFiles | None = None,
     workers: int = 8,
     client: httpx.Client | None = None,
     mode: FunnelMode = "shadow",
@@ -473,6 +581,7 @@ def record_ast(
             install_entries=install_entries,
             build_commands=build_commands,
             load_entries=load_entries,
+            code_files=code_files,
             workers=workers,
             salt=data.audit_salt(),
             mode=mode,

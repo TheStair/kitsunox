@@ -431,3 +431,34 @@ def test_shown_or_kept_follows_one_variable(after: str, kept: bool) -> None:
     assert shown_or_kept(data, "javascript", offset) is kept
     exported = b"export " + data
     assert not shown_or_kept(exported, "javascript", offset + 7)
+
+
+def test_local_loads_lists_relative_specifiers_once_in_order() -> None:
+    """Step 4 W8: what a file loads by a relative specifier, through folds and `require`
+    aliases; packages, type-only imports, `path.join` and `new URL` are not loads."""
+    from kitsunox.lang.javascript import MAX_LOCAL_LOADS, analyse_source
+
+    source = (
+        b'const r = require; r("./a.css"); require("./b" + ".foo"); require("./a.css");\n'
+        b'import x from "./c.vue"; import type { T } from "./t.css"; export * from "../d.txt";\n'
+        b'import("./e"); require("fs"); require("pkg/x"); require(path.join(__dirname, "z.foo"));\n'
+        b'new URL("./w.wasm", import.meta.url); require("."); require(".."); require(name);\n'
+    )
+    loads = analyse_source(source, "typescript").local_loads
+    assert loads == ("./a.css", "./b.foo", "./c.vue", "../d.txt", "./e", ".", "..")
+    many = "".join(f'require("./f{i}.foo");' for i in range(MAX_LOCAL_LOADS + 5)).encode()
+    assert len(analyse_source(many, "javascript").local_loads) == MAX_LOCAL_LOADS
+
+
+def test_local_loads_leave_out_imports_with_attributes() -> None:
+    """`with { type: "text" }` (seen on the replay: `axstack` imports a shell script as text),
+    `assert { type: "json" }` and `import(x, { with: ... })` load data, not code."""
+    from kitsunox.lang.javascript import analyse_source
+
+    source = (
+        b"import h from './h.sh' with { type: 'text' }; import j from './j.x' assert {type:'json'};"
+        b"import('./d.txt', { with: { type: 'text' } }); import k from './k.css';"
+        b"import('./m.foo'); export * from './e.x';"
+    )
+    for language in ("javascript", "typescript"):
+        assert analyse_source(source, language).local_loads == ("./k.css", "./m.foo", "./e.x")

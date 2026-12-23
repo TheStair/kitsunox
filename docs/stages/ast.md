@@ -42,9 +42,24 @@ What the parse adds over Stage 2's regular expressions:
 - Constant string concatenation is folded (`require("child_" + "process")`).
 - Bracket access with literal keys is resolved (`global["ev" + "al"]`, `process["env"]`).
 - Reading `process.env.HOME`, or destructuring `{HOME}`, is not environment harvesting.
+- Since extractor v10 (step 4 W5, `lang/fold.py`), strings are read as JavaScript reads
+  them, and what code writes to keep a name out of sight is folded wherever a module, a key
+  or a specifier is read ([below](#folded-strings-codefolded-indicator-extractor-v10-step-4-w5)):
+  escapes (`"\x63hild_process"`, which until then read as `hild_process`), `const` strings,
+  `[..].join(s)`, `.split("").reverse().join("")`, `String.fromCharCode(<ints>)`,
+  `atob(<literal>)` and `Buffer.from(<literal>, "base64"|"hex").toString()`. `const` names
+  for `process`, `require`, `module` and the global object are followed (`const p = process;
+  p.env`), and so is the way to them through the global object (`globalThis["pro" +
+  "cess"].env`, `global.require(...)`, `module.require(...)`, `process.mainModule.require`).
 
 Modules are matched by `require`, `import`, `export ... from` and dynamic `import()`, with or
 without the `node:` prefix. `.d.ts` files are skipped, since no code runs.
+
+Which files are parsed: every JavaScript or TypeScript file by its name (`language_for`), and
+since extractor v11 (step 4 W8) every file the package runs as code under another name: what
+its code loads (`require("./s.css")`), what its install hooks run with `node`
+(`node setup.foo`) and its entry points
+([below](#files-run-as-code-under-other-names-extractor-v11-step-4-w8)).
 
 **Performance.** Name filters run inside the tree-sitter query, in C. One hourly run (about
 760 MB of distinct JS/TS, base versions included) parses in 81 s on 8 threads. Per-file
@@ -63,6 +78,14 @@ damaged database is a miss, never an error).
   their file is loaded ([load-time payloads](#load-time-payloads-npmload-fingerprint-extractor-v8)),
   and since v9 (2026-11-09) `Profile.commands`: the commands that run then
   ([self-publishing](#self-publishing-at-load-or-install-npmpublish-at-load-extractor-v9)).
+  Since v10 (step 4 W5) also `Profile.folded_strings`: the strings each file builds that
+  exist only after folding, with the spans of each written as they are in one literal
+  ([folded strings](#folded-strings-codefolded-indicator-extractor-v10-step-4-w5)). The
+  extractor is versioned in the ledger's `stage3` fingerprint (`ast.extractor`).
+  Since v11 (step 4 W8) the profile, the install profile, the install files and the load
+  profile also cover the files the package runs as code under another name (an ecosystem's
+  `CodeFiles`, passed as `code_files=`; npm: `ecosystems/npm/code_files.py`), and each
+  version's files are looked up once for all its profiles (`stages.ast.read`).
   The **install profile** covers only the files its install hooks run (`node setup.js` →
   `setup.js`; `ecosystems/npm/install.py`), and since 2026-10-30 the package files those
   load or run by a constant path (`require("./lib/x")`, `import`, `export ... from`,
@@ -130,6 +153,7 @@ is the malicious set.
 | `agent.hostile-instructions` | agent text the install code may copy (`CodeChange.agent_files`) tells the agent to hide its activity from the user, ignore its earlier instructions, switch off its safeguards, or send credential files away | MEDIUM | live: 0 of the 3,244 reported verdicts, 0 of 3,552 hooked versions in the retained runs (narrowed after 2 benign live and 2 benign unreviewed packages) | `vm-day1`: 0 of 433 (one names an agent directory) |
 | `npm.install-script-obfuscated` (v2) | a file an install hook runs (as `install-script-code` reads them, first 256 KiB each) has 20+ javascript-obfuscator `_0x` identifiers (`static.obfuscated`'s test) or, with identifiers renamed, the tool's string-array rotation prologue (`while(!![]){try{const x=parseInt(`). On updates, only an obfuscated file that is new to the install code or changed | HIGH | `vm-day1`: 0 of 1,500 | `vm-day1`: 100 of 3,444 |
 | `code.function-constructor` (v1) | a version's code reaches the Function constructor through `constructor` (extractor v5). New packages count; on an update, only a form the previous version's code didn't use | MEDIUM (a constructor's constructor, or Node's loader handed over) / LOW (a function literal's otherwise) | `vm-day1`: 2 of 1,500 (both LOW); live: ~3 reports a day | `vm-day1`: 4 of 3,443, all LOW (recall unchanged); live: `txnforge`, `mock-datas-lib` and 3 unreviewed |
+| `code.folded-indicator` (v1, step 4 W5) | a string the version's code builds that exists only after folding (extractor v10: concatenation, escapes, `const` names, `join`, reversed splits, `fromCharCode`, `atob`, `Buffer.from(..).toString()`) matches a Stage 2 pattern (`exfil-endpoint`, `webhook-placeholder`, `hardcoded-ip` at their own severity, `sensitive-path`, or `child_process`) across text that no single literal holds. New packages count; on an update, only an indicator the previous version's code didn't build; [below](#folded-strings-codefolded-indicator-extractor-v10-step-4-w5) | MEDIUM (weight 3) | development slices: 3 of 11,677 tarballs as new packages (2.6 per 10k); replay of 4.03 feed-hours: 0 | DataDog at checkpoint 1 |
 | `npm.undeclared-package` (v2) | loading the version (its `exports`/`main`/`module`/`browser` entry, `index.js` by default, and the package files those load by a constant relative path, `ecosystems/npm/entry.py`) loads a package at module load (not in a `try`, not inside a function that isn't called in place; extractor v7) that `dependencies`, `peerDependencies`, `optionalDependencies` and `bundleDependencies` don't list and the tarball doesn't ship (Node's modules, paths and the package's own name don't count; on an update, only names the previous version's code didn't load). One evidence item per package (at most 10), which Stage 4's `npm.undeclared.missing` looks up | INFO (weight 0) | `vm-day1`: 3 of 1,500 (v1: 61), none for a name npm lacks; live: 204 of 29,470 versions in 29.2 h (v1: 993) | `vm-day1`: 131 of 3,443 (v1: 669); live: `tailwind-animate-engine@1.0.6` (with Stage 4's lookup: reported) |
 | `npm.load-fingerprint` (v1) | one file that loading the version runs (`CodeChange.load`) reads two or more of `os.hostname()`, `os.userInfo()`, `os.networkInterfaces()`, `os.homedir()` in code that runs at load (extractor v8, `lang/at_load.py`), and the loaded files use the network; not a `bin` target's file; on an update, only if the previous version's code didn't; [below](#load-time-payloads-npmload-fingerprint-extractor-v8) | MEDIUM | `vm-day1`: 0 of 1,500; live: 4 newly reported in 33.2 h (~3 a day) | `vm-day1`: 310 of 3,444, 42 newly reported (2 new packages, 40 follow-ons); live: `archetype-index-sdk` and 2 others, reported already |
 | `npm.publish-at-load` (v1) | a command that runs at load (extractor v9, `lang.at_load.commands`: an `exec`/`spawn`/`execa` call, or a same-file wrapper of one, reached at load) in a file loading the version runs (not a `bin` target) or a file its install hooks run publishes to npm (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`); on an update, only if the previous version's code didn't; [below](#self-publishing-at-load-or-install-npmpublish-at-load-extractor-v9) | MEDIUM | `vm-day1`: 0 of 1,452; live: 0 of 37,154 versions in 33.7 h; reviewed: 0 of 1,434 | `vm-day1`: 105 of 3,444, **46 newly reported** (the `*_z3n` spam); live positives: none publishes |
@@ -418,6 +442,155 @@ is not counted) v2 fires on 3 of the 1,046 routed benign samples (`react`, `expo
 `ember-*`, `rc-logger-abstract-transport` from `rc-logger`), and the other 2
 (`react-tmedia@2.1.4`, `tailwind-state@1.0.3` -> `bingo-logger-abstract-transport`, the
 wrapper-and-payload shape again) are reported already.
+
+### Files run as code under other names (extractor v11, step 4 W8)
+
+**Why.** Stage 3 parsed a file by its name. Node doesn't ask: `require("./s.css")` runs
+`s.css` as CommonJS (an extension Node has no loader for is JavaScript), `node setup.foo` runs
+`setup.foo`, a bundler parses an import it has no loader for as JavaScript, and
+`require("pkg")` runs `main` whatever it is called. Two of step 4's 20 polyglot probes (JS
+named `.css`, JS named `.foo`) passed every rule: they are text under text names, so no
+file-type check (W7) can see them.
+
+**What is parsed now** (`ecosystems/npm/code_files.py`, Stage 3's `CodeFiles` for npm):
+
+- a file an install hook or a `binding.gyp` command runs with `node` (the script, and the
+  `-r`/`--require`/`--import`/`--loader` preloads), or names as the command itself when its
+  first line is a `node` shebang (`./scripts/setup`);
+- the package's root entry (`main`, `module`, `browser`, the root of `exports`), not a subpath
+  export (`"./llms.txt"`, `"./styles.css"`: a consumer asks for those by path, as data) or a
+  stylesheet condition (`style`, `sass`, `less`, `stylus`);
+- a file any code of the package loads by a constant relative specifier that names exactly
+  that file: `require`, `import()`, `import`, `export ... from`, through the same folds and
+  `require` aliases as package loads (`FileCapabilities.local_loads`, extractor v11). Loads are
+  followed from the files found in turn.
+
+Not code: JSON, native addons (`.node`), WebAssembly, binary content (`util.binary`), a
+specifier with a query (`./x.css?raw`), type-only imports, and imports with import
+attributes (`with { type: "text" }`: `axstack` imports a shell script as text). Type
+declarations loaded by name are parsed as TypeScript, everything else as JavaScript. At most
+`MAX_CODE_FILES` (300) a version. Flagging by extension alone was rejected: in the 1,454
+sample 37 tarballs have JavaScript markers under other extensions and 12 in files without one.
+
+**Where it counts.** The files join the version's profile, the install profile and install
+files (`install_sources(files, code)`) and the load profile (`load_sources(files, code)`):
+`resolve` returns the very file named when it runs as code, as Node does (an existing file is
+loaded before extensions are tried). The base is read the same way, so a stylesheet that was
+always there gains nothing. Finding them parses nothing twice: the loads come from each file's
+cached result, and `stages.ast.read` looks each file of a version up once for all its
+profiles (before W8 the load profile looked every entry file up a second time). Stage 2's
+"loaded" tests and the funnel's install-code hash still go by names.
+
+**Measured** (`notes/step4/w8.md`):
+
+- Probes: JavaScript named `.css` and `.foo`, loaded by `require`, by `import`, run by a
+  hook, and added in an update, now give exactly what their `.js` twin gives
+  (`npm.install-script-code` MEDIUM for the hook, `code.capability-gained` for the update;
+  nothing for a new package that only loads it, as for the twin).
+- The 1,454-tarball sample, each as a new package: 69 tarballs (4.8%) have such files, 948
+  files (stylesheets, Svelte and Vue components), none with a capability; **0 findings
+  added or removed**. Their parse is +1.9% of Stage 3's (3.5 s against 180 s).
+- Both development slices (`sha256(url) % 16` in {3, 11}; 11,677 tarballs as new
+  packages): 467 tarballs (4.0%), 12,060 files (37.4 MB; Svelte 7,549, CSS 2,865, Vue 658,
+  SVG 391, SCSS 302), 19 with a capability (Vue and `.tsrx` components calling `fetch`, the
+  extension-less `bin/rollup` of `@rollup/wasm-node` and `bin/tns` of `nativescript`, which
+  other files require); findings: **0 MEDIUM+, 0 LOW**, 3 INFO `npm.undeclared-package`
+  added; parse +1.7% (23 s against 1,383 s). One tarball reaches the 300-file cap (a Svelte
+  site).
+- Offline replay of the four step-3 runs (`ws-w8` against `ws-w7`): **M1 98 → 98, M2 70 →
+  70, 0 added, 0 removed**; of 9,180 Stage 3 versions one finding moves
+  (`@meistrari/tela-build@2.8.0`: `code.capability-gained` LOW for a `fetch` in a new Vue
+  component). 2.7% of the tarballs fetched hold such files (17.9 MB in two runs). Stage 3
+  cold: 9.26 minutes per feed-hour against 9.40 at W5 (also cold): the extra parse doesn't
+  show, since each file is now looked up once.
+
+### Folded strings: `code.folded-indicator` (extractor v10, step 4 W5)
+
+**Why.** The step-4 bypass analysis (`scratch-step4/bypass-ideas/scripts/bypass2.py`,
+section 4) wrote `require("child_process")` fourteen ways. Stage 2 saw none of them, and
+Stage 3 (v9) only the plain concatenation, a concatenated global key and an escaped method
+name. Every other way (a variable, a template, `join`, a reversed split,
+`String.fromCharCode`, `atob`, hex and unicode escapes) was a `dynamic-require` or nothing.
+`fold_string` dropped escape sequences, so `"\x63hild_process"` read as `"hild_process"`.
+
+**What changed** (`lang/fold.py`, `lang/javascript.py`):
+
+1. **Escapes** (a correctness fix): `fold_string` decodes `\xNN`, `\uNNNN`, `\u{...}`,
+   octal, single-character escapes and line continuations, joins UTF-16 surrogate pairs and
+   replaces a lone surrogate. A tagged template is the tag's: one tagged `String.raw` is the
+   text as written (escapes kept), one with any other tag is not folded. Every reader of
+   `fold_string` gets it: `local_paths` (so `static.file-demotion` v3),
+   `static.silent-native-load` v2, `lang/effects.py` (W4's unnamed loads). A constant
+   handed to `eval`/`Function` that is written with escapes hiding ordinary characters
+   (`eval("\x72equire(...)")`) is no longer "constant code".
+2. **`const` names and decoders** (`Folder`): a `const` holding a string (resolved block by
+   block from the use: a parameter, `let`, `var`, `catch` or loop variable of the same name
+   in between stops it), `[..].join(s)` (also of a `const` array), `s.split(sep)` and
+   `.reverse()`, `String.fromCharCode(<integer literals>)`, `atob(<string>)` and
+   `Buffer.from(<string>, "base64"|"base64url"|"hex").toString(["utf8"|"latin1"])`. Each fold
+   is capped at 64 KiB and 8 nested steps. Used wherever a module, a specifier or a key is
+   read: `require`/`import` specifiers (so `const s = "pkg"; import(s)` is a package load,
+   not a `dynamic-require`), `process[...]`/`globalThis[...]` keys, `getBuiltinModule`,
+   `Reflect.get`.
+3. **Aliases**: a `const` whose value is `process`, `require`, `module`, `global`/`globalThis`
+   or `window`/`self`, directly, through another such `const`, or reached from one
+   (`globalThis["pro" + "cess"]`, `global.require`, `module.require`, `process.mainModule`,
+   `require("process")`). Its references (where the name resolves to that `const`; at most
+   1,000 per name) are read as the plain name: `p.env` used whole is `env-all`, `r("x")` a
+   load, `g["eval"]` dynamic code. The same reach without a `const` counts too
+   (`globalThis.process.env`, `module.require("child_process")`).
+4. **`folded_strings`**: per file, the strings that exist only after folding, outermost
+   first (a fold grows through the `+` around it while that still folds): built from two
+   or more literals, by a decoder, or a lone literal with an escape that hides an ordinary
+   character (`\x63`, `\/`; not `\n` or `\"`). Each keeps the spans of its value written
+   as they are within one literal (`verbatim`). At most 256 distinct values and 64 KiB per
+   file, each cut at 4,096 characters.
+5. **`code.folded-indicator`** (`rules/folded.py`, MEDIUM 3): Stage 2's own patterns run over
+   the folded strings: `static.exfil-endpoint`, `static.webhook-placeholder` and
+   `static.hardcoded-ip` (a match they keep at their own severity; the "file collects
+   nothing" lowering of `exfil-endpoint` v8 is not applied, since a folded string is not the
+   file), `static.sensitive-path`, and `child_process` as a specifier. A match counts only
+   when it lies outside every verbatim span: text in no single literal of the file, which a
+   regular expression over the file can't see. New packages count; on an update, only an
+   (indicator, text) pair the previous version's code didn't build.
+
+All of the step-3 probes now give their plain twin's capabilities
+(`tests/lang/test_javascript_folding.py`).
+
+**Cost.** The new patterns run in the same tree-sitter query as the capabilities (one walk
+of the tree is most of a query's cost); a separate query each added about 0.3 s on a 4 MB
+bundle. On the brief's 1,454-tarball sample (77,747 JS/TS files) the whole extraction took
+181.6 s against v9's 160.1 s (+13%); a 4 MB minified bundle 1.99 s against 1.87 s.
+
+**Measured** (2026-12-18; notes in `/srv/kitsunox/notes/step4/w5.md`):
+
+- **Capabilities, v9 against v10** on the 1,454-tarball sample: 33 files in 20 tarballs
+  change, each now as its plain twin reads. 20 `import(<computed>)`/`require(<computed>)`
+  are a `const` specifier, now a package load (`const specifier = "playwright-core";
+  await import(specifier)`); 8 `network` through `globalThis[...]`/`window[...]` names
+  (`globalThis["fetch"]`); 4 `filesystem` and 2 `dynamic-require` through
+  `globalThis.process?.getBuiltinModule?.(...)` or a `const proc = process` alias; 3 `env-all`
+  through an alias.
+- **`code.folded-indicator` on the development slices** (`sha256(url) % 16` in {3, 11}:
+  11,677 tarballs read as new packages, so an upper bound; 619,705 JS/TS files, 37,111 with
+  folded strings): **3 tarballs, 2.6 per 10k**. `quarscope-harness@1.1.0-beta.21` (a Telegram
+  bot client, `const API = "https://api.telegram.org"; API + "/bot" + this.token`),
+  `@cxyhhhhh/openclaw-qqbot@2.0.5-dev.202612170137`
+  (`["no", "de", ":", "c", "hi", "ld", "_", "p", "ro", "ce", "ss"].join("")` in
+  `bin/qqbot-cli.js`: hiding `child_process`, which is what the rule is for, whatever the
+  intent) and `supply-chain-check@0.1.7` (a scanner's own signature list,
+  `"child_" + "process"`). The first build fired on 9 (7.7 per 10k): six more were regular
+  expressions written as `String.raw` templates (`\.aws\/credentials` in a security
+  tool's pattern list), whose escapes the fold decoded although `String.raw` keeps them.
+  That was a misreading, fixed (a tagged template is the tag's), not a threshold.
+- **Offline replay** of the four step-3 runs against `ws-w4` (4.03 feed-hours): **0 fires,
+  M1 98 → 98, M2 70 → 70, 0 added, 0 removed**. Three LOW `code.capability-gained` findings
+  move with the capabilities (two gone, one new), none reported. Run before the
+  tagged-template fix, which changes only tagged templates.
+- **Acceptance** (the brief): MEDIUM only with ≤ 3 per 10k tarballs on the slices and ≤ 3
+  items a day in the replay: 2.6 and 0, so it ships MEDIUM. The margin on the slices is
+  thin (4 tarballs would miss), and one of the three is a plain base URL plus a path.
+- DataDog: not measured (checkpoint 1).
 
 ### Load-time payloads: `npm.load-fingerprint` (extractor v8)
 
@@ -1176,7 +1349,7 @@ x.ps1`: `install.files_named`) or install code starts it by a constant name
 
 | Rule | Reads a `.sh`/`.ps1`/`.bat`/`.cmd` install script? |
 |---|---|
-| Stage 2 file rules (`exfil-endpoint`, `hardcoded-ip`, `encoded-url`, `sensitive-path`, `env-harvest`, `shell-startup`, `encoded-blob` LOW, `padded-code`) | yes: every new text file, whatever its suffix. `static.obfuscated` (`_0x` names), `dynamic-code` (`eval(`), `process-exec` and `network` (`require(...)`) are JavaScript forms and never match a script; `padded-code` needs `(` or `=` in the hidden tail, so `curl ... \| sh` behind spaces is not code to it |
+| Stage 2 file rules (`exfil-endpoint`, `hardcoded-ip`, `encoded-url`, `sensitive-path`, `env-harvest`, `shell-startup`, `encoded-blob` (its volume; its escalations decode the text), `padded-code`) | yes: every new text file, whatever its suffix. `static.obfuscated` (`_0x` names), `dynamic-code` (`eval(`), `process-exec` and `network` (`require(...)`) are JavaScript forms and never match a script; `padded-code` needs `(` or `=` in the hidden tail, so `curl ... \| sh` behind spaces is not code to it |
 | `npm.install-script-code` capabilities | no: tree-sitter profiles JavaScript only, so a script has no capability |
 | `npm.install-script-code` v3 hidden code | yes, on `code_text`, which blanked every `echo` line whole: code pushed off screen after an `echo` on the same line was missed (fixed by the script masking above, 2026-11-10) |
 | `npm.install-script-changed` v6 | updates only: its `TOUCHED` lexicon (`curl`, `iex`, `powershell`, `certutil`, `\| sh`, base64 runs) keeps the MEDIUM when a script's changed lines have them; a new package has no base, so nothing |
@@ -1647,16 +1820,28 @@ fires on no malicious sample
   package loaded by name, which is why such install code is not S3 either. A copier that
   writes into the project on a local install and into the home directory on a global one
   (`npm_config_global`) counts as user-wide.
-- Tree-sitter gives syntax, not data flow. `const m = "child_process"; require(m)` is a
-  `dynamic-require`, not `process`, and a capability reached through a dependency is invisible.
+- Tree-sitter gives syntax, not data flow. Since extractor v10 a `const` string is followed
+  (`const m = "child_process"; require(m)` is `process`), but a `let` or `var`, a value
+  passed as an argument, a property of an object (`cfg.mod`), a string built in a loop, and
+  a capability reached through a dependency are not. Names are resolved block by block from
+  where they are used; a `var` declared in a nested block of a function in between is not
+  seen, so it doesn't hide an outer `const` of the same name. A `const` array's items count
+  as written, though code may change them (`push`). Destructuring Node's objects
+  (`const {env} = process`) is not followed, nor an alias handed to a function (`f(p)`).
+- Folded strings (extractor v10) are capped per file: at most 256 distinct values and 64 KiB
+  of them in source order, each cut at 4,096 characters, from at most 20,000 expressions
+  tried. A file that pads the start with that many folds hides later ones from
+  `code.folded-indicator` (not from the capabilities). Each fold stops at 64 KiB and 8
+  nested steps (names, decoders, substitutions).
 - The Function constructor through `constructor` (extractor v5) follows one variable only when
   it is declared (`const`, `let`, `var`) in the same function as its use: a `c` declared in an
   outer function, or assigned (`c = x.constructor`), or passed through a parameter, is not
   followed. Minified code reuses short names in every scope, so the wider rule fired on
   unrelated reads. `Function.prototype.constructor` and `Reflect.construct(Function, ...)` are
   not recognised.
-- `npm.undeclared-package` reads constant specifiers only: `require(name)` is
-  `dynamic-require`, and a package loaded through `createRequire`, `module.require` or a
+- `npm.undeclared-package` reads constant specifiers only (since extractor v10 also a
+  `const` name, a fold, and `module.require` or a `const` alias of `require`): `require(name)`
+  of anything else is `dynamic-require`, and a package loaded through `createRequire` or a
   bundler's runtime is not seen. It does not know whether a name exists on npm (Stage 4's
   `npm.undeclared.missing` asks). Since v2 it reads only what the entry points load: a
   payload required from a `bin` script, a postinstall-only file or a file reached through a
@@ -1680,6 +1865,14 @@ fires on no malicious sample
   binding.
 - Install-entry detection reads command lines. `node -e "<code>"` and shell scripts are not
   parsed.
+- Files run as code under other names (extractor v11, step 4 W8) are found from constant
+  relative specifiers that name the very file, hook and gyp command lines, and the entry
+  fields. Not found: a file a shell script runs with `node` (`script_started` follows only
+  `.js`, `.cjs` and `.mjs` names), a `bin` target (it runs when someone types the command),
+  a load through `createRequire`, `Module._load` or a computed specifier, a specifier with a
+  query (`./x.css?raw`), and anything past `MAX_CODE_FILES` (300) a version. Stage 2's
+  "loaded" tests and the funnel's install-code hash (gate 2) still go by names, so a `.css`
+  payload a hook loads is Stage 3 install code but not gate 2's.
 - **tree-sitter 0.26.0 is excluded** (`pyproject.toml`). Using nodes from query matches
   corrupted the heap and crashed the process (segfault in GC) on a real TypeScript file;
   0.25.2 is fine. Found while measuring cost on a live run, and reproduced with a minimal

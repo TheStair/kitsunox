@@ -2,6 +2,365 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-19: step 4 W9: encoded volume (`static.encoded-blob` v3)
+
+**Stage(s):** Stage 2 (`util/encoded.py` new: segments and the shared decoder;
+`rules/encoded.py` new: `static.encoded-blob` v3, replacing v2 in `rules/static.py`;
+`rules/disguised.py`: `JAVASCRIPT_CAPABILITIES`; `stages/static.py`: `_encoded_by_path`,
+`static.file-demotion` v5).
+**Context:** The owner's idea 2: weigh how much encoded text a file holds, not whether it has
+one 200-character run. v2 gave `pdf-html5-page-flip` 2.0.2's 2,936,660-character run the same
+LOW 1 as a 200-character one, and saw nothing split into short strings or written as bytes.
+See [decision 0034](decisions/0034-encoded-volume.md) and
+[stages/static.md](stages/static.md#encoded-volume-staticencoded-blob-v3-step-4-w9-2026-12-19).
+
+### Decisions
+- **Volume net of what explains itself, LOW.** Literals, chains of literals, bare runs and
+  byte arrays are decoded (three layers, 4 MiB); source maps, `data:application/json`, images,
+  fonts, WebAssembly and markup are subtracted, and lockfiles, `.tsbuildinfo`, SBOMs and
+  `.map` files give nothing. LOW 1/2/3 from 10k/100k/1M characters, in `GENERIC_LOW`, so
+  size alone never reports.
+- **MEDIUM on what it is, not how big:** decodes to command-running, credential-reading or
+  code-building script or to a program (E1); code encoded in `package.json`; 1M+ in a file
+  that decodes and runs (E2); 10k+ in a docs or test path under an odd name (E3, never
+  lowered as documentation).
+- **Same id, new version** (the brief), not the design notes' `static.encoded-volume`.
+- **A shared decoder** (`util/encoded.py`) so W20a decodes `eval`/`exec` arguments the same way.
+- **Changed from the brief/prototype:** E1 decodes segments from 64 characters (the volume
+  counts from 256), because the brief's own `eval(Buffer.from(b64))` case is 152; segments past
+  the 64 decoded still count (splitting a payload into 65 pieces must not hide it).
+
+### Challenges
+- **A minified `e|sh` read as a pipe to a shell.** The first slice iteration (697 tarballs)
+  had one MEDIUM: `@next2d/core`'s inline web worker, decoded base64 JavaScript matched by
+  the shell form `| sh`.
+  - **Resolution:** decoded JavaScript is judged by JavaScript's forms only
+    (`JAVASCRIPT_CAPABILITIES`, same union as before for other callers).
+  - **Why it worked:** 0 MEDIUM on the next 1,480 and on all 11,677.
+- **Scan time.** Three chain/literal patterns took 12.7 s on 155 MB of live text (v2's one
+  pattern 4.9 s).
+  - **Resolution:** possessive forms and one chain pattern whose matches are split into long
+    and short chains afterwards: 7.9 s, identical segments on all 20,052 files.
+- **Which score did 2.0.2 really get?** static.md said 3 → 8 with round 6's artifact rules,
+  `precision-round9-Q.md` said LOW-only 3. An inert fixture on `2537b30` gives 7 (new) and 6
+  (update), reported by the font's HIGH: the round-9 number was a replay without the artifact
+  rules. With v3 the run is LOW 3 (8), and MEDIUM when it decodes to command-running code.
+
+- **Rust read as JavaScript.** The first replay pass reported `purust@1.0.0`: a PureScript
+  compiler bundle carrying its Rust runtime's sources in base64, whose `let x =`, `=>`,
+  `eval(` and `thread::spawn(` looked like command-running JavaScript.
+  - **Resolution:** `SOURCE_MARKERS` (Rust, Go, C/C++, Java/C#): decoded text with more of one
+    of those languages' markers than of the script language's is that language's source.
+  - **Why it worked:** the replay re-run drops it; slices and the tuning half unchanged.
+- **One replay item over budget.** `@captify/desktop-mcp-setup@0.1.0-pilot.1` (E1 alone,
+  score 4) gunzips 422,540 base64 characters into a JSON map of files, writes them under the
+  user's application data and runs them. Probably a vendor's installer.
+  - **Resolution:** kept, and the acceptance reported as missed: telling this from a dropper
+    would mean trusting the JSON wrapper, which any payload can use.
+
+### Removed / abandoned
+- **v2's weight-1 LOW below 10k characters.** On the slices v2 fired on 544 tarballs and v3
+  on 203; the upper bound for removing v2 entirely is 0 tuning-half and 1 held-out sample.
+
+### Evaluation snapshot
+- Development slices (11,677 tarballs as new packages): **0 MEDIUM+**; LOW on 203 (weight 1:
+  161, 2: 39, 3: 3).
+- DataDog tuning half (396: step 3's misses plus v2's carriers): **+7 caught, 0 lost** by v3
+  (`cbc97b7a`, `rc-logger`, `bingo-logger` of the design's six; `math-utils-gava`,
+  `autotel-subscribers` ×2, `awaitly`); `ltval`, `vjri`, `fbfu` are held-out.
+- Offline replay of the four step-3 runs (`ws-w9` against `ws-w8`): **M1 98 → 99, M2 70 →
+  71 (+5.9 items a day), 1 added, 0 removed**: the brief's "≤ 3 items a day" is missed by
+  one item, `@captify/desktop-mcp-setup@0.1.0-pilot.1` (see Challenges).
+
+### Open questions / next steps
+- The held-out half (checkpoint 1): the 3 named gains and the 1 possible loss.
+- Python decoded payloads and network-only code don't escalate; a payload inside a lockfile
+  or a `.map` is silent; text decoded by code (XOR, custom alphabets) isn't decoded. E2 is a
+  file-level proxy until W20's flows.
+
+## 2026-12-19: step 4 W8: files run as code under other names (extractor v11)
+
+**Stage(s):** Stage 3 (`lang/javascript.py`: `FileCapabilities.local_loads`,
+`EXTRACTOR_VERSION` 11; `ecosystems/npm/code_files.py` new; `ecosystems/npm/install.py` and
+`entry.py`: an optional `code` map; `stages/ast.py`: `CodeFiles`, `read()`; wiring in
+`stages/code.py` and `evaluation/static_eval.py`).
+**Context:** Stage 3 parsed a file by its name. Node runs `require("./s.css")` as
+JavaScript, `node setup.foo` runs `setup.foo`, and `require("pkg")` runs `main` whatever it
+is called. Two of the 20 polyglot probes (JavaScript named `.css` and `.foo`) passed every
+rule, and W7's file-type check can't see them: they are text under text names. See
+[stages/ast.md](stages/ast.md#files-run-as-code-under-other-names-extractor-v11-step-4-w8).
+
+### Decisions
+- **Find the files from what runs them, not from their contents.** A file is code when a
+  hook or gyp command runs it with `node` (or names it with a `node` shebang), when it is the
+  package's root entry, or when parsed code loads it by a relative specifier that names
+  exactly that file (followed in turn). Flagging JavaScript-looking text by extension was
+  rejected in the brief (37 of 1,454 tarballs have such text under other extensions).
+- **Stage 3 only.** `language_for` stays a name test: Stage 2, the funnel's install-code hash
+  and many npm rules use it. The code files are worked out per version and passed to the npm
+  install and load finders as an optional `code` map, which only Stage 3 gives.
+- **No second parse.** The loads come from each file's cached result (a new extractor field),
+  and `stages.ast.read` looks each file of a version up once for all its profiles; the load
+  profile used to look every entry file up a second time.
+- **Data stays data.** JSON, `.node`, WebAssembly, binary content, `?raw`-style queries,
+  type-only imports and imports with import attributes are not code; nor are subpath
+  exports or stylesheet conditions (see Challenges).
+
+### Challenges
+- **Exports of data.** The first build took every `exports` target as an entry; the
+  replay's first two runs then parsed `llms.txt`, `AI_AGENT_GUIDE.md`, a `cleanup.sh` and a
+  `.d.ts` that packages export for consumers to read (378 tarballs with code files).
+  - **Resolution:** only what `require("pkg")` runs: `main`, `module`, `browser` and the root
+    of `exports`, without `style`/`sass`/`less`/`stylus` conditions (158 tarballs).
+- **Text imports.** `axstack` imports a shell script and a Markdown file
+  `with { type: 'text' }` (Bun).
+  - **Resolution:** an import with import attributes is data (149 tarballs). Both fixes
+    came before the final measurements; the replay cache was deleted so every number below
+    is from the final extractor.
+
+### Evaluation snapshot
+- Probes: JavaScript named `.css` / `.foo` loaded, imported, hook-run or added in an update
+  now gives exactly what its `.js` twin gives.
+- 1,454 sample (new packages, cold): 69 tarballs (4.8%) have such files (stylesheets,
+  Svelte and Vue components), none with a capability, **0 findings added or removed**;
+  parse +1.9%.
+- Both development slices (11,677 tarballs as new packages): 467 tarballs (4.0%) with
+  such files, 19 files with a capability (components calling `fetch`, extension-less
+  `bin/rollup` and `bin/tns` that other files require); **0 MEDIUM+ and 0 LOW added**, 3
+  INFO `npm.undeclared-package`; parse +1.7%.
+- Offline replay of the four step-3 runs (`ws-w8` against `ws-w7`): **M1 98 → 98, M2 70 →
+  70, 0 added, 0 removed**; 1 of 9,180 Stage 3 versions moves (`@meistrari/tela-build@2.8.0`,
+  LOW `capability-gained` for `fetch` in a new Vue component). Stage 3 cold 9.26 minutes per
+  feed-hour against 9.40 at W5.
+- DataDog: not run (checkpoint 1).
+
+### Open questions / next steps
+- W10's `install_fingerprint`: Stage 3's install files now include a file a hook runs as
+  `node setup.foo`; the funnel's do not. W10 should pick one definition.
+- Not followed: a file a shell script runs with `node` under another name, `bin` targets,
+  `createRequire`/`Module._load`/computed specifiers. React Native asset requires, imported
+  stylesheets and Svelte/Vue components are parsed as JavaScript (they are real loads for
+  Node or webpack's default rule); they cost parse time and give parse errors.
+
+## 2026-12-18: step 4 W7: file type against contents (`static.disguised-file` v3, `static.format-mismatch`)
+
+**Stage(s):** Stage 2 (`util/formats.py` new; `rules/disguised.py`: `static.disguised-file`
+v3; `rules/format_mismatch.py` new: `static.format-mismatch` v1;
+`ecosystems/npm/rules/artifact.py`: `platform_package`, both registered).
+**Context:** The owner's idea 1: check that a file is what its name says. The round-6 rule
+only looked at names that claim a binary format and let any matching magic number clear a
+file, so 2-3 of the 20 inert `polyglot2.py` probes were caught: an ELF named `.js`,
+`GIF89a=1;` and then a script, a real PNG with JavaScript or a ZIP appended, a PDF with a
+script after `%%EOF`, an SVG that runs a script all passed. See
+[decision 0033](decisions/0033-file-type-vs-contents.md) and
+[stages/static.md](stages/static.md#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18).
+
+### Decisions
+- **Two rules, one finding per file.** `disguised-file` keeps "is it what its name says"
+  (now for programs under every name, and with a magic number no longer clearing text);
+  the new `format-mismatch` asks "what does a real file of this format hold besides it",
+  by walking the format to its real end. A file `disguised-file` reports is left to it.
+- **Walk the structure, don't trust the magic.** Chunk chains, block chains, header
+  lengths, table directories, the ZIP end record, gzip members, the last `%%EOF`, and
+  WebAssembly sections in the specification's order (a module ends where its sections stop
+  holding together, so appended text is trailing data, never a "broken" module). A text file
+  under a binary format's name is cleared only when its format walks to an end.
+- **Programs by header.** PE needs `PE\0\0` where its DOS header points; a fat Mach-O at most
+  20 architectures, so the 289 Java `.class` files in the slices (same `0xCAFEBABE` magic)
+  aren't programs.
+- **Extension-less programs are programs' names everywhere** (the brief said under `bin/`
+  only). The slices hold 82 such programs outside `bin/` in 49 tarballs (vendored
+  `ripgrep`, platform packages' root binaries, macOS app bundles); each would have been a
+  HIGH finding.
+- **SVG under markup names** (`.html`, `.xml`, templates) takes the `.svg` severities, not
+  HIGH: a page with a script is a page.
+- **Broken structures:** the bytes after the magic, or the printable run (64+ characters)
+  that ends the file, are read as a possible script. That also catches the two "random bytes
+  after the magic, JavaScript appended" probes the prototype missed.
+
+### Challenges
+- **A regular expression that never finished.** The first SVG-root test was
+  `(?:\s+|<\?xml.*?\?>|<!--.*?-->|...)*<svg`, a nested quantifier: on the first dev-slice
+  sample it ran for ten minutes on one file's leading whitespace. Found with a
+  `faulthandler` stack dump.
+  - **Resolution:** a linear scan over the prologue (whitespace, `<?...?>`, comments,
+    doctype), then `<svg`. The whole dev-slice pass then took 105 s.
+- **DataDog zips decrypt slowly** (ZipCrypto in Python, about one sample a second): reading
+  the whole tuning half would have been a long job. Only step 3's 222 tuning-half misses
+  were read: the two rules only add findings, so nothing else could change.
+
+### Evaluation snapshot
+- Probes: **18 of 20** (each by one rule); the misses are JavaScript named `.css` and
+  `.foo`, left to W8.
+- Development slices (11,677 tarballs, 1,722,730 files): **0 MEDIUM+**; 5 INFO (4 trailing
+  bytes, 1 `.exe` launcher). 7,491 files walked, none broken; 8,976 SVGs, none with a script.
+- DataDog tuning half: `3layerdipstackuew4bh@0.1.4` and `opiumbest@1.1.1` are caught (SVG
+  scripts, MEDIUM). `3layerdipstackuew4bh`'s "network" capability is only the XHTML
+  namespace URL in its scripts. `llm-oracle@1.0.2` (a PE named `Base64Decode.ts`) is HIGH
+  but Stage 1 drops it. No held-out look.
+- Offline replay of the four step-3 runs (`ws-w7` against `ws-w6`): **M1 98 → 98, M2 70 → 70,
+  0 added, 0 removed**; `format-mismatch` 0 fires, `disguised-file` the same INFO launcher as
+  v2. Stage 2 0.51 minutes per feed-hour with a warm file-rule cache (0.48 at W5).
+
+### Open questions / next steps
+- `static.format-mismatch` isn't in Stage 4's `FOLLOW_ON_ALONE`: a follow-on too small for
+  Stage 2's routing that keeps a polyglot isn't read.
+- An SVG script's capabilities use the shared patterns, which count a namespace URL as
+  "network"; a stricter reading would lose `3layerdipstackuew4bh`.
+- Formats without a walk (TIFF, MP4, Ogg, MP3, EOT) are only checked for being programs.
+
+## 2026-12-18: step 4 W6: oversized files and packages (`static.oversized-source`)
+
+**Stage(s):** Stage 2 (`stages/static.py`: `analyse`, `read_mode`, `ArtifactFiles`,
+`_npm_loaded`, `content_matches`, `HOOKLESS_STREAM_MAX`, `TEXT_READING` 3, `FILE_DEMOTION` 4,
+`PARTIAL_POLICY` 4; `rules/static.py`: `static.oversized-source` v1; `rules/partial.py`:
+`static.partial-read` v2).
+**Context:** Size was a free way past Stages 2 and 3. A file over 16 MiB was skipped by every
+file rule and by Stage 3's parser, so a 16,777,419-byte JavaScript file with its payload at
+the end gave nothing; and a version without an install hook over 16 MB declared was not
+downloaded at all (`size-cap`), which is how 21 DataDog misses (21-189 MB) passed. W6 reads
+the first and last 2 MiB of an oversized file and says the middle was not read, and streams
+hookless versions up to 32 MiB like the large hooked ones (decision 0021). See
+[stages/static.md](stages/static.md#oversized-files-and-packages-staticoversized-source-step-4-w6-2026-12-18)
+and the [0021 addendum](decisions/0021-partial-reads-of-large-hook-packages.md#addendum-2026-12-18-step-4-w6-hookless-versions-up-to-32-mib-and-oversized-text-kept).
+
+### Decisions
+- **Head and tail, matched apart.** Each 2 MiB excerpt is matched on its own (no false match
+  across the gap), a tail match's line counts the lines before it, and `nul-in-source` reads
+  only the head (its "top of the file" test means nothing in the tail). Binaries stay
+  skipped. Reading the whole file with a faster scanner was the alternative; the regexes are
+  the cost, and 2 x 2 MiB bounds it.
+- **LOW alone, MEDIUM when it runs.** An unread middle in a file nothing loads is a note.
+  In a file the install hooks or entry points load it is code nobody read that runs, so
+  MEDIUM 3 (reports alone). It is not in `GENERIC_LOW`: it is not a pattern match. Loaded
+  JSON stays LOW (it is parsed, not run). The same loaded bundle in the previous release is
+  LOW, "not new", like any other match: the "loaded" note is a `CONTEXT_NOTES` entry.
+- **Loaded past the followers' caps.** The entry follower skips files over 4 MiB, so a 20 MB
+  bundle that `index.js` requires never counted as loaded. `_npm_loaded` now adds, one hop
+  from the loaded files, the files over 16 MiB they name (`FILE_DEMOTION` 4: it changes what
+  counts as loaded, so the demotion fingerprint moves).
+- **32 MiB, not 64** (coordinator decision): about 56 GB a day declared, not 137.
+- **`PARTIAL_POLICY` 4, not asked for by the brief.** A hookless version up to 32 MiB that
+  pads one 17 MB code file would have had that file omitted as over the per-file limit, so the
+  stream would read nothing of it. Partial reads now keep a text file over 16 MiB while it
+  fits the 64 MB budget, and Stage 2 reads its excerpts. Being part of the request key, it
+  re-streams partially read versions once (offline replays can't serve the new key).
+- **`static.partial-read` v2**: its text said the package had an install hook; a hookless
+  partial read now exists.
+
+### Challenges
+- **Cost of (b) on the tick budget.** Measured on one live run streamed again from npm
+  (`20261218T042534Z`, 98 hookless versions, 2.44 GB declared): 0.80 GB downloaded and
+  3.2 minutes with the previous releases already read (5.1 cold). Against that run's step-3
+  tick (27.7 minutes for 1.017 feed-hours) it is **111.6%** if the 3.2 minutes add in full,
+  above the brief's 110%; about 106.6% if the 3.6 CPU minutes overlap the tick's network
+  waits. Not measured inside a real tick (no deploy).
+  - **Resolution:** reported as a borderline miss; the cap stays 32 MiB as decided. Lowering
+    it is the owner's lever.
+- **Offline replays can't measure (b).** The copied runs never fetched the hookless versions,
+  so a replay refuses them as not evaluated (refused 353 → 1,552 over the four runs), and
+  the measurement had to be a separate stream from the registry (generic user agent,
+  scratch blob store, nothing executed).
+- **First full test run: 6 failures**, all old expectations (huge files skipped, hookless
+  versions over 16 MB unavailable, `PARTIAL_POLICY` 3); updated with the change.
+
+### Evaluation snapshot
+- (a) The brief's 1,454-tarball sample: **1 file over 16 MiB** (an `.mp4`, no finding; the
+  brief expected 1). Both slices (11,677 tarballs): 4 (3 binaries; one unloaded 21.3 MB
+  bundle, LOW); **0 MEDIUM+**. Recorded partial reads (1,474): 200 text files over 16 MiB
+  now read; 19 are entry points, each also oversized in the previous release (LOW, "not new").
+- (b) 37 live runs: **2,356 hookless 16-32 MiB versions a day, 56.5 GB declared**
+  (about 19 GB downloaded at the measured compression); over 32 MiB stays a `size-cap` exit
+  (about 210 a run). Streamed run: Stage 2 flags none of 98 versions.
+- Offline replay of the four step-3 runs: **M1 98 → 98, M2 70 → 70, 0 added, 0 removed**;
+  Stage 2 ran cold once (4.43 minutes per feed-hour against 0.48: the new fingerprint).
+- DataDog not measured (checkpoint 1); no held-out look.
+
+### Open questions / next steps
+- A payload in the unread middle of an oversized file is still missed (the LOW or MEDIUM says
+  so); Stage 3 still doesn't parse files over 16 MiB (`MAX_SOURCE_BYTES`).
+- Hookless versions over 32 MiB, and text over 64 MB in partial reads, are still unread.
+- Tick time is at the edge of the 110% budget: watch the first ticks after deploy.
+
+## 2026-12-18: step 4 W5: string folding, `const` aliases and `code.folded-indicator`
+
+**Stage(s):** Stage 3 (`lang/fold.py` new, `lang/javascript.py`: `EXTRACTOR_VERSION` 9 → 10,
+`stages/ast.py`: `Profile.folded_strings`, `rules/folded.py`: `code.folded-indicator`), the
+ledger's `stage3` fingerprint (`evaluation/ledger.py`), and two Stage 2 readers of
+`fold_string` (`static.silent-native-load` v2, `static.file-demotion` v3).
+**Context:** The step-4 bypass analysis wrote `require("child_process")` fourteen ways;
+Stage 3 saw three. Worse, `fold_string` dropped escape sequences, so `"\x63hild_process"`
+read as `"hild_process"`: not a miss by design but a wrong reading. W5 reads strings as
+JavaScript does, folds what code builds from constants, follows `const` aliases of
+`process`, `require`, `module` and the global object, and reports a Stage 2 indicator that
+exists only after folding. See
+[stages/ast.md](stages/ast.md#folded-strings-codefolded-indicator-extractor-v10-step-4-w5).
+
+### Decisions
+- **One folder, lexical.** `const` names resolve block by block from the use, stopping at a
+  parameter, `let`, `var`, `catch` or loop variable of the same name. Minified code reuses
+  short names in every scope; resolving by name across the file (as v5's constructor check
+  learnt) would read unrelated bindings. Only `const`: a `let` or `var` may change.
+- **Folds are bounded** (64 KiB and 8 nested steps each; per file 256 values, 64 KiB, 20,000
+  roots) and only literal: no arithmetic beyond integer literals in `fromCharCode`, no loops.
+- **"Folded-only" is per match, not per string.** Each folded value keeps the spans written
+  verbatim in one literal; an indicator counts only when its match crosses out of them. A
+  bundle that concatenates `"https://discord.com/api/webhooks/" + id` builds a string that
+  matches, but the match is in one literal, where Stage 2 already sees it.
+- **The file-context lowerings of `exfil-endpoint` don't apply.** v8 lowers a Telegram or
+  webhook.site URL in a file that collects nothing to send. The first build applied it, so
+  `atob("<webhook.site URL>")` in such a file gave nothing. A service named in pieces is not
+  a notifier written plainly, so those notes don't lower a folded match.
+- **The extractor joins the `stage3` fingerprint** (`ast.extractor`, version =
+  `EXTRACTOR_VERSION`): capability changes move `code.capability-gained` and the install
+  rules without any rule version changing.
+- **Escape decoding reaches Stage 2 too**, since `fold_string` is shared: `local_paths`
+  (`static.file-demotion` v3) and `static.silent-native-load` (v2; its byte prefilter
+  skipped a file whose `.node` was written with escapes). Both are reading fixes the brief's
+  item (1) implies; versioned so the ledger sees them.
+
+### Challenges
+- **Cost.** Separate tree-sitter queries for aliases and folds added ~0.24 s per 4 MB bundle
+  (one tree walk is most of a query's cost). Merged into the main query: a 4 MB minified
+  bundle went 1.87 s → 1.99 s (+6%); the brief's 1,454-tarball sample 160.1 s → 181.6 s
+  (+13%) for the whole extraction.
+- **`String.raw` read as a plain template.** The first dev-slice pass fired on 9 tarballs
+  (7.7 per 10k: a miss). Six were security tools' regular expressions written as
+  `String.raw` templates (`\.aws\/credentials`, `\.git-credentials\b`): the fold decoded
+  their escapes, so `\.aws\/credentials` became `.aws/credentials`, "folded-only". A tagged
+  template is the tag's: `String.raw` is the text as written, any other tag isn't folded.
+  This is a reading fix (v9 got it wrong too, for the strings it folded), not a threshold;
+  the rule and its patterns did not change. Second pass: 3.
+- **The const-array `join`** (`const a = [...]; a.join("")`) and two-identifier
+  concatenations (`require(a + b)`) were missed by the first build; the twin tests caught
+  both.
+
+### Evaluation snapshot
+- Offline replay of the four step-3 runs against `ws-w4` (4.03 feed-hours): **M1 98 → 98,
+  M2 70 → 70, 0 added, 0 removed**; `code.folded-indicator` **0 fires** (≤ 3 items a day:
+  met). Three LOW `code.capability-gained` findings moved, each now matching its plain twin
+  (`const proc = process; proc.getBuiltinModule(name)` in a base,
+  `const specifier = "..."; import(specifier)` a package load,
+  `globalThis.process?.getBuiltinModule?.("node:fs")` = `filesystem`); none reported.
+  Stage 3 ran cold (new cache scope): 9.4 min per feed-hour against 1.35 warm.
+- Development slices (`sha256(url) % 16` in {3, 11}; 11,677 tarballs as new packages, an
+  upper bound): **3 tarballs, 2.6 per 10k** (≤ 3: met): a Telegram bot client building
+  `api.telegram.org/bot` from a `const` base, a QQ-bot CLI that writes `node:child_process`
+  as an 11-piece `join` (what the rule is for), and a scanner's signature list. First build:
+  9 (see Challenges). So `code.folded-indicator` ships **MEDIUM**, with a thin margin.
+- Capabilities on the 1,454 sample: 33 files in 20 tarballs change, each as its plain twin
+  (20 computed imports now a `const` package specifier, 8 `network` via `globalThis[...]`,
+  4 `filesystem`/2 `dynamic-require` via `getBuiltinModule` or an alias, 3 `env-all` via
+  an alias).
+- DataDog not measured (checkpoint 1).
+
+### Open questions / next steps
+- Destructuring (`const {env} = process`), `let`/`var` strings, object properties and
+  string tables (javascript-obfuscator's array) are not folded; the last is
+  `static.obfuscated`'s.
+- A file can pad its first 256 folded values (or 64 KiB) to hide later ones from the rule.
+- Stage 2's `unnamed_load` (W4) still doesn't follow `require` aliases; Stage 3 does now.
+
 ## 2026-12-18: step 4 W4: code named like documentation is code, and unnamed loads keep docs' findings
 
 **Stage(s):** Stage 2 (`stages/static.py`: `non_executing`, `_demoted`, `LoadedFiles`,

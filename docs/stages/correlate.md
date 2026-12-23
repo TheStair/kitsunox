@@ -1152,8 +1152,8 @@ for ~1.4 extra benign reports a day.
 
 ### Partially read versions (decision 0021, round 11)
 
-A version Stage 2 read partially (a hooked package over 32 MB: its text and code, not its
-binaries) is **not compared with its repository**: `NpmRepoLookup` returns "package files read
+A version Stage 2 read partially (a hooked package over 32 MB, or since step 4 W6 a hookless
+one over 16 MB up to 32 MiB: its text and code, not its binaries) is **not compared with its repository**: `NpmRepoLookup` returns "package files read
 partially (decision 0021): not compared", as it said "package files unavailable" before such
 versions were read at all. Comparing them would add about 270 repository archives a day
 (measured on 2026-11-11). Its Stage 2 and 3 findings are scored as any other version's;

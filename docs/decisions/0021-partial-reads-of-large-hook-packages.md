@@ -2,7 +2,8 @@
 
 **Date:** 2026-11-13
 **Status:** Accepted by the owner on 2026-11-14 with option B (below); budget as built, no
-repository comparison of partial reads, no hookless partial reads. Built and measured in
+repository comparison of partial reads, no hookless partial reads (hookless versions up to
+32 MiB since step 4 W6: addendum below). Built and measured in
 [the proposal](../proposals/partial-reads-round11-O.md) (round 11, agent O).
 **Builds on:** [0008](0008-stage2-routing-and-tarball-capture.md) (Stage 2's download caps:
 16 MB declared unpacked, 32 MB with an install hook), [0006](0006-scheduled-collection-and-retention.md)
@@ -170,3 +171,26 @@ tarball's own URL as `url`, the re-pack's SHA-256 and size, and the content type
 - CLAUDE.md's invariant "tarballs are only ever extracted with `extract_tar_gz`" gains one
   exception, `stream_tar_gz` beside it in `util/archive.py`, which applies the same guards
   (the owner edits CLAUDE.md).
+
+## Addendum (2026-12-18, step 4 W6): hookless versions up to 32 MiB, and oversized text kept
+
+**Decision (coordinator, for the owner, 2026-12-18).** A routed version **without** an install
+hook over Stage 2's 16 MB cap is now read partially too, up to `HOOKLESS_STREAM_MAX` = 32 MiB
+declared, by the same stream, policy and rules as a hooked one (`static.read_mode`). Above that
+it stays a `size-cap` exit. 32 MiB, not 64: about 56 GB a day of declared bytes (2,356
+versions a day, measured on 37 live runs) instead of about 137 GB; the owner can raise it.
+
+- **Why:** a package padded past 16 MB hid all its code from Stages 2 and 3 (21 DataDog
+  misses are 21-189 MB without a hook), and a hook is not needed to run code at load.
+- **What it costs** (one live run streamed again, `20261218T042534Z`, 98 versions):
+  0.80 GB downloaded per feed-hour (the tarballs compress to about a third of their declared
+  size, so about 19 GB a day), 1.18 GB of text kept, and 3.2 minutes of wall time with the
+  previous releases already read (3.6 CPU minutes). Stage 2 flagged none of the 98.
+- **What stays as before:** a partial read is no diff base for a version read whole, it is
+  not compared with its repository when files were omitted, and `static.partial-read` (v2,
+  INFO) says what was not read.
+- **Oversized text is kept** (`PARTIAL_POLICY` 4): a text file over 16 MiB is kept while it
+  fits the 64 MB budget (only over 64 MB is it omitted as `file`), and Stage 2 reads its
+  first and last 2 MiB (`static.oversized-source`, [stages/static.md](../stages/static.md#oversized-files-and-packages-staticoversized-source-step-4-w6-2026-12-18)).
+  In the 1,474 recorded re-packs of 27 live runs, 200 such files (154 versions) were omitted
+  before and are read now.

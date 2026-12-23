@@ -58,6 +58,7 @@ from kitsunox.core.models import (
 from kitsunox.core.rules import ArtifactRule, RuleContext, rules_fingerprint
 from kitsunox.core.run import DataDir, RunManifest
 from kitsunox.core.watchlist import Watchlist
+from kitsunox.ecosystems.npm.code_files import code_files
 from kitsunox.ecosystems.npm.entry import load_sources
 from kitsunox.ecosystems.npm.install import gyp_commands, install_sources
 from kitsunox.ecosystems.npm.registry import NpmEcosystem
@@ -412,6 +413,7 @@ def analyse_sample(
             install_entries=install_sources,
             build_commands=gyp_commands,
             load_entries=load_sources,
+            code_files=code_files,
             salt=salt,
         ).versions
         stage3 = coded.findings[len(candidate.findings) :]

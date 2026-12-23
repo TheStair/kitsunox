@@ -29,7 +29,9 @@ uv run kitsunox eval run <dataset> --predictor pipeline   # end to end: what the
   declare more than 16 MB unpacked (`MAX_ARTIFACT_BYTES`) are not fetched, or more than 32 MB
   if the version declares an install hook (`MAX_HOOK_ARTIFACT_BYTES`, `fetch_limit`; since
   2026-11-08). A version with an install hook over 32 MB is **read partially** up to 1 GiB
-  declared (`read_mode`, since round 11; [Partial reads](#partial-reads-of-large-hooked-versions-decision-0021)).
+  declared (`read_mode`, since round 11; [Partial reads](#partial-reads-of-large-hooked-versions-decision-0021)),
+  and since step 4 W6 a version without one over 16 MB is too, up to 32 MiB declared
+  (`HOOKLESS_STREAM_MAX`; [Oversized files and packages](#oversized-files-and-packages-staticoversized-source-step-4-w6-2026-12-18)).
   Stages 3 and 4 fetch through the same `ArtifactFiles`. Tarballs go into
   `data/blobs` (immutable, so each is downloaded once) and are recorded in the run's
   `static-snapshot.json`.
@@ -150,7 +152,9 @@ input also holds the audited gate-1 drops, in batches of their own
 
 A version that declares an install hook (`has_hook`) and more than 32 MB unpacked, up to
 `MAX_PARTIAL_ARTIFACT_BYTES` (1 GiB), is read partially
-([0021](../decisions/0021-partial-reads-of-large-hook-packages.md)); the same rule holds for
+([0021](../decisions/0021-partial-reads-of-large-hook-packages.md)), and since step 4 W6 so
+is a version without a hook over 16 MB, up to `HOOKLESS_STREAM_MAX` (32 MiB; the 0021
+addendum); the same rule holds for
 its base and its previous release, so a large hooked package is compared with a large hooked
 release before it. `read_mode(snapshot)` decides from the metadata alone: `whole`, `partial`
 or `None` (not read).
@@ -163,8 +167,9 @@ or `None` (not read).
   the whole stream (`util.hashing.IntegrityCheck`): a mismatch is the same `IntegrityError` as
   a whole read's. A connection cut mid-stream restarts the download (retried, then
   `TransientFetchError`, decision 0009).
-- **What is kept** (`PARTIAL_POLICY`, version 2 since step 4 W3, 3 since W4): every text file up to 16
-  MB, 64 MB in all. A file is binary when its first 8 KiB look binary
+- **What is kept** (`PARTIAL_POLICY`, version 2 since step 4 W3, 3 since W4, 4 since W6):
+  every text file while it fits the budget, 64 MB in all (until W6 at most 16 MB a file; a
+  larger one was omitted as `file`, and is now kept and read in its first and last 2 MiB). A file is binary when its first 8 KiB look binary
   (`util.binary.looks_binary`: a binary format's magic number, or under 70% printable; until
   version 2, one NUL byte), what `analyse` skips anyway, unless its extension is a source one
   (`util.binary.SOURCE_EXTENSIONS`: `.js`, `.ts`, `.json`, `.sh`, `.ps1`, `.bat`, `.py`,
@@ -177,8 +182,9 @@ or `None` (not read).
   file named like documentation, `lib/history.js`, is the package's own code).
 - **What is stored**: a deterministic tar.gz re-pack of the kept files plus a manifest
   (`util/partial.py`), recorded in `static-snapshot.json` and the immutable index under
-  `GET <tarball url> partial=3` (the policy's version; `partial=1` before step 4 W3 and
-  `partial=2` before W4, which a later read never serves) with the tarball's URL and the
+  `GET <tarball url> partial=4` (the policy's version; `partial=1` before step 4 W3,
+  `partial=2` before W4 and `partial=3` before W6, which a later read never serves) with the
+  tarball's URL and the
   content type
   `application/vnd.kitsunox.partial+gzip`. A re-score serves it from the run's snapshot; Stages
   3 and 4 read it through the immutable index; retention, pins and the hold treat it as the
@@ -226,7 +232,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 | `static.sensitive-path` | `.npmrc`, `.ssh/id_*`, `.aws/credentials`, `.git-credentials`, shell history, browser credential stores, crypto wallets | LOW (v2; was MEDIUM) |
 | `static.env-harvest` | the whole of `process.env` serialised or enumerated | LOW (v2; was MEDIUM) |
 | `static.hardcoded-ip` (v8) | URLs with a public IPv4 literal, other than well-known public DNS resolvers (`1.1.1.1`, `8.8.8.8`, ...: connectivity checks; 29 of 56 live MEDIUM findings, none of 159 malicious); LOW in markup, tables, lockfiles, notices and `*.test.js` files and in `package.json`'s own repository/homepage/bugs URLs (v3); AliDNS, DNSPod and 114DNS count as resolvers, and example addresses (`1.2.3.4`, `123.45.67.89`, `93.184.216.34`, ...) are LOW (v4); LOW on a comment line (`//`, `# `, a block comment, `<!--`; v5); LOW as a UI placeholder or example value (`placeholder: '…'`, `# e.g. http://…`; v6); LOW as an environment variable's fallback (`process.env.X || 'http://…'`), a literal compared or hashed (`=== 'http://…'`, `[…].includes(`, `.update(`) and in a JSON catalog with URLs on 20+ hosts (v7); LOW inside an `example(s)` field's value, as a declared option's default (`{ name, type, default: '…' }`, `.default('…')`), as a constant used only as an environment fallback, and in a set only asked `.has(` (v8) | MEDIUM |
-| `static.encoded-blob` | base64 or hex runs ≥ 200 characters (excluding image and font data URIs) | LOW (v2; was MEDIUM) |
+| `static.encoded-blob` (v3, step 4 W9, `rules/encoded.py`) | encoded volume a file holds that nothing explains (base64 and hex literals, chains of literals, bare runs, byte arrays; decoded up to three layers; source maps, `data:application/json`, images, fonts, WebAssembly and markup subtracted; nothing in lockfiles, `.tsbuildinfo`, SBOMs and `.map` files): LOW weight 1 from 10k characters, 2 from 100k, 3 from 1M. MEDIUM 3 when a segment decodes to JavaScript, shell, PowerShell or batch that runs commands, reads credentials or builds code, or to a program (E1); for code encoded in `package.json`; for 1M+ characters in a file that also decodes and runs code (E2); for 10k+ in a documentation or test path under a name that is neither code nor plain data (E3, never lowered as documentation); [below](#encoded-volume-staticencoded-blob-v3-step-4-w9-2026-12-19) | LOW (weight 1-3, in `GENERIC_LOW`); MEDIUM (weight 3) on an escalation |
 | `static.dynamic-code` | `eval(`, `new Function(`, `vm.runIn*` (excluding the common `Function("return this")` polyfill) | LOW (v2; was MEDIUM) |
 | `static.obfuscated` (v2) | many `_0x`-style identifiers (javascript-obfuscator output); LOW (weight 1) in Emscripten glue with fewer than 100 such names and no obfuscator string array (v2) | MEDIUM |
 | `static.npm-publish` | npm token use or `npm publish` from code (worm behaviour). Stage 3's `npm.publish-at-load` (MEDIUM) reports the command when it runs at load or install | LOW (v2; was MEDIUM) |
@@ -254,7 +260,8 @@ Now `util/binary.py` decides, the same way for all of them:
 - **A source or script file** (`SOURCE_EXTENSIONS`: `.js`, `.cjs`, `.mjs`, `.jsx`, `.ts`,
   `.cts`, `.mts`, `.tsx`, `.json`, `.json5`, `.sh`, `.bash`, `.zsh`, `.ps1`, `.psm1`, `.bat`,
   `.cmd`, `.vbs`, `.py`, `.gyp`, `.gypi`) **is always read**, with its NUL bytes as spaces
-  (offsets and lines unchanged). Over 16 MB it is still skipped (W6's subject).
+  (offsets and lines unchanged). Over 16 MB it was still skipped until W6, which reads its
+  first and last 2 MiB ([below](#oversized-files-and-packages-staticoversized-source-step-4-w6-2026-12-18)).
 - **Any other file is binary** when its first bytes are a binary format's magic number that
   can't begin text (`BINARY_SIGNATURES`: the `FORMATS` signatures holding a control or
   non-ASCII byte: PNG, JPEG, ELF, Mach-O, ZIP, gzip, WebAssembly, ...), or when under 70% of
@@ -401,6 +408,97 @@ ledger fingerprint) and `tests/lang/test_effects.py` (`unnamed_load`).
   README `static.channel-follow` is MEDIUM again (a `readFileSync` handed to `eval`), and the
   release was reported in both.
 
+### Oversized files and packages (`static.oversized-source`, step 4 W6, 2026-12-18)
+
+Two size limits let a payload pass unread until step 4 (the bypass analysis on `2537b30`):
+
+- **One file over `MAX_FILE_BYTES` (16 MiB)** was skipped by every file rule (`analyse`), and
+  Stage 3 records no uses in it (`lang.javascript.MAX_SOURCE_BYTES`): a JavaScript file of
+  16,777,419 bytes with its payload at the end gave no finding. A partial read did not even
+  keep it (omitted as `file`).
+- **A version without an install hook over 16 MB declared** was not downloaded at all: Stage 2
+  exited with no files (`g2:exit:no-files:size-cap`), and only Stage 1's metadata findings
+  were left. 21 DataDog misses are such packages (21-189 MB, no hook).
+
+Now:
+
+- **(a) A file over 16 MiB is read in its first and last 2 MiB** (`analyse`,
+  `OversizedSource.excerpt_bytes`): each excerpt is matched on its own, a match in the last
+  one gets its line in the whole file, and `static.nul-in-source` reads only the first. A
+  binary file is still skipped (`util.binary.looks_binary` on its first 8 KB), unless it is
+  named as code. **`static.oversized-source`** records that the middle was not read: LOW 1
+  (not in `GENERIC_LOW`), or **MEDIUM 3 when the version's install hooks or entry points load
+  the file** (`content_matches`, `LoadedFiles.named`), since then the unread middle runs.
+  JSON data that is loaded stays LOW (`require("./x.json")` parses it). The followers skip a
+  file over their own caps (4 MiB for what an entry point loads), so a file over 16 MiB that a
+  loaded file names by a constant path counts as loaded too (`_npm_loaded`; `FILE_DEMOTION`
+  4). The note saying it is loaded is no part of the "not new" comparison (`CONTEXT_NOTES`):
+  the same 20 MB bundle loaded by the previous release makes the finding LOW, "not new".
+- **(b) A routed version without an install hook over 16 MB is read partially**, up to
+  `HOOKLESS_STREAM_MAX` (32 MiB declared; coordinator decision 2026-12-18, 32 not 64, to keep
+  the tick budget; the owner can raise it): streamed once like a large hooked version
+  ([Partial reads](#partial-reads-of-large-hooked-versions-decision-0021)), its text and code
+  kept under `PARTIAL_POLICY`, its binaries only listed, and marked partial: it is not
+  compared with its repository when files were omitted, and it is no diff base for a version
+  read whole (`partial_base`). Above 32 MiB it stays a `size-cap` exit.
+- **Partial reads keep text over 16 MiB** while it fits the 64 MB budget (`PARTIAL_POLICY`
+  4), so (a) reads it there too; only text over 64 MB is still omitted as `file`.
+- Versions: `TEXT_READING` 3, `FILE_DEMOTION` 4 and the new rule change Stage 2's fingerprint
+  (the content cache starts cold); `PARTIAL_POLICY` 4 is a new request key (a version read
+  partially is streamed again); `static.partial-read` v2 (its text no longer says the package
+  has an install hook). No Stage 4 change (`STAGE_VERSION` stays 31).
+
+Tests: `tests/stages/test_static_oversized.py` (the 16,777,419-byte file with its payload at
+the end gives its small twin's findings plus the LOW, the tail's line numbers, a payload in
+the middle is missed, a file of exactly 16 MiB is read whole, an oversized binary is skipped,
+MEDIUM for an entry point, a hook's script and a file the entry requires past the follower's
+cap, LOW for an unloaded file and loaded JSON, "not new" for the same bundle, a partial read
+keeps the oversized file, a hookless partial read is no diff base, and `record_static`
+streaming a hookless 16.8 MB package end to end), and `tests/stages/test_static.py` (the read
+modes and `ArtifactFiles` for hookless versions).
+
+**Measured** (2026-12-18; `notes/step4/w6.md`, [evaluation.md](../evaluation.md#results-log)):
+
+- **(a) Development slices.** The brief's 1,454-tarball sample (1,431 mapped to a blob,
+  206,107 files): **1 file over 16 MiB**, `quarscope-harness@1.1.0-beta.21`'s
+  `docs/screenshots/demo.mp4` (22.6 MB), a binary: no finding. Both slices (11,677 tarballs,
+  1,722,730 files): 4 such files, 3 binaries (an `.mp4`, an ELF, a Mach-O) and one text file,
+  `thresh-bridge@1.3.16`'s `dist/webbridge.bundle.mjs` (21.3 MB, not loaded by name): LOW
+  `oversized-source` and 13 generic LOW matches; **0 MEDIUM+**. The slices hold only tarballs
+  read whole (a 16-32 MB hooked version can have such a file); a partial read's oversized
+  files are below.
+- **(a) Recorded partial reads** (1,474 re-packs in the 27 copied runs, hooked versions over
+  32 MB): 228 text files in 154 versions were omitted as over 16 MiB; 200 of them (16-64 MiB)
+  are now kept while the budget allows and read in excerpts. 19 of them (12 versions of
+  `@aeye/cletus`, `@central-icons-react/all` and `@letta-ai/letta-code`) are entry points, so
+  MEDIUM, but each one's previous release ships the same oversized entry (9 in the copy,
+  the other 3 streamed from npm), so each is LOW, "not new"; `@central-icons-react/all`'s
+  62 MB `index.js` doesn't even fit the 64 MB budget after its other code (omitted as
+  `budget`). Expected MEDIUM `oversized-source` from these: 0.
+- **(b) Volume** (37 live runs, 35.8 feed-hours, read-only): Stage 2 left **3,517 hookless
+  versions of 16-32 MiB** unread, **2,356 a day, 56.5 GB a day declared** (the brief's
+  estimate: about 55 GB); hookless versions over 32 MiB stay unread (about 210 a run).
+- **(b) One run streamed** (`20261218T042534Z`, 1.017 feed-hours, 98 versions, 2.44 GB
+  declared; npm registry, 8 workers, after a tick): **0.80 GB downloaded** (about 19 GB a
+  day: the tarballs compress to a third), 1.18 GB of text kept; with the previous releases
+  already read (as a tick would have, in their own runs), **3.2 minutes** of wall time and
+  3.6 CPU minutes for the streams, Stage 2 and Stage 3's parse of the new contents. Stage 2
+  flags none of the 98 (only generic LOW matches, one LOW `oversized-source` and one LOW
+  `exfil-endpoint`). Cold (previous releases fetched too, nothing cached): 1.41 GB, 5.1
+  minutes.
+- **Offline replay** of the four step-3 runs (4.03 feed-hours, `ws-w6` against W5's
+  `ws-w5`): **M1 98 → 98, M2 70 → 70 (417.2 items a day both); 0 releases added, 0 removed**;
+  `static.oversized-source` fires on none of the versions the copy can serve. An offline
+  replay can't stream what the copy never recorded, so the hookless versions are refused
+  there and counted as not evaluated (refused requests 353 → 1,552); (b)'s cost is the
+  streamed run above. Stage 2 ran with a cold cache (the new fingerprint): 4.43 minutes per
+  feed-hour against 0.48 warm, the one slow tick to expect after deploy.
+- **Tick time.** Step 3's tick of `20261218T042534Z` took 27.7 minutes for 1.017 feed-hours
+  (27.2 a feed-hour). Adding the streamed run's 3.2 minutes in full gives **111.6%** of it,
+  over the brief's 110%; the 3.6 CPU minutes overlapping the tick's network waits on 2 vCPUs
+  would give about 106.6%. Over the four step-3 ticks (20.1 minutes a feed-hour, 72 hookless
+  versions a feed-hour), the same scaling gives 111.7%. Not measured in a real tick.
+
 ### Known-family signatures (`static.known-signature`, `rules/signatures.py`, 2026-11-01)
 
 A repost of malware we have already confirmed should be known on arrival, not rediscovered: the
@@ -480,12 +578,13 @@ These rules see a version's registry metadata and its whole extracted tarball (t
 | `npm.artifact.install-target-missing` (2026-11-11) | every install hook is `node <file>` (optionally `\|\| true` / `\|\| exit 0`) and the tarball has no such file: not the path, nor the path with a suffix, nor a directory of that name, compared without case (Node finds `x` as `x.js`; macOS and Windows ignore case). Only on the whole package: the tarball's hooks are the registry's, no `binding.gyp` (npm adds `node-gyp rebuild`), nothing skipped (links, unsafe paths), no tar anomaly or duplicate, and the files add up to the declared unpacked size (a sample set's zip with files missing does not); no backslash in the line (Windows runs `node lib\\index.js`); and not a broken attack (no JavaScript at all, a declared `main` missing too, or a JavaScript file named like an install script at the root or beside the target: the next release fixes the hook). Round 6, [Q1](../proposals/precision-round6-Q.md). An explanation for Stage 4 (`correlate.EXPLAINED`): `npm.install-hook` becomes LOW | INFO |
 | `npm.artifact.install-stub` (2026-11-12) | a dependency-confusion placeholder: every install hook in the tarball is exactly `node <file>` (no `\|\| true`, option or chain), each file is JavaScript (`.js`, `.cjs`, `.mjs`; Node's `<path>.js` tried) whose whole text is one `throw` of a constant (`throw new Error("...")`, `throw Error(...)`, `throw "..."`; string literals and `${}`-free templates joined with `+`; comments, a `#!` line and `"use strict"` allowed; any other identifier, call or statement is not a stub), and the package ships nothing else but `package.json` and text (README, licence, changelog, notice, `.md`, `.txt`). Only on the whole package (as above). `npm install` stops at the hook with that error and there is no other code to load. JetBrains' `kotlinconf@999.9.9` and nine more (2026-11-12: `preinstall: node fail.js`, "This is stub package to mitigate risks of Dependency Confusion attacks", a hook the metadata doesn't show). Round 9, [S1](../proposals/precision-round9-S.md). An explanation for Stage 4: `npm.artifact.hidden-install-script`, `npm.install-hook` and `npm.version.suspicious` become LOW | INFO |
 
-| `static.disguised-file` (2026-11-11, ecosystem-agnostic, `rules/disguised.py`) | a file named as a binary format (font, image, audio/video, `.wasm`, native module or program, archive, PDF, `.bin`/`.dat`) whose bytes are no binary format but a script (JavaScript, shell, PowerShell, Python, batch; also base64-encoded), or a native executable under a non-program name, or an archive under a font/image/media name. Every file of every version, so a follow-on that still ships the file is flagged; [below](#files-disguised-as-a-binary-format-staticdisguised-file-2026-11-11) | HIGH for a script that uses process execution, the network, credentials or dynamic code, and for an executable; MEDIUM for a script a code file names; LOW otherwise and for an archive; INFO for a launcher script under a program name (`.exe`, `.dll`, `.so`, `.dylib`) |
+| `static.disguised-file` (2026-11-11; v3 step 4 W7, ecosystem-agnostic, `rules/disguised.py`) | a native program (ELF, PE with its `PE\0\0` header, Mach-O; not a Java `.class`) under **any** name that isn't a program's (`.node`, `.so(.N)`, `.dylib`, `.dll`, `.exe`, `.elf`, `.bare`, `.wasm`, no extension, or any non-format, non-source name in a platform package); and, under a name that claims a binary format (font, image, audio/video, `.wasm`, native module or program, archive, PDF, `.bin`/`.dat`), a script (JavaScript, shell, PowerShell, Python, batch; also base64-encoded) or an archive under a font/image/media name. Since v3 a magic number clears text only when the format walks to an end. Every file of every version, so a follow-on that still ships the file is flagged; [below](#files-disguised-as-a-binary-format-staticdisguised-file-2026-11-11) | HIGH for a script that uses process execution, the network, credentials or dynamic code, and for a program; MEDIUM for a script a code file names; LOW otherwise and for an archive; INFO for a launcher script under a program name (`.exe`, `.dll`, `.so`, `.dylib`) |
+| `static.format-mismatch` (v1, step 4 W7, ecosystem-agnostic, `rules/format_mismatch.py`; decision 0033) | a real PNG, GIF, JPEG, RIFF, WOFF/WOFF2, sfnt font, ICO, BMP, ZIP, gzip, PDF or WebAssembly file (walked to its real end, `util/formats.py`) with a script, a program or an archive after its end, a broken structure whose bytes are a script, or a script embedded in an image or font; and an SVG document with a `<script>`. Every file of every version, cached by content hash; [below](#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18) | HIGH 5 for a trailing or broken-structure script with capabilities, a trailing program, and an SVG script under a non-markup name; MEDIUM 3 for such a script without capabilities, a trailing archive, a script embedded in an image or font, and an SVG script with capabilities under a markup name; LOW 1 for an SVG script without; INFO for other trailing bytes |
 | `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
 | `static.channel-follow-on-connect` (2026-11-11, ecosystem-agnostic, `rules/channels.py`) | a WhatsApp library (Baileys fork) that passes a **hardcoded** `\d{15,22}@newsletter` id (a literal, or a variable bound to one in the same file: a constant, an environment default, an array iterated with `for ... of`/`forEach`) as the first argument of `newsletterFollow(...)`, `followNewsletter(...)` or a query call given `.FOLLOW`, inside a `connection.update` listener, a `setTimeout`/`setInterval` or `ev.process` (within 1,200 characters before the call), not behind an `if (... follow ... === true)` opt-in; comments and messages blanked, tests/examples/docs skipped. Every file of every version, so a follow-on that ships the follow unchanged is flagged; [below](#whatsapp-follows-in-unchanged-files-staticchannel-follow-on-connect-2026-11-11) | MEDIUM (weight 3), "unwanted" |
 | `static.host-ip-identity` (2026-11-13, ecosystem-agnostic, `rules/host_ip.py`) | a JSON file (not a lockfile, `tsconfig`, or under tests, examples, docs or `node_modules/`) that sets a host-like key (`host`, `hostname`, `server`, `ip`, `address`, `addr`, `endpoint`, `domain`) to a **bare** public IPv4 address (an optional port, no scheme; not a public resolver or an example address), and one JavaScript/TypeScript file of the package that both builds a URL from a scheme held in a variable (`${scheme}://`, `scheme + "://"`) and reads who runs it (`USER`/`LOGNAME`/`USERNAME`, `os.userInfo()`, `os.hostname()`), comments and messages blanked. Every file of every version; [below](#a-bare-ip-built-into-an-identity-url-statichost-ip-identity-2026-11-13) | MEDIUM (weight 3) |
 | `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`) | the registry used as web hosting: the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`): a cloaked phishing redirector served from npm's CDNs; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
-| `static.silent-native-load` (2026-11-13, npm, `ecosystems/npm/rules/native_load.py`) | a file that loading or installing the package runs (`load_sources`, `install_sources`) requires a shipped `.node` addon by a relative path, as a statement of its own (its exports unused), inside a `try` whose `catch` is empty (comments only; tree-sitter, so nesting and `if`/`else` inside the `try` are fine), and the package has no `binding.gyp`, no `prebuilds/`, no `gypfile` or `binary` field and no prebuilt-binary loader dependency (`node-gyp-build`, `prebuild-install`, `node-pre-gyp`, `bindings`, ...); [below](#a-bundled-addon-loaded-silently-staticsilent-native-load-2026-11-13) | MEDIUM (weight 3) |
+| `static.silent-native-load` (v2, 2026-11-13, npm, `ecosystems/npm/rules/native_load.py`; v2, step 4 W5: escapes decoded) | a file that loading or installing the package runs (`load_sources`, `install_sources`) requires a shipped `.node` addon by a relative path, as a statement of its own (its exports unused), inside a `try` whose `catch` is empty (comments only; tree-sitter, so nesting and `if`/`else` inside the `try` are fine), and the package has no `binding.gyp`, no `prebuilds/`, no `gypfile` or `binary` field and no prebuilt-binary loader dependency (`node-gyp-build`, `prebuild-install`, `node-pre-gyp`, `bindings`, ...); [below](#a-bundled-addon-loaded-silently-staticsilent-native-load-2026-11-13) | MEDIUM (weight 3) |
 
 On 1,069 live versions (run `20261028T004851Z-npm`), declared and real size matched exactly
 every time, and no tarball hid an install hook. The 9 script differences were npm's own
@@ -850,10 +949,168 @@ so a script with a NUL byte near its top (or with 2-30% other control bytes) und
 name is a disguise like its twin; an asar archive is an archive
 ([above](#binary-or-text-and-nul-bytes-staticnul-in-source-step-4-w3-2026-12-18)).
 
+v3 (step 4 W7, 2026-12-18, [decision 0033](../decisions/0033-file-type-vs-contents.md)):
+
+- **Programs under any name.** Every file is checked for a native program, not only names in
+  `CLAIMS`: an ELF named `.js` or `.txt` passed v2. A program is told by its header
+  (`util.formats.program_format`): a PE needs `PE\0\0` at the offset its DOS header names (so
+  `MZ` text or a DOS stub isn't one), and a fat Mach-O at most 20 architectures (a Java
+  `.class` file's version reads as 45 or more there: the development slices hold 289 class
+  files that v2's magic called Mach-O). It is HIGH unless the name is a program's
+  (`native_name`): `.node`, `.so`/`.so.N`, `.dylib`, `.dll`, `.exe`, `.elf`, `.bare`, `.wasm`,
+  no extension anywhere, or in a platform package (`os` or `cpu` in the manifest) any name
+  that claims neither a binary format nor a source file. `.bin` and `.dat` no longer expect
+  programs. The brief had extension-less names only under `bin/`; the development slices hold
+  82 programs without an extension elsewhere in 49 tarballs (`vendor/ripgrep/linux-x64/rg`,
+  `runtime/open-computer-use`, `.app/Contents/MacOS/...`), all of which that would have made
+  HIGH.
+- **A matching magic number no longer clears text.** Under a binary format's name, text that
+  starts like a format is cleared only when its structure walks to an end
+  (`util.formats.walk`; an uncompressed PDF). `GIF89a=1;` then a script, or `wOF2/*` and `*/`
+  then a script, is the script.
+- **Measured:** on both development slices (11,677 tarballs, 1,722,730 files) the rule finds
+  1 INFO launcher (`@openagile/avc`'s `bin/avc.exe`) and nothing else; 566 programs are under
+  programs' names and **0 under other names**. On DataDog's tuning half it adds a HIGH on
+  `llm-oracle@1.0.2` (a PE program named `Base64Decode.ts`), which Stage 1 doesn't route.
+
 Known limits: a payload in a format the rule doesn't know (an encrypted blob, a text claim such
-as `.txt` or `.json`) is not classified, nor is a polyglot (a real PNG with code appended); the
+as `.txt` or `.json`) is not classified; a real file of a format with something appended or
+inside it is `static.format-mismatch`'s ([below](#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18)); the
 script classifier is markers, not a parser, so a payload written to avoid them (one long line
 of obfuscated code with no `require`, `function` or `=>`) is not a script to it.
+
+### Files that hold more than their format (`static.format-mismatch`, step 4 W7, 2026-12-18)
+
+The owner's idea 1 ([decision 0033](../decisions/0033-file-type-vs-contents.md)): a polyglot
+is what its name says *and* something else, so `static.disguised-file`, which asks whether a
+file is what its name says, can't see it. `rules/format_mismatch.py` walks each file whose
+first bytes are a known format to where the format really ends (`util/formats.py`):
+
+| Format | Its end |
+|---|---|
+| PNG | chunk lengths to `IEND` (chunk types must be four letters) |
+| GIF | header, colour tables, extension and image blocks (sub-block chains) to the `0x3B` trailer |
+| JPEG | segment lengths, then entropy data (`bytes.find` for the next marker that isn't `0xFF00` or a restart) to `EOI` |
+| WOFF, WOFF2 | the header's total length |
+| sfnt (TrueType, OpenType, collections) | the furthest table, `max(offset + length)`, padded to 4 bytes |
+| RIFF (WebP, WAV, AVI) | its size field (an odd size may lack the pad byte) |
+| ICO, BMP | the image directory; the file size field (a weak magic that isn't such a file is not walked) |
+| ZIP | end of central directory plus its comment |
+| gzip | each member's deflate stream (at most 64 MiB inflated, else not judged) |
+| PDF | the last `%%EOF` and its line end |
+| WebAssembly | sections in the specification's order, a custom section's name UTF-8, a code section's bodies filling it; the module ends at the first section that doesn't hold together (it never "breaks") |
+
+Which files: every file of every version (an artifact rule, like `disguised-file`) whose first
+bytes are one of these formats and that claims a binary format by its name or reads as binary
+(`looks_binary`): a text file under a text name that starts with `GIF8` or `true` is text.
+Files over 16 MiB aren't walked; a partial read's omitted files have only their heads, so they
+aren't either. A file `disguised-file` reports is left to it. Results are cached by content
+SHA-256 (16,384 entries per process).
+
+| Shape | Severity |
+|---|---|
+| a script after the end that uses process execution, the network, credentials or dynamic code (`disguised-file`'s patterns); a program after the end; a broken structure whose bytes after the magic number, or whose printable run of 64+ characters that ends the file, are such a script | HIGH 5 |
+| the same script without those capabilities; an archive after the end; a script embedded in an image or a font (a printable run of 256+ characters that reads as one, the first 32 runs) | MEDIUM 3 |
+| an SVG document (its root element, after any XML declaration, comments and doctype, is `<svg>`) with a `<script>` under a name that isn't markup's (`logo.png`, `a.js`, no extension) | HIGH 5 |
+| the same under a markup name (`.svg`, `.html`, `.htm`, `.xhtml`, `.xml`, `.vue`, `.svelte`, `.astro`, `.ejs`, `.hbs`, `.njk`) | MEDIUM 3 with capabilities, LOW 1 without |
+| any other bytes after the end (NUL bytes and whitespace aside) | INFO |
+
+Script text inside WebAssembly (wasm-bindgen's glue is in every Rust module), PDFs and
+archives is not looked for; a script after their end is. The brief had "HIGH under any
+non-SVG name" for SVG scripts; an SVG saved as `.html` or `.xml` is a page, so markup names
+get the `.svg` severities.
+
+**Measured** (`notes/step4/w7.md`, scripts in `scratch-step4/w7/`):
+
+- **Probes** (`polyglot2.py`'s 20 inert cases, `tests/rules/test_format_mismatch.py`): 18
+  caught, each by one rule (11 by this rule, 7 by `disguised-file`); JavaScript named `.css`
+  or `.foo` is left to Stage 3 (W8).
+- **Development slices** (11,677 tarballs, 1,722,730 files): 7,491 files walked (2,510 PNG,
+  1,843 RIFF, 1,605 WOFF2, 412 WOFF, 306 JPEG, 252 sfnt, 153 WebAssembly, 119 gzip, 99 PDF,
+  78 ICO, 69 ZIP, 45 GIF), **none broken**; 8,976 SVG documents, none with a script. Findings:
+  **0 MEDIUM or above**, 4 INFO trailing bytes (two PNGs, a TrueType font, a `.gz`). 16 s of
+  rule time over the slices.
+- **DataDog, tuning half** (step 3's 222 misses read): `3layerdipstackuew4bh@0.1.4` and
+  `opiumbest@1.1.1` (SVG scripts, MEDIUM; both read by Stage 2). `3layerdipstackuew4bh`'s
+  "network" is the `http://www.w3.org/1999/xhtml` namespace URL in its scripts: the shared
+  patterns count any URL.
+
+Known limits: formats without a walk (TIFF, MP4, Ogg, MP3, fonts in EOT) are not checked for
+what follows them; a script under a text name is text (Stage 3's question); a follow-on too
+small for Stage 2's routing isn't read, and this rule isn't in Stage 4's `FOLLOW_ON_ALONE`.
+
+### Encoded volume (`static.encoded-blob` v3, step 4 W9, 2026-12-19)
+
+The owner's idea 2 ([decision 0034](../decisions/0034-encoded-volume.md)). v2 was one LOW
+finding, weight 1, for any base64 or hex run of 200 characters, so a 2,936,660-character run
+(`pdf-html5-page-flip` 2.0.2) weighed what a 200-character one did, and a payload split into
+short strings or written as a byte array was not seen. v3 weighs the encoded text a file holds
+that nothing explains, and escalates on what it decodes to, where it is, and whether the file
+decodes and runs it.
+
+**Segments** (`util/encoded.py`, shared with Stage 3's decoded payloads): a string literal of
+64+ base64 or hex characters; a chain of literals joined by `+` or `,` (2+ pieces of 16+, or
+8+ of 4+); an unquoted run of 200+ (a `data:` URI's body, with its media type); an array of
+256+ integers 0-255. Base64 must mix upper case, lower case and digits. The 64 largest
+segments of a file are decoded (base64, hex or bytes, then gzip, zlib or nested base64/hex:
+three layers at most, 4 MiB decoded a file; a binary format is told from its first 64 KiB).
+
+**Explained, and subtracted:** source maps and `data:application/json` URIs; images, fonts,
+audio, video, WebAssembly, PDF and glTF (by magic number); SVG, HTML and XML. In lockfiles,
+`.tsbuildinfo` files, SBOMs and `.map` files the rule finds nothing (`EXPLAINED_PATHS`).
+Segments under 256 characters don't count (an integrity hash is 88); segments past the 64
+decoded count unless a `data:` media type explains them.
+
+| Shape | Severity |
+|---|---|
+| unexplained volume of 10k / 100k / 1M+ characters (the count in the text) | LOW 1 / 2 / 3, in `GENERIC_LOW` |
+| E1: a segment decodes to JavaScript, shell, PowerShell or batch that runs commands, reads credentials or builds code (JavaScript by its own forms, `rules.disguised.JAVASCRIPT_CAPABILITIES`), or to an ELF, PE or Mach-O program; at most 3 a file | MEDIUM 3 |
+| a segment of a `package.json` decodes to code of any kind (the rule's INFO note, raised by Stage 2 there and dropped elsewhere) | MEDIUM 3 |
+| E2: 1M+ unexplained characters in a file that also decodes text (`Buffer.from(.., "base64")`, `atob(`, `fromCharCode`) and runs code (`eval`, `Function`, `vm`, `_compile`, `child_process`, `spawn`) | MEDIUM 3 |
+| E3: 10k+ unexplained characters in a documentation or test path under a name that is neither code, markup, style nor plain data (`PLAIN_EXTENSIONS`); never lowered as documentation or a test | MEDIUM 3 |
+
+Python and network-only code don't escalate (a Python library's JSON, inline web workers),
+nor does text with more markers of Rust, Go, C/C++ or Java/C# than of the script language
+(`rules.encoded.SOURCE_MARKERS`: embedded crate sources read as JavaScript).
+A raised match keeps its key (`_key` strips the place notes), so the same E3 or manifest code
+in the previous release's file is LOW, "not new". Under 10k unexplained characters there is
+no volume finding (v2 gave weight 1 from 200). `static.file-demotion` is version 5.
+
+**Measured** (`notes/step4/w9.md`, scripts in `scratch-step4/w9/`):
+
+- **`pdf-html5-page-flip` 2.0.2's shape** (an inert fixture: a `.woff2` that is JavaScript
+  reading `.npmrc` and posting to `example.invalid`, plus a 2,936,660-character base64 run;
+  Stages 2-3): on `2537b30` the font is HIGH and the run LOW weight 1, score 7 as a new package
+  and 6 as 2.0.2 (the font unchanged from 2.0.1): reported, by the font. This settles the
+  disagreement between this page (score 3 → 8 with round 6 T) and `precision-round9-Q.md`
+  (LOW-only, score 3, a replay without the artifact rules): today's code reports it. With v3
+  the run is LOW weight 3 (score 8), and MEDIUM when it decodes to code that runs commands.
+- **Development slices** (11,677 tarballs as new packages, 1,722,730 files): **0 MEDIUM or
+  above** (bound 3/11,677); LOW on 203 tarballs (weight 1: 161, 2: 39, 3: 3), where v2 fired
+  on 544. 340 s of rule time over the slices; on 155 MB of live text the segment scan takes
+  7.9 s against 4.9 s for v2's one pattern.
+- **DataDog, tuning half** (step 3's 222 misses plus the 196 samples v2 fired on): **+7
+  caught, 0 lost**: `cbc97b7a@1.1788423886.0` (a shell script in `package.json`), `math-utils-
+  gava@1.0.0` (a 716-character literal decoding to a reverse shell), `rc-logger@3.4.2` and
+  `bingo-logger@7.11.2` (E3), `autotel-subscribers` 4.1.1 and 17.0.1 and `awaitly@1.33.3`
+  (E2: 4.3-4.5M-character byte arrays decoded and run). Of the six the design measured
+  (+6), the three in the tuning half are among these; `ltval`, `vjri` and `fbfu` are
+  held-out (checkpoint 1). Two more misses caught in this run carry no `encoded-blob`
+  finding (earlier step-4 items). Upper bound on losses, `eval redecide --remove
+  static.encoded-blob`: 0 tuning-half, 1 held-out sample.
+- **Offline replay** of the four step-3 runs (4.03 feed-hours, `ws-w9` against W8's `ws-w8`):
+  **M1 98 → 99, M2 70 → 71 (417.3 → 423.2 a day), 1 added, 0 removed**: the brief's
+  acceptance (≤ 3 items a day) is **missed** by one item. The item is
+  `@captify/desktop-mcp-setup@0.1.0-pilot.1` (score 4, E1 alone): a setup script holding
+  422,540 base64 characters that gunzip to a JSON map of files (a 1.98 MB bundled MCP bridge)
+  which it writes to the user's application data and runs. Probably a vendor's installer, but
+  code hidden from review and then written and run is what E1 is for, so it is kept. The
+  first pass also reported `purust@1.0.0` for Rust sources read as JavaScript; that is why
+  `SOURCE_MARKERS` exists. Stage 2 cold: 4.54 minutes per feed-hour (W6 cold 4.43).
+
+Known limits: custom alphabets, encryption and text decoded by code (XOR, lookup tables) are
+not decoded; 63-character pieces without a chain between them are not segments; E2 is a
+file-level proxy, not a flow (W20's flows are).
 
 ### A bare IP built into an identity URL (`static.host-ip-identity`, 2026-11-13)
 
@@ -1027,6 +1284,14 @@ weight 3.
   handled failure, 2 (`@eannestay/tinymage`, `penfill`: napi-rs-style loaders), and 1 more
   with build files (`@ohos-ports/figma-nodegit`).
 - **`vm-day1`**: see the [proposal](../proposals/gap-fixes-round11-N1.md).
+
+**v2 (step 4 W5, 2026-12-18).** The specifier is read with its escapes decoded
+(`lang/fold.py`'s `fold_string`): `require('./native\x2enapi.node')` is the addon. Until W5
+the escape was dropped, and a file whose `.node` was only written with escapes was not even
+parsed (the byte prefilter now lets a file with a backslash through). The same decoding
+reaches the files Stage 2 counts as run (`LoadedFiles`, through `local_paths`), so
+`static.file-demotion` is version 3 in the ledger's `stage2` fingerprint. No live or
+DataDog sample is known to change.
 
 **Limits:** an addon loaded with `process.dlopen`, through a computed path, kept in a
 variable, or with a catch that only logs is not this shape; nor is a binary run as a program (`child_process`, which
@@ -1484,11 +1749,17 @@ the blob. Evaluation tarballs live in their own store and are not pruned.
 - `dist.unpackedSize` is declared by the publisher, so an attacker can understate growth to
   skip routing, or overstate size to skip the download. A rule comparing declared and real size
   after download is a candidate.
-- Updates over 16 MB without an install hook, and hooked ones over 1 GiB, are seen by
-  Stage 1 only. A hook added to a package over 16 MB leaves its hookless base unread, so all
-  its files count as new (Stage 1 flags the added hook HIGH anyway).
-- A partial read does not read binaries (beyond their first 512 bytes), text over 16 MB, or
+- Versions over 32 MiB without an install hook, and hooked ones over 1 GiB, are seen by
+  Stage 1 only (step 4 W6 streams hookless ones up to 32 MiB; the owner can raise
+  `HOOKLESS_STREAM_MAX`). A hook added to a package over 16 MB leaves its hookless base unread
+  or read partially, which is no base for a version read whole, so all its files count as
+  new (Stage 1 flags the added hook HIGH anyway).
+- A partial read does not read binaries (beyond their first 512 bytes), text over 64 MB, or
   text past the 64 MB budget; `static.partial-read` says how much. A payload there is missed.
+- A file over 16 MB is read only in its first and last 2 MiB (step 4 W6): a payload in the
+  middle is missed, and Stage 3 doesn't parse such a file at all
+  (`lang.javascript.MAX_SOURCE_BYTES`). `static.oversized-source` says so on every such file,
+  MEDIUM when the install hooks or entry points load it.
 - Routing is not what misses most live malware: of the 24 live misses Stage 2 never read that
   could still be fetched, none is reported when read
   ([stage2-routing-recall](../proposals/stage2-routing-recall.md)); since small updates are

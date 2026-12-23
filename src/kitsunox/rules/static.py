@@ -18,6 +18,7 @@ from typing import ClassVar, Final
 
 from kitsunox.core.models import Severity
 from kitsunox.core.rules import FileMatch
+from kitsunox.rules.encoded import MANIFEST_NOTE, PLACED_NOTE, EncodedBlob
 from kitsunox.rules.padding import PaddedCode
 from kitsunox.rules.signatures import KnownSignature, decoded_strings
 
@@ -1305,48 +1306,6 @@ def _on_comment_line(match: re.Match[str]) -> bool:
     return close is None or close not in text[lead.end() : start]
 
 
-class EncodedBlob(RegexRule):
-    """Long base64 or hex runs: packed payloads. Image and font data URIs are excluded."""
-
-    # v2: MEDIUM -> LOW. 2026-10-27, A/B first releases: benign 2.2%/2.6%, malicious 6.0%/2.7%.
-
-    id = "static.encoded-blob"
-    version = 2
-    severity = Severity.LOW
-    weight = 1.0
-    title = "Large encoded blob"
-    MIN_LENGTH: ClassVar[int] = 200
-    # A match starts where a run does (inside a run, a shorter run fails too): the lookbehind
-    # skips those starts, which scanned up to 199 characters each (1M chars of them: 0.6 s).
-    pattern = re.compile(
-        r"(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{200,}={0,2}|(?:[0-9a-fA-F]{2}){100,})"
-    )
-    _DATA_URI = re.compile(
-        r"data:(?:image|font|application/font|application/x-font)[^,]{0,60};base64,$"
-    )
-
-    def accept(self, match: re.Match[str]) -> bool:
-        before = match.string[max(0, match.start() - 80) : match.start()]
-        if self._DATA_URI.search(before):
-            return False
-        blob = match.group(0)
-        # Exclude runs of a single repeated character class, like long dashes or all-letter
-        # identifiers: real base64 mixes cases and digits.
-        return (any(c.isdigit() for c in blob) and any(c.isupper() for c in blob)) or _is_hex(blob)
-
-    def explain(self, match: re.Match[str]) -> str:
-        return f"Encoded run of {len(match.group(0))} characters."
-
-
-def _is_hex(blob: str) -> bool:
-    """Hex payloads mix digits and letters; a run like `aaaa...` is not one."""
-    return (
-        all(c in "0123456789abcdefABCDEF" for c in blob)
-        and any(c.isdigit() for c in blob)
-        and any(c.isalpha() for c in blob)
-    )
-
-
 class DynamicCode(RegexRule):
     """Code built and run at runtime, the usual way to hide a payload from static review."""
 
@@ -1515,6 +1474,71 @@ class NulInSource:
                 line=line,
                 snippet=snippet.replace("\x00", "\\0"),
             ),
+        )
+
+
+OVERSIZED_LOADED_NOTE: Final = (
+    " The install hooks or entry points load this file, so its unread middle runs."
+)
+
+
+class OversizedSource:
+    """A file over the size Stage 2 reads whole (step 4 W6). Until then a file over
+    `stages.static.MAX_FILE_BYTES` (16 MiB) was skipped by every file rule, and Stage 3 records
+    no uses in it either: one JavaScript file of 16,777,419 bytes with its payload at the end
+    passed with no finding. Stage 2 now reads its first and last `excerpt_bytes` (2 MiB each,
+    `stages.static.analyse`), and this finding says that the rest was not read: LOW 1, or
+    MEDIUM 3 when the version's install hooks or entry points load the file (Stage 2 raises it,
+    `stages.static.content_matches`, with `OVERSIZED_LOADED_NOTE`), because then the unread
+    middle runs.
+
+    It never matches text (`evaluate_text`): `stages.static.analyse` adds its match (`match`)
+    to a file over the limit that it reads as text. It is in `RULES` so that the rule-set
+    fingerprint (the content cache's and the ledger's) carries its version.
+
+    Measured before it was built: 1 file over 16 MB in 1,454 tarballs of the development
+    slices (an `.mp4`, a binary: no finding), see `docs/stages/static.md`."""
+
+    id: ClassVar[str] = "static.oversized-source"
+    version: ClassVar[int] = 1
+    severity: ClassVar[Severity] = Severity.LOW
+    weight: ClassVar[float] = 1.0
+    loaded_severity: ClassVar[Severity] = Severity.MEDIUM
+    loaded_weight: ClassVar[float] = 3.0
+    title: ClassVar[str] = "File too large to read whole"
+    excerpt_bytes: ClassVar[int] = 2 * 1024 * 1024
+
+    def evaluate_text(self, text: str) -> Sequence[FileMatch]:
+        return ()
+
+    def match(self, size: int, limit: int) -> FileMatch:
+        """The finding for a file of `size` bytes over `limit`, read in its first and last
+        `excerpt_bytes`."""
+        unread = max(size - 2 * self.excerpt_bytes, 0)
+        return FileMatch(
+            rule_id=self.id,
+            rule_version=self.version,
+            severity=self.severity,
+            weight=self.weight,
+            title=self.title,
+            explanation=(
+                f"The file is {size:,} bytes, over the {limit:,} that Stage 2 reads whole: only"
+                f" its first and last {self.excerpt_bytes // (1024 * 1024)} MiB were read, and"
+                f" the {unread:,} bytes between them were not (nor does Stage 3 parse it)."
+            ),
+            line=1,
+            snippet=f"{size:,} bytes",
+        )
+
+    @classmethod
+    def loaded(cls, match: FileMatch) -> FileMatch:
+        """`match` raised to MEDIUM 3: the install hooks or entry points load the file."""
+        return match.model_copy(
+            update={
+                "severity": cls.loaded_severity,
+                "weight": cls.loaded_weight,
+                "explanation": match.explanation + OVERSIZED_LOADED_NOTE,
+            }
         )
 
 
@@ -1818,6 +1842,13 @@ CONTEXT_NOTES: Final = (
     # snippet and change between versions while the URL doesn't.
     EXAMPLE_SCOPE_NOTE,
     OPTION_DEFAULT_NOTE,
+    # Step 4 W6: whether the package loads an oversized file depends on the package, not the
+    # file: the same 20 MB bundle loaded in the previous version is not new.
+    OVERSIZED_LOADED_NOTE,
+    # Step 4 W9: `static.encoded-blob` raised by the file's path (a documentation or test path,
+    # `package.json`): the previous release's file with the same match had it raised too.
+    PLACED_NOTE,
+    MANIFEST_NOTE,
 )
 
 
@@ -1892,4 +1923,5 @@ RULES: Final = (
     Network(),
     PaddedCode(),
     NulInSource(),
+    OversizedSource(),
 )

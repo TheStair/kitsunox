@@ -128,3 +128,11 @@ def test_swallowed_native_loads_helper() -> None:
         (1, "native.napi.node"),
     ]
     assert list(swallowed_native_loads("README.md", LOADER, _files())) == []
+
+
+def test_an_escaped_specifier_is_read_as_javascript_reads_it() -> None:
+    """v2 (step 4 W5): `"./native\\x2enapi.node"` is `./native.napi.node`; until W5 the
+    escape was dropped and the load went unseen."""
+    escaped = b"try { require('./native\\x2enapi\\u002enode'); } catch (_) {}\n"
+    assert _fire(_files(escaped)) == ["static.silent-native-load"]
+    assert SilentNativeLoad.version == 2

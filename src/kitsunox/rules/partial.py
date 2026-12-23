@@ -1,7 +1,9 @@
 """Stage 2 artifact rule: what a partial read did not read (decision 0021).
 
-A version with an install hook over Stage 2's download cap is streamed once and only its text
-and code are kept (`util.archive.stream_tar_gz`); the rest is listed in the tree's `omitted`.
+A version with an install hook over Stage 2's download cap (up to 1 GiB declared), or one
+without a hook over 16 MB and up to 32 MiB declared (step 4 W6), is streamed once and only its
+text and code are kept (`util.archive.stream_tar_gz`); the rest is listed in the tree's
+`omitted`.
 The reviewer needs to know that the verdict rests on part of the package: this INFO finding
 says how many files and bytes were not read, and why, with the largest as evidence. Weight 0:
 it explains, it never scores.
@@ -42,9 +44,12 @@ def partial_summary(omitted: Sequence[OmittedFile]) -> str:
 
 
 class PartialRead(BaseRule):
-    """The version was read partially: some of its files were not read."""
+    """The version was read partially: some of its files were not read.
+    2 (step 4 W6): a version without an install hook is read partially too (up to 32 MiB), so
+    the text no longer says the package has one."""
 
     id = "static.partial-read"
+    version = 2
     severity = Severity.INFO
     weight = 0.0
     title = "Partial read: some files were not read"
@@ -64,9 +69,10 @@ class PartialRead(BaseRule):
         return (
             self.finding(
                 f"Partial read: {partial_summary(omitted)} ({reasons}). The package declares "
-                "more than Stage 2 downloads whole, and has an install hook, so its text and "
-                f"code were kept ({len(files)} files, {megabytes(kept)}) and every other file "
-                "only listed with its size and SHA-256. No rule read the files not kept.",
+                "more than Stage 2 downloads whole (16 MB, 32 MB with an install hook), so its "
+                f"text and code were kept ({len(files)} files, {megabytes(kept)}) and every "
+                "other file only listed with its size and SHA-256. No rule read the files not "
+                "kept.",
                 *(
                     Evidence(
                         kind=EvidenceKind.METADATA,

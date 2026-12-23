@@ -120,3 +120,11 @@ Routing is unchanged, but the tarballs of the versions Stage 1 drops (no batch h
 that declare at most 1 MiB unpacked are now fetched right after Stage 2, verified and stored as
 data, never read, so a late OSV label can still be read. See
 [0024](0024-capture-dropped-tarballs.md).
+
+## Addendum (2026-12-18, step 4 W6): hookless versions up to 32 MiB are streamed
+
+The 16 MB cap for versions without an install hook is no longer a hard stop: from 16 MB to
+32 MiB declared (`HOOKLESS_STREAM_MAX`) such a version is read partially, like a hooked one
+over 32 MB (its text and code kept, binaries only listed). About 2,356 versions and 56.5 GB
+declared a day (about 19 GB downloaded). See the
+[0021 addendum](0021-partial-reads-of-large-hook-packages.md#addendum-2026-12-18-step-4-w6-hookless-versions-up-to-32-mib-and-oversized-text-kept).

@@ -1,0 +1,681 @@
+"""The strings a JavaScript expression builds from constants, without running it (Stage 3).
+
+Two levels:
+
+- `fold_string` reads a literal as JavaScript does: a string, a template without
+  substitutions, or a `+` of those, with every escape decoded (`\\x63`, `\\u0063`, `\\u{63}`,
+  octal `\\143`, `\\n`, a line continuation). Until step 4 W5 the escapes were dropped, so
+  `"\\x63hild_process"` read as `"hild_process"` and loaded nothing.
+- `Folder` also follows what code writes to keep a string out of plain sight (step 4 W5):
+  a `const` holding a string, `[..].join(s)`, `.split("").reverse().join("")`,
+  `String.fromCharCode(<ints>)`, `atob(<literal>)` and
+  `Buffer.from(<literal>, "base64"|"hex").toString()`. Each fold is capped at
+  `MAX_FOLD_CHARS` characters and `MAX_FOLD_DEPTH` nested steps. It also tells what a `const`
+  stands for when it is Node's `process`, `require`, `module` or the global object
+  (`canonical`): `const p = process; p.env` is `process.env`.
+
+A fold keeps which parts of its value are written as they are in one literal of the file
+(`Fold.verbatim`). Text that crosses two literals, or comes from an escape or a decoder,
+exists only after folding: a regular expression over the file can't see it
+(`code.folded-indicator`).
+
+Known limits: a name is resolved lexically, block by block, from where it is used; a `var`
+declared in a nested block of a function in between is not seen, so it doesn't hide an outer
+`const` of the same name. Only `const` counts, never `let` or `var`, whose value may change.
+"""
+
+from __future__ import annotations
+
+import base64
+import html
+import re
+from dataclasses import dataclass
+from typing import Final
+
+import tree_sitter as ts
+
+MAX_FOLD_CHARS: Final = 64 * 1024  # characters of one folded value
+MAX_FOLD_DEPTH: Final = 8  # nested folds: a name's value, a decoder's argument, a substitution
+MAX_LIST: Final = 4096  # items of an array or a split being folded
+
+# Functions: each has its own parameters and body (Stage 3's scopes).
+FUNCTION_NODES: Final = frozenset(
+    {
+        "function_declaration",
+        "generator_function_declaration",
+        "function_expression",
+        "function",
+        "generator_function",
+        "arrow_function",
+        "method_definition",
+    }
+)
+# Nodes whose statements may declare a name for what follows them.
+_CONTAINERS: Final = frozenset(
+    {"program", "statement_block", "switch_case", "switch_default", "class_static_block"}
+)
+_DECLARES_NAME: Final = frozenset(
+    {"function_declaration", "generator_function_declaration", "class_declaration"}
+)
+# What `canonical` names: Node's objects a `const` may stand for.
+CANONICAL_NAMES: Final = frozenset({"process", "require", "module"})
+NODE_GLOBALS: Final = frozenset({"global", "globalThis"})
+BROWSER_GLOBALS: Final = frozenset({"window", "self"})
+
+_ESCAPE: Final = re.compile(
+    r"\\(?:x(?P<x>[0-9a-fA-F]{2})|u\{(?P<cp>[0-9a-fA-F]+)\}|u(?P<u>[0-9a-fA-F]{4})"
+    r"|(?P<oct>[0-3][0-7]{0,2}|[4-7][0-7]?)|(?P<line>\r\n|[\r\n\u2028\u2029])|(?P<char>.))",
+    re.DOTALL,
+)
+_SINGLE: Final = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v"}
+# Escapes that hide nothing: control characters, quotes and the backslash itself.
+PLAIN_ESCAPES: Final = frozenset(
+    {"\\n", "\\r", "\\t", "\\b", "\\f", "\\v", "\\0", "\\\\", '\\"', "\\'", "\\`"}
+)
+_INTEGER: Final = re.compile(r"0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|[0-9]+")
+_DECIMAL: Final = re.compile(r"0|[1-9][0-9]{0,15}")
+_BASE64: Final = re.compile(r"[A-Za-z0-9+/]*")
+_HEX: Final = re.compile(r"(?:[0-9a-fA-F]{2})*")
+_WHITESPACE: Final = re.compile(r"\s+")
+BUFFER_ENCODINGS: Final = frozenset({"base64", "base64url", "hex"})
+TEXT_ENCODINGS: Final = {
+    "utf8": "utf-8",
+    "utf-8": "utf-8",
+    "latin1": "latin-1",
+    "binary": "latin-1",
+}
+
+
+def decode_escape(raw: str) -> str:
+    """The text a JavaScript escape sequence stands for (`\\x63` is `c`, a line continuation
+    is nothing). An escape that isn't one is returned as written."""
+    match = _ESCAPE.fullmatch(raw)
+    if match is None:
+        return raw
+    if (digits := match.group("x") or match.group("u")) is not None:
+        return chr(int(digits, 16))
+    if (point := match.group("cp")) is not None:
+        value = int(point, 16)
+        return chr(value) if value <= 0x10FFFF else "\ufffd"
+    if (octal := match.group("oct")) is not None:
+        return chr(int(octal, 8))
+    if match.group("line") is not None:
+        return ""
+    char = match.group("char")
+    return _SINGLE.get(char, char)
+
+
+def hiding_escape(raw: str) -> bool:
+    """An escape that writes an ordinary character another way (`\\x63` for `c`, `\\/` for
+    `/`), as opposed to a control character, a quote or a line continuation."""
+    if raw in PLAIN_ESCAPES:
+        return False
+    match = _ESCAPE.fullmatch(raw)
+    return match is not None and match.group("line") is None
+
+
+def has_hiding_escape(node: ts.Node) -> bool:
+    """Whether a string or template (or a `+` or parenthesis of them) has a hiding escape."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current.type == "escape_sequence":
+            if hiding_escape(_text(current)):
+                return True
+            continue
+        if current.type in ("string_fragment", "template_substitution") or tagged(current):
+            continue  # a tagged template's escapes are the tag's (`String.raw` keeps them)
+        stack.extend(current.named_children)
+    return False
+
+
+def _text(node: ts.Node | None) -> str:
+    if node is None or node.text is None:
+        return ""
+    return node.text.decode("utf-8", errors="replace")
+
+
+def _well_formed(value: str) -> str:
+    """`value` with UTF-16 surrogate pairs from escapes (`\\uD83D\\uDE00`) joined, and a lone
+    surrogate replaced: such text can't be written as UTF-8 (JSON, the cache)."""
+    if not any("\ud800" <= c <= "\udfff" for c in value):
+        return value
+    return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
+def unparenthesized(node: ts.Node | None) -> ts.Node | None:
+    """`node` without the parentheses around it (comments inside them skipped)."""
+    while node is not None and node.type == "parenthesized_expression":
+        inner = [c for c in node.named_children if c.type != "comment"]
+        if len(inner) != 1:
+            return None
+        node = inner[0]
+    return node
+
+
+def plus_terms(node: ts.Node) -> list[ts.Node]:
+    """The operands of a left-leaning chain of `+` (`a + b + c` is `(a + b) + c`), in source
+    order; `[node]` if it isn't one. Iterative: a long concatenation is a deep tree."""
+    terms: list[ts.Node] = []
+    current: ts.Node | None = node
+    while (
+        current is not None
+        and current.type == "binary_expression"
+        and _text(current.child_by_field_name("operator")) == "+"
+    ):
+        right = current.child_by_field_name("right")
+        if right is None:
+            break
+        terms.append(right)
+        current = unparenthesized(current.child_by_field_name("left"))
+    if current is not None:
+        terms.append(current)
+    terms.reverse()
+    return terms
+
+
+def _literal(node: ts.Node) -> str | None:
+    """A string, or a template without substitutions, with its escapes decoded."""
+    parts = []
+    for child in node.named_children:
+        if child.type == "string_fragment":
+            parts.append(_text(child))
+        elif child.type == "escape_sequence":
+            parts.append(decode_escape(_text(child)))
+        elif child.type == "html_character_reference":  # JSX attribute strings
+            parts.append(html.unescape(_text(child)))
+        elif child.type == "template_substitution":
+            return None
+    return "".join(parts)
+
+
+def tagged(node: ts.Node) -> bool:
+    """Whether `node` is the template of a tagged template (`String.raw` or `sql` before it):
+    the tag gets the raw text as well and may return anything, so the template alone isn't
+    the string (`raw_template` reads the whole call)."""
+    parent = node.parent
+    if node.type != "template_string" or parent is None or parent.type != "call_expression":
+        return False
+    arguments = parent.child_by_field_name("arguments")
+    return arguments is not None and arguments.id == node.id
+
+
+def raw_template(node: ts.Node) -> ts.Node | None:
+    """The template of a `String.raw` call (`String.raw\x60...\x60`), whose value is the
+    text as written: escapes are kept, not decoded. None for any other node."""
+    if node.type != "call_expression":
+        return None
+    template = node.child_by_field_name("arguments")
+    tag = unparenthesized(node.child_by_field_name("function"))
+    if template is None or template.type != "template_string" or tag is None:
+        return None
+    return template if re.sub(r"\s+", "", _text(tag)) == "String.raw" else None
+
+
+def _raw(node: ts.Node) -> str | None:
+    """A `String.raw` template without substitutions, as written."""
+    parts = []
+    for child in node.named_children:
+        if child.type == "template_substitution":
+            return None
+        parts.append(_text(child))
+    return "".join(parts)
+
+
+def fold_string(node: ts.Node | None) -> str | None:
+    """The string value of a literal, a template without substitutions, or a `+` of those,
+    with escapes decoded (`fold_string` reads only what is written: no names, no calls)."""
+    node = unparenthesized(node)
+    if node is None:
+        return None
+    if tagged(node):
+        return None
+    template = raw_template(node)
+    if template is not None:
+        return _raw(template)
+    if node.type in ("string", "template_string"):
+        value = _literal(node)
+        return None if value is None else _well_formed(value)
+    if node.type != "binary_expression":
+        return None
+    terms = plus_terms(node)
+    if len(terms) < 2:
+        return None
+    values = [fold_string(term) for term in terms]
+    return None if any(v is None for v in values) else "".join(v or "" for v in values)
+
+
+@dataclass(frozen=True, slots=True)
+class Fold:
+    """A folded string, and the spans of it written as they are within one literal."""
+
+    value: str
+    verbatim: tuple[tuple[int, int], ...] = ()
+
+    def __add__(self, other: Fold) -> Fold:
+        shift = len(self.value)
+        return Fold(
+            self.value + other.value,
+            self.verbatim + tuple((start + shift, end + shift) for start, end in other.verbatim),
+        )
+
+    def part(self, start: int, end: int) -> Fold:
+        """`value[start:end]`, verbatim where it lies within one verbatim span."""
+        inside = any(s <= start and end <= e for s, e in self.verbatim) and end > start
+        return Fold(self.value[start:end], ((0, end - start),) if inside else ())
+
+    @property
+    def hidden(self) -> bool:
+        """Whether some of it exists only after folding: it isn't one verbatim span."""
+        return self.verbatim != ((0, len(self.value)),)
+
+
+def visible(verbatim: tuple[tuple[int, int], ...], start: int, end: int) -> bool:
+    """Whether `[start, end)` of a folded value lies within one verbatim span: written as it
+    is in one literal of the file, so a regular expression over the file sees it too."""
+    return any(s <= start and end <= e for s, e in verbatim)
+
+
+def _joined(items: list[Fold], separator: Fold) -> Fold:
+    out = Fold("")
+    for index, item in enumerate(items):
+        out = out + separator + item if index else item
+    return out
+
+
+class Folder:
+    """Folds the expressions of one parsed file, with what it learns about the file's names
+    cached. Not thread-safe: one per file and analysis."""
+
+    def __init__(self) -> None:
+        self._declared: dict[tuple[int, int, str], dict[str, ts.Node | None]] = {}
+        self._parameters: dict[tuple[int, int, str], frozenset[str]] = {}
+        self._bindings: dict[tuple[int, int], ts.Node | None] = {}
+
+    def value(self, node: ts.Node | None, depth: int = 0) -> str | None:
+        """The string `node` builds from constants, or None."""
+        folded = self.fold(node, depth)
+        return None if folded is None else folded.value
+
+    def fold(self, node: ts.Node | None, depth: int = 0) -> Fold | None:
+        """`node` folded, with its verbatim spans; None if it isn't built from constants
+        alone, or the fold is too deep or too long."""
+        node = unparenthesized(node)
+        if node is None or depth > MAX_FOLD_DEPTH:
+            return None
+        kind = node.type
+        template = raw_template(node)
+        if template is not None:
+            out = self._raw(template, depth)
+        elif tagged(node):
+            return None
+        elif kind in ("string", "template_string"):
+            out = self._literal(node, depth)
+        elif kind == "binary_expression":
+            out = self._plus(node, depth)
+        elif kind == "identifier":
+            value = self.binding(node)
+            out = self.fold(value, depth + 1) if value is not None else None
+        elif kind == "call_expression":
+            out = self._call(node, depth)
+        else:
+            return None
+        if out is None or len(out.value) > MAX_FOLD_CHARS:
+            return None
+        return out
+
+    def _literal(self, node: ts.Node, depth: int) -> Fold | None:
+        out = Fold("")
+        for child in node.named_children:
+            if child.type == "string_fragment":
+                text = _text(child)
+                out = out + Fold(text, ((0, len(text)),))
+            elif child.type == "escape_sequence":
+                out = out + Fold(decode_escape(_text(child)))
+            elif child.type == "html_character_reference":
+                out = out + Fold(html.unescape(_text(child)))
+            elif child.type == "template_substitution":
+                inner = [c for c in child.named_children if c.type != "comment"]
+                folded = self.fold(inner[0], depth + 1) if len(inner) == 1 else None
+                if folded is None:
+                    return None
+                out = out + folded
+            if len(out.value) > MAX_FOLD_CHARS:
+                return None
+        return _well_formed_fold(out)
+
+    def _raw(self, node: ts.Node, depth: int) -> Fold | None:
+        """A `String.raw` template: the text as written, one verbatim span between
+        substitutions."""
+        out, run = Fold(""), ""
+        for child in node.named_children:
+            if child.type != "template_substitution":
+                run += _text(child)
+                continue
+            inner = [c for c in child.named_children if c.type != "comment"]
+            folded = self.fold(inner[0], depth + 1) if len(inner) == 1 else None
+            if folded is None:
+                return None
+            out, run = out + Fold(run, ((0, len(run)),)) + folded, ""
+            if len(out.value) > MAX_FOLD_CHARS:
+                return None
+        return out + Fold(run, ((0, len(run)),))
+
+    def _plus(self, node: ts.Node, depth: int) -> Fold | None:
+        if _text(node.child_by_field_name("operator")) != "+":
+            return None
+        out: Fold | None = None
+        for term in plus_terms(node):
+            plain = unparenthesized(term)
+            if out is not None and plain is not None and plain.type == "number":
+                # `"http://203.0.113." + 9`: a decimal integer after a string reads as written.
+                text = _text(plain)
+                if not _DECIMAL.fullmatch(text):
+                    return None
+                part: Fold | None = Fold(text, ((0, len(text)),))
+            else:
+                part = self.fold(term, depth + 1)
+            if part is None:
+                return None
+            out = part if out is None else out + part
+            if len(out.value) > MAX_FOLD_CHARS:
+                return None
+        return out
+
+    def _call(self, node: ts.Node, depth: int) -> Fold | None:
+        function = unparenthesized(node.child_by_field_name("function"))
+        args = _arguments(node)
+        if function is None:
+            return None
+        if function.type == "identifier":
+            if _text(function) == "atob" and len(args) == 1:
+                raw = self.fold(args[0], depth + 1)
+                decoded = _base64(raw.value) if raw is not None else None
+                return Fold(decoded.decode("latin-1")) if decoded is not None else None
+            return None
+        if function.type != "member_expression":
+            return None
+        name = _text(function.child_by_field_name("property"))
+        target = function.child_by_field_name("object")
+        if name == "join" and len(args) <= 1:
+            items = self._list(target, depth + 1)
+            separator = self.fold(args[0], depth + 1) if args else Fold(",", ((0, 1),))
+            if items is None or separator is None:
+                return None
+            if sum(len(i.value) for i in items) + len(separator.value) * len(items) > (
+                MAX_FOLD_CHARS
+            ):
+                return None
+            return _joined(items, separator)
+        if name == "fromCharCode" and _text(target) == "String" and args:
+            codes = [_integer(a) for a in args]
+            if any(c is None for c in codes) or len(codes) > MAX_FOLD_CHARS:
+                return None
+            return _well_formed_fold(Fold("".join(chr((c or 0) & 0xFFFF) for c in codes)))
+        if name == "toString" and len(args) <= 1:
+            return self._buffer_text(target, args[0] if args else None, depth)
+        return None
+
+    def _buffer_text(
+        self, buffer: ts.Node | None, encoding: ts.Node | None, depth: int
+    ) -> Fold | None:
+        """`Buffer.from(<literal>, "base64"|"base64url"|"hex").toString(<text encoding>)`."""
+        buffer = unparenthesized(buffer)
+        if buffer is None or buffer.type != "call_expression":
+            return None
+        if _text(buffer.child_by_field_name("function")) != "Buffer.from":
+            return None
+        args = _arguments(buffer)
+        if len(args) != 2 or self.value(args[1], depth + 1) not in BUFFER_ENCODINGS:
+            return None
+        text_encoding = "utf8" if encoding is None else self.value(encoding, depth + 1)
+        codec = TEXT_ENCODINGS.get(text_encoding or "")
+        data = self.value(args[0], depth + 1)
+        if codec is None or data is None:
+            return None
+        raw = _hex(data) if self.value(args[1], depth + 1) == "hex" else _base64(data)
+        if raw is None:
+            return None
+        return _well_formed_fold(Fold(raw.decode(codec, errors="replace")))
+
+    def _list(self, node: ts.Node | None, depth: int) -> list[Fold] | None:
+        """An array literal of strings (or a `const` naming one), `s.split(sep)`, or
+        `.reverse()` of either."""
+        node = unparenthesized(node)
+        if node is None or depth > MAX_FOLD_DEPTH:
+            return None
+        if node.type == "identifier":  # a `const` array (its items may change: a known limit)
+            value = self.binding(node)
+            return self._list(value, depth + 1) if value is not None else None
+        if node.type == "array":
+            elements = [c for c in node.named_children if c.type != "comment"]
+            if len(elements) > MAX_LIST:
+                return None
+            items = []
+            for element in elements:
+                folded = self.fold(element, depth + 1)
+                if folded is None:
+                    return None
+                items.append(folded)
+            return items
+        if node.type != "call_expression":
+            return None
+        function = unparenthesized(node.child_by_field_name("function"))
+        if function is None or function.type != "member_expression":
+            return None
+        name = _text(function.child_by_field_name("property"))
+        target = function.child_by_field_name("object")
+        args = _arguments(node)
+        if name == "reverse" and not args:
+            listed = self._list(target, depth + 1)
+            return None if listed is None else listed[::-1]
+        if name == "split" and len(args) == 1:
+            whole = self.fold(target, depth + 1)
+            separator = self.value(args[0], depth + 1)
+            if whole is None or separator is None:
+                return None
+            return _split(whole, separator)
+        return None
+
+    def binding(self, identifier: ts.Node) -> ts.Node | None:
+        """The value of the `const` that `identifier` names where it is used, or None: no
+        such `const` (a parameter, a `let` or `var`, a function, an import, or nothing)."""
+        key = (identifier.start_byte, identifier.end_byte)
+        if key not in self._bindings:
+            self._bindings[key] = self._resolve(identifier)
+        return self._bindings[key]
+
+    def _resolve(self, identifier: ts.Node) -> ts.Node | None:
+        name = _text(identifier)
+        node = identifier
+        while (parent := node.parent) is not None:
+            kind = parent.type
+            if kind in FUNCTION_NODES and name in self._parameters_of(parent):
+                return None
+            if kind == "catch_clause" and name in _names(parent.child_by_field_name("parameter")):
+                return None
+            if kind in ("for_in_statement", "for_statement") and name in _names(
+                parent.child_by_field_name("left" if kind == "for_in_statement" else "initializer")
+            ):
+                return None
+            if kind in _CONTAINERS:
+                declared = self._declarations(parent)
+                if name in declared:
+                    return declared[name]
+            node = parent
+        return None
+
+    def _parameters_of(self, function: ts.Node) -> frozenset[str]:
+        key = (function.start_byte, function.end_byte, function.type)
+        if key not in self._parameters:
+            names = _names(function.child_by_field_name("parameters"))
+            names |= _names(function.child_by_field_name("parameter"))
+            if function.type in ("function_expression", "function", "generator_function"):
+                names |= _names(function.child_by_field_name("name"))
+            self._parameters[key] = frozenset(names)
+        return self._parameters[key]
+
+    def _declarations(self, container: ts.Node) -> dict[str, ts.Node | None]:
+        """The names the statements directly in `container` declare: a `const`'s value, None
+        for any other binding (or a name declared twice)."""
+        key = (container.start_byte, container.end_byte, container.type)
+        if key in self._declared:
+            return self._declared[key]
+        out: dict[str, ts.Node | None] = {}
+
+        def declare(name: str, value: ts.Node | None) -> None:
+            out[name] = None if name in out else value
+
+        for statement in container.named_children:
+            if statement.type == "export_statement":
+                inner = statement.child_by_field_name("declaration")
+                if inner is None:
+                    continue
+                statement = inner
+            if statement.type in ("lexical_declaration", "variable_declaration"):
+                const = statement.children[0].type == "const" if statement.children else False
+                for declarator in statement.named_children:
+                    if declarator.type != "variable_declarator":
+                        continue
+                    pattern = declarator.child_by_field_name("name")
+                    if pattern is not None and pattern.type == "identifier":
+                        value = declarator.child_by_field_name("value") if const else None
+                        declare(_text(pattern), value)
+                    else:
+                        for name in _names(pattern):
+                            declare(name, None)
+            elif statement.type in _DECLARES_NAME:
+                declare(_text(statement.child_by_field_name("name")), None)
+            elif statement.type == "import_statement":
+                for name in _names(statement, skip=("string",)):
+                    declare(name, None)
+        self._declared[key] = out
+        return out
+
+    def canonical(self, node: ts.Node | None, depth: int = 0) -> str | None:
+        """What `node` is, when it is one of Node's objects: `process`, `require`, `module`,
+        `global` (`global`, `globalThis`) or `window` (`window`, `self`), directly, through
+        `const` names (`const p = process`), or reached from another
+        (`globalThis["pro" + "cess"]`, `module.require`, `process.mainModule`,
+        `require("process")`)."""
+        node = unparenthesized(node)
+        if node is None or depth > MAX_FOLD_DEPTH:
+            return None
+        if node.type == "identifier":
+            name = _text(node)
+            if name in CANONICAL_NAMES:
+                return name
+            if name in NODE_GLOBALS:
+                return "global"
+            if name in BROWSER_GLOBALS:
+                return "window"
+            value = self.binding(node)
+            return self.canonical(value, depth + 1) if value is not None else None
+        if node.type in ("member_expression", "subscript_expression"):
+            owner = self.canonical(node.child_by_field_name("object"), depth + 1)
+            if owner is None:
+                return None
+            return reached(owner, self.key(node, depth + 1))
+        if node.type == "call_expression":
+            function = unparenthesized(node.child_by_field_name("function"))
+            args = _arguments(node)
+            if (
+                function is not None
+                and len(args) == 1
+                and self.canonical(function, depth + 1) == "require"
+                and self.value(args[0], depth + 1) in ("process", "node:process")
+            ):
+                return "process"
+        return None
+
+    def key(self, access: ts.Node, depth: int = 0) -> str | None:
+        """The property a member access (`x.key`) or subscript (`x["k" + "ey"]`) reads."""
+        if access.type == "member_expression":
+            return _text(access.child_by_field_name("property"))
+        return self.value(access.child_by_field_name("index"), depth)
+
+
+def reached(owner: str, key: str | None) -> str | None:
+    """What property `key` of the canonical object `owner` is, if it is one too."""
+    if owner == "global" and key in CANONICAL_NAMES:
+        return key
+    if owner in ("global", "window") and key in NODE_GLOBALS:
+        return owner
+    if owner == "window" and key in BROWSER_GLOBALS:
+        return "window"
+    if owner == "module" and key == "require":
+        return "require"
+    if owner == "process" and key == "mainModule":
+        return "module"
+    return None
+
+
+def _well_formed_fold(fold: Fold) -> Fold:
+    value = _well_formed(fold.value)
+    return fold if value == fold.value else Fold(value)
+
+
+def _arguments(call: ts.Node) -> list[ts.Node]:
+    arguments = call.child_by_field_name("arguments")
+    if arguments is None or arguments.type != "arguments":
+        return []
+    return [c for c in arguments.named_children if c.type != "comment"]
+
+
+def _integer(node: ts.Node | None) -> int | None:
+    node = unparenthesized(node)
+    if node is None or node.type != "number":
+        return None
+    text = _text(node).replace("_", "")
+    if not _INTEGER.fullmatch(text):
+        return None
+    if len(text) > 1 and text[0] == "0" and text[1] in "xXoObB":
+        return int(text[2:], {"x": 16, "o": 8, "b": 2}[text[1].lower()])
+    return int(text)
+
+
+def _base64(text: str) -> bytes | None:
+    """Base64 (or base64url) as `atob` and `Buffer.from` read it, or None if it isn't."""
+    cleaned = _WHITESPACE.sub("", text).replace("-", "+").replace("_", "/").rstrip("=")
+    if not _BASE64.fullmatch(cleaned) or len(cleaned) % 4 == 1:
+        return None
+    return base64.b64decode(cleaned + "=" * (-len(cleaned) % 4))
+
+
+def _hex(text: str) -> bytes | None:
+    return bytes.fromhex(text) if _HEX.fullmatch(text) else None
+
+
+def _split(whole: Fold, separator: str) -> list[Fold] | None:
+    """`whole.value.split(separator)` as JavaScript splits (`""`: each character)."""
+    if separator == "":
+        if len(whole.value) > MAX_LIST:
+            return None
+        return [whole.part(i, i + 1) for i in range(len(whole.value))]
+    pieces: list[Fold] = []
+    start = 0
+    while True:
+        end = whole.value.find(separator, start)
+        if end == -1:
+            pieces.append(whole.part(start, len(whole.value)))
+            return pieces
+        pieces.append(whole.part(start, end))
+        if len(pieces) > MAX_LIST:
+            return None
+        start = end + len(separator)
+
+
+def _names(node: ts.Node | None, skip: tuple[str, ...] = ()) -> set[str]:
+    """The names a pattern or parameter list binds (over-approximated: a default value's names
+    count too, which only ever stops a fold)."""
+    if node is None:
+        return set()
+    out = set()
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current.type in ("identifier", "shorthand_property_identifier_pattern"):
+            out.add(_text(current))
+        elif current.type not in skip:
+            stack.extend(current.named_children)
+    return out
