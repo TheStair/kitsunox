@@ -171,8 +171,8 @@ is the malicious set.
 | `npm.install-explained` (v6) | the install code is a platform-binary launcher (S1), inert (S5, v3); v6 (round 6 R, the owner's strict download ruling): no download shape any more (S2, an own-release download with a checksum, and S6, an own-binary download that runs nothing it fetched, v4, [below](#v4-s6-own-binary-downloads-that-run-nothing-they-fetch-2026-11-10-round-5), removed); since v5 an update whose hook is new is judged like a new package for S1, S3 and S5 ([below](#v5-an-update-whose-install-hook-is-new-2026-11-11-round-6)), or an agent-skill copier whose copied configuration passes the three guards (S3); since v2 (2026-11-09) S3 only for copies into the project: no home-directory reference in the install code or hook line, no package loaded by name; [below](#explained-install-s1-s3-and-agent-configuration). An explanation for Stage 4, which makes the three install rules LOW | INFO | live (with Stage 4, 3,244 reported verdicts): 85 fewer reports (S1 36, S2 34, S3 15; 70 packages), all benign, 0 positives; v2: S3 keeps 23 of the 69 live versions it explained (5.6 days), +7 reports, 16 reviewed benign (14 user-wide copiers) reported again | `vm-day1`: 0 of the 433 malicious samples reported only through install rules |
 | `npm.install-inert` (v1) | a new package whose every install hook only runs package code (`node <file>`, `node -e`, chained with `&&`/`\|\|`/`;`) or a constant `echo`, that Stage 3 read in full and that reaches nothing outside the package; carries agent E's S5 guards (no Baileys `engine-requirements.js`, no `require.resolve`, no placeholder, no risky text, no deleting, readable UTF-8) and refuses probes (`PROBE_TEXT`). An explanation for Stage 4, which makes `npm.install-hook` LOW; [below](#inert-install-hooks-npminstall-inert-round-4) | INFO (weight 0) | live: see below | `vm-day1`: fires on none |
 | `npm.install-agent-user-wide` (v1) | install code that names an agent directory refers to the user's home directory (`os.homedir()`, `process.env.HOME`, `~/`, `$HOME` in the hook line, ...): it may write skills or agent settings user-wide, which the owner rules unwanted (decision 0015, addendum 2026-11-09). A reviewer's note: such code is never S3; [below](#s3-v2-copies-into-the-project-only-2026-11-09) | INFO (weight 0) | live: 311 of 479 versions whose install code names an agent directory (5.6 days), most unreported; reviewed: 148 of 202 | `vm-day1`: 1 of the 433 reported only through install rules (`aicp-tracker@1.0.7`, reported as before) |
-| `npm.install-download` (v10) | new or changed install code (or a hook command line; since v7, step 4 W11, nothing when `CodeChange.install_unchanged` is True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included, in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install, v8: shipped or downloaded); v8: `#` comments, release pages and an `npx` in a loaded file not run at load don't count; v9 (step 4 W15, form continuity): LOW, weight 1, on an update whose forms are only `own`, `prebuilt`, `tool` or `guard` and whose previous release's install code had them all, with the same repository, homepage host and authors (`own`) and tool words (`tool`); v10 (step 4 review): continuity also needs a package tool's arguments (`pip install kx-cli` is not `pip install evil-stealer`) and a prebuilt's source (`repository`, `binary`), a `#` comment in JavaScript ends at the first quote, and "unchanged" is fingerprint v2's (the package.json fields and data files install code names); never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3); LOW (weight 1) when continued | live: see the round-6 R proposal; v7: 1,033 → 314 reports in the 24-run window; with fingerprint v2 (step 4 review): 372 | `vm-day1`: adds findings only; v7: `baseline-1217` −14 (`esoftplay` follow-ons; −10 was a miscount, corrected in the step 4 review), 0 OSV-labelled |
-| `npm.install-persistence` (v9; v9, step 4 review: "unchanged" is fingerprint v2's, so a changed template the installer copies counts) | new or changed install code (or a hook command line; v6, round 8 R: for the `agent` form any install code, changed or not; v7, round 9 Q4: also for `shell-rc`; since v8, step 4 W12, every form only when `CodeChange.install_unchanged` is not True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, writes an AI agent's configuration user-wide, a shell start-up file or the persistent PATH, or installs system packages; v2 (round 5): a system-package command that JavaScript only prints, returns or keeps in a table doesn't count, an argument list (`spawnSync("sudo", ["apt-get", "install", ...])`) does; v3 (round 5 M): changing the global or system git configuration for a key that runs code or redirects data in every repository (`git config --global core.hooksPath`, `credential.helper`, `url.*.insteadOf`, ...), or writing `~/.gitconfig`; v5 (round 6 S): in JavaScript an agent path or shell start-up file counts only when its value reaches a write (`lang/flow.py`), or the install code runs an installer it cannot read; an agent CLI command kept as data does not count; [below](#install-code-that-changes-the-machine-beyond-the-project-npminstall-persistence-2026-11-09) | MEDIUM (weight 3) | live (reviewed versions with install code): see the round-4 proposal | `vm-day1`: adds findings only |
+| `npm.install-download` (v11) | new or changed install code (or a hook command line; since v7, step 4 W11, nothing when `CodeChange.install_unchanged` is True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included, in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install, v8: shipped or downloaded); v8: `#` comments, release pages and an `npx` in a loaded file not run at load don't count; v9 (step 4 W15, form continuity): LOW, weight 1, on an update whose forms are only `own`, `prebuilt`, `tool` or `guard` and whose previous release's install code had them all, with the same repository, homepage host and authors (`own`) and tool words (`tool`); v10 (step 4 review): continuity also needs a package tool's arguments (`pip install kx-cli` is not `pip install evil-stealer`) and a prebuilt's source (`repository`, `binary`), a `#` comment in JavaScript ends at the first quote, and "unchanged" is fingerprint v2's (the package.json fields and data files install code names); v11 (ultrareview of #7): continuity reads a tool's constant argument as its value, compares a prebuilt's `config`, and needs no download host the previous release's install code didn't name, and "unchanged" is fingerprint v3's (also what this rule reads without the code naming it: `artifactDownloadUrls`, declared dependencies `npx` runs, a shipped program in another case); never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3); LOW (weight 1) when continued | live: see the round-6 R proposal; v7: 1,033 → 314 reports in the 24-run window; with fingerprint v2 (step 4 review): 372 | `vm-day1`: adds findings only; v7: `baseline-1217` −14 (`esoftplay` follow-ons; −10 was a miscount, corrected in the step 4 review), 0 OSV-labelled |
+| `npm.install-persistence` (v10; v9, step 4 review: "unchanged" is fingerprint v2's, so a changed template the installer copies counts; v10, ultrareview of #7: fingerprint v3's) | new or changed install code (or a hook command line; v6, round 8 R: for the `agent` form any install code, changed or not; v7, round 9 Q4: also for `shell-rc`; since v8, step 4 W12, every form only when `CodeChange.install_unchanged` is not True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, writes an AI agent's configuration user-wide, a shell start-up file or the persistent PATH, or installs system packages; v2 (round 5): a system-package command that JavaScript only prints, returns or keeps in a table doesn't count, an argument list (`spawnSync("sudo", ["apt-get", "install", ...])`) does; v3 (round 5 M): changing the global or system git configuration for a key that runs code or redirects data in every repository (`git config --global core.hooksPath`, `credential.helper`, `url.*.insteadOf`, ...), or writing `~/.gitconfig`; v5 (round 6 S): in JavaScript an agent path or shell start-up file counts only when its value reaches a write (`lang/flow.py`), or the install code runs an installer it cannot read; an agent CLI command kept as data does not count; [below](#install-code-that-changes-the-machine-beyond-the-project-npminstall-persistence-2026-11-09) | MEDIUM (weight 3) | live (reviewed versions with install code): see the round-4 proposal | `vm-day1`: adds findings only |
 | `npm.install-script-loader` (v2) | a shell, PowerShell or batch install script (run by a hook or started by install code) or a hook command line, comments and messages aside, fetches or decodes code and runs it, or hides it: `curl ... \| sh`, `bash -c "$(curl ...)"`, `base64 -d \| sh`, `/dev/tcp/`, `-EncodedCommand`, `irm ... \| iex`, `iex` of decoded text, `[char]` chains, `-join` reversals, `certutil -urlcache`/`-decode`, `bitsadmin /transfer`, `mshta`, `regsvr32 /i:http`, batch substring chains, code behind 100+ spaces that the hidden-code check skips; only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3); LOW (weight 1) for a download piped into a shell from the package's own site | live: 0 of the 3,716 verdicted versions change (64 have install scripts); 0 fires in a day of 2,044 hooked versions | `vm-day1`: fires on 8 malicious samples, all reported already (one, `@optimystic99/dev-utils@1.0.17`, otherwise only by `npm.install-hook`); 0 of 1,452 benign |
 | `npm.install-script-exfil` (v2) | the same scripts and hook lines pipe command output into an upload, upload a file, read the cloud metadata service, or name a credential file (SSH private key, `~/.npmrc`, `.aws/credentials`, ...); only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3) | live: as above, 0 | `vm-day1`: fires on 81; **3 newly reported** (`justgetit@1.2.4`, `ts-form-helpers` 1.0.3 and 1.0.12), 0 lost; 0 of 1,452 benign |
 | `agent.hostile-instructions` (v2) | agent text the install code may copy (`CodeChange.agent_files`) tells the agent to hide its activity from the user, ignore its earlier instructions, switch off its safeguards, or send credential files away; v2 (step 4 W13e): hiding something with nothing harmful in the sentence is LOW 1 | MEDIUM | live: 0 of the 3,244 reported verdicts, 0 of 3,552 hooked versions in the retained runs (narrowed after 2 benign live and 2 benign unreviewed packages) | `vm-day1`: 0 of 433 (one names an agent directory) |
@@ -2172,15 +2172,23 @@ towards the score) when all of these hold (`continued`):
   cost nothing on the 24-run window;
 - for `tool`: every tool word (`tool_word`: `playwright`, `puppeteer`, `pip`, `pipx`, `uv`,
   `cargo`, `go`, `gem`, `skills`, `huggingface-cli`, `webdriver-manager`, `camoufox`, with
-  their aliases joined) was the previous release's.
+  their aliases joined) was the previous release's; since v10 with what a package tool fetches
+  (`tool_command`), since v11 with a JavaScript constant argument read as its value;
+- since v10 for `prebuilt`: the same `repository` and `binary` (`prebuilt_source`), since v11
+  also `config`;
+- since v11, for every form: each download host the install code names (`download_hosts`: a
+  URL's host outside a comment or message, not the registry or a page link) is one the
+  previous release's install code named. A mirror, a `--download` URL or a tool's download
+  host (`PLAYWRIGHT_DOWNLOAD_HOST`) set to a new host is MEDIUM
+  ([below](#ultrareview-of-7-2026-12-23)).
 
 `fetch` (a third-party host), `downloader` (a host built at run time), `npx`, `npm` and `exe`
 stay MEDIUM, and so do a new package, an update whose base wasn't read, a previous release
 whose install code had fewer forms, and a changed identity, including a repository or homepage
 declared for the first time (`@ekravo/cli@0.1.130` and `@newtjs/newt@1.0.0` added theirs, so
 they stay MEDIUM). The explanation ends: "Its previous release X's install code already
-downloaded the same way (the same forms, from the same repository and homepage, with the same
-tools), so this is LOW: the install code changed, not how or from whose host it downloads."
+downloaded the same way (the same forms, from the same repository, homepage and hosts, with
+the same tools), so this is LOW: the install code changed, not how or from whose host it downloads."
 
 Why not a list of trusted hosts: whoever controls a release sets its `repository` and
 `homepage`, but not the releases before it. What is not seen: an attacker who controls both the
@@ -2332,8 +2340,55 @@ writes them to `data/links.sqlite` after the stage, in one transaction, and reco
   `through_property` fails them. The install-code rules' base comparisons (`_Before`,
   `_renamed_from`, `_unremarkable`, `_diff_evidence`) have tests with a `/*\0*/` NUL byte.
 
+## Ultrareview of #7 (2026-12-23)
+
+Two findings of the review of step 4 part 3, checked against the step-4 code after the review
+fixes above ([decision 0035](../decisions/0035-install-code-change-not-state.md), addendum
+2026-12-23).
+
+- **What "unchanged" covers: install fingerprint v3** (`FINGERPRINT_VERSION` 3,
+  `GATES_VERSION` 5). The review's example (`repository` or `binary.host` moved under
+  `prebuild-install || node-gyp rebuild`) was already caught by v2 (`_TOOL_FIELDS`); a
+  regression test now holds it, with `config` and node-pre-gyp's `host`, `remote_path` and
+  `module_path`. What `npm.install-download` reads that v2 still left out is hashed now: the
+  fields it reads whether the code names them or not (`artifactDownloadUrls`, its singular
+  `artifactDownloadUrl`, and `gypfile`: `_READ_FIELDS`); which of the packages a hook or a
+  string of the install code names are declared dependencies in the registry's metadata
+  (`_declared_run`, names only: a release that drops `kx-helper` under an unchanged `npx
+  kx-helper setup` makes npx download it); a shipped `.exe`/`.msi` named in another case
+  (`bin/CODEX.EXE` for a hook's `codex.exe`, as `exe_runs` finds it). The registry's hook
+  commands name fields and files as the tarball's do. Not added: `homepage`, the author
+  names and the rest of `repository` (they decide only whether a download counts as `own`,
+  not whether it happens; code that reads them names them, and v2 hashes that), `os` and
+  `cpu` (where the package installs, not what installing runs; no install rule reads them).
+  Gate 2 and Stage 3 still compute one fingerprint, and the property test still holds.
+- **What continuity compares: `npm.install-download` v11.** v10 already compared a package
+  tool's arguments and a prebuilt's `repository` and `binary` (regression tests for both).
+  Still LOW: a tool argument that is a JavaScript constant (`"pip install " + PKG`,
+  `${PKG}`, `["install", PKG]` compared the name, not `const PKG = "evil-stealer"`), a
+  prebuilt's `config`, and any re-pointed host that kept the form: `prebuild-install
+  --download <url>`, `node-pre-gyp install --kx_binary_host_mirror=<url>`, a
+  `PLAYWRIGHT_DOWNLOAD_HOST` set by the install code. v11 reads constants
+  (`string_constants`, `tool_command`'s `constants`), adds `config` to `prebuilt_source`
+  (masked like the fingerprint), and needs every download host of the install texts to be one
+  the previous release's named (`download_hosts`). A flag that picks no host
+  (`prebuild-install -r napi`) and a host at a new version path stay LOW.
+- Not measured on the 24-run window or DataDog: both changes only turn "unchanged" into
+  "changed" and LOW into MEDIUM, never the reverse, so they can add reports, not lose any.
+  The added noise should be small (a dependency named by install code, a new host in changed
+  install code); `notes/step4/review-fixes.md`'s 123 changed releases are the v2 baseline to
+  re-measure against.
+
 ## Known limits
 
+- `npm.install-download` continuity (v11) reads a constant only within one file and only a
+  plain string (`const PKG = "..."`); a value built at run time, read from another file or
+  from data stays a placeholder, and a host built at run time (`https://${host}/...`) is no
+  download host. A hook command with an environment assignment before the tool
+  (`PLAYWRIGHT_DOWNLOAD_HOST=<url> npx playwright install`, `npm_config_kx_binary_host=<url>
+  prebuild-install`) is not read as the tool at all (`_START`), so neither the form nor its
+  host is seen; recorded by the ultrareview of #7, not fixed (a detection change, not
+  continuity).
 - Recursive tree helpers other than `lang.effects.guard_only` may raise `RecursionError`
   on code nested about 1,000 deep; Stages 2 and 3 have no per-version guard for it (step 4
   review, not fixed).

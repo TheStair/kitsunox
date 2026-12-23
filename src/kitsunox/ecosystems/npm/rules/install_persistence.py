@@ -171,10 +171,14 @@ class InstallPersistence(BaseRule):
     v9 (step 4 review fixes): "unchanged" also needs the package.json fields and shipped data
     files the install code names unchanged (`funnel.install_fingerprint` v2). v8 read an
     installer that copies `templates/` into the user's home as unchanged when only the
-    templates changed (a `settings.json` that now adds agent hooks)."""
+    templates changed (a `settings.json` that now adds agent hooks).
+
+    v10 (2026-12-23, ultrareview of #7): "unchanged" is `funnel.install_fingerprint` v3, which
+    also covers what `npm.install-download` reads without the install code naming it; this
+    rule reads nothing new, but its "unchanged" moves with the fingerprint's."""
 
     id = "npm.install-persistence"
-    version = 9
+    version = 10
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) changes the user's machine beyond the project"

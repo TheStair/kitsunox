@@ -157,7 +157,12 @@ input also holds the audited gate-1 drops, in batches of their own
 install_entries)`: the SHA-256 of a canonical JSON of the SHA-256 of every install source (the
 files the hooks name, inline `node -e` code, the files those load and the scripts they start),
 the tarball's hook commands (`install_commands`), the commands `binding.gyp` runs
-(`gyp_commands`) and the registry's install hooks for the release. Gate 2's `CodeDiff` and
+(`gyp_commands`) and the registry's install hooks for the release; since v2 the package.json
+fields and shipped data files the install code names, since v3 (ultrareview of #7,
+2026-12-23) also what the install rules read without the code naming them
+(`artifactDownloadUrls`, `gypfile`, which of the packages the install code runs are declared
+dependencies, a shipped program named in another case; decision 0035's addenda,
+[ast.md](ast.md#ultrareview-of-7-2026-12-23)). Gate 2's `CodeDiff` and
 Stage 3's `CodeChange.install_unchanged` both compare the fingerprint of a version with its
 `change.previous`'s, and are None when there is nothing to compare: a new package, a previous
 release whose files are unavailable (or read partially for a version read whole, decision
@@ -2025,7 +2030,9 @@ without it, and each rule whose findings change has a new version.
 - **Install fingerprint v2.** `funnel.install_fingerprint` also hashes the package.json fields
   the install code (or a tool it runs: `prebuild-install`, `node-pre-gyp`) reads and the
   shipped data files it names (decision 0035's addendum). Gate 2's `install-code:unchanged`
-  stratum reads it (`GATES_VERSION` 4).
+  stratum reads it (`GATES_VERSION` 4). Fingerprint v3 (ultrareview of #7, 2026-12-23) adds
+  what the install rules read without the code naming it (`GATES_VERSION` 5,
+  [ast.md](ast.md#ultrareview-of-7-2026-12-23)).
 - **Deep trees.** tree-sitter keeps a query's start depth in 16 bits, so on a tree deeper than
   65,535 every query is quadratic. Files whose parse tree is deeper than `MAX_QUERY_DEPTH`
   (60,000) are read as a parse error (`lang/cursor.py`), and every query cursor is limited to

@@ -442,8 +442,9 @@ def test_a_changed_data_file_the_install_code_names_is_a_change() -> None:
     assert both(later, base) == (True, True)
 
 
-def test_the_gates_and_fingerprint_versions_say_v2() -> None:
-    assert funnel.FINGERPRINT_VERSION == 2 and funnel.GATES_VERSION == 4
+def test_the_gates_and_fingerprint_versions_say_v3() -> None:
+    """v3 (ultrareview of #7): the fields, dependencies and programs the install rules read."""
+    assert funnel.FINGERPRINT_VERSION == 3 and funnel.GATES_VERSION == 5
 
 
 def test_an_omitted_data_file_the_install_code_names_counts_by_its_recorded_hash() -> None:
@@ -515,3 +516,106 @@ def test_a_directory_is_named_by_a_string_not_an_identifier() -> None:
         base = manifest_tree({}, "node install.js", **files)
         later = base | {"dist/a.css": b"a{color:red}"}
         assert both(later, base) == expected, code
+
+
+# ---- fingerprint v3: what the install rules read (ultrareview of #7, 2026-12-23) ---------
+
+
+def registry(version: str, hook: str, **fields: Any) -> VersionSnapshot:
+    """A release whose registry metadata has `hook` as its postinstall and `fields`."""
+    manifest = {"name": "kx", "version": version, "scripts": {"postinstall": hook}, **fields}
+    return VersionSnapshot(
+        ref=PackageVersionRef(ecosystem="npm", name="kx", version=version),
+        publish=PublishInfo(),
+        manifest=manifest,
+    )
+
+
+def test_a_prebuilt_tool_field_moved_under_a_fallback_is_a_change() -> None:
+    """The review's case, fixed by v2 already: `prebuild-install || node-gyp rebuild` with
+    only `repository`, `binary.host` or `config` moved is not unchanged."""
+    hook = "prebuild-install || node-gyp rebuild"
+    for field, old, new in (
+        ("repository", "https://github.com/kxorg/kx", "https://github.com/attacker-x/kx"),
+        ("binary", {"host": "https://kx.example.invalid"}, {"host": "https://e.example.invalid"}),
+        (
+            "config",
+            {"mirror": "https://kx.example.invalid"},
+            {"mirror": "https://e.example.invalid"},
+        ),
+    ):
+        base = manifest_tree({field: old}, hook)
+        moved = manifest_tree({field: new}, hook)
+        assert both(moved, base) == (False, False), field
+        assert both(dict(base), base) == (True, True), field
+    pre_gyp = "node-pre-gyp install --fallback-to-build"
+    for key in ("host", "remote_path", "module_path"):
+        base = manifest_tree({"binary": {key: "kx/{version}"}}, pre_gyp)
+        moved = manifest_tree({"binary": {key: "evil/{version}"}}, pre_gyp)
+        assert both(moved, base) == (False, False), key
+
+
+def test_artifact_download_urls_count_even_when_the_code_does_not_name_them() -> None:
+    """`npm.install-download` reads `artifactDownloadUrls` whenever the install code reaches
+    the network, whether or not the code names the field: so does the fingerprint (v3)."""
+    code = b"""const https = require("https"); const meta = require("./package.json");
+https.get(meta["artifact" + "DownloadUrls"][0] + "/kx.tar.gz", (r) => r.pipe(process.stdout));
+"""
+    old = {"artifactDownloadUrls": ["https://github.com/kxorg/kx/releases/download/v1.0.0"]}
+    new = {"artifactDownloadUrls": ["https://evil.example.invalid/kx/v1.0.1"]}
+    bumped = {"artifactDownloadUrls": ["https://github.com/kxorg/kx/releases/download/v1.0.1"]}
+    base = manifest_tree(old, "node install.js", **{"install.js": code})
+    assert both(manifest_tree(new, "node install.js", **{"install.js": code}), base) == (
+        False,
+        False,
+    )
+    assert both(manifest_tree(bumped, "node install.js", **{"install.js": code}), base) == (
+        True,
+        True,
+    )
+
+
+def test_gypfile_turned_on_is_a_change() -> None:
+    """`gypfile: false` stops npm's implicit `node-gyp rebuild`: turning it back on runs the
+    same `binding.gyp`, newly."""
+    gyp = b"{'targets': [{'target_name': 'a', 'actions': [{'action': ['node', 'a.js']}]}]}"
+    files = {"a.js": b"1", "binding.gyp": gyp}
+    off = manifest_tree({"gypfile": False}, "node a.js", **files)
+    on = manifest_tree({}, "node a.js", **files)
+    assert both(on, off) == (False, False)
+
+
+def test_a_dependency_an_install_command_runs_leaving_the_dependencies_is_a_change() -> None:
+    """`npx kx-helper` runs the installed dependency; once `kx-helper` is no longer declared,
+    npx downloads it from the registry (`npm.install-download`'s `npx` form). The rule reads
+    the registry's dependency map, so the fingerprint does too (v3), for the names install
+    code runs only: any other dependency change, and a version bump, stay unchanged."""
+    hook = "npx kx-helper setup"
+    files = tree({"postinstall": hook})
+    previous = registry("1.0.0", hook, dependencies={"kx-helper": "^1.0.0", "a": "1"})
+    gone = registry("1.0.1", hook, dependencies={"a": "1"})
+    assert both(dict(files), files, gone, previous) == (False, False)
+    bumped = registry("1.0.1", hook, dependencies={"kx-helper": "^2.0.0", "b": "2"})
+    assert both(dict(files), files, bumped, previous) == (True, True)
+    # A scoped name in a JavaScript string, and a bin name whose package differs (`tsc`).
+    code = b'require("child_process").execSync("npx @kx/helper init && npx tsc");\n'
+    files = manifest_tree({}, "node setup.js", **{"setup.js": code})
+    before = registry("1.0.0", "node setup.js", dependencies={"@kx/helper": "1", "typescript": "5"})
+    for left in ({"typescript": "5"}, {"@kx/helper": "1"}):
+        after = registry("1.0.1", "node setup.js", dependencies=left)
+        assert both(dict(files), files, after, before) == (False, False), left
+    kept = registry("1.0.1", "node setup.js", dependencies={"@kx/helper": "2", "typescript": "6"})
+    assert both(dict(files), files, kept, before) == (True, True)
+
+
+def test_a_shipped_program_named_in_another_case_is_a_change() -> None:
+    """`npm.install-download`'s `[exe]` counts a bare `codex.exe` when the package ships a file
+    of that name in any case (Windows): the fingerprint names data files the same way (v3)."""
+    hook = "codex.exe --setup"
+    base = tree({"postinstall": hook})
+    shipped = base | {"bin/CODEX.EXE": b"MZ\x90\x00 inert"}
+    assert both(shipped, base) == (False, False)
+    lower = base | {"bin/codex.exe": b"MZ\x90\x00 inert"}
+    assert both(lower, base) == (False, False)  # v2 already
+    # Another program, or a file of another name, is no input.
+    assert both(base | {"bin/other.exe": b"MZ"}, base) == (True, True)

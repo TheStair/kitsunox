@@ -73,6 +73,31 @@ def install_commands(files: Mapping[str, bytes]) -> dict[str, str]:
     return {k: v for k, v in scripts(manifest).items() if k in INSTALL_HOOKS}
 
 
+# A few bin names whose package differs (`npx tsc` runs `typescript`).
+BIN_PACKAGES: Final = {
+    "tsc": "typescript",
+    "node-pre-gyp": "@mapbox/node-pre-gyp",
+    "electron-rebuild": "@electron/rebuild",
+    "browsers": "@puppeteer/browsers",
+}
+
+
+def declared(manifest: Mapping[str, object]) -> set[str]:
+    """The packages installed with this one (lower case): runtime, optional, peer and bundled
+    dependencies. What `npm.install-download`'s `npx` and `npm` forms read, and
+    `funnel.install_fingerprint` v3 with them."""
+    out: set[str] = set()
+    for field in ("dependencies", "optionalDependencies", "peerDependencies"):
+        value = manifest.get(field)
+        if isinstance(value, dict):
+            out |= {str(k).lower() for k in value}
+    for field in ("bundleDependencies", "bundledDependencies"):
+        value = manifest.get(field)
+        if isinstance(value, list):
+            out |= {str(k).lower() for k in value}
+    return out
+
+
 def inline_code(command: str) -> list[str]:
     """Code a command passes inline to `node -e` / `--eval` / `-p` / `--print`."""
     return [

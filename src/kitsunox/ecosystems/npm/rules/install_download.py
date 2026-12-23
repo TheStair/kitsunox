@@ -35,7 +35,11 @@ host and the author's and maintainers' names that make a GitHub account `own`) i
 release's; for `tool`, every tool word (`tool_word`: `playwright`, `pip`, `cargo`, ...) was
 there. Not a list of trusted hosts: whoever controls a release sets its `repository`, but not
 the history before it. `fetch`, `downloader`, `npx`, `npm` and `exe`, a new package, a base
-whose install code is unknown and a changed identity stay MEDIUM.
+whose install code is unknown and a changed identity stay MEDIUM. Since v10 a package tool
+must also fetch what it fetched (`tool_command`) and a prebuilt come from the same `repository`
+and `binary` (`prebuilt_source`); since v11 a tool's constant argument is read as its value,
+a prebuilt's `config` counts, and the install code may name no download host its previous
+release's didn't (`download_hosts`).
 
 The forms (`FORM_TEXT`), each its own so they can be weighed apart:
 
@@ -88,6 +92,8 @@ from typing import Any, Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
+from kitsunox.ecosystems.npm.install import BIN_PACKAGES as BIN_PACKAGES
+from kitsunox.ecosystems.npm.install import declared as declared
 from kitsunox.ecosystems.npm.install import hook_paths, inline_blanked, virtual_path
 from kitsunox.ecosystems.npm.rules.install_persistence import (
     SCRIPT_SUFFIXES,
@@ -99,6 +105,7 @@ from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts, snipp
 from kitsunox.lang.javascript import Capability, handed_to_runner, language_for, shown_or_kept
 from kitsunox.lang.shell import fetched_as_data, mask_script_messages
 from kitsunox.stages.ast import CodeChange, Profile
+from kitsunox.util.volatile import masked
 
 MAX_SHOWN: Final = 3
 # POSIX shell scripts, where `lang.shell.fetched_as_data` reads a `curl`/`wget` capture (v5).
@@ -235,13 +242,6 @@ NPM_INSTALL_ARGV: Final = re.compile(
     _Q + r"npm" + _Q + r"\s*,\s*\[\s*" + _Q + r"(?:install|i|add)" + _Q
     + r"((?:\s*,\s*" + _Q + r"[^\"'`\n]{1,100}" + _Q + r"){1,12})"
 )  # fmt: skip
-# A few bin names whose package differs (`npx tsc` runs `typescript`).
-BIN_PACKAGES: Final = {
-    "tsc": "typescript",
-    "node-pre-gyp": "@mapbox/node-pre-gyp",
-    "electron-rebuild": "@electron/rebuild",
-    "browsers": "@puppeteer/browsers",
-}
 # Package-manager guards (`npx only-allow pnpm`): the same download, reported as their own form
 # (`guard`) so it can be dropped on its own (`GUARDS_COUNT`).
 GUARDS: Final = frozenset({"only-allow"})
@@ -383,21 +383,6 @@ def download_source(url: str, manifest: Mapping[str, Any], name: str) -> str | N
     return "own" if vendor_host(host, manifest, name) else "third-party"
 
 
-def declared(manifest: Mapping[str, Any]) -> set[str]:
-    """The packages installed with this one: runtime, optional, peer and bundled
-    dependencies."""
-    out: set[str] = set()
-    for field in ("dependencies", "optionalDependencies", "peerDependencies"):
-        value = manifest.get(field)
-        if isinstance(value, dict):
-            out |= {str(k).lower() for k in value}
-    for field in ("bundleDependencies", "bundledDependencies"):
-        value = manifest.get(field)
-        if isinstance(value, list):
-            out |= {str(k).lower() for k in value}
-    return out
-
-
 def _foreign_package(package: str, manifest: Mapping[str, Any], name: str) -> bool:
     """A package `npx` (or `npm install`) would have to download: not this package, not one
     npm brings, not a dependency (directly or through a known bin name)."""
@@ -431,6 +416,26 @@ def hook_text(command: str) -> str:
     return FILE_FALLBACK.sub("", mask_script_messages(text))
 
 
+def install_texts(
+    install_files: Mapping[str, bytes], manifest: Mapping[str, Any]
+) -> dict[str, str]:
+    """What the rule reads, as path -> text: the install files (`code_text`: comments and
+    messages blanked) and the manifest's install hooks as `package.json:scripts.<hook>`
+    (`hook_text`; code passed to `node -e` blanked, it is read once, as the JavaScript it is,
+    v4)."""
+    texts = {
+        path: code_text(path, data)
+        for path, data in sorted(install_files.items())
+        if language_for(path) is not None or path.lower().endswith(SCRIPT_SUFFIXES)
+    }
+    declared_scripts = scripts(manifest)
+    for hook in INSTALL_HOOKS:
+        if command := declared_scripts.get(hook, "").strip():
+            command = inline_blanked(command, install_files, hook)
+            texts[f"package.json:scripts.{hook}"] = hook_text(command)
+    return texts
+
+
 # (form, path, 1-based line, text around it, key): the key is the tool word (`tool_word`) of
 # a `tool` match, empty for the other forms.
 Found = tuple[str, str, int, str, str]
@@ -455,17 +460,7 @@ def downloads(
     only when the package ships a file of that name or the install code downloads one. An
     `[npx]` in a file the install code only loads (not one a hook runs) counts only when it
     runs at load."""
-    texts = {
-        path: code_text(path, data)
-        for path, data in sorted(install_files.items())
-        if language_for(path) is not None or path.lower().endswith(SCRIPT_SUFFIXES)
-    }
-    declared_scripts = scripts(manifest)
-    for hook in INSTALL_HOOKS:
-        if command := declared_scripts.get(hook, "").strip():
-            # Code passed to `node -e` is read once, as the JavaScript it is (v4).
-            command = inline_blanked(command, install_files, hook)
-            texts[f"package.json:scripts.{hook}"] = hook_text(command)
+    texts = install_texts(install_files, manifest)
     found: list[Found] = []
     network = network or any(
         _network_text(path, text, install_files.get(path)) for path, text in texts.items()
@@ -627,11 +622,12 @@ def _text_downloads(
     for match in PREBUILT.finditer(text):
         if runs(match.end() - 1):
             add("prebuilt", match)
+    constants = string_constants(text) if language_for(path) is not None else {}
     for argv, matches in ((False, TOOL.finditer(text)), (True, TOOL_ARGV.finditer(text))):
         for match in matches:
             if runs(match.end() - 1):
                 word = tool_word(match.group(0))
-                fetched = tool_command(text, match, word, argv=argv)
+                fetched = tool_command(text, match, word, argv=argv, constants=constants)
                 add("tool", match, f"{word} {fetched}".strip())
     for match in (*NPX.finditer(text), *NPX_ARGV.finditer(text)):
         package = match.group(1)
@@ -648,16 +644,36 @@ def _text_downloads(
         if foreign and runs(match.start(1)):
             add("npm", match)
     if network or path.lower().endswith(SCRIPT_SUFFIXES):
-        comments = HASH_COMMENT if language_for(path) is None else JS_HASH_COMMENT
-        plain = comments.sub(lambda m: " " * len(m.group(0)), text)
-        plain = _EXPRESSION.sub(lambda m: "${" + "x" * (len(m.group(0)) - 3) + "}", plain)
-        for match in URL.finditer(plain):
+        for match in URL.finditer(url_text(path, text)):
             url = match.group(0).rstrip(".,;")
             if DOWNLOAD_URL.search(url):
                 source = download_source(url, manifest, name)
                 if source is not None:
                     add("fetch" if source == "third-party" else "own", match)
     return found
+
+
+def url_text(path: str, text: str) -> str:
+    """`text` as the URL form reads it, offsets kept: `#` comments blanked (`HASH_COMMENT`; in
+    JavaScript `JS_HASH_COMMENT`) and each template expression one placeholder
+    (`_EXPRESSION`)."""
+    comments = HASH_COMMENT if language_for(path) is None else JS_HASH_COMMENT
+    plain = comments.sub(lambda m: " " * len(m.group(0)), text)
+    return _EXPRESSION.sub(lambda m: "${" + "x" * (len(m.group(0)) - 3) + "}", plain)
+
+
+def download_hosts(texts: Mapping[str, str], manifest: Mapping[str, Any], name: str) -> set[str]:
+    """The hosts of the URLs the install texts (`install_texts`) name, as the URL form reads
+    them (`url_text`), that could be a download (`download_source` is not None: not the
+    registry, a page link or a host built at run time), any path (v11). A mirror, a
+    `--download` URL or a tool's download host set in the install code is one; a URL in a
+    message or a comment is not (blanked)."""
+    return {
+        _host(url)
+        for path, text in texts.items()
+        for match in URL.finditer(url_text(path, text))
+        if download_source(url := match.group(0).rstrip(".,;"), manifest, name) is not None
+    }
 
 
 def _runner_given(text: str, name: str) -> bool:
@@ -718,18 +734,75 @@ _PACKAGE_TOOLS: Final = frozenset(
 )
 
 
-def tool_command(text: str, match: re.Match[str], word: str, *, argv: bool) -> str:
+# A JavaScript constant string: `const PKG = "kx-cli"` (v11, `string_constants`).
+_STRING_CONSTANT: Final = re.compile(
+    r"""\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(["'`])([^"'`\n\\$]{0,200})\2"""
+)
+# What follows a command string that ends at its quote: `+ PKG`, `+ " --user"` (v11).
+_CONCATENATED: Final = re.compile(
+    r"""(?:\s*\+\s*(?:[A-Za-z_$][\w$.]*|"[^"\n]*"|'[^'\n]*'|`[^`\n]*`))+"""
+)
+# In a tool's arguments: a string literal (kept), a template expression, or an identifier.
+_ARGUMENT: Final = re.compile(
+    r""""[^"\n]*"|'[^'\n]*'|\$\{\s*(?P<expr>[^{}]*?)\s*\}"""
+    r"""|(?<![\w$.@/-])(?P<ident>[A-Za-z_$][\w$]*)(?![\w$@/-])"""
+)
+
+
+def string_constants(text: str) -> dict[str, str]:
+    """The JavaScript names given one constant string in `text` (`_STRING_CONSTANT`), name ->
+    value; a name given two different values reads as both, joined by `|` (v11)."""
+    values: dict[str, set[str]] = {}
+    for match in _STRING_CONSTANT.finditer(text):
+        values.setdefault(match.group(1), set()).add(match.group(3))
+    return {name: "|".join(sorted(found)) for name, found in values.items()}
+
+
+def _resolved(code: str, constants: Mapping[str, str], *, bare: bool) -> str:
+    """`code` with each `${name}`, and when `bare` each identifier outside a string (an
+    argument list's or a concatenation's), replaced by the constant string it holds; an
+    expression that holds none stays `${...}`."""
+
+    def value(match: re.Match[str]) -> str:
+        if (expr := match.group("expr")) is not None:
+            return constants.get(expr, match.group(0))
+        if (ident := match.group("ident")) is not None and bare:
+            return constants.get(ident, ident)
+        return match.group(0)
+
+    return _ARGUMENT.sub(value, code)
+
+
+def tool_command(
+    text: str,
+    match: re.Match[str],
+    word: str,
+    *,
+    argv: bool,
+    constants: Mapping[str, str] | None = None,
+) -> str:
     """What a `tool` match fetches (v10): for a package tool (`_PACKAGE_TOOLS`), its arguments
     after the match to the end of the command (`_COMMAND_END`; an argument list's `]`),
     normalised so a release that only bumps a version fetches the same: quotes, brackets and
     commas dropped, `${...}` and dotted version numbers masked, spaces joined, lower-cased;
     for any other tool, nothing. `pip install kx-cli` and `pip install evil-stealer` differ;
-    so do `go install github.com/a/kx@latest` and `.../b/kx@latest`."""
+    so do `go install github.com/a/kx@latest` and `.../b/kx@latest`.
+
+    v11, `constants` (JavaScript's `string_constants`): a command string that ends at its
+    quote takes what is concatenated to it (`"pip install " + PKG`), and a name in the
+    arguments (`${PKG}`, an argument list's `PKG`, a concatenated `PKG`) is read as the
+    constant it holds, so `const PKG = "evil-stealer"` is not `const PKG = "kx-cli"`. A value
+    built at run time stays a placeholder."""
     if word not in _PACKAGE_TOOLS:
         return ""
+    constants = constants or {}
     tail = text[match.end() : match.end() + _COMMAND_CHARS]
     end = (_ARGV_END if argv else _COMMAND_END).search(tail)
-    command = tail[: end.start()] if end else tail
+    command = _resolved(tail[: end.start()] if end else tail, constants, bare=argv)
+    quoted = not argv and end is not None and end.group(0) in "\"'`"
+    if quoted and end is not None and (joined := _CONCATENATED.match(tail, end.end())):
+        pieces = re.sub(r"\s*\+\s*", " ", joined.group(0))
+        command += " " + _resolved(pieces, constants, bare=True)
     command = re.sub(r"\$\{[^}]*\}", "${}", command)
     command = re.sub(r"\d+(?:\.\d+)+", "N", command)
     command = re.sub(r"[\"'`\[\],]", " ", command)
@@ -783,12 +856,17 @@ def identity(manifest: Mapping[str, Any]) -> tuple[str | None, str | None, froze
     return repository_url(manifest), _home_host(manifest), frozenset(_author_names(manifest))
 
 
-def prebuilt_source(manifest: Mapping[str, Any]) -> tuple[str | None, str]:
+def prebuilt_source(manifest: Mapping[str, Any]) -> tuple[str | None, str, str]:
     """Where a native prebuilt comes from (v10): `prebuild-install` builds its URL from the
     declared `repository` (or `binary.host`), `node-pre-gyp` from `binary` (`host`,
-    `remote_path`, `package_name`)."""
-    binary = manifest.get("binary")
-    return repository_url(manifest), json.dumps(binary, sort_keys=True, default=str)
+    `remote_path`, `package_name`); v11 also `config`, which `prebuild-install` reads too
+    (the fields `funnel._TOOL_FIELDS` hashes), each with the strings that follow the release
+    masked (`util.volatile`), as the install fingerprint compares them."""
+
+    def field(key: str) -> str:
+        return masked(json.dumps(manifest.get(key), sort_keys=True, default=str))
+
+    return repository_url(manifest), field("binary"), field("config")
 
 
 def continued(change: CodeChange, found: Sequence[Found]) -> bool:
@@ -797,9 +875,12 @@ def continued(change: CodeChange, found: Sequence[Found]) -> bool:
     version has a base (`install_files_before` and `manifest_before`); `downloads()` on the
     base's install files, manifest and install profile finds every one of the forms; for
     `own`, the identity (`identity`) is the base's; for `tool`, every tool word and what a
-    package tool fetches (`tool_command`) was the base's too; for `prebuilt`, where the
-    prebuilt comes from (`prebuilt_source`) is the base's. Anything else (a new package, no
-    base, another form, a changed identity, another package or prebuilt host) is not."""
+    package tool fetches (`tool_command`, v11 with constants read as their values) was the
+    base's too; for `prebuilt`, where the prebuilt comes from (`prebuilt_source`) is the
+    base's; and (v11) every download host the install code names (`download_hosts`) is one
+    the base's install code named. Anything else (a new package, no base, another form, a
+    changed identity, another package or prebuilt host, a new mirror or download host) is
+    not."""
     forms = {f[0] for f in found}
     before = change.install_files_before
     manifest = change.manifest_before
@@ -811,18 +892,26 @@ def continued(change: CodeChange, found: Sequence[Found]) -> bool:
         manifest
     ):
         return False
+    name = change.snapshot.ref.name
     install = change.install_before
     base = downloads(
         before,
         manifest,
-        change.snapshot.ref.name,
+        name,
         install is not None and Capability.NETWORK in install.capabilities,
         at_load=_commands(install),
     )
     if not forms <= {f[0] for f in base}:
         return False
     tools = {f[4] for f in found if f[0] == "tool"}
-    return tools <= {f[4] for f in base if f[0] == "tool"}
+    if not tools <= {f[4] for f in base if f[0] == "tool"}:
+        return False
+    hosts = download_hosts(
+        install_texts(change.install_files, change.snapshot.manifest),
+        change.snapshot.manifest,
+        name,
+    )
+    return hosts <= download_hosts(install_texts(before, manifest), manifest, name)
 
 
 class InstallDownload(BaseRule):
@@ -895,10 +984,21 @@ class InstallDownload(BaseRule):
     `' # '` string before a URL on a minified line hid the download;
     (3) install code reads as unchanged only with the package.json fields and shipped data
     files it reads unchanged too (`funnel.install_fingerprint` v2): a release that only moves
-    `artifactDownloadUrls` or `binary.host` to another host changed its install code."""
+    `artifactDownloadUrls` or `binary.host` to another host changed its install code.
+
+    v11 (2026-12-23, ultrareview of #7): (1) continuity reads a package tool's argument that is
+    a JavaScript constant as its value (`tool_command`'s `constants`: `"pip install " + PKG`,
+    `${PKG}`, `["install", PKG]`; v10 compared the name `PKG`), compares a prebuilt's `config`
+    too (`prebuilt_source`), and needs every download host the install code names to be one
+    its previous release's named (`download_hosts`): a mirror (`--kx_binary_host_mirror=`), a
+    `--download` URL or `PLAYWRIGHT_DOWNLOAD_HOST` pointed elsewhere kept the form and was
+    LOW; (2) "unchanged" is `funnel.install_fingerprint` v3: it also covers what this rule
+    reads without the install code naming it (`artifactDownloadUrls`, which of the packages
+    `npx` runs are declared dependencies, a shipped program's name in another case), so a
+    release that drops the dependency its unchanged `npx` hook runs is read."""
 
     id = "npm.install-download"
-    version = 10
+    version = 11
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"
@@ -962,8 +1062,8 @@ TEXT: Final = (
 
 CONTINUED_TEXT: Final = (
     " Its previous release {previous}'s install code already downloaded the same way (the same "
-    "forms, from the same repository and homepage, with the same tools), so this is LOW: the "
-    "install code changed, not how or from whose host it downloads."
+    "forms, from the same repository, homepage and hosts, with the same tools), so this is "
+    "LOW: the install code changed, not how or from whose host it downloads."
 )
 
 

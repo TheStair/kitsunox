@@ -229,3 +229,38 @@ Known limits: a name built at run time is not seen; a string naming a directory 
 data file below it in (`dist`, `app`), so a release that changes a stylesheet under a `dist`
 its installer names reads as changed; a version string glued to a word (`dev1.0.145`) is not
 masked.
+
+## Addendum 2026-12-23: Ultrareview of #7 (install fingerprint v3, continuity v11)
+
+The ultrareview of #7 (findings 1 and 2, `notes/ultrareview-7.md` on the VM) checked what
+"unchanged" and form continuity compare. Both were narrowed by the 2026-12-21 review fixes; what
+was left:
+
+1. **"Unchanged" must cover everything the install rules read.** v2 covered the fields the code
+   names and the fields `prebuild-install` and `node-pre-gyp` read (the review's
+   `repository`/`binary.host` under `prebuild-install || node-gyp rebuild` example: already
+   caught, now a regression test). `npm.install-download` still read three things v2 didn't
+   hash: `artifactDownloadUrls`, which it takes whenever the install code reaches the network,
+   named or not; the dependency map, since `npx <name>` and `npm install <name>` are downloads
+   only when `<name>` isn't declared; and the shipped file set, since a bare `codex.exe` counts
+   when the package ships it in any case. **Fingerprint v3** (`FINGERPRINT_VERSION` 3,
+   `GATES_VERSION` 5) hashes `artifactDownloadUrls`, `artifactDownloadUrl` and `gypfile`
+   whenever present, the sorted names of the declared dependencies (registry metadata) that a
+   string or command of the install code names (directly or by a bin name), and data files
+   whose program name matches in any case. Version ranges and other dependencies are left out,
+   so a dependency bump stays unchanged. `homepage`, author names, `os` and `cpu` are not
+   added: they change how a download is classified or where the package installs, not what
+   installing runs. `npm.install-persistence` v10 moves with it.
+2. **Continuity must compare what is downloaded.** v10 compared a package tool's arguments and
+   a prebuilt's `repository` and `binary`. **`npm.install-download` v11** also reads a tool's
+   argument that is a JavaScript constant as its value, compares a prebuilt's `config`, and
+   requires every download host the install code names to be one its previous release named
+   (`download_hosts`). Before, a `--download` URL, a `--<name>_binary_host_mirror=` or a
+   `PLAYWRIGHT_DOWNLOAD_HOST` pointed at a new host kept the form and was LOW, weight 1.
+
+Not measured: both changes only make more releases changed and fewer LOW, so they can add
+reports and cannot lose one. The review fixes' 123 changed releases of 1,045 (24-run window)
+are the baseline to measure the added noise against. Known limits: a constant from another
+file or one built at run time is not followed; a hook command with an environment assignment
+before the tool (`X=<url> prebuild-install`) is not read as the tool at all (a detection gap
+outside continuity, left open).

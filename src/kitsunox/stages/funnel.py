@@ -39,12 +39,13 @@ is the only ecosystem the tarball stages read.
 
 **One definition of "install code unchanged"** (step 4 W10): `install_fingerprint`, a hash of
 what installing a release runs (its install files' contents, the tarball's hook commands, the
-gyp commands and the registry's hook commands). Gate 2 (`code_diff`) and Stage 3
-(`CodeChange.install_unchanged`) both compare a release's fingerprint with its previous
-release's; the install rules read Stage 3's. Gate 2 finds the install files by their names
-(`install_sources`); Stage 3 also follows files that run as code under another name (step 4
-W8, `code_files`), so on a release whose install code loads such a file the two can differ,
-and Stage 3's is the one that sees the file.
+gyp commands and the registry's hook commands; since v2 the package.json fields and data files
+it names, since v3 also what the install rules read without its naming it). Gate 2
+(`code_diff`) and Stage 3 (`CodeChange.install_unchanged`) both compare a release's
+fingerprint with its previous release's; the install rules read Stage 3's. Gate 2 finds the
+install files by their names (`install_sources`); Stage 3 also follows files that run as code
+under another name (step 4 W8, `code_files`), so on a release whose install code loads such a
+file the two can differ, and Stage 3's is the one that sees the file.
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol, cast, get_args
 
@@ -69,7 +70,13 @@ from kitsunox.core.models import (
 from kitsunox.core.rules import NOT_EVALUATED
 from kitsunox.core.scoring import at_least, score
 from kitsunox.ecosystems.npm.gitdep import read_manifest
-from kitsunox.ecosystems.npm.install import gyp_commands, install_commands, install_sources
+from kitsunox.ecosystems.npm.install import (
+    BIN_PACKAGES,
+    declared,
+    gyp_commands,
+    install_commands,
+    install_sources,
+)
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.lang.javascript import language_for
 from kitsunox.rules.partial import omitted_files
@@ -150,8 +157,10 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # shadow funnel (W5); 2 (step 4 W10): gate 2's `install-code:unchanged` is `install_fingerprint`'s,
 # so a release read partially whose install code was read whole can carry it; 3 (step 4 W22):
 # gate 1's `young` route; 4 (step 4 review fixes): `install_fingerprint` v2 also covers the
-# package.json fields and data files install code names, so fewer releases are `unchanged`.
-GATES_VERSION: Final = 4
+# package.json fields and data files install code names, so fewer releases are `unchanged`;
+# 5 (ultrareview of #7, 2026-12-23): `install_fingerprint` v3 also covers what the install
+# rules read besides (`_READ_FIELDS`, `_declared_run`, a program named in another case).
+GATES_VERSION: Final = 5
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -330,8 +339,11 @@ def _exit_stratum(missing: Missing) -> str:
 # `InstallEntries` with the files it runs as code under another name).
 InstallSources = Callable[[Tree], Mapping[str, bytes]]
 # Hashed into every `install_fingerprint`. 2 (step 4 review fixes): the package.json fields
-# and the shipped data files the install code reads (`install_inputs`).
-FINGERPRINT_VERSION: Final = 2
+# and the shipped data files the install code reads (`install_inputs`). 3 (ultrareview of #7,
+# 2026-12-23): what the install rules read besides that: the fields they read whether the code
+# names them or not (`_READ_FIELDS`), which of the packages install code runs are declared
+# dependencies (`_declared_run`), and a shipped program named in another case.
+FINGERPRINT_VERSION: Final = 3
 # package.json fields left out of the fingerprint although install code may read them: ones
 # nearly every release changes and that can't name a download source (the version a download
 # URL is built from is the release's own; dependencies are registry packages, other rules'),
@@ -362,6 +374,16 @@ _TOOL_FIELDS: Final = (
     ("prebuild-install", ("repository", "binary", "config")),
     ("node-pre-gyp", ("binary",)),
 )
+# Fields read whether or not the install code names them (v3): `npm.install-download` takes
+# cargo-dist's `artifactDownloadUrls` as a download whenever the install code reaches the
+# network (`artifactDownloadUrl`: its older, singular form), and `gypfile: false` stops npm's
+# own `node-gyp rebuild` of a `binding.gyp`.
+_READ_FIELDS: Final = frozenset({"artifactDownloadUrl", "artifactDownloadUrls", "gypfile"})
+# A package name in a command or a string (`@scope/name`, `name`), as `npx` or `npm install`
+# would be given it (v3).
+_PACKAGE_NAME: Final = re.compile(r"@[\w.-]+/[\w.-]+|[\w.-]+")
+# A program's suffixes: Windows finds `codex.exe` as `CODEX.EXE` (v3).
+_PROGRAM_SUFFIXES: Final = (".exe", ".msi")
 # Shipped files that are never install input: documentation, source maps, type declarations.
 _NOT_INPUT: Final = re.compile(
     r"(?:^|/)(?:readme|license|licence|changelog|history|authors|notice)[^/]*$"
@@ -386,8 +408,10 @@ def install_inputs(
     path -> SHA-256 (`_data_hash`; an omitted file's recorded SHA-256). Both are compared with
     the strings that change with every release masked (`util.volatile`). A cargo-dist
     installer's `artifactDownloadUrls`, a `binary.host`, a
-    `templates/settings.json` the postinstall copies into the user's home. Known limit: a name
-    built at run time is not seen."""
+    `templates/settings.json` the postinstall copies into the user's home. Since v3 also the
+    fields `npm.install-download` reads whether or not the code names them (`_READ_FIELDS`),
+    and a program's file whose name a command gives in another case (`CODEX.EXE` for
+    `codex.exe`). Known limit: a name built at run time is not seen."""
     fields, data, _ = _inputs(tree, found, text)
     return fields, data
 
@@ -395,8 +419,11 @@ def install_inputs(
 def _inputs(
     tree: Tree, found: Mapping[str, bytes], text: Iterable[str]
 ) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    """`install_inputs`' fields and data files, and the package names (`_PACKAGE_NAME`, lower
+    case) that a string of the install code or a command holds, for `_declared_run`."""
     words: set[str] = set()
     names: set[str] = set()
+    packages: set[str] = set()
     code = [content.decode("latin-1") for content in found.values()]
     commands = list(text)
     for chunk in code + commands:
@@ -405,6 +432,8 @@ def _inputs(
     for chunk in [m.group(0) for c in code for m in _STRING.finditer(c)] + commands:
         for pattern in _WORDS:
             names.update(pattern.findall(chunk))
+        packages.update(name.lower() for name in _PACKAGE_NAME.findall(chunk))
+    programs = {n.lower() for n in names if n.lower().endswith(_PROGRAM_SUFFIXES)}
     texts = code + commands
     manifest = read_manifest(tree.get("package.json")) or {}
     joined = "\n".join(texts)
@@ -414,17 +443,30 @@ def _inputs(
         for key, value in manifest.items()
         if key not in _VOLATILE_FIELDS
         and not key.startswith("_")
-        and (key in words or key in tools)
+        and (key in words or key in tools or key in _READ_FIELDS)
     }
     data = {
         path: _data_hash(path, content)
         for path, content in tree.items()
-        if _named_data(path, found, names)
+        if _named_data(path, found, names, programs)
     }
     data.update(
-        (o.path, o.sha256) for o in omitted_files(tree) if _named_data(o.path, found, names)
+        (o.path, o.sha256)
+        for o in omitted_files(tree)
+        if _named_data(o.path, found, names, programs)
     )
-    return dict(sorted(fields.items())), dict(sorted(data.items())), names
+    return dict(sorted(fields.items())), dict(sorted(data.items())), packages
+
+
+def _declared_run(manifest: Mapping[str, Any], packages: set[str]) -> list[str]:
+    """Which of the packages the install code or a command names (`packages`, also through a
+    bin name: `tsc` is `typescript`) are dependencies the registry's metadata declares
+    (`install.declared`), sorted (v3). `npm.install-download` reads `npx <name>` and `npm
+    install <name>` as a download only when `<name>` is not declared: a release that drops
+    the dependency its unchanged hook runs makes npx fetch it. The other dependencies and
+    every version range are left out."""
+    named = packages | {BIN_PACKAGES[p] for p in packages if p in BIN_PACKAGES}
+    return sorted(declared(manifest) & named)
 
 
 def _data_hash(path: str, content: bytes) -> str:
@@ -438,12 +480,15 @@ def _data_hash(path: str, content: bytes) -> str:
     return sha256_hex(masked(content.decode("utf-8", "replace")).encode())
 
 
-def _named_data(path: str, found: Mapping[str, bytes], names: set[str]) -> bool:
+def _named_data(path: str, found: Mapping[str, bytes], names: set[str], programs: set[str]) -> bool:
+    """Whether a shipped file is a data file a string or command names: its base name or a
+    directory, or (v3) a program's name in any case (`programs`, the `.exe`/`.msi` names,
+    lower case), as `npm.install-download`'s `[exe]` finds it (`exe_runs`)."""
     if path == "package.json" or path in found or language_for(path) is not None:
         return False
     if path.lower().endswith(GYP_SUFFIXES) or _NOT_INPUT.search(path):
         return False
-    return any(part in names for part in path.split("/"))
+    return any(part in names or part.lower() in programs for part in path.split("/"))
 
 
 def install_fingerprint(
@@ -457,11 +502,17 @@ def install_fingerprint(
     the hook commands of the tarball's `package.json` (`install_commands`), the commands
     `binding.gyp` runs (`gyp_commands`), and the install hooks of `manifest`, the registry's
     metadata for the release (`_registry_hooks`), and (v2) what the install code reads besides
-    its code: the package.json fields and shipped data files it names (`install_inputs`). Two
-    releases whose fingerprints are equal install the same code with the same inputs it names;
+    its code: the package.json fields and shipped data files it names (`install_inputs`;
+    since v3 the registry's hook commands name them too), and (v3) which of the packages it
+    runs are declared dependencies (`_declared_run`). Two releases whose fingerprints are
+    equal install the same code with the same inputs it names, and the install rules
+    (`npm.install-download`, `npm.install-persistence`) read the same things in both;
     "install code unchanged" means that. Version 1 left the inputs out, so a release that only
     moved `artifactDownloadUrls` or `binary.host` to another host, or changed a template the
-    postinstall copies, read as unchanged and the W11/W12 rules skipped it.
+    postinstall copies, read as unchanged and the W11/W12 rules skipped it. Version 2 still
+    left out what the rules read without the code naming it: `artifactDownloadUrls` read
+    through a computed key, a dependency dropped so that the hook's `npx` downloads it, a
+    `CODEX.EXE` shipped for a hook's `codex.exe`, `gypfile`.
 
     `sources`: `install_entries(tree)`, when the caller has it. None: the install code can't be
     known whole. That is a partial read (decision 0021) whose install code may sit in a file it
@@ -480,14 +531,16 @@ def install_fingerprint(
             return None
     commands = install_commands(tree)
     gyp = tuple(gyp_commands(tree))
-    fields, data, _ = _inputs(tree, found, [*commands.values(), *gyp])
+    registry = _registry_hooks(manifest)
+    fields, data, packages = _inputs(tree, found, [*commands.values(), *gyp, *registry.values()])
     return _fingerprint(
         {path: sha256_hex(content) for path, content in found.items()},
         commands,
         gyp,
-        _registry_hooks(manifest),
+        registry,
         fields,
         data,
+        _declared_run(manifest, packages),
     )
 
 
@@ -498,6 +551,7 @@ def _fingerprint(
     registry: Mapping[str, str],
     fields: Mapping[str, str],
     data: Mapping[str, str],
+    dependencies: Sequence[str],
 ) -> str:
     parts = {
         "version": FINGERPRINT_VERSION,
@@ -507,6 +561,7 @@ def _fingerprint(
         "registry": dict(sorted(registry.items())),
         "fields": dict(sorted(fields.items())),
         "data": dict(sorted(data.items())),
+        "dependencies": list(dependencies),
     }
     return sha256_hex(json.dumps(parts, sort_keys=True, ensure_ascii=True).encode())
 
