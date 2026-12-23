@@ -346,10 +346,11 @@ dependency's packument.
   Since step 4 W17 (2026-12-19) each version also says whether it is a **registry
   placeholder** (`DependencyVersion.placeholder`: `packument.registry_placeholder`, the test
   of `is_registry_placeholder`: a `0.0.0-stage` staged-publishing stub or npm's security
-  holder; or any `0.0.1-security`), and the record says when the whole package was
-  unpublished (`unpublished_at`, npm's `time.unpublished.time`), if it was. A placeholder holds
-  nothing to install and is not its creator's work: `npm.dependency.missing` v5 and
-  `fresh-foreign` v5 read them.
+  holder, published by npm's own account; or a `0.0.1-security` the registry no longer lists),
+  and the record says when the whole package was unpublished (`unpublished_at`, npm's
+  `time.unpublished.time`), if it was. A placeholder holds nothing to install and is not its
+  creator's work: `npm.dependency.missing` and `fresh-foreign` read them (v5; v6 below). A
+  listed `0.0.1-security` from any other account is a release (ultrareview of #7, v6).
 - **Network failures (decision 0009):** a lookup that fails on the network after the fetcher's
   own attempts (`TransientFetchError`) answers `FAILED`, `transient`, for the rest of the pass,
   so the versions depending on it don't each wait out the back-off. After the repository
@@ -406,6 +407,22 @@ dependency's packument.
   version, placeholder or not, and `name-embeds-popular` keeps its account check as it was.
   Live (27 copied runs): no MEDIUM+ change; 16 INFO "not evaluated" notes on
   `oxstyle@0.0.1`'s unpublished platform builds became `missing`'s INFO.
+- **Only npm's `0.0.1-security` is a holder (`fresh-foreign` v6 and `missing` v6, 2026-12-23,
+  ultrareview of #7, finding 9):** v5 took every `0.0.1-security` for npm's security holder,
+  whoever published it. Anyone can publish that version string, so a stranger's
+  `0.0.1-security` with an install hook, depended on by a wrapper (`"x-core":
+  "0.0.1-security"`, or `*`), made the dependency look empty: `fresh-foreign` was quiet and
+  `missing` gave a sibling-named one INFO. A listed `0.0.1-security` is now a placeholder only
+  when npm's own account published it (`registry_placeholder`, as decision 0005 has always
+  required of the labels); otherwise it is the dependency's own release, installable and
+  judged by its accounts like any other. A `0.0.1-security` the registry no longer lists has
+  no publisher to check and stays a placeholder. Not measured: npm publishes its holders from
+  `npm`, so only a non-npm `0.0.1-security` changes, from placeholder to release. That can
+  add `fresh-foreign` findings (a stranger's release) and can also take one away: `missing`
+  no longer fires when such a release satisfies the range, so a wrapper whose own account
+  published the dependency's only version as `0.0.1-security` is now treated like a wrapper
+  of any same-account release (neither rule fires on it; the dependency's release is read in
+  the feed by Stages 1-3 on its own). That is what npm does with it: it installs it.
 - **Established scopes (`fresh-foreign` v4, 2026-11-10, [round 4 C](../proposals/precision-round4-C.md)
   F1):** LOW, weight 1, with a note, when the fresh dependency is in an npm scope that also
   holds a package on the run's watchlist (`@earendil-works/pi-schema` beside a watched

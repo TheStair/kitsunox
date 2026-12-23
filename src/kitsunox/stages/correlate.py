@@ -241,8 +241,10 @@ class DependencyVersion:
     """One version of a dependency, as its registry record has it. `accounts` (maintainers and
     publisher) is empty for a version the registry no longer lists (taken down). `placeholder`:
     the registry made it, not the package's author (`packument.is_registry_placeholder`: a
-    staged-publishing `0.0.0-stage` stub or npm's security holder), or its version is
-    `0.0.1-security`. It holds nothing to install (step 4 W17)."""
+    staged-publishing `0.0.0-stage` stub or npm's security holder, published by npm's own
+    account), or it is a `0.0.1-security` the registry no longer lists (no publisher to
+    check). It holds nothing to install (step 4 W17; a listed `0.0.1-security` by anyone else
+    is a release since the ultrareview of #7)."""
 
     version: str
     published_at: datetime

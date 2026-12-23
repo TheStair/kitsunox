@@ -490,10 +490,18 @@ class FreshForeignDependency(BaseRule):
     `as_of` (only placeholders, or the whole package unpublished by then: `installable`) gives
     nothing here, as a 404 doesn't: `npm.dependency.missing` (v5) reports it, whoever created
     the stub. Its age still counts from its first version, placeholder or not.
+
+    v6 (2026-12-23, ultrareview of #7, finding 9): a listed `0.0.1-security` is a placeholder
+    only when npm's own account published it (`registry_placeholder`), as for a stub; v5 took
+    any. Anyone can publish that version string, so a stranger's `0.0.1-security` with an
+    install hook made the dependency look empty: this rule was quiet and
+    `npm.dependency.missing` gave a sibling-named one INFO. It is now the dependency's own
+    release, judged like any other. A `0.0.1-security` the registry no longer lists has no
+    publisher to check and stays a placeholder.
     """
 
     id = "npm.dependency.fresh-foreign"
-    version = 5  # 2: one finding for every dependency over the lookup limits; "N hours after"
+    version = 6  # 2: one finding for every dependency over the lookup limits; "N hours after"
     severity = Severity.MEDIUM
     weight = 3.0
     title = "New dependency, days old, from unrelated accounts"
@@ -777,10 +785,15 @@ class MissingDependency(BaseRule):
     the record can't say when it went, and a DataDog evaluation looks packuments up long after
     their takedown. A whole package unpublished says when (`time.unpublished`). A tag
     (`latest`, `next`), `*` or an empty range is satisfied by any installable version: the
-    record keeps no dist-tags."""
+    record keeps no dist-tags.
+
+    v6 (2026-12-23, ultrareview of #7, finding 9): a listed `0.0.1-security` counts as a
+    placeholder only when npm's own account published it (`registry_placeholder`); one by any
+    other account is installable, as it is to npm (`fresh-foreign` v6 judges its accounts). A
+    `0.0.1-security` the registry no longer lists stays a placeholder."""
 
     id = "npm.dependency.missing"
-    version = 5
+    version = 6
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Depends on a package npm can't install from the registry"

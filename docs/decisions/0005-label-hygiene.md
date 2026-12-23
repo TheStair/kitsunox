@@ -57,3 +57,22 @@ Option 3.
   evaluation set, not in the pipeline itself.
 - **Possible Stage 1 signal (not decided).** Placeholders mark a confirmed takedown, so they
   could feed a "this name was malicious" signal, for example for typosquat neighbours.
+
+## Addendum 2026-12-23: Ultrareview of #7 (the dependency records' `0.0.1-security`)
+
+This note requires npm's own account for a placeholder "because anyone can publish a version
+string like `0.0.1-security`". Step 4 W17 gave Stage 1's dependency records a placeholder flag
+(`DependencyVersion.placeholder`) and set it for every `0.0.1-security`, whoever published it.
+Finding 9 of the ultrareview of #7: a stranger's `0.0.1-security` with an install hook then
+looked empty, so `npm.dependency.fresh-foreign` was quiet and `npm.dependency.missing` gave a
+sibling-named dependency INFO.
+
+**Now** (`fresh-foreign` v6, `missing` v6): a listed `0.0.1-security` is a placeholder only
+when npm's account published it (`registry_placeholder`, the test the labels use); one the
+registry no longer lists has no publisher to check and stays a placeholder. Any other
+`0.0.1-security` is the dependency's own release, installable and judged by its accounts. A
+consequence, recorded: a wrapper whose own account published its dependency's only version as
+`0.0.1-security` is no longer `missing`'s MEDIUM; it is treated like a wrapper of any
+same-account release, and the dependency's release is read in the feed on its own. Not
+measured (npm's holders come from `npm`, so live records should not move). Details:
+[stages/correlate.md](../stages/correlate.md).

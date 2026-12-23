@@ -380,8 +380,11 @@ def dependency_record(packument: Packument) -> DependencyRecord:
     """Every version with a publish time, oldest first, with the accounts its manifest names
     (none for a version the registry no longer lists) and whether it is a registry placeholder
     (`DependencyVersion.placeholder`, step 4 W17: `registry_placeholder`, the test of
-    `is_registry_placeholder`, or any `0.0.1-security`, listed or not), and when the whole
-    package was unpublished, if it was."""
+    `is_registry_placeholder`; or a `0.0.1-security` the registry no longer lists, whose
+    publisher it can't show), and when the whole package was unpublished, if it was. A listed
+    `0.0.1-security` is a placeholder only when npm's own account published it, as
+    `registry_placeholder` has it: anyone can publish that version string, and one of the
+    package's own is a release npm installs (ultrareview of #7, finding 9)."""
     versions = []
     for version, moment in packument.version_times.items():
         manifest = packument.versions.get(version)
@@ -390,7 +393,7 @@ def dependency_record(packument: Packument) -> DependencyRecord:
         if manifest is not None:
             info = publish_info(manifest, moment)
             accounts = tuple(sorted({*info.maintainers, *filter(None, [info.publisher])}))
-            placeholder = placeholder or registry_placeholder(version, info.publisher, manifest)
+            placeholder = registry_placeholder(version, info.publisher, manifest)
         versions.append(
             DependencyVersion(
                 version=version, published_at=moment, accounts=accounts, placeholder=placeholder
