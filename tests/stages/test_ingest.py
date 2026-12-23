@@ -212,3 +212,29 @@ def test_feed_start_estimate_ignores_lagging_outliers() -> None:
     result = run_ingest(eco, WINDOW, since=0, until=10)
     assert result.feed_start_estimate == base.replace(minute=0)  # 1st percentile, not min
     assert result.window_covered is False
+
+
+def test_a_record_holding_a_lone_surrogate_is_written_not_failed(tmp_path: Path) -> None:
+    import json
+
+    from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity, StageDecision
+    from kitsunox.stages.ingest import write_jsonl
+
+    finding = Finding(
+        rule_id="r",
+        rule_version=1,
+        severity=Severity.LOW,
+        weight=1,
+        title="t\udcff",
+        explanation="e",
+        evidence=(Evidence(kind=EvidenceKind.FILE_SPAN, path="a\udcff.js", snippet="\ud800"),),
+    )
+    assert finding.title == "t<U+DCFF>"
+    assert finding.evidence[0].path == "a<U+DCFF>.js"
+    # A record that slipped past the scrubbing where text enters is still written.
+    decision = StageDecision(stage="static", forwarded=True, reason="path a\udcff.js")
+    out = tmp_path / "out.jsonl"
+    write_jsonl(out, [finding, decision])
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert json.loads(lines[1])["reason"] == "path a<U+DCFF>.js"
+    assert json.loads(lines[0]) == json.loads(finding.model_dump_json())

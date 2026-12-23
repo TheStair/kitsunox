@@ -10,9 +10,10 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, ClassVar, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from kitsunox.util.schema import require_schema_version
+from kitsunox.util.text import scrub_surrogates
 
 
 class Record(BaseModel):
@@ -166,6 +167,13 @@ class Evidence(Record):
     before: str | None = None
     after: str | None = None
 
+    @field_validator("path", "snippet", "before", "after")
+    @classmethod
+    def _encodable(cls, value: str | None) -> str | None:
+        """Lone surrogates written out as escapes (`util.text.scrub_surrogates`), so evidence
+        quoting untrusted text can always be stored."""
+        return None if value is None else scrub_surrogates(value)
+
 
 class Finding(Record):
     """One rule firing on one change."""
@@ -177,6 +185,11 @@ class Finding(Record):
     title: str
     explanation: str
     evidence: tuple[Evidence, ...] = ()
+
+    @field_validator("title", "explanation")
+    @classmethod
+    def _encodable(cls, value: str) -> str:
+        return scrub_surrogates(value)
 
 
 # How a version entered Stage 4 (`StageDecision.entered`, `stages/funnel.stage4_entry`).
