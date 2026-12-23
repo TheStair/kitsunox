@@ -401,6 +401,27 @@ def test_via_is_left_out_of_a_report_written_before_the_funnel() -> None:
     assert ReportEntry.model_validate_json(new.model_dump_json()) == new
 
 
+def test_entered_rides_along_and_a_report_without_it_still_loads() -> None:
+    """`ReportEntry.entered` (Ultrareview of #7) tells an audit draw from a shadow-mode gate
+    loss; it is left out when None, so a report written before it reads the same."""
+    old = report_entry(1, "kx", "1.0.0", 7.0, Severity.HIGH).model_copy(update={"via": "audit"})
+    assert "entered" not in json.loads(old.model_dump_json())
+    drawn = old.model_copy(update={"entered": "audit"})
+    assert json.loads(drawn.model_dump_json())["entered"] == "audit"
+    assert ReportEntry.model_validate_json(drawn.model_dump_json()) == drawn
+    report = make_report("r1", old, correlation={"funnel": {"mode": "shadow"}})
+    assert Report.load_json(report.model_dump_json()).funnel_mode() == "shadow"
+    assert make_report("r1").funnel_mode() is None
+
+
+def test_an_entry_copies_stage_4s_entered_and_via(tmp_path: Path) -> None:
+    drawn = candidate("drawn", True, finding("x", Severity.MEDIUM, 3.0))
+    decision = drawn.history[-1].model_copy(update={"entered": "audit", "via": "audit"})
+    drawn = drawn.model_copy(update={"history": (decision,)})
+    (entry,) = build_report(run_dir(tmp_path, [drawn])).entries
+    assert (entry.entered, entry.via) == ("audit", "audit")
+
+
 def test_an_entry_names_the_repository_its_own_manifest_names(tmp_path: Path) -> None:
     """Review items join releases of one repository by the release's own manifest (decision
     0036), normalised; none named gives None, and the field is left out of the file."""

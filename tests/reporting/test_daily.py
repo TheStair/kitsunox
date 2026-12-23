@@ -494,7 +494,7 @@ def test_a_day_counts_releases_m1_and_review_items_m2_side_by_side(tmp_path: Pat
             report_entry(2, "kx", "1.0.2", 7, Severity.HIGH),
             follow_on(report_entry(3, "old", "2.0.1", 6, Severity.MEDIUM), "2.0.0"),
             report_entry(4, "drawn", "1.0.0", 3, Severity.MEDIUM).model_copy(
-                update={"via": "audit"}
+                update={"via": "audit", "entered": "audit"}
             ),
         ),
     )
@@ -506,3 +506,28 @@ def test_a_day_counts_releases_m1_and_review_items_m2_side_by_side(tmp_path: Pat
     assert "  - part of an item of an earlier day (a follow-on of an earlier report)" in text
     assert "Reported only by an audit draw (decision 0030; not counted in M1 or M2):" in text
     assert text.index("`kx@1.0.1`") < text.index("`old@2.0.1`") < text.index("`drawn@1.0.0`")
+
+
+def test_a_shadow_mode_gate_loss_is_an_item_and_named_as_a_loss(tmp_path: Path) -> None:
+    """Ultrareview of #7, finding 10: a report shadow mode made that enforce's gates would
+    drop (`via` audit, no audit draw: `entered` None) counts in M1 and M2 and is listed with
+    the items, then named as a shadow-mode gate loss; never as an audit draw."""
+    append_tick(tmp_path / "state", tick(0))
+    write_report(
+        tmp_path,
+        make_report(
+            run_id(0),
+            report_entry(1, "lost", "1.0.0", 14, Severity.HIGH).model_copy(update={"via": "audit"}),
+            report_entry(2, "kept", "1.0.0", 6, Severity.MEDIUM).model_copy(
+                update={"via": "funnel", "entered": "gates"}
+            ),
+            correlation={"funnel": {"mode": "shadow"}},
+        ),
+    )
+    text = render_day(tmp_path, DAY)
+    assert "- Reported: 2 releases (M1) in 2 review items (M2), 2 packages" in text
+    assert "  - 1 of the releases only shadow mode reported: enforce mode's gates" in text
+    assert "audit draw" not in text
+    assert "Shadow-mode gate losses (decision 0030): reported above" in text
+    items = text.index("## Review items")
+    assert items < text.index("`lost@1.0.0`") < text.index("`kept@1.0.0`")

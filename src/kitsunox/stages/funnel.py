@@ -851,6 +851,43 @@ def report_via(entered: Entered | None, *, follow_on_audit: bool = False) -> Via
     return "audit"
 
 
+# How a report counts in M1 and M2 (`report_count`, decisions 0030 and 0036).
+ReportCount = Literal["reported", "shadow-loss", "audit-draw"]
+
+
+def report_count(via: Via | None, entered: Entered | None, mode: object) -> ReportCount:
+    """How a report counts as a release (M1) and in a review item (M2), from its `via`, its
+    `entered` and its run's funnel `mode` (`funnel_mode`):
+
+    - `audit-draw`: enforce mode reaches it only because the version's audit draw came up:
+      counted apart, in neither M1 nor M2 (decision 0036). In enforce mode every `via` audit
+      is one (a dropped version no draw carried on is never correlated there); in shadow mode
+      only a version that `entered` by an audit draw;
+    - `shadow-loss`: shadow mode reported it and enforce mode would not: `via` audit on any
+      other entry (the gates drop it and no draw carries it on, or the report rests on a
+      repository comparison enforce wouldn't make). The report is real, so it counts in M1
+      and M2 like any other, and is listed as a loss of the gates: the losses shadow mode
+      exists to show (Ultrareview of #7). A follow-on chained on a `via` audit release
+      counts here too, whether that release was a draw or a loss (the chain doesn't say), and
+      so does every `via` audit of a report written before `ReportEntry.entered`;
+    - `reported`: any other (`via` funnel or follow-on, or none: before the funnel).
+
+    A `mode` other than `enforce` (None: not recorded) reads as shadow, the deployment's
+    default: a report it can't place is counted rather than set apart."""
+    if via != "audit":
+        return "reported"
+    if mode == "enforce" or entered == "audit":
+        return "audit-draw"
+    return "shadow-loss"
+
+
+def funnel_mode(info: Mapping[str, object]) -> str | None:
+    """The funnel mode a run's `correlate.json` (`info`) records (`funnel.mode`), or None."""
+    block = info.get("funnel")
+    mode = block.get("mode") if isinstance(block, Mapping) else None
+    return mode if isinstance(mode, str) else None
+
+
 def gates_fingerprint(salt: bytes, mode: FunnelMode) -> dict[str, object]:
     """What decided a run's gates, for `correlate.json`: the bar, the definitions' version,
     the audit rates, the salt's SHA-256 (never the salt) and the mode."""

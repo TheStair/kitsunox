@@ -93,8 +93,9 @@ of the newest one and writes:
   day of the run that first reported it), its packages (the highest-scoring version's first)
   and, when it spans packages, the repository. Its score and severity are the highest among
   its versions; its versions are listed newest first, each with its package. Each rule counts
-  how many of its versions it fired on. This is the replay's M2 unit (`replay summary`); the
-  queue also lists audit-only draws, which M2 counts apart.
+  how many of its versions it fired on. This is the replay's M2 unit (`replay summary`), over
+  every reported release: the queue holds nothing reported out, so a release only an audit
+  draw reported (which M2 counts apart) is an item here too, as is a shadow-mode gate loss.
 - **A follow-on whose parent is not in the queue** (outside the window, or given a verdict) is
   an entry of its own, still marked as a follow-on. `correlate.follow-on` stays a MEDIUM
   finding that reports the release on its own: only where it is shown changes.
@@ -148,13 +149,34 @@ live evaluation built by the end of it:
   (releases, and review items: [decision 0036](../decisions/0036-review-item-unit.md)), disk
   free (last tick, lowest). Releases that join an item of an earlier day (a follow-on of an
   earlier report, and what joins it) count in M1, not M2, and are said so; releases only an
-  audit draw reported (decision 0030) count in neither. A release the last run of the day
-  before already reported counts again (the runs overlap by 15 minutes).
+  audit draw reported (decision 0030) count in neither. A **shadow-mode gate loss** (a report
+  shadow mode made that enforce mode would not: `funnel.report_count`, below) counts in M1
+  and M2 like any other, and the summary says how many there were. A release the last run of
+  the day before already reported counts again (the runs overlap by 15 minutes).
 - **Review items:** each item once, by its highest-scoring release (each version once, at its
   highest score), highest first: score, severity, run and rank, up to five rule ids, one
   evidence line (the top rule's finding title, path and line, and the first line of its
   evidence), then the item's other releases (follow-ons marked), at most 10. At most 50
-  items, then how many more; then the audit-only draws.
+  items, then how many more; then the shadow-mode gate losses again by name (at most 10:
+  they are among the items above), then the audit-only draws.
+
+**Audit draws and shadow-mode gate losses** (Ultrareview of #7, 2026-12-23). Stage 4's `via`
+is what enforce mode would do, so `via` audit marks both a report enforce reaches only by an
+audit draw and, in shadow mode, a report enforce would not make at all (the gates drop the
+version and no draw carries it on, or the report rests on a repository comparison enforce
+wouldn't make). `funnel.report_count(via, entered, mode)` tells them apart with the entry's
+`entered` (`ReportEntry.entered`, copied from Stage 4's decision; left out when None) and the
+run's funnel mode (`Report.funnel_mode()`, from `correlate.json`): an **audit draw** is any
+`via` audit in enforce mode, and in shadow mode one whose version `entered` by an audit
+draw; any other `via` audit in a shadow run is a **shadow-mode gate loss**. A gate loss is a
+real report, so `reporting.items.reported` counts it in M1 and M2, its severity in the
+notifications' counts and colour, and its item among the top items; `Reported.lost` lists
+them, the daily summary names them and the notifications say "N shadow gate losses".
+Only audit draws stay apart (decision 0036). A report written before `entered`, or a run
+whose mode isn't recorded, can't tell a draw from a loss: its `via` audit counts as a loss
+(counted, not set apart). So does, in shadow mode, a follow-on whose report rests on a
+`via` audit release, draw or loss alike (the chain doesn't say which), unless its own
+version entered by a draw.
 - **OSV-labelled releases not reported:** the live evaluation's headline and its misses with
   an OSV id, those labelled since the build before first ("new"). At most 30.
 

@@ -48,6 +48,7 @@ def entry(
     previous: str | None = None,
     follow_on: bool = False,
     via: str | None = None,
+    entered: str | None = None,
 ) -> ReportEntry:
     """A reported release whose deciding evidence is `snippet` (None: none)."""
     findings = [finding("npm.install-download", snippet)] if snippet is not None else []
@@ -59,6 +60,7 @@ def entry(
             "repository": repository,
             "previous_version": previous,
             "via": via,
+            "entered": entered,
         }
     )
 
@@ -147,7 +149,7 @@ def test_a_package_on_two_days_is_two_items_and_an_overlap_counts_once() -> None
 def test_audit_only_releases_count_in_neither() -> None:
     report = make_report(
         "r1",
-        entry(1, "a", "1.0.0", via="audit"),
+        entry(1, "a", "1.0.0", via="audit", entered="audit"),
         entry(2, "b", "1.0.0", via="funnel", snippet="other"),
     )
     found = reported([report])
@@ -157,6 +159,62 @@ def test_audit_only_releases_count_in_neither() -> None:
     again = make_report("r2", entry(1, "a", "1.0.0", via="funnel"))
     both = reported([report, again])
     assert (both.m1, both.m2, both.audit) == (2, 2, ())
+
+
+SHADOW: dict[str, object] = {"funnel": {"mode": "shadow"}}
+ENFORCE: dict[str, object] = {"funnel": {"mode": "enforce"}}
+
+
+def test_a_shadow_mode_gate_loss_counts_in_m1_and_m2_and_is_listed_as_a_loss() -> None:
+    """Ultrareview of #7, finding 10: in shadow mode `via` audit also marks a report the gates
+    would drop (no audit draw carries it on: `entered` None). Shadow mode did report it: it
+    counts in M1 and M2 and leads the items when it scores highest, and it is a gate loss,
+    not an audit draw. An audit draw (`entered` audit) stays apart, as decided."""
+    report = make_report(
+        "r1",
+        entry(1, "lost", "1.0.0", 14.0, via="audit", snippet="evil()"),
+        entry(2, "drawn", "1.0.0", 9.0, via="audit", entered="audit", snippet="draw()"),
+        entry(3, "kept", "1.0.0", 6.0, via="funnel", entered="gates", snippet="other"),
+        correlation=SHADOW,
+    )
+    found = reported([report])
+    assert (found.m1, found.m2) == (2, 2)
+    assert [i.key for i in found.items] == ["lost@1.0.0", "kept@1.0.0"]
+    assert [s.entry.name for s in found.lost] == ["lost"]
+    assert [s.entry.name for s in found.audit] == ["drawn"]
+    # A shadow-only comparison loss (entered through the gates, `via` audit) is a loss too.
+    compared = make_report(
+        "r1", entry(1, "cmp", "1.0.0", via="audit", entered="gates"), correlation=SHADOW
+    )
+    assert [s.entry.name for s in reported([compared]).lost] == ["cmp"]
+    # Reported the way enforce would by a later run: counted, and no longer a loss.
+    again = make_report("r2", entry(1, "lost", "1.0.0", via="funnel", snippet="evil()"))
+    both = reported([report, again])
+    assert (both.m1, [s.entry.name for s in both.lost]) == (2, [])
+
+
+def test_enforce_mode_via_audit_is_always_an_audit_draw() -> None:
+    """Enforce mode never correlates a drop no draw carries on, so its `via` audit (a draw,
+    or a follow-on chained on one) stays an audit draw: decision 0030 as decided."""
+    report = make_report(
+        "r1",
+        entry(1, "chained", "1.0.1", via="audit", entered="gates", snippet="x"),
+        entry(2, "drawn", "1.0.0", via="audit", entered="audit", snippet="y"),
+        correlation=ENFORCE,
+    )
+    found = reported([report])
+    assert (found.m1, found.m2, found.lost) == (0, 0, ())
+    assert [s.entry.name for s in found.audit] == ["chained", "drawn"]
+
+
+def test_a_report_without_entered_or_mode_counts_its_via_audit_as_a_shadow_loss() -> None:
+    """A report written before `ReportEntry.entered` (or a run whose mode isn't recorded)
+    can't tell a draw from a loss: it is counted, the deployment being shadow mode, rather
+    than set apart where a real report would leave the counts and the top items."""
+    old = make_report("r1", entry(1, "a", "1.0.0", via="audit"))
+    found = reported([old])
+    assert (found.m1, found.m2, found.audit) == (1, 1, ())
+    assert [s.entry.name for s in found.lost] == ["a"]
 
 
 def test_items_are_ordered_by_score_then_severity_then_id() -> None:

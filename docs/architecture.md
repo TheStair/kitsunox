@@ -172,7 +172,7 @@ when unset, so a decision written before them reads and writes byte for byte as 
 | `score` | The score of the findings so far: on a gate's decision (Stages 1-3) the score the gate saw, on Stage 4's its score |
 | `audit` | On a drop: the audit rate (π) enforce mode would use, set only when the version's draw is below it (enforce would carry the drop on). Undrawn drops leave it out; their π is the run's `AUDIT_RATES` (`correlate.json`, `funnel.gates`) |
 | `entered` | Stage 4 only: how enforce mode would let the version in (`gates`, `git-dependency`, `follow-on`, `audit`); None when a gate would stop it, and then `code` is that gate's |
-| `via` | Stage 4 only, on a reported version: how enforce mode would reach the report (`funnel`, `follow-on`, `audit`: only an audit draw, if any, would) |
+| `via` | Stage 4 only, on a reported version: how enforce mode would reach the report (`funnel`, `follow-on`, `audit`: only an audit draw, if any, would). With `entered` and the run's mode, `funnel.report_count` tells an audit draw (counted apart from M1/M2) from a shadow-mode gate loss (counted; decision 0036 addendum 2026-12-23) |
 | `compare` | Stage 4 only: the repository comparison's outcome for a version it wanted compared (`ok`, `none:<reason>`, `over-budget`, `network`) |
 | `would_compare` | Stage 4 only: enforce mode would compare it (entered through the gates with a signal, or one of the run's first `MAX_AUDIT_COMPARISONS` audits) |
 

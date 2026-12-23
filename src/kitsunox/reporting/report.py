@@ -26,6 +26,7 @@ from pydantic import Field, model_validator
 
 from kitsunox.core.models import (
     Candidate,
+    Entered,
     Finding,
     Persisted,
     Record,
@@ -38,6 +39,7 @@ from kitsunox.core.scoring import GENERIC_LOW, GENERIC_LOW_CAP, combine, score
 from kitsunox.reporting.items import manifest_repository
 from kitsunox.stages.correlate import CORRELATE_INFO, CandidateFile
 from kitsunox.stages.correlate import STAGE_ID as CORRELATE_STAGE
+from kitsunox.stages.funnel import funnel_mode
 from kitsunox.stages.repo import ReleaseSource
 from kitsunox.util.files import atomic_write
 
@@ -124,8 +126,17 @@ class ReportEntry(Record):
         default=None,
         exclude_if=lambda value: value is None,
         description="How enforce mode would reach this report (`StageDecision.via`, decision "
-        "0030): through the funnel, the follow-on pass, or only an audit draw. None: Stage 4 "
-        "ran before the funnel.",
+        "0030): through the funnel, the follow-on pass, or `audit`: only an audit draw, or "
+        "in shadow mode not at all (`entered` tells them apart). None: Stage 4 ran before "
+        "the funnel.",
+    )
+    entered: Entered | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How the version entered Stage 4 (`StageDecision.entered`): with `via` "
+        "and the run's funnel mode, it tells an audit draw from a shadow-mode loss of the "
+        "gates (`funnel.report_count`). None: the gates stop it (no audit draw carries it "
+        "on), or a report written before the field.",
     )
     repository: str | None = Field(
         default=None,
@@ -158,6 +169,11 @@ class Report(Persisted):
         if isinstance(data, dict) and "sandbox" in data:
             return {key: value for key, value in data.items() if key != "sandbox"}
         return data
+
+    def funnel_mode(self) -> str | None:
+        """The run's funnel mode (`correlate.json`'s `funnel.mode`): `shadow`, `enforce`, or
+        None for a run from before the funnel."""
+        return funnel_mode(self.correlation)
 
     def network_uncompared(self) -> tuple[int, bool]:
         """Versions Stage 4 could not compare with their repository because of the network,
@@ -307,6 +323,7 @@ def _entry(rank: int, candidate: Candidate) -> ReportEntry:
         stages=tuple(stage_of(f.rule_id) for f in findings),
         links=_links(candidate),
         via=_stage4(candidate).via,
+        entered=_stage4(candidate).entered,
         repository=manifest_repository(new.manifest),
     )
 

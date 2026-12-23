@@ -355,3 +355,13 @@ fails wherever it reads the gate codes of a run W22 triaged (Stage 4's entries, 
 the live evaluation), and on ledgers whose `s1` is `young`. Before a rollback, rerun such pending runs from
 Stage 1 with the old code; finished runs and ledgers this code wrote stay unreadable to the
 old code until they are pruned or rewritten (`kitsunox live ledger`).
+
+## Addendum (2026-12-23, Ultrareview of #7): `via` audit is two things in shadow mode
+
+`via` stays what enforce mode would do, unchanged. In shadow mode `via` audit is both a
+report enforce reaches only by an audit draw (`entered` audit) and one it would not make at
+all (the gates drop the version and no draw carries it on, or the report rests on a
+comparison enforce wouldn't make). The counts now tell them apart with
+`funnel.report_count(via, entered, mode)`: draws stay counted apart; shadow-mode gate losses
+count in M1 and M2 and are listed as losses. See [0036's addendum of the same
+date](0036-review-item-unit.md#addendum-2026-12-23-ultrareview-of-7-shadow-mode-gate-losses-are-counted).

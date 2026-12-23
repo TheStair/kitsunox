@@ -100,3 +100,45 @@ the reviewer sees.
   follow-ons joined, **140 with the repository fold (144.5 a day)**, 5 items spanning
   packages. Fingerprints there come from each release's live (v31) evidence for the rules the
   cut kept at MEDIUM+, an approximation. Notes: `/srv/kitsunox/notes/step4/w16.md` (VM).
+
+## Addendum (2026-12-23, Ultrareview of #7): shadow-mode gate losses are counted
+
+**Context.** `reported()` set every `via` audit report apart as "reported only by an audit
+draw", counted in neither M1 nor M2. But `via` is what enforce mode would do
+(`funnel.report_via`), and in shadow mode `via` audit also marks a report enforce would not
+make at all: a version the gates drop that no audit draw carries on (`report_via(None)`), or
+a report resting on a repository comparison enforce wouldn't make. The deployment runs in
+shadow mode, so those reports were real reports a reviewer has to read, yet they left M1,
+M2, the severity counts, the notifications' colour and the top items, and were labelled as
+audit draws; the replay's M1 and M2 left them out too, so a cut that removed one never
+showed as removed. They are exactly the losses shadow mode exists to show.
+
+**Decision.** `funnel.report_count(via, entered, mode)` splits `via` audit:
+
+- **audit draw** (`audit-draw`): every `via` audit in an enforce run (enforce never
+  correlates a drop no draw carries on), and in a shadow run one whose version `entered` by
+  an audit draw. Counted apart, as this decision says: unchanged.
+- **shadow-mode gate loss** (`shadow-loss`): any other `via` audit in a shadow run. Counted in
+  M1 and M2 like any report, and listed as the gates' loss: `Reported.lost`, a line and a
+  short list in the daily summary, "N shadow gate losses" in the notifications, the
+  `shadow_lost` count and row in `replay summary`.
+
+`ReportEntry.entered` (new, optional, left out when None) carries Stage 4's `entered` into
+`report.json`; the mode is the run's `correlate.json` `funnel.mode` (`Report.funnel_mode()`;
+the replay reads the `correlate.json` beside each `correlate.jsonl`). No Stage 4 output
+changes, so no `STAGE_VERSION`, `GATES_VERSION` or rule version moves; report.json gains one
+optional field and keeps its schema version, so old reports still load. The queue already
+listed every reported release as an item (its docstring and this note said it listed draws
+apart; it never did), so it is unchanged. The live evaluation's headline (`via` funnel or
+follow-on) and its per-gate losses are the enforce projection decision 0030 defines: unchanged.
+
+**Consequences.**
+
+- Where the classification can't be exact it counts: a report written before `entered`
+  (or a run whose mode isn't recorded) has its `via` audit counted as a loss, and so does, in
+  shadow mode, a follow-on whose report rests on a `via` audit release that may itself have
+  been a draw (`FollowOn.previous_via` doesn't say). Draws are a few percent of drops
+  (`AUDIT_RATES`), so in old shadow reports nearly every `via` audit was a loss anyway.
+- Shadow-mode M1 and M2 rise by the gate losses (they are the reviewer's real load);
+  enforce-mode counts don't change. Not measured on the live runs here (this change reads no
+  run data); the next replay summary's `shadow_lost` row gives the number.

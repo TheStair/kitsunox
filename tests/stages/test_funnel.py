@@ -672,6 +672,20 @@ def test_report_via() -> None:
     assert funnel.report_via("gates", follow_on_audit=True) == "audit"
 
 
+def test_report_count_tells_an_audit_draw_from_a_shadow_mode_gate_loss() -> None:
+    """Ultrareview of #7, finding 10: `via` audit is both; `entered` and the mode split them."""
+    count = funnel.report_count
+    assert count("funnel", "gates", "shadow") == count(None, None, None) == "reported"
+    assert count("follow-on", "follow-on", "enforce") == "reported"
+    assert count("audit", "audit", "shadow") == "audit-draw"  # carried on by a draw
+    assert count("audit", None, "shadow") == "shadow-loss"  # dropped, no draw
+    assert count("audit", "gates", "shadow") == "shadow-loss"  # a comparison enforce skips
+    assert count("audit", None, None) == "shadow-loss"  # mode unknown: read as shadow
+    assert count("audit", "gates", "enforce") == "audit-draw"  # chained on a draw
+    assert funnel.funnel_mode({"funnel": {"mode": "enforce"}}) == "enforce"
+    assert funnel.funnel_mode({}) is None and funnel.funnel_mode({"funnel": 3}) is None
+
+
 def test_gates_fingerprint_names_the_salt_only_by_its_hash() -> None:
     salt = b"a secret salt"
     found = funnel.gates_fingerprint(salt, "shadow")
