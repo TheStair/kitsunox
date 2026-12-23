@@ -2,6 +2,108 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-21: step 4 W24: final evaluation
+
+**Stage(s):** none changed (evaluation only, code frozen at `36ce583`).
+**Context:** the brief's last item: DataDog `full` and the held-out half against step 3, the
+offline replay of the copied live runs (M1, M2, rule marginals, added reports read and
+labelled), every live OSV-labelled miss through `funnel replay`, and the owner levers not
+pulled. Notes: `/srv/kitsunox/notes/step4/README.md` (VM); scripts and raw outputs in
+`/srv/kitsunox/scratch-step4/w24/`.
+
+### Decisions
+- **Nothing was tuned after a look.** Held-out look 3 (the DataDog run) came first; every later
+  read of it, the held-out replay and the live misses is logged in `heldout-looks.md`, and the
+  code stayed at `36ce583`.
+- **The owner levers stay unpulled** (the brief: write them down with their costs, don't
+  switch them). Measured costs (W14, W16, the brief's cut table): **J** (every LOW-only rule
+  shares the cap of 3, reverting decision 0028) removes 41 releases on top of v3 in the 24-run
+  window (52 on W13's base), 0 OSV-labelled, and loses 4 DataDog samples (16 vs 12 in the
+  brief's cut table, the extra 4 `esoftplay` follow-ons); **K2** (LOW-only reports need two
+  account signals) removes 22, 0 OSV-labelled; **W** (`install-script-changed` in
+  `WEAK_ALONE`) costs 2 more DataDog samples on top of F + P + J (18 in all, none
+  OSV-labelled). On W24's replays (51 runs, 50.5 feed-hours, re-deciding each run's
+  Stage 4 findings) they would remove **J** 29.5 releases a day (about 26 items), **K2** 18.5
+  (17), **W** 7.1 (5), none OSV-labelled; on step 4's DataDog dump J and K2 cost 0 samples (the
+  `esoftplay` follow-ons J cost are already gone with W11) and W 2 held-out samples (not
+  OSV-labelled). Even J + W leave M2 near 150 a day.
+- **The DataDog run used 2 evaluation threads,** not 8: the first run was killed by the
+  kernel's OOM killer at 12.8 GB (see Challenges). Only `workers` changed (a wrapper script),
+  so the results are the same; the run took 2 h 26 min.
+- **The held-out replay is one UTC day (2026-12-20, 24 runs),** not the brief's 7 days after
+  checkpoint 2: checkpoints 1 and 2 never ran and copy-out stopped after the first 27 runs,
+  so only that day was copied after the rules froze. It was replayed once.
+- **Development caches were seeded for the dev replay** from the held-out workspace's caches
+  (content-keyed results of the same code: outcomes unchanged, timing not comparable); the
+  held-out replay ran cold and gives the tick time.
+
+### Challenges
+- **The DataDog evaluation ran out of memory.** Eight threads read cold samples at once;
+  consecutive `@pilllesss/yorn` versions (8.8 MB declared) each peak about 1.4 GB above the
+  baseline while read cold, `@posthog/agent@1.24.1` 3.3 GB.
+  - **Resolution:** two threads (peak 8.1 GB). The live Stage 2/3 also use 8 workers under
+    `MemoryMax=13G`; a burst of such releases in one tick is a risk not measured here (open).
+- **The machine has 2 CPUs,** so each replay run that overlaps a tick takes about twice as
+  long; the 51 replay runs took about 32 hours, one at a time at `nice -n 15`.
+- **The live collector failed one tick's stages** (2026-12-21 15:42Z run: a lone surrogate
+  `\udcff` that Pydantic could not serialise, again in the 16:42Z catch-up; the 17:43Z tick's
+  catch-up succeeded). That is step 3's deployed code, observed only; step 4 was not checked
+  against that run.
+
+### Evaluation snapshot
+- **DataDog `full`: 3,034 / 3,444 (88.1%; step 3 83.1%).** Cells A 99.3%, A follow-on 98.1%,
+  B 88.8%, B follow-on 73.2%. `funnel` 3,038 (four `esoftplay` follow-ons it reports and
+  `full` doesn't: the funnel compares a gate-3 survivor's repository, `full` only after a
+  MEDIUM). Gate loss 0 at every gate. Benign pass-through 0.19% (2 provisional releases).
+- **Held-out half: 1,484 / 1,719 (86.3%; step 3 79.1%), OSV-labelled miss rate 9.18%** (16.93%;
+  target 12%, bar 15%); uninspected 1,443 / 1,617 and 7.16%. W18's 94 held-out gains are
+  contaminated (designed from both halves): without them 14.84%. Tuning half 89.9% and 6.33%.
+  No cell in either half fell.
+- **Lost: 18** (14 `esoftplay` follow-ons, W11; 2 `securegate-cli-tool`, W12; **2 OSV-labelled
+  `trex-proxy-browser-extension-sdk` releases, W13b**: step 3 caught them only through a
+  benign git dependency's `postinstall`; the brief's "0 OSV-labelled lost by Part 3" is missed).
+- Alone-marginals (tune / held): `static.self-publish` 23 / 94, `code.download-exec` 8 / 4,
+  `static.html-redirector` 4 / 6, `static.encoded-blob` 3 / 1, `code.decoded-payload` 0 / 2,
+  `code.load-exfil` 0 / 1, `folded-indicator`, `invisible-unicode`, `shipped-exe-run` 1 / 0
+  each; the rest 0. `campaign.*` on top: +7 (5 / 2).
+- **Replay, final commit:** **M2 173.5 review items a day, M1 223.1 releases a day** on
+  the full replay of the 27 copied runs (live step 3: 371.8 and 979.4); the held-out day
+  (2026-12-20, 24 runs, replayed once) 193.4 and 238.8 (live 323.6 and 528.9). The four step-3
+  runs the brief's items measured on stay at 131.1. No OSV-labelled release live reported is
+  lost; the replay adds `tailwind-animated-css-plugin@3.2.9`. The 87 added reports, each read:
+  2 malicious (the Tailwind campaign), 3 unwanted (plus a Baileys fork near it), 3 unclear,
+  the rest benign; 33 of the 57 on the full replay are LOW-only (score ≥ 6). Benign items a
+  day per new MEDIUM rule (budget 3): `code.load-exfil` 4.8 (over); `static.encoded-blob` 2.9
+  (3.8 counting the unclear); the rest ≤ 1.9. W7 costs 1.0 a day, W9 2.9. Tick time: 21
+  replay runs no tick overlapped averaged 20.0 min for about an hour of feed (at most 32.8;
+  bar 45).
+- **Live OSV (step 3 shadow, 107 runs to 2026-12-21 14:42Z): 69 of 83 reported, M3-live 16.9%
+  (Wilson 10.3%-26.3%).** The 14 misses: 6 rule-caused (`tailwind-animated-css-plugin@3.2.9`
+  (fixed by W17's `npm.dependency.missing` v5, reported on the replay); `terafactory` alpha.5; 4 `velo-dep-test` updates whose non-registry host
+  the previous release already used), 5 gate-caused (gate 1 dropped them with no or only LOW
+  metadata signal), 3 operational (Stage 2's size cap), 0 no-payload. With step 4: 13 of 83
+  (15.7%, 9.4%-25.0%).
+- **Slices:** held-out `% 16 == 7` (4 of 8 parts, 11,628 tarballs read as new packages): no
+  malware; `code.load-exfil` 14 (12 per 10k), the rest 0-4; `static.disguised-file` HIGH on a
+  fat Mach-O static library.
+
+- **Acceptance (13 items):** met 1-4, 6, 10, 11, 12, 13; missed **5** (2 OSV-labelled lost),
+  **7** (M2), **9** (`code.load-exfil`); 8 reported.
+
+### Open questions / next steps
+- **M2 is about 175-195 a day, not ≤ 100.** The levers above are the owner's call; the
+  replay's added reports point at `code.load-exfil` (benign clients sending their own keys to
+  their own service) and `static.encoded-blob` E2 on obfuscated bundles as the next cuts.
+- **Deferred (the brief):** Stage 3's reachable-only scope, enforce mode, link seeds from OSV.
+- `static.disguised-file` false positives: ELF files named by architecture (`.x86_64`) and
+  fat static libraries; `static.padded-code` on a tar archive (`.jpl`); `poi-plugin-drizzle-pad`
+  and `@captify/desktop-mcp-setup` (packed code decoded and run) and `cloudex-cli` (runs a
+  remote PowerShell script) want a human look.
+- Memory: the live Stage 2/3 worker count against `MemoryMax`; the stage failure on a lone
+  surrogate in the live tick.
+- The four held-out slice parts not run, and the encoded v4 / disguised v4 development-slice
+  re-measure the review left open.
+
 ## 2026-12-21: step 4 review fixes
 
 **Stage(s):** Stage 2 (file and artifact rules, `util/formats.py`, `util/sketch.py`), Stage 3
