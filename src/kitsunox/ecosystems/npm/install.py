@@ -257,7 +257,7 @@ def script_started(sources: Mapping[str, bytes], files: Mapping[str, bytes]) -> 
     for _ in range(SCRIPT_DEPTH):
         following = []
         for script in level:
-            text = mask_script_messages(files[script].decode("utf-8", "replace"))
+            text = mask_script_messages(files[script].decode("utf-8", "replace"), script)
             directory = posixpath.dirname(script)
             for match in _PATH_TOKEN.finditer(text):
                 if _IN_URL.search(text, max(0, match.start() - 300), match.start()):

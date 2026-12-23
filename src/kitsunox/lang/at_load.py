@@ -542,6 +542,7 @@ _NETWORK_QUERY: Final = """
 (call_expression
   function: (member_expression object: (_) @object property: (property_identifier) @name)) @call
 (new_expression constructor: (identifier) @name) @call
+(call_expression function: (call_expression) @wrapper) @call
 """
 
 
@@ -589,14 +590,18 @@ def _network_name(name: str, target: str | None) -> bool:
 
 
 def _network_value(value: ts.Node, values: Mapping[str, str]) -> bool:
-    """Whether a value is a network function: `fetch`, `https.get`, `x.get.bind(x)`;
-    `values`: the text names are bound to (`h.get` with `const h = require("https")`)."""
+    """Whether a value is a network function: `fetch`, `https.get`, `x.get.bind(x)`, or what a
+    call handed one returns (`promisify(dns.resolveTxt)`: `_wraps`, canary v5); `values`: the
+    text names are bound to (`h.get` with `const h = require("https")`)."""
     if value.type == "call_expression":
         callee = value.child_by_field_name("function")
-        if callee is None or callee.type != "member_expression":
+        if callee is None:
             return False
-        if _text(callee.child_by_field_name("property")) != "bind":
-            return False
+        if (
+            callee.type != "member_expression"
+            or _text(callee.child_by_field_name("property")) != "bind"
+        ):
+            return _wraps(value, lambda arg: _network_value(arg, values))
         value = callee.child_by_field_name("object") or value
     if value.type == "identifier":
         return _network_name(_text(value), None)
@@ -684,6 +689,15 @@ def _module_names(
     return frozenset(names)
 
 
+def _wraps(call: ts.Node, network: Callable[[ts.Node], bool]) -> bool:
+    """Whether `call` is handed a function that `network` says reaches the network, as any of
+    its arguments (canary v5): `util.promisify(dns.resolveTxt)`, `callbackify(fetch)`,
+    `retry(3, https.get)`. What such a call returns is read as calling it; a wrapper's name
+    is the code's own to pick, so none is required."""
+    arguments = call.child_by_field_name("arguments")
+    return arguments is not None and any(network(a) for a in arguments.named_children)
+
+
 def _module_call(callee: ts.Node, modules: frozenset[str]) -> bool:
     """Whether a call of `callee` calls into a network module (`_module_names`): the name of
     one of its functions (`resolve(h)`), or a method of the module or of something of it
@@ -721,7 +735,8 @@ def network_calls(root: ts.Node, language: ts.Language) -> Iterator[ts.Node]:
     network module the file binds or requires (`_module_names`, `_module_call`): a `dgram`
     socket, `require("dns").resolve`, an imported `get`. v2-v3 knew only a list of names, so
     `dns.resolve(id + ".x.y")` or `dgram.createSocket("udp4").send(...)` at load counted as no
-    network call."""
+    network call. Since canary v5 (its re-review) also a call of what a call handed a network
+    function returns (`_wraps`: `util.promisify(dns.resolveTxt)(h)`), directly or by name."""
     methods = _alias_queries(language)[1]
     reach = _Reach(root, _queries(language)[1], methods=methods)
     local, values = _network_aliases(root, language)
@@ -730,7 +745,20 @@ def network_calls(root: ts.Node, language: ts.Language) -> Iterator[ts.Node]:
         cursor(_network_query(language)).matches(root),
         key=lambda m: m[1]["call"][0].start_byte,
     ):
-        call, name = match["call"][0], _text(match["name"][0])
+        call = match["call"][0]
+        if "wrapper" in match:  # `promisify(dns.resolveTxt)(h)` (canary v5)
+            network = _wraps(
+                match["wrapper"][0],
+                lambda arg: (
+                    _network_value(arg, values)
+                    or (arg.type == "identifier" and _text(arg) in local)
+                    or (arg.type == "member_expression" and _module_call(arg, modules))
+                ),
+            )
+            if network and reach.runs(call):
+                yield call
+            continue
+        name = _text(match["name"][0])
         target = match.get("object")
         if call.type == "new_expression":
             network = name in ("WebSocket", "XMLHttpRequest")

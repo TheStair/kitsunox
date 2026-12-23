@@ -368,7 +368,7 @@ def test_s3_guard_hostile_instructions_are_flagged() -> None:
     (finding,) = HostileInstructions().evaluate_code(c)
     # v2 (step 4 W13e): nothing harmful is kept from the user, so LOW (still not explained).
     assert finding.severity is Severity.LOW and finding.weight == 1.0
-    assert finding.rule_version == 3
+    assert finding.rule_version == 4
     assert finding.evidence[0].path == "skills/kx/SKILL.md"
     assert finding.evidence[0].line_start == 8
     assert "keep something from the user" in finding.explanation

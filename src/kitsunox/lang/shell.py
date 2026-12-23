@@ -14,6 +14,12 @@ base64 -d | sh` runs), no redirect to a file (`echo 'export X=1' >> ~/.bashrc` w
 `>&2`, `>/dev/null` and `/dev/tty` don't), no `;`/`&&`/`||` (more commands follow), and no
 command substitution anywhere (`echo "$(curl ...)"` runs `curl`).
 
+Only a line that starts outside a quoted string is a comment or a message (ultrareview of #7,
+2026-12-23, `string_spans`): a line of a string opened on an earlier line (`X="a` then `# " ;
+curl ... | sh`) is the string's text, and what follows the string's closing quote on it runs.
+Before, every line starting with `#` or a printer was blanked, so a script could hide a command
+behind such a string.
+
 `fetched_as_data` (round 9 Q1, `npm.install-download` v5) tells a `curl`/`wget` whose response
 is captured into a variable and only ever used as data (`ID=$(curl -s https://host/uuid)`, sent
 on as a request body) from one whose response runs or is saved.
@@ -21,7 +27,9 @@ on as a request body) from one whose response runs or is saved.
 
 from __future__ import annotations
 
+import bisect
 import re
+from collections.abc import Callable
 from typing import Final
 
 _COMMENT: Final = re.compile(r"^[ \t]*(?:#|REM\b|::|@REM\b).*$", re.MULTILINE | re.IGNORECASE)
@@ -51,16 +59,114 @@ _BENIGN_STATEMENT: Final = re.compile(
 MAX_FUNCTION_LINES: Final = 20
 
 
-def mask_script_messages(text: str) -> str:
+def mask_script_messages(text: str, path: str = "") -> str:
     """`text` with comment lines and message lines (module docstring) blanked; the same length
-    and the same line breaks."""
-    text = _COMMENT.sub(_blank, text)
+    and the same line breaks. A line that starts inside a quoted string (`string_spans`, read
+    in the dialect of `path`: a shell script or hook command line by default) is neither."""
+    inside = in_string(text, path)
+    text = _COMMENT.sub(lambda m: m.group(0) if inside(m.start()) else _blank(m), text)
     printers = PRINTERS + tuple(sorted(print_only_functions(text)))
     starts = re.compile(
         r"^[ \t]*(?:" + "|".join(re.escape(p) for p in printers) + r")(?![\w-]).*$",
         re.MULTILINE | re.IGNORECASE,
     )
-    return starts.sub(lambda m: _blank(m) if only_prints(m.group(0)) else m.group(0), text)
+    return starts.sub(
+        lambda m: _blank(m) if only_prints(m.group(0)) and not inside(m.start()) else m.group(0),
+        text,
+    )
+
+
+# `string_spans` (ultrareview of #7, 2026-12-23): the dialect a script's quotes are read in.
+POWERSHELL_SUFFIXES: Final = (".ps1", ".psm1", ".psd1")
+BATCH_SUFFIXES: Final = (".bat", ".cmd")
+# A here-document's start (`<<EOF`, `<<-'EOF'`, `<< "EOF"`; not a here-string `<<<`).
+_HEREDOC: Final = re.compile(
+    r"<<(?!<)(?P<dash>-?)[ \t]*(?:'(?P<a>[^'\n]+)'|\"(?P<b>[^\"\n]+)\"|\\?(?P<c>[A-Za-z_][\w.-]*))"
+)
+# PowerShell's here-string start (`@'` or `@"` at a line's end) and its block comment.
+_HERE_STRING: Final = re.compile(r"@(?P<q>['\"])[ \t]*(?=\r?\n)")
+
+
+def string_spans(text: str, path: str = "") -> list[tuple[int, int]]:
+    """The quoted strings of a shell (or, by `path`'s suffix, PowerShell) script, as (offset of
+    the opening quote, offset of the closing quote; the text's length if none). Shell: `'...'`
+    (no escapes), `$'...'`, `"..."` and backticks (`\\` escapes); PowerShell: `'...'` and
+    `"..."` (a backtick escapes). Comments, here-documents (`<<EOF`) and PowerShell's
+    here-strings and `<# #>` comments are skipped: their lines are lines of a script or of a
+    message, as before. A batch file has no string that spans lines: none. Quotes nested in
+    `$(...)` inside a string are read as written, which keeps their count even."""
+    lower = path.lower()
+    if lower.endswith(BATCH_SUFFIXES):
+        return []
+    powershell = lower.endswith(POWERSHELL_SUFFIXES)
+    escape = "`" if powershell else "\\"
+    quotes = "'\"" if powershell else "'\"`"
+    spans: list[tuple[int, int]] = []
+    pending: list[tuple[str, bool]] = []  # here-documents opened on the current line
+    i, n = 0, len(text)
+    while i < n:
+        char = text[i]
+        if char == "\n":
+            i += 1
+            for terminator, dash in pending:
+                i = _after_terminator(text, i, terminator, dash)
+            pending = []
+            continue
+        if char == escape:
+            i += 2
+            continue
+        if char == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        if powershell and text.startswith("<#", i):
+            end = text.find("#>", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if powershell and (here := _HERE_STRING.match(text, i)) is not None:
+            closing = re.compile(r"^" + here.group("q") + "@", re.MULTILINE)
+            found = closing.search(text, here.end())
+            i = n if found is None else found.end()
+            continue
+        if not powershell and char == "<" and (doc := _HEREDOC.match(text, i)) is not None:
+            word = doc.group("a") or doc.group("b") or doc.group("c")
+            pending.append((word, bool(doc.group("dash"))))
+            i = doc.end()
+            continue
+        if char in quotes:
+            ansi = not powershell and char == "'" and i > 0 and text[i - 1] == "$"
+            escapes = char != "'" or ansi
+            j = i + 1
+            while j < n and text[j] != char:
+                j += 2 if escapes and text[j] == escape else 1
+            spans.append((i, min(j, n)))
+            i = j + 1
+            continue
+        i += 1
+    return spans
+
+
+def _after_terminator(text: str, start: int, terminator: str, dash: bool) -> int:
+    """The offset after the line that ends a here-document whose body starts at `start` (a line
+    that is `terminator`, after leading tabs when `dash`); the text's end if none."""
+    pattern = r"^" + (r"\t*" if dash else "") + re.escape(terminator) + r"[ \t]*$"
+    end = re.compile(pattern, re.MULTILINE).search(text, start)
+    if end is None:
+        return len(text)
+    return end.end() + 1 if end.end() < len(text) else end.end()
+
+
+def in_string(text: str, path: str = "") -> Callable[[int], bool]:
+    """A test of whether an offset of `text` is inside one of its quoted strings
+    (`string_spans`): after the opening quote, up to and with the closing one."""
+    spans = string_spans(text, path)
+    opens = [a for a, _ in spans]
+
+    def inside(offset: int) -> bool:
+        k = bisect.bisect_left(opens, offset) - 1
+        return k >= 0 and opens[k] < offset <= spans[k][1]
+
+    return inside
 
 
 def only_prints(line: str) -> bool:

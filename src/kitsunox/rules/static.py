@@ -214,9 +214,15 @@ class ExfilEndpoint(RegexRule):
     # match is MEDIUM, weight 3 (`capped`, `RUN_NOTE`): still reported, not HIGH, because the
     # template was not shown to be what runs. v13's shapes, widened to indirect `eval`,
     # `String.raw`, `+` joins, `setTimeout`, `Worker` and `_compile`, stay HIGH.
+    # v15 (re-review of finding 3, 2026-12-23): v14's `_can_run` knew `Function` only when
+    # called by that name and needed a file write beside a non-literal `import`, so a blueprint
+    # run by `Reflect.construct(Function, [s])`, `Function.apply`, a function's own constructor
+    # (`(() => {}).constructor(s)`, the `AsyncFunction` constructor), `globalThis[k](s)` or
+    # `import("data:text/javascript," + s)` stayed LOW. They count now (`_CAN_RUN`); what only
+    # names `Function` (`Function.prototype`, `instanceof Function`) still doesn't.
 
     id = "static.exfil-endpoint"
-    version = 14
+    version = 15
     severity = Severity.HIGH
     weight = 5.0
     title = "Known exfiltration endpoint"
@@ -834,9 +840,22 @@ def _file_runs(text: str, path: str) -> bool:
 # `execa`, `module._compile`, `new Worker`; and in a file that writes files, a `require` or
 # `import` of anything but a plain string literal (a file it wrote, loaded). v13's precise
 # shapes miss any other way of handing the template over, so such a file is MEDIUM, not LOW.
+# v15 (re-review of finding 3, 2026-12-23): also the `Function` constructor used as a value
+# (`Reflect.construct(Function, [s])`, `Function.apply(null, [s])`, `const F = Function`; not
+# `Function.prototype`, `instanceof Function` or `=== Function`), a function's own constructor
+# (`(() => {}).constructor(s)`, `Object.getPrototypeOf(async function () {}).constructor`), a
+# call of a computed member of the global object (`globalThis[k](s)`), and a `data:` URL of
+# JavaScript or an `import("data:...")`, which runs code without writing a file.
 _CAN_RUN: Final = re.compile(
     r"(?<![\w$])eval\s*\(|\(\s*0\s*,\s*eval\s*\)|\[\s*[\"'`]eval[\"'`]\s*\]"
     r"|(?<![\w$.])Function\s*\((?!\s*[\"']return this[\"']\s*\))"
+    r"|(?<![\w$.])(?<!instanceof )(?<!=== )(?<!== )(?<!===)(?<!==)Function(?![\w$])"
+    r"(?!\s*(?:\(|\.\s*(?:prototype|name|length)\b|===?|!==?|\)\s*\{))"
+    r"|(?<!this)\.\s*constructor\s*\("
+    r"|(?:function\s*\*?\s*[\w$]*\s*\([^()]*\)|=>)\s*\{\s*\}\s*\)\s*\.\s*constructor\b"
+    r"|(?<![\w$.])(?:globalThis|global|window|self)\s*\[(?!\s*([\"'`])[^\"'`\n]*\1\s*\])"
+    r"[^\n;]{1,80}?\]\s*\("
+    r"|\bimport\s*\(\s*[\"'`]data:|[\"'`]data:(?:text|application)/(?:x-)?(?:java|ecma)script\b"
     r"|\bvm\s*\.\s*[\w$]+\s*\(|\brunIn(?:New|This)?Context\s*\(|\bnew\s+(?:vm\s*\.\s*)?Script\s*\("
     r"|[\"'`](?:node:)?(?:child_process|vm|worker_threads)[\"'`]|\bexeca\b"
     r"|(?<![\w$])(?:execSync|execFileSync|execFile|spawnSync|spawn|fork)\s*\("

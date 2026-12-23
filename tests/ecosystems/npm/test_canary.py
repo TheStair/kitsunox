@@ -188,5 +188,5 @@ fetch("https://status.example.invalid/ping");
     assert len(fire(package({"index.js": called}))) == 1
 
 
-def test_version_4() -> None:
-    assert CanaryCallback.version == 4
+def test_version_5() -> None:
+    assert CanaryCallback.version == 5

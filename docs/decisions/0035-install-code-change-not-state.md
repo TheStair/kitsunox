@@ -321,3 +321,41 @@ the cuts were made for (`@little-stack/workflow`, `magpie-blueregion`,
 limits: a function declared in a nested block, or a destructured `let { F }`, still shadows
 nothing; a call into a network module through another file, or through a computed name
 (`dns["res" + "olve"]`), is still not seen.
+
+## Addendum 2026-12-23: Ultrareview of #7, re-review of the fixes (continuity v13, shell strings, canary v5)
+
+An adversarial review of the five fix commits above found three more ways a cut could hide
+malware in the rules this note covers.
+
+- **Finding 2: continuity compared hosts, not whose files.** v11 required every download host
+  of the install code to be one the previous release's named; a `--download` URL, a
+  `--<name>_binary_host_mirror=` or a `PLAYWRIGHT_DOWNLOAD_HOST` moved from
+  `github.com/kxorg/...` to `github.com/evil/...` kept the host, so the release continued at
+  LOW, weight 1. **`npm.install-download` v13** compares `download_key`: the host, and on a
+  host that serves anyone's files (GitHub's, GitLab, Bitbucket, Codeberg) the account. Chosen
+  over owner and repository because another repository of the same account is the same
+  publisher; over a list of trusted accounts for the reason option P gave (the release sets
+  its `repository`, not its history).
+- **Finding 4: a string spanning lines.** v12 read quotes one line at a time, and the shared
+  script masking (`lang.shell.mask_script_messages`) blanked any line starting with `#` or a
+  printer, so `X="a` then `# " ; curl ... | sh` gave nothing from any install rule.
+  **`lang.shell.string_spans`** reads a script's quotes from its start (here-documents,
+  PowerShell here-strings and comments skipped, as before); a line that starts inside a
+  string is neither a comment nor a message, and `_hash_comments` blanks a `#` only when the
+  line-local and the whole-script reading both put it outside a string (never more than v12).
+  Every rule that reads scripts this way moves (`npm.install-download` v13,
+  `npm.install-persistence` v11, `npm.install-script-loader`/`-exfil` v3,
+  `npm.install-script-code` v6, `npm.install-script-changed` v9), and so does
+  `FINGERPRINT_VERSION` 4 / `GATES_VERSION` 6, since `script_started` finds started scripts
+  the same way.
+- **Finding 7: a wrapped network function.** `util.promisify(dns.resolveTxt)(host)` was no
+  network call at load (the callee is a call). **`npm.canary-callback` v5** counts a call of
+  what a call handed a network function returns, any wrapper name, directly or by a bound name.
+
+Not measured: each change only blanks less, keeps more matches MEDIUM, or adds calls, so it
+can add reports and cannot lose one. The live cases the cuts were made for (as their tests
+model them) stay cut. Known limits: a trailing `#` comment on the line that closes a
+multi-line string is still read (v12's behaviour); `objects.githubusercontent.com` has no
+account in its path and is compared by host. Details:
+[stages/ast.md](../stages/ast.md#re-review-of-the-fixes-2026-12-23),
+[stages/static.md](../stages/static.md#callback-canaries-npmcanary-callback-2026-11-13).

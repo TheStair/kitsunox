@@ -125,10 +125,15 @@ class CanaryCallback(BaseRule):
     binds or requires (`lang.at_load._module_names`), except configuration and servers
     (`NOT_NETWORK`: `createServer`, `setDefaultResultOrder`, `isIP`, ...). `NETWORK_USE`
     accepts `dns/promises` (`"dns/promises"` matched no module before). An SDK whose calls
-    sit in functions the user calls still gives nothing."""
+    sit in functions the user calls still gives nothing.
+
+    v5 (2026-12-23, re-review of the ultrareview of #7): a call of what a call handed a network
+    function returns counts (`lang.at_load._wraps`): `util.promisify(dns.resolveTxt)(h)`,
+    `const q = promisify(dns.lookup); q(h)`. v4 read the outer call's callee only by name or
+    member, so a DNS probe written in Node's usual promise idiom was no network call."""
 
     id = "npm.canary-callback"
-    version = 4
+    version = 5
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Tiny package that calls a random-id callback host (a probe's canary)"

@@ -159,8 +159,9 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # gate 1's `young` route; 4 (step 4 review fixes): `install_fingerprint` v2 also covers the
 # package.json fields and data files install code names, so fewer releases are `unchanged`;
 # 5 (ultrareview of #7, 2026-12-23): `install_fingerprint` v3 also covers what the install
-# rules read besides (`_READ_FIELDS`, `_declared_run`, a program named in another case).
-GATES_VERSION: Final = 5
+# rules read besides (`_READ_FIELDS`, `_declared_run`, a program named in another case); 6
+# (ultrareview of #7, re-review): `install_fingerprint` v4.
+GATES_VERSION: Final = 6
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -342,8 +343,12 @@ InstallSources = Callable[[Tree], Mapping[str, bytes]]
 # and the shipped data files the install code reads (`install_inputs`). 3 (ultrareview of #7,
 # 2026-12-23): what the install rules read besides that: the fields they read whether the code
 # names them or not (`_READ_FIELDS`), which of the packages install code runs are declared
-# dependencies (`_declared_run`), and a shipped program named in another case.
-FINGERPRINT_VERSION: Final = 3
+# dependencies (`_declared_run`), and a shipped program named in another case. 4 (re-review,
+# 2026-12-23): the scripts a shell script starts (`npm.install.script_started`) are read with
+# only the lines that start outside a quoted string as comments and messages
+# (`lang.shell.mask_script_messages`), so a script named on a line of a string spanning lines
+# is no longer missed.
+FINGERPRINT_VERSION: Final = 4
 # package.json fields left out of the fingerprint although install code may read them: ones
 # nearly every release changes and that can't name a download source (the version a download
 # URL is built from is the release's own; dependencies are registry packages, other rules'),

@@ -71,10 +71,15 @@ class InstallScriptCode(BaseRule):
     process.env } = {}`), the way code takes its environment so tests can pass another.
 
     v5 (step 4 W3, 2026-12-18): `hidden_code` reads a source file with a NUL byte in its first
-    8 KB, its NUL bytes as spaces; until then such a file was binary and had no hidden code."""
+    8 KB, its NUL bytes as spaces; until then such a file was binary and had no hidden code.
+
+    v6 (2026-12-23, ultrareview of #7, re-review of finding 4): a script's comment and message
+    lines are only those that start outside a quoted string (`lang.shell.mask_script_messages`
+    with `string_spans`): a line of a string opened on an earlier line (`X="a` then `# " ; curl
+    ... | sh`) was blanked whole, and the command after the string's closing quote with it."""
 
     id = "npm.install-script-code"
-    version = 5
+    version = 6
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install script runs risky code"
@@ -258,10 +263,15 @@ class InstallScriptChanged(BaseRule):
     same bytes is no change, the same but for volatile strings is LOW as before. `@malmhq/malm`
     0.4.7-0.4.12 (live, 2026-12-17/18) re-hashed its esbuild chunks each release; the
     postinstall's only change was the names it imports, and each "newly run" chunk was last
-    release's chunk renamed."""
+    release's chunk renamed.
+
+    v9 (2026-12-23, ultrareview of #7, re-review of finding 4): a script's comment and message
+    lines are only those that start outside a quoted string (`lang.shell.mask_script_messages`
+    with `string_spans`): a line of a string opened on an earlier line (`X="a` then `# " ; curl
+    ... | sh`) was blanked whole, and the command after the string's closing quote with it."""
 
     id = "npm.install-script-changed"
-    version = 8
+    version = 9
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Code an install script runs changed"

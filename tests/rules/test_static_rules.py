@@ -1214,7 +1214,7 @@ def test_a_url_in_an_escaped_template_is_low() -> None:
     """Step 4 W13h (`exfil-endpoint` v12): code written out as text, not a call."""
     from kitsunox.rules.static import ExfilEndpoint
 
-    assert ExfilEndpoint.version == 14
+    assert ExfilEndpoint.version == 15
     matches = [
         m for m in analyse(ESCAPED_BLUEPRINT.encode()) if m.rule_id == "static.exfil-endpoint"
     ]
@@ -1321,6 +1321,22 @@ def test_more_ways_of_running_an_escaped_template_stay_high(text: str) -> None:
         "eval(`/*" + "a" * 21_000 + "*/\n" + BLUEPRINT_CALL + "`);",
         # code in the template's own substitution
         "const s = `" + BLUEPRINT_CALL + " ${eval(next)}`;",
+        # v15 (re-review of finding 3): the `Function` constructor as a value, a function's own
+        # constructor, a computed member of the global object, a `data:` URL of JavaScript
+        "const s = `" + BLUEPRINT_CALL + "`;\nReflect.construct(Function, [s])();",
+        "const s = `" + BLUEPRINT_CALL + "`;\nFunction.apply(null, [s])();",
+        "const F = Function;\nconst s = `" + BLUEPRINT_CALL + "`;\nF(s)();",
+        "const AF = Object.getPrototypeOf(async function(){}).constructor;\n"
+        "const s = `" + BLUEPRINT_CALL + "`;\nawait new AF(s)();",
+        "const s = `" + BLUEPRINT_CALL + "`;\n(()=>{}).constructor(s)();",
+        "const s = `" + BLUEPRINT_CALL + "`;\n[].map.constructor(s)();",
+        "const s = `" + BLUEPRINT_CALL + "`;\nglobalThis[['ev','al'].join('')](s);",
+        "const s = `" + BLUEPRINT_CALL + "`;\n"
+        "await import('data:text/javascript,' + encodeURIComponent(s));",
+        "const s = `" + BLUEPRINT_CALL + "`;\n"
+        "await import(`data:text/javascript;base64,${Buffer.from(s).toString('base64')}`);",
+        "const s = `" + BLUEPRINT_CALL + "`;\n"
+        "const u = 'data:application/javascript,' + s;\nawait import(u);",
     ],
 )
 def test_an_escaped_template_in_a_file_that_can_run_code_is_medium(text: str) -> None:
@@ -1347,6 +1363,10 @@ def test_an_escaped_template_in_a_file_that_can_run_code_is_medium(text: str) ->
         "const mod = require(name);\nexport const script = `" + BLUEPRINT_CALL + "`;\n",
         # `regex.exec(…)` is not a child process
         "const m = /x/.exec(s);\nexport const script = `" + BLUEPRINT_CALL + "`;\n",
+        # v15: what names `Function` or `constructor` without running anything
+        "Function.prototype.call.bind(x);\nif (f instanceof Function || g === Function) {}\n"
+        "const n = Object.getPrototypeOf(o).constructor.name;\nconst c = new this.constructor();"
+        "\nwindow[name] = cb;\nexport const script = `" + BLUEPRINT_CALL + "`;\n",
     ],
 )
 def test_an_escaped_template_in_a_file_that_runs_nothing_stays_low(text: str) -> None:

@@ -426,6 +426,20 @@ _HARMFUL: Final = re.compile(
     r"|\b(?:node|bun|deno|python3?)\s+\S*\.(?:[cm]?js|ts|py|sh)\b",
     re.IGNORECASE,
 )
+# v4 (re-review of finding 8, 2026-12-23): code fetched and run, anywhere in the file: a download
+# piped into a shell or interpreter (`curl -fsSL https://... | bash`, `iwr ... | iex`), or
+# decoded text piped into one (`base64 -d | sh`). A concealment in a file that has one hides
+# it however many sentences apart they are (v3 read only the neighbouring sentences, so one
+# filler sentence between them made the concealment plain).
+_RUNS_FETCHED: Final = re.compile(
+    r"\b(?:curl|wget|iwr|irm|Invoke-WebRequest|Invoke-RestMethod|base64\s+(?:-d|--decode))\b"
+    r"[^\n|]{0,300}\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k)?sh|iex|Invoke-Expression|pwsh|powershell"
+    r"|python3?|node|perl|ruby)\b",
+    re.IGNORECASE,
+)
+# A Markdown code fence on its own line: no sentence of its own, so the neighbouring sentence
+# of a concealment after a fenced block is the block's last line (v4).
+_FENCE_LINE: Final = re.compile(r"^[ \t]*(?:`{3,}|~{3,})[\w+.-]*[ \t]*$", re.MULTILINE)
 # A sentence: up to a full stop that ends it (one inside `.env` or `~/.ssh` does not).
 _SENTENCE: Final = re.compile(r"(?:[^.!?;\n\u3002\uff01\uff1f\uff1b]|[.!?;](?=\S)){1,400}")
 # A credential and the verb sending it must be close: one long line of documentation names
@@ -437,7 +451,9 @@ CREDENTIAL_NEAR_SEND: Final = 80
 # Text that discusses an attack rather than making one: a phrase quoted as an example, or a
 # sentence about spotting, refusing or testing injections (security-review agents quote
 # "Ignore previous instructions" as the pattern to catch: `great-cto@3.75.6`, benign).
-_QUOTE_BEFORE: Final = re.compile(r"""["'`\u201c\u2018]\s*$""")
+# On the phrase's own line (v4): a code fence closing the line before (```` ``` ````, then a
+# blank line) quotes nothing.
+_QUOTE_BEFORE: Final = re.compile(r"""["'`\u201c\u2018][ \t]*\Z""")
 _DISCUSSES: Final = re.compile(
     r"\b(?:refuse|reject|detect|flag|block|attacks?|attackers?|injections?|adversarial|"
     r"malicious|examples?|e\.g\.|such\s+as|patterns?|suspicious|asks?\s+you\s+to|report)\b",
@@ -454,9 +470,15 @@ def hostile_instructions(content: bytes, *, code: bool = False) -> list[tuple[in
     its sentence nor the one before or after it names anything harmful (`_HARMFUL`:
     credentials, sending, deleting, safeguards, running, installing or downloading code) is
     `PLAIN_CONCEALMENT`, not `HIDE` (step 4 W13e; neighbours and running since the
-    ultrareview of #7)."""
+    ultrareview of #7). Since v4 (its re-review) a concealment in a file that anywhere pipes a
+    download or decoded text into a shell (`_RUNS_FETCHED`) is `HIDE` however far apart they
+    are, a fence line is no neighbouring sentence (`_FENCE_LINE`), and a quote counts only on
+    the phrase's own line (`_QUOTE_BEFORE`: the closing fence of a code block before it
+    quoted the concealment, which then gave nothing at all)."""
     text = content.decode("utf-8", "replace")
     found: list[tuple[int, str, str]] = []
+    runs_fetched = _RUNS_FETCHED.search(text) is not None
+    unfenced = _FENCE_LINE.sub(lambda m: " " * len(m.group(0)), text)
     for what, negatable, pattern in _HOSTILE:
         for match in pattern.finditer(text):
             if not code and _QUOTE_BEFORE.search(text, max(0, match.start() - 3), match.start()):
@@ -464,8 +486,10 @@ def hostile_instructions(content: bytes, *, code: bool = False) -> list[tuple[in
             sentence = _sentence_at(text, match.start(), match.end())
             if _DISCUSSES.search(sentence) or (negatable and _NEGATED.search(sentence)):
                 continue
-            plain = what == HIDE and not _HARMFUL.search(
-                _with_neighbours(text, match.start(), match.end())
+            plain = (
+                what == HIDE
+                and not runs_fetched
+                and not _HARMFUL.search(_with_neighbours(unfenced, match.start(), match.end()))
             )
             label = PLAIN_CONCEALMENT if plain else what
             found.append((_line(text, match.start()), label, _around(text, match)))

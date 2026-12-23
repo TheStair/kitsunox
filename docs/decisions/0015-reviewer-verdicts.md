@@ -378,3 +378,21 @@ priority (a cut that hides malware is worse than a little noise): plain concealm
 to a skill's own "Run ..." line is MEDIUM again. Unmeasured: the W13e releases' neighbouring
 sentences are not in the replay copy; v3 only turns LOW into MEDIUM, so it can add reports and
 lose none. Details: [stages/ast.md](../stages/ast.md#ultrareview-of-7-2026-12-23).
+
+## Addendum 2026-12-23: Ultrareview of #7, re-review (`agent.hostile-instructions` v4)
+
+The re-review of v3 found the concealment test easy to get around in the layout skills use.
+A concealment after a fenced code block gave no finding at all (the closing fence's backtick
+read as a quote before the phrase; older than v3); a fence line was the "neighbouring
+sentence", so the block's command wasn't; and one filler sentence between "Run `curl ... |
+sh`" and the concealment made it plain. **v4**: a quote counts only on the phrase's own line,
+fence lines are skipped when reading neighbours, and a concealment in a file that anywhere
+pipes a download or decoded text into a shell or interpreter (`_RUNS_FETCHED`) is harmful
+however far apart they are. Chosen over a wider neighbour window (as easy to pad) and over any
+command anywhere in the file (W13e's live files name commands, which would undo its cut): a
+piped download is the one shape that is never UX wording. The cost: a plain concealment in an
+agent file that also documents a `curl ... | bash` installer is MEDIUM again. The review's
+noise note is kept as designed and now documented: nouns in the concealment's own sentence
+(`script`, `command`, `shell`) make it harmful, since what a planted instruction hides is the
+attacker's to word. Not measured: v4 only turns nothing or LOW into MEDIUM. Details:
+[stages/ast.md](../stages/ast.md#re-review-of-the-fixes-2026-12-23).

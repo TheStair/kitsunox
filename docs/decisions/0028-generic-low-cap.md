@@ -205,3 +205,17 @@ expression can't follow through returned values, objects and built paths, isn't 
 live case the cut was made for (`@eggysh/cli` and `@eggysh/core` 0.0.1) stays LOW in an offline
 replay. Not measured on the 24-run window or DataDog: v14 only raises v13's LOW, so it adds
 reports and cannot lose one. Details: [stages/static.md](../stages/static.md#exfil-endpoint-v14-escaped-templates-in-a-file-that-can-run-code-ultrareview-of-7-2026-12-23).
+
+## Addendum 2026-12-23: Ultrareview of #7, re-review (`static.exfil-endpoint` v15)
+
+The re-review of the v14 fix found its promise ("LOW only where nothing in the file can run
+code it is handed") broken by common ways of running a string: `Reflect.construct(Function,
+[s])`, `Function.apply`, the `AsyncFunction` constructor reached through `.constructor`,
+`(() => {}).constructor(s)`, `globalThis[k](s)` and `import("data:text/javascript," + s)`
+left an escaped-template exfiltration URL at LOW, weight 1, which cannot report alone.
+**v15** adds them to `_CAN_RUN`, so such a file is MEDIUM, weight 3, as v14 decided for any
+file that can run code; HIGH still needs a tie from the template to the sink. What only names
+`Function` or a constructor (`Function.prototype`, `instanceof Function`,
+`getPrototypeOf(o).constructor.name`) stays out, so a bundle that merely mentions them keeps
+the LOW. Not measured: v15 only raises LOW to MEDIUM. Details:
+[stages/static.md](../stages/static.md#exfil-endpoint-v14-escaped-templates-in-a-file-that-can-run-code-ultrareview-of-7-2026-12-23).

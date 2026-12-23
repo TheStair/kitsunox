@@ -179,6 +179,23 @@ def test_command_texts_are_kept_once_and_cut() -> None:
         (b"const x = require('https'); const { get: g } = x; g(u);", True),
         (b"const lib = require('https'); lib.request(u).end();", True),
         (b"(async () => { const dns = await import('dns'); dns.lookup(h, () => {}); })();", True),
+        # canary v5 (re-review of finding 7): what a call handed a network function returns
+        (
+            b"const { promisify } = require('util'); const dns = require('dns');"
+            b" promisify(dns.resolveTxt)(h);",
+            True,
+        ),
+        (b"const util = require('util'); util.promisify(require('dns').lookup)(h);", True),
+        (b"const dns = require('dns'); const q = util.promisify(dns.resolve4); q(h);", True),
+        (b"const { resolveTxt } = require('dns'); promisify(resolveTxt)(h);", True),
+        (b"const g = require('https').get; retry(3, g)(u);", True),
+        (b"callbackify(fetch)(u, () => {});", True),
+        (b"const q = util.promisify(fs.readFile); q(p); promisify(path.join)(a);", False),
+        (
+            b"const dns = require('dns');"
+            b" module.exports = (h) => util.promisify(dns.resolveTxt)(h);",
+            False,
+        ),
         # configuration, servers, and calls the user makes are not
         (b"const dns = require('dns'); dns.setDefaultResultOrder('ipv4first');", False),
         (b"const http = require('http'); http.createServer(h).listen(3000);", False),

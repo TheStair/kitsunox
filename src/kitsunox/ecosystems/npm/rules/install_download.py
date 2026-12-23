@@ -39,7 +39,8 @@ whose install code is unknown and a changed identity stay MEDIUM. Since v10 a pa
 must also fetch what it fetched (`tool_command`) and a prebuilt come from the same `repository`
 and `binary` (`prebuilt_source`); since v11 a tool's constant argument is read as its value,
 a prebuilt's `config` counts, and the install code may name no download host its previous
-release's didn't (`download_hosts`).
+release's didn't (`download_hosts`); since v13 on a host that serves anyone's files the
+account counts too (`download_key`: `github.com/kxorg` is not `github.com/evil`).
 
 The forms (`FORM_TEXT`), each its own so they can be weighed apart:
 
@@ -109,7 +110,7 @@ from kitsunox.lang.javascript import (
     local_paths,
     shown_or_kept,
 )
-from kitsunox.lang.shell import fetched_as_data, mask_script_messages
+from kitsunox.lang.shell import fetched_as_data, in_string, mask_script_messages
 from kitsunox.stages.ast import CodeChange, Profile
 from kitsunox.util.volatile import masked
 
@@ -790,8 +791,12 @@ def _hash_comments(path: str, text: str) -> list[tuple[int, int]]:
     (`code_text`), and a `#` after a quote on its line is in a one-line string (v12: v8 and
     v10 blanked `get(" # https://...".slice(3))` and, before v10, the rest of a minified line
     after `' # '`). In a shell, PowerShell or batch script and a hook command line a `#` comment
-    runs to the line's end, but not from a `#` inside quotes (`X=" # "; ...`, v12)."""
+    runs to the line's end, but not from a `#` inside quotes (`X=" # "; ...`, v12), also a
+    string opened on an earlier line (v13, `lang.shell.in_string`: `X="a` then `# " ; curl
+    ...`). v13 blanks a `#` only when both the line's own quotes and the whole script's say it
+    is outside a string, so it blanks no more than v12."""
     javascript = language_for(path) is not None
+    inside = None if javascript else in_string(text, path)
     spans: list[tuple[int, int]] = []
     for match in HASH_COMMENT.finditer(text):
         start = match.start()
@@ -803,7 +808,7 @@ def _hash_comments(path: str, text: str) -> list[tuple[int, int]]:
                 continue
             end = _JS_COMMENT_END.search(text, match.end())
             spans.append((start, end.start() if end else len(text)))
-        elif not _in_shell_quotes(before):
+        elif not _in_shell_quotes(before) and not (inside is not None and inside(start)):
             newline = text.find("\n", start)
             spans.append((start, newline if newline >= 0 else len(text)))
     return spans
@@ -827,14 +832,35 @@ def _in_shell_quotes(line: str) -> bool:
     return bool(quote)
 
 
+# Hosts that serve anyone's files: whose files a URL on them names is its first path segment
+# (v13). GitHub's own (`github_owner`) are read by `_GITHUB_OWNER`.
+_SHARED_HOSTS: Final = frozenset({"gitlab.com", "bitbucket.org", "codeberg.org"})
+
+
+def download_key(url: str) -> str:
+    """Whose download a URL names, to compare across releases (v13): its host, and on a host
+    that serves anyone's files the account it points into (`github.com/kxorg`,
+    `raw.githubusercontent.com/kxorg`, `gitlab.com/kxorg`; an account built at run time is
+    `host/$`). v11 compared the host alone, so a `--download` URL or a mirror moved from
+    `github.com/kxorg/...` to `github.com/evil/...` continued."""
+    host = _host(url)
+    owner = github_owner(url)
+    if owner is None and host in _SHARED_HOSTS:
+        owner = url.split("/")[3].lower() if url.count("/") >= 3 else None
+    if not owner:
+        return host
+    return f"{host}/{'$' if '$' in owner else owner}"
+
+
 def download_hosts(texts: Mapping[str, str], manifest: Mapping[str, Any], name: str) -> set[str]:
-    """The hosts of the URLs the install texts (`install_texts`) name, as the URL form reads
-    them (`url_text`), that could be a download (`download_source` is not None: not the
-    registry, a page link or a host built at run time), any path (v11). A mirror, a
-    `--download` URL or a tool's download host set in the install code is one; a URL in a
-    message or a comment is not (blanked)."""
+    """Whose downloads (`download_key`: the host, and on a host that serves anyone's files the
+    account) the URLs the install texts (`install_texts`) name, as the URL form reads them
+    (`url_text`), that could be a download (`download_source` is not None: not the registry,
+    a page link or a host built at run time), any path (v11). A mirror, a `--download` URL or
+    a tool's download host set in the install code is one; a URL in a message or a comment is
+    not (blanked)."""
     return {
-        _host(url)
+        download_key(url)
         for path, text in texts.items()
         for match in URL.finditer(url_text(path, text))
         if download_source(url := match.group(0).rstrip(".,;"), manifest, name) is not None
@@ -1043,8 +1069,9 @@ def continued(change: CodeChange, found: Sequence[Found]) -> bool:
     package tool fetches (`tool_command`, v11 with constants read as their values) was the
     base's too; for `prebuilt`, where the prebuilt comes from (`prebuilt_source`) is the
     base's; and (v11) every download host the install code names (`download_hosts`) is one
-    the base's install code named. Anything else (a new package, no base, another form, a
-    changed identity, another package or prebuilt host, a new mirror or download host) is
+    the base's install code named (v13: on a host that serves anyone's files, the same
+    account, `download_key`). Anything else (a new package, no base, another form, a changed
+    identity, another package or prebuilt host, a new mirror or download host or account) is
     not."""
     forms = {f[0] for f in found}
     before = change.install_files_before
@@ -1173,10 +1200,19 @@ class InstallDownload(BaseRule):
     (`called_into`): `require("./spaces.js").start()`, a bound or destructured name used
     again, an `import` whose names are used, a re-export, a path built at run time. v8 dropped
     an exported helper the hook's file calls (its "known limit"). `@jlongo78/agent-spaces`,
-    whose postinstall binds `bin/spaces.js` and never uses it, stays dropped."""
+    whose postinstall binds `bin/spaces.js` and never uses it, stays dropped.
+
+    v13 (2026-12-23, re-review of the ultrareview of #7, findings 2 and 4): (1) continuity
+    compares whose download a URL names, not only its host (`download_key`): on GitHub's hosts,
+    GitLab, Bitbucket and Codeberg the account too, so a `--download` URL, a mirror or
+    `PLAYWRIGHT_DOWNLOAD_HOST` moved from `github.com/kxorg/...` to `github.com/evil/...` is
+    MEDIUM (v11 kept it LOW, the host unchanged). (2) In a script or hook command line, a line
+    that starts inside a string opened on an earlier line is no comment and no message
+    (`lang.shell.string_spans`, in `_hash_comments` and `mask_script_messages`): `X="a` then
+    `# " ; curl ... | sh` hid the download from v12, which read quotes one line at a time."""
 
     id = "npm.install-download"
-    version = 12
+    version = 13
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"
