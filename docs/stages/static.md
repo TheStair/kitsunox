@@ -264,7 +264,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 
 | Rule | Looks for | Severity |
 |---|---|---|
-| `static.exfil-endpoint` (v13; v13, step 4 review: the escaped-template LOW path only when the template holding it is not run, below) | Discord webhooks with a 17-20-digit id, Slack webhooks with `T…/B…` ids (not placeholders such as `123/abc`, `xxx/xxx` or `T00000000`), Telegram bot API, pastebins, request bins, OAST and tunnelling hosts; not a written Telegram placeholder (v4) or a deny list of 3+ services (v5); LOW (weight 1) for a tunnel host with a placeholder label or a host in a list of domains (v6), and for core-js's cited paste `pastebin.com/N21QzeQA`, a host pattern `*.host`, an entry of a newline/tab/comma-separated domain list and an OAST host with a placeholder label (v7); in a file that collects nothing to send (no machine identity, environment dump, directory walk or upload, process, credential store or token literal), also for a Telegram bot API URL with a handed token (`bot${config.token}`), a `webhook.site` mention with no bin id near it and a tunnel's bare suffix or `api.trycloudflare.com` (v8); a `trycloudflare.com` host that is not a quick tunnel's name (`demo.`, `api.`, `a.b.`, `abc-def.`), `pastebin.com/` with no paste or API after it, an ellipsis label, a `/bot,` list entry, a list of three services' names, and a URL written as a UI placeholder or example (`placeholder:`, `example:`, `e.g.`), anywhere (v9); a bare tunnel suffix in a host check or allowed-hosts setting (`endsWith(".trycloudflare.com")`, `allowedHosts: [".ngrok.app"]`), a service named in a parenthesised prose list (`collectors (webhook.site, interact.sh)`) and a host in a JSON catalog with URLs on 20+ hosts, anywhere (v10); a host inside an `example(s)` field's value, anywhere, and the Telegram API prefix assigned to a name on its own in a file that collects nothing (v11); a URL in an escaped template with an escaped substitution after it, `\`…\${…}\``, anywhere (v12) | HIGH |
+| `static.exfil-endpoint` (v14; v13, step 4 review: the escaped-template LOW path only when the template holding it is not run; v14, ultrareview of #7: LOW only in a file with nothing that runs code, MEDIUM in one that can; below) | Discord webhooks with a 17-20-digit id, Slack webhooks with `T…/B…` ids (not placeholders such as `123/abc`, `xxx/xxx` or `T00000000`), Telegram bot API, pastebins, request bins, OAST and tunnelling hosts; not a written Telegram placeholder (v4) or a deny list of 3+ services (v5); LOW (weight 1) for a tunnel host with a placeholder label or a host in a list of domains (v6), and for core-js's cited paste `pastebin.com/N21QzeQA`, a host pattern `*.host`, an entry of a newline/tab/comma-separated domain list and an OAST host with a placeholder label (v7); in a file that collects nothing to send (no machine identity, environment dump, directory walk or upload, process, credential store or token literal), also for a Telegram bot API URL with a handed token (`bot${config.token}`), a `webhook.site` mention with no bin id near it and a tunnel's bare suffix or `api.trycloudflare.com` (v8); a `trycloudflare.com` host that is not a quick tunnel's name (`demo.`, `api.`, `a.b.`, `abc-def.`), `pastebin.com/` with no paste or API after it, an ellipsis label, a `/bot,` list entry, a list of three services' names, and a URL written as a UI placeholder or example (`placeholder:`, `example:`, `e.g.`), anywhere (v9); a bare tunnel suffix in a host check or allowed-hosts setting (`endsWith(".trycloudflare.com")`, `allowedHosts: [".ngrok.app"]`), a service named in a parenthesised prose list (`collectors (webhook.site, interact.sh)`) and a host in a JSON catalog with URLs on 20+ hosts, anywhere (v10); a host inside an `example(s)` field's value, anywhere, and the Telegram API prefix assigned to a name on its own in a file that collects nothing (v11); a URL in an escaped template with an escaped substitution after it, `\`…\${…}\``, anywhere, in a file with nothing that runs code it is handed (v12, v14); MEDIUM (weight 3) for that template in a file that can run code but is not shown to run it (v14) | HIGH |
 | `static.webhook-placeholder` | Discord/Slack webhook URLs whose id is a placeholder (`/services/xxx/xxx`, `/webhooks/123/abc`, `T00000000`): what v2 matched and v3 doesn't call an endpoint | MEDIUM (weight 3) |
 | `static.encoded-url` | a whole string literal that is an `http(s)://` or `ws(s)://` URL in base64 (standard or URL-safe) or hex, e.g. `"aHR0cHM6Ly9..."`; the finding shows the decoded URL | MEDIUM (weight 3) |
 | `static.function-require` (v2) | a function compiled from a string with `require` as its first parameter: `new Function("require", body)`, also via `Function.constructor`; LOW (weight 1) for a module wrapper (`"require", "module", "exports", code`) in a file that neither fetches nor decodes anything (v2) | MEDIUM (weight 3) |
@@ -1856,7 +1856,56 @@ call in an unescaped template, an escaped template with a literal token and no s
 and a plain string holding `\${` stay HIGH (`tests/rules/test_static_rules.py`). `@eggysh/core`
 still has its two `static.webhook-placeholder` matches (MEDIUM), which this does not touch.
 Known limit: a package that writes such a script and then runs it (`node -e`, a hook) is
-LOW here; the running is what Stage 3's install and load rules see.
+LOW here; the running is what Stage 3's install and load rules see. (v13 and v14 close most
+of this within one file: [Step 4 review fixes](#step-4-review-fixes-2026-12-21) and below.)
+
+### `exfil-endpoint` v14: escaped templates in a file that can run code (ultrareview of #7, 2026-12-23)
+
+Finding 3 of the ultrareview of #7: v12 made a known exfiltration URL in an escaped template
+LOW without asking whether the text is run. The step 4 review fixes (v13) had added that
+question, but answered it with a few written shapes: the template handed straight to `eval`,
+`Function`, `vm` or a child process, assigned with `const`/`let`/`var` to a name handed to
+one, or written with `writeFile*(path, …)` to a `path` later `require`d or named in a child
+process call. Any other shape was LOW: of 34 variants that run the text, 20 were, among them
+`(0, eval)(…)`, `global["eval"](…)`, `eval(String.raw\`…\`)`, `eval(pre + s)`, a template
+returned by a function or held in an object, `execSync("node -e " + JSON.stringify(s))`, a
+file written to `path.join(…)` and run, `require(path.resolve(out))`, an escaped template in a
+plain string handed to `eval`, a template longer than 20,000 characters, `setTimeout`,
+`new Worker(…, { eval: true })` and `module._compile`.
+
+v14 makes the LOW path ask about the whole file, which a regular expression can answer
+reliably, rather than about the path from the template to the sink, which it can't:
+
+- **HIGH** as in v13 when the template is tied to a sink, with the shapes widened to indirect
+  `eval` (`(0, eval)(…)`, `x["eval"](…)`), a `String.raw` tag, a name joined with `+` into the
+  argument, `setTimeout`/`setInterval`, `Worker` and `_compile`.
+- **MEDIUM, weight 3** (`RegexRule.capped`, `RUN_NOTE`) when the file can run code (`_can_run`)
+  but nothing ties that to this template: `eval` in any form, the `Function` constructor (not
+  the `Function("return this")` polyfill), `vm`, `child_process`/`worker_threads`/`vm` named as
+  a module, `execa`, a child process started by name (`execSync(`, `spawn(`, `fork(`, …),
+  `_compile`, `new Worker`, or a `require`/`import` of anything but a plain string literal in a
+  file that writes files. This is searched outside the template's own text (its `${…}`
+  substitutions count as code), so a blueprint whose script runs `execSync` is not its file
+  running it. A template whose ends aren't found leaves the whole file to search.
+- **LOW** only in a file with none of that (`TEMPLATE_NOTE`).
+
+MEDIUM, not HIGH, for the fallback: it reports the version on its own (`REPORT_SEVERITY`;
+the rule is not `WEAK_ALONE`), which is what a missed `eval` would cost, and it doesn't claim
+a call that the rule never tied to the text. Following every way of handing a string over (a
+returned value, an object, a quoted argument, a path built in code) to earn HIGH would be the
+same chase v13 lost. `capped` matches have their own `MAX_MATCHES_PER_RULE` beside the HIGH
+and LOW ones, so a file's first blueprints never use up the matches a real call after them
+needs.
+
+Measured: the live case, `@eggysh/cli@0.0.1` and `@eggysh/core@0.0.1` (offline replay of
+`20261218T032433Z-npm` from the step-4 replay copy), keeps all eight matches LOW: their
+`dist/blueprints/*.js` files have no sink outside the blueprint text. cli stays unreported,
+and core stays reported on `static.webhook-placeholder` only, as after W13h. Not measured on
+the 24-run window or DataDog: v14 only raises (v13's LOW to MEDIUM or HIGH) and never lowers,
+so it can add reports and cannot lose one. Known limits: a file that writes the script and
+leaves the running to another file or to an install hook (`postinstall: node out.js`) is LOW
+here (Stage 3's install rules read the hook); a sink inside another escaped template of the
+same file counts as the file's own (MEDIUM, the safe side).
 
 ### `exfil-endpoint` forms checked against the first live day (2026-10-30; no change)
 
@@ -2023,6 +2072,9 @@ without it, and each rule whose findings change has a new version.
   an escaped template only when the template holding it is not run: handed to `eval`,
   `Function`, `vm` or a child process (directly or through the name it is assigned to), or
   written to a file that is then loaded or run, it stays HIGH. Written out only, it is LOW.
+  v14 (ultrareview of #7, 2026-12-23) keeps that LOW only in a file with nothing that runs
+  code, and makes it MEDIUM in a file that can
+  ([above](#exfil-endpoint-v14-escaped-templates-in-a-file-that-can-run-code-ultrareview-of-7-2026-12-23)).
 - **Canary calls through a name.** `npm.canary-callback` v3: `lang.at_load.network_calls`
   follows a local name for a network function (`const g = https.get`, `const { get } =
   require("https")`, `axios.post.bind(axios)`, an object's name read as what it holds) and a

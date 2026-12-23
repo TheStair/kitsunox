@@ -180,3 +180,28 @@ npm.install-persistence:unchanged`):
 
 **Not switched.** The owner decides. J undoes what 0028 was for (the takeover shape can't report
 on LOW signals); K2 keeps that shape and costs about half of J's cut.
+
+## Addendum 2026-12-23: Ultrareview of #7 (a rule's LOW path that can hide a call, `static.exfil-endpoint` v14)
+
+No decision note covers `static.exfil-endpoint`'s LOW paths; this one says what LOW means for a
+report (weight 1, adding to the score uncapped, never reporting alone), so the choice of
+severity for a narrowed cut is recorded here.
+
+Finding 3 of the ultrareview of #7: W13h (v12) made a known exfiltration URL in an escaped
+template LOW (the text of a script the package writes out), and the step 4 review fixes (v13)
+kept it HIGH only when a few written shapes tied the template to `eval`, `Function`, `vm`, a
+child process or a written file that is loaded. 20 of 34 other ways of running the text
+(`(0, eval)(…)`, a template returned by a function, `node -e` with the text quoted, a file
+written to `path.join(…)` and run, a template over 20,000 characters, …) stayed LOW, which
+cannot report a version on its own: a cut that could quietly hide the call.
+
+**Decision.** v14 keeps the LOW only in a file with nothing that runs code it is handed
+(`_can_run`, searched outside the template's own text); v13's ties, widened, stay HIGH; any
+other file that can run code makes the match **MEDIUM, weight 3**, through a new
+`RegexRule.capped` (its own `MAX_MATCHES_PER_RULE`, as `lowered` has). MEDIUM rather than
+HIGH: it reports the version alone (`REPORT_SEVERITY`; the rule is not `WEAK_ALONE`), so the
+recall the owner asked for is kept, while a precise tie from text to sink, which a regular
+expression can't follow through returned values, objects and built paths, isn't claimed. The
+live case the cut was made for (`@eggysh/cli` and `@eggysh/core` 0.0.1) stays LOW in an offline
+replay. Not measured on the 24-run window or DataDog: v14 only raises v13's LOW, so it adds
+reports and cannot lose one. Details: [stages/static.md](../stages/static.md#exfil-endpoint-v14-escaped-templates-in-a-file-that-can-run-code-ultrareview-of-7-2026-12-23).
