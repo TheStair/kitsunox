@@ -80,7 +80,7 @@ from kitsunox.stages.funnel import (
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.static import ArtifactFiles, Unavailable, partial_base
 from kitsunox.stages.triage import at_least
-from kitsunox.util.formats import program_format
+from kitsunox.util.formats import program_format, program_roles
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.http import FetchMode, HttpFetcher, Snapshot
 from kitsunox.util.sqlite_cache import SqliteCache
@@ -389,6 +389,10 @@ class CodeChange(Record):
     # release's, None when there is no base. None: not given.
     programs: dict[str, str] | None = None
     programs_before: dict[str, str] | None = None
+    # What each of `programs` is by its header (fix loop F4, R8-12; `util.formats.program_roles`:
+    # `program`, `library`, `windows`, `macos`), so that a name's claim (`.node`, `.exe`) is
+    # believed only when the bytes agree. None: not given (no claim is believed).
+    program_roles: dict[str, frozenset[str]] | None = None
 
     @property
     def added(self) -> frozenset[Capability]:
@@ -456,6 +460,7 @@ class Reading:
     code: dict[str, str]
     fingerprint: str | None = None
     programs: dict[str, str] = field(default_factory=dict)
+    program_roles: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -503,7 +508,8 @@ def read(
         load=profile(tree, cache, paths=paths, code=code, parsed=parsed) if paths else None,
         code=code,
         fingerprint=fingerprint,
-        programs=shipped_programs(tree),
+        programs=(programs := shipped_programs(tree)),
+        program_roles=shipped_roles(tree, programs),
     )
 
 
@@ -527,6 +533,17 @@ def shipped_programs(tree: Tree) -> dict[str, str]:
     for omitted in omitted_files(tree):
         if omitted.head and program_format(omitted.head, head=True) is not None:
             out.setdefault(omitted.path, omitted.sha256)
+    return out
+
+
+def shipped_roles(tree: Tree, programs: Mapping[str, str]) -> dict[str, frozenset[str]]:
+    """What each shipped program is by its header (`CodeChange.program_roles`); a partial
+    read's program by the head it kept."""
+    heads = {omitted.path: omitted.head for omitted in omitted_files(tree)}
+    out: dict[str, frozenset[str]] = {}
+    for path in programs:
+        content = tree[path] if path in tree else heads.get(path, b"")
+        out[path] = frozenset(program_roles(content))
     return out
 
 
@@ -705,6 +722,7 @@ def _change(
         load=reading.load,
         shipped=frozenset(tree),
         programs=reading.programs,
+        program_roles=reading.program_roles,
         programs_before=base.programs if base is not None else None,
         manifest_before=(
             dict(previous_manifest) if base is not None and previous_manifest is not None else None

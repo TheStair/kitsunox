@@ -141,3 +141,21 @@ marker now indents with `[ \t]*`, and `import` reads at most 64 possessive words
 tabs), which is what the markers meant. `static.format-mismatch` v3, `static.disguised-file`
 v5 (also: JSON nested past Python's parser reads as JSON through `util.jsonsafe`, K-5),
 `static.encoded-blob` v5. Tests: `tests/rules/test_linear_markers.py`.
+
+## Addendum 2026-12-24: Fix loop F4 (a program's name claims only what its header agrees with)
+
+Review of #8, R8-12: `code.shipped-exe-run` exempted a shipped program by its name alone: a
+library's (`.node`, `.so`, `.dll`, `.dylib`, `.bare`, `.wasm`) as loaded, never run, and a
+Windows program's (`.exe`) or a macOS bundle's (`.app/`) as one a launcher picks for its
+platform. An ELF named `svc.exe` or `addon.node` and spawned from install code was therefore
+exempt, and `static.disguised-file` accepts the same names as claims for any native binary,
+so nothing flagged it. This decision's rule applies: a name is a claim that the contents must
+bear out. Since v4 the claim is believed only when the header agrees
+(`util.formats.program_roles`, `CodeChange.program_roles`): a library is an ELF shared object
+with no interpreter (`ET_DYN` without `PT_INTERP`; a PIE has one), a Mach-O dylib or bundle,
+or a PE with the DLL flag; `.exe` needs a PE; `.app/` a Mach-O. A header that can't tell (too
+short, a partial read's head before a fat binary's first slice) believes no claim: what is not
+read counts as possibly a program. Platform words in the path still exempt (`bin/tool-linux-x64`
+is a build for a machine whatever its bytes); that limit is unchanged. `static.disguised-file`
+is not changed here (its `.exe`/`.node` claims read the format, not the ELF type); not
+measured on live data.

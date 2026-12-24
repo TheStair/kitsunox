@@ -457,3 +457,88 @@ def program_format(content: bytes, *, head: bool = False) -> str | None:
             return "pe" if head else None
         return "pe" if content[offset : offset + 4] == b"PE\x00\x00" else None
     return None
+
+
+ProgramRole = Literal["program", "library", "windows", "macos"]
+_ELF_EXEC: Final = 2
+_ELF_DYN: Final = 3
+_PT_INTERP: Final = 3
+_MACHO_EXECUTE: Final = 2
+_MACHO_LIBRARIES: Final = frozenset({6, 8})  # MH_DYLIB, MH_BUNDLE (a Node addon on macOS)
+_PE_DLL: Final = 0x2000  # IMAGE_FILE_DLL in the COFF header's characteristics
+MAX_PROGRAM_HEADERS: Final = 64
+
+
+def program_roles(content: bytes) -> frozenset[ProgramRole]:
+    """What a native program's bytes say it is (fix loop F4, R8-12), for a name that claims a
+    kind: `library` (an ELF shared object with no interpreter, a Mach-O dylib or bundle, a PE
+    DLL), `program` (an ELF executable, or a shared object that names an interpreter: a PIE),
+    `windows` (any PE) and `macos` (any Mach-O, a fat one included). Empty when the header
+    can't tell (too short: a partial read's head may stop before it); a name's claim is then
+    not believed."""
+    roles: set[ProgramRole] = set()
+    if content.startswith(b"\x7fELF") and len(content) >= 64 and content[5] in (1, 2):
+        order: Literal["little", "big"] = "little" if content[5] == 1 else "big"
+        wide = content[4] == 2
+        kind = int.from_bytes(content[16:18], order)
+        if kind == _ELF_EXEC:
+            roles.add("program")
+        elif kind == _ELF_DYN:
+            interpreter = _elf_interpreter(content, order, wide=wide)
+            if interpreter is not None:
+                roles.add("program" if interpreter else "library")
+        return frozenset(roles)
+    macho = content[:4]
+    if macho in (
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xcf\xfa\xed\xfe",
+    ):
+        return frozenset(_macho_roles(content, 0))
+    if macho == b"\xca\xfe\xba\xbe" and len(content) >= 28:
+        offset = int.from_bytes(content[16:20], "big")  # the first slice
+        return frozenset(_macho_roles(content, offset) if offset else ())
+    if content[:2] == b"MZ" and len(content) >= 0x40:
+        offset = int.from_bytes(content[0x3C:0x40], "little")
+        if content[offset : offset + 4] == b"PE\x00\x00" and len(content) >= offset + 24:
+            roles.add("windows")
+            characteristics = int.from_bytes(content[offset + 22 : offset + 24], "little")
+            roles.add("library" if characteristics & _PE_DLL else "program")
+    return frozenset(roles)
+
+
+def _elf_interpreter(content: bytes, order: Literal["little", "big"], *, wide: bool) -> bool | None:
+    """Whether an ELF's program headers name an interpreter (`PT_INTERP`), or None when they
+    are not all in `content`."""
+    if wide:
+        offset = int.from_bytes(content[32:40], order)
+        size, count = int.from_bytes(content[54:56], order), int.from_bytes(content[56:58], order)
+    else:
+        offset = int.from_bytes(content[28:32], order)
+        size, count = int.from_bytes(content[42:44], order), int.from_bytes(content[44:46], order)
+    if size < 4 or count > MAX_PROGRAM_HEADERS or offset + size * count > len(content):
+        return None
+    return any(
+        int.from_bytes(content[offset + i * size : offset + i * size + 4], order) == _PT_INTERP
+        for i in range(count)
+    )
+
+
+def _macho_roles(content: bytes, offset: int) -> set[ProgramRole]:
+    header = content[offset : offset + 16]
+    if len(header) < 16 or header[:4] not in (
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xcf\xfa\xed\xfe",
+    ):
+        return set()
+    endian: Literal["little", "big"] = "big" if header[0] == 0xFE else "little"
+    kind = int.from_bytes(header[12:16], endian)
+    roles: set[ProgramRole] = {"macos"}
+    if kind == _MACHO_EXECUTE:
+        roles.add("program")
+    elif kind in _MACHO_LIBRARIES:
+        roles.add("library")
+    return roles

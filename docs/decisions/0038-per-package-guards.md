@@ -132,3 +132,15 @@ Ultrareview #9 (U9-1) and the review of #8 (R8-9) found two places where a limit
   limits](../stages/ast.md#known-limits)).
 
 Not measured on live data (the fix loop runs no replay).
+
+## Addendum (2026-12-24, fix loop F4): new readers keep the rule
+
+The readers fix loop F4 added (`lang.callee`, a sink's parameter followed to its call sites,
+`run_commands`' scopes, `util.formats.program_roles`) follow this decision and the F2/F3
+addenda: a parameter is followed to at most `MAX_CALL_SITES` (8) call sites, chosen long
+string literals first, so decoy calls don't push the encoded one out; its enclosing function
+is found through an index of the file's parameters (every step counts against the file's
+`Work`), not by climbing the tree; a name `run_commands` can't scope within `MAX_SCOPE_CLIMB`
+levels keeps every value (as before F4); a program header too short to read believes no
+name's claim. None of them raises on a file's content: each walks iteratively and indexes
+bytes only within the content it has.

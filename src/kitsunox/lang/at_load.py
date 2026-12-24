@@ -364,6 +364,10 @@ def load_reach(
 
 
 MAX_RUN_TEXTS: Final = 8  # texts one runner call's command may have (`run_commands`)
+# Values of one name read for their scope (`run_commands`, fix loop F4), and levels climbed to
+# find a name's scope; past either the value counts wherever it is (as before F4).
+MAX_SCOPED_VALUES: Final = 4096
+MAX_SCOPE_CLIMB: Final = 512
 _ASSIGNED_QUERY: Final = """
 (variable_declarator name: (identifier) @name value: [(string) (template_string)
   (binary_expression)] @value)
@@ -377,6 +381,24 @@ def _assigned_query(language: ts.Language) -> ts.Query:
     return ts.Query(language, _ASSIGNED_QUERY)
 
 
+@cache
+def _method_calls_query(language: ts.Language) -> ts.Query:
+    return ts.Query(language, _METHOD_CALLS_QUERY)
+
+
+def _method_name(function: ts.Node) -> str | None:
+    """The property a method is called by: `run(cmd) {...}` in a class or an object, or
+    `run: function (cmd) {...}` / `run: (cmd) => ...`."""
+    if function.type == "method_definition":
+        name = function.child_by_field_name("name")
+        return _text(name) if name is not None and name.type == "property_identifier" else None
+    parent = _outer(function).parent
+    if parent is not None and parent.type == "pair":
+        key = parent.child_by_field_name("key")
+        return _text(key) if key is not None and key.type == "property_identifier" else None
+    return None
+
+
 def run_commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Node, bool]]:
     """Every call that runs a command, wherever it is (step 4 W20b), as (a text its command
     may have, call node, whether it runs at load), in source order: a `COMMAND_RUNNERS` call
@@ -384,39 +406,65 @@ def run_commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts
     `commands` finds them. Unlike `commands`, a command named by a variable has every text
     the file gives that variable (each `const`/`let`/`var` value and each assignment of a
     string, a template or a `+` of those: `let cmd = ""` and later `cmd = "curl ..."`), at most
-    `MAX_RUN_TEXTS`; a call whose command can't be read gives nothing."""
+    `MAX_RUN_TEXTS`; a call whose command can't be read gives nothing. Since fix loop F4 (K-6)
+    a value counts only when it is given to the same variable as the call's, by scope
+    (`_Scopes`): `testbud`'s message, given to a `t` of another function, was read as the
+    command a wrapper's parameter `t` runs."""
     runner_query, _ = _command_queries(language)
     matches = cursor(runner_query).matches(root)
     if not matches:
         return
     reach = _Reach(root, _queries(language)[1])
     calls = {_key(m[1]["call"][0]): m[1]["call"][0] for m in matches}
+    methods: dict[str, list[ts.Node]] | None = None
     for call in list(calls.values()):
         function = _enclosing_function(call)
         if function is not None and _passes_first_parameter(function, call):
             for wrapper in reach._calls_of(_name(function)):
                 calls.setdefault(_key(wrapper), wrapper)
+            # A method's calls (`shell.run(cmd)`; fix loop F4): a parameter's values are
+            # what its callers give it, now that other scopes' values don't count.
+            if (method := _method_name(function)) is not None:
+                if methods is None:
+                    methods = {}
+                    for _, match in cursor(_method_calls_query(language)).matches(root):
+                        listed = methods.setdefault(_text(match["name"][0]), [])
+                        if len(listed) < MAX_CALLERS:
+                            listed.append(match["call"][0])
+                for wrapper in methods.get(method, []):
+                    calls.setdefault(_key(wrapper), wrapper)
     values: dict[str, list[ts.Node]] = {}
     for _, match in cursor(_assigned_query(language)).matches(root):
         listed = values.setdefault(_text(match["name"][0]), [])
-        if len(listed) < MAX_RUN_TEXTS:
+        if len(listed) < MAX_SCOPED_VALUES:
             listed.append(match["value"][0])
+    scopes = _Scopes()
     for _, call in sorted(calls.items()):
-        texts = dict.fromkeys(_command_texts(call, values))
+        texts = dict.fromkeys(_command_texts(call, values, scopes))
         if texts:
             runs = reach.runs(call)
             for text in texts:
                 yield text[:MAX_COMMAND_CHARS], call, runs
 
 
-def _command_texts(call: ts.Node, values: dict[str, list[ts.Node]]) -> Iterator[str]:
-    """`_command_text` with every value of a named command (`run_commands`); nothing empty."""
+def _command_texts(
+    call: ts.Node, values: dict[str, list[ts.Node]], scopes: _Scopes | None = None
+) -> Iterator[str]:
+    """`_command_text` with every value of a named command (`run_commands`), at most
+    `MAX_RUN_TEXTS` of those given to the same variable (`scopes`); nothing empty."""
     arguments = call.child_by_field_name("arguments")
     given = arguments.named_children if arguments is not None else []
     if not given:
         return
     first = given[0]
-    heads = values.get(_text(first), []) if first.type == "identifier" else [first]
+    if first.type == "identifier":
+        name = _text(first)
+        heads = values.get(name, [])
+        if scopes is not None:
+            heads = scopes.same_variable(first, name, heads)
+        heads = heads[:MAX_RUN_TEXTS]
+    else:
+        heads = [first]
     rest = []
     if len(given) > 1 and given[1].type == "array":
         rest = [literal_text(v) for v in given[1].named_children]
@@ -424,6 +472,81 @@ def _command_texts(call: ts.Node, values: dict[str, list[ts.Node]]) -> Iterator[
         text = " ".join(w for w in (literal_text(head), *rest) if w)
         if text.strip():
             yield text
+
+
+class _Scopes:
+    """Which function declares a name where it is used (fix loop F4, K-6): the nearest
+    enclosing function whose parameters or own body (not a nested function's) declare it, or
+    the file. Blocks are not scopes here (a `let` in an `if` counts for its function): that
+    only keeps more values. A name whose scope can't be told (climbed past
+    `MAX_SCOPE_CLIMB`) matches any."""
+
+    def __init__(self) -> None:
+        self._declared: dict[tuple[int, int, str], frozenset[str]] = {}
+
+    def same_variable(self, use: ts.Node, name: str, values: list[ts.Node]) -> list[ts.Node]:
+        """The values given to the variable `use` names."""
+        scope = self.scope(use, name)
+        if scope is None:
+            return values
+        return [v for v in values if (owner := self.scope(v, name)) is None or owner == scope]
+
+    def scope(self, node: ts.Node, name: str) -> tuple[int, int, str] | None:
+        """The key of the function declaring `name` where `node` is, `(0, 0, "program")` for
+        the file, or None (too deep to tell)."""
+        parent = node.parent
+        for _ in range(MAX_SCOPE_CLIMB):
+            if parent is None:
+                return (0, 0, "program")
+            if parent.type in _FUNCTIONS and name in self.declared(parent):
+                return _key(parent)
+            parent = parent.parent
+        return None
+
+    def declared(self, function: ts.Node) -> frozenset[str]:
+        """The names a function declares: its parameters, its own name for a function
+        expression, and the variables and functions its body declares outside nested
+        functions."""
+        key = _key(function)
+        if key in self._declared:
+            return self._declared[key]
+        names: set[str] = set()
+        for field in ("parameters", "parameter"):
+            names |= _pattern_names(function.child_by_field_name(field))
+        if function.type in ("function_expression", "function", "generator_function"):
+            names |= _pattern_names(function.child_by_field_name("name"))
+        body = function.child_by_field_name("body")
+        stack = list(body.named_children) if body is not None else []
+        while stack:
+            node = stack.pop()
+            if (
+                node.type == "variable_declarator"
+                or node.type in _DECLARATIONS
+                or node.type == "class_declaration"
+            ):
+                names |= _pattern_names(node.child_by_field_name("name"))
+            if node.type in _FUNCTIONS or node.type == "class_body":
+                continue
+            stack.extend(node.named_children)
+        self._declared[key] = frozenset(names)
+        return self._declared[key]
+
+
+def _pattern_names(node: ts.Node | None) -> set[str]:
+    """The names a pattern or parameter list binds (not the names in a default value: an
+    over-counted name would hide an outer variable's values)."""
+    out: set[str] = set()
+    stack = [node] if node is not None else []
+    while stack:
+        current = stack.pop()
+        if current.type in ("identifier", "shorthand_property_identifier_pattern"):
+            out.add(_text(current))
+        elif current.type in ("assignment_pattern", "object_assignment_pattern"):
+            left = current.child_by_field_name("left")
+            stack.extend([left] if left is not None else [])
+        elif current.type not in _FUNCTIONS:
+            stack.extend(current.named_children)
+    return out
 
 
 def _passes_first_parameter(function: ts.Node, call: ts.Node) -> bool:

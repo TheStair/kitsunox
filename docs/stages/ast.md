@@ -171,7 +171,7 @@ is the malicious set.
 | `npm.install-explained` (v6) | the install code is a platform-binary launcher (S1), inert (S5, v3); v6 (round 6 R, the owner's strict download ruling): no download shape any more (S2, an own-release download with a checksum, and S6, an own-binary download that runs nothing it fetched, v4, [below](#v4-s6-own-binary-downloads-that-run-nothing-they-fetch-2026-11-10-round-5), removed); since v5 an update whose hook is new is judged like a new package for S1, S3 and S5 ([below](#v5-an-update-whose-install-hook-is-new-2026-11-11-round-6)), or an agent-skill copier whose copied configuration passes the three guards (S3); since v2 (2026-11-09) S3 only for copies into the project: no home-directory reference in the install code or hook line, no package loaded by name; [below](#explained-install-s1-s3-and-agent-configuration). An explanation for Stage 4, which makes the three install rules LOW | INFO | live (with Stage 4, 3,244 reported verdicts): 85 fewer reports (S1 36, S2 34, S3 15; 70 packages), all benign, 0 positives; v2: S3 keeps 23 of the 69 live versions it explained (5.6 days), +7 reports, 16 reviewed benign (14 user-wide copiers) reported again | `vm-day1`: 0 of the 433 malicious samples reported only through install rules |
 | `npm.install-inert` (v1) | a new package whose every install hook only runs package code (`node <file>`, `node -e`, chained with `&&`/`\|\|`/`;`) or a constant `echo`, that Stage 3 read in full and that reaches nothing outside the package; carries agent E's S5 guards (no Baileys `engine-requirements.js`, no `require.resolve`, no placeholder, no risky text, no deleting, readable UTF-8) and refuses probes (`PROBE_TEXT`). An explanation for Stage 4, which makes `npm.install-hook` LOW; [below](#inert-install-hooks-npminstall-inert-round-4) | INFO (weight 0) | live: see below | `vm-day1`: fires on none |
 | `npm.install-agent-user-wide` (v1) | install code that names an agent directory refers to the user's home directory (`os.homedir()`, `process.env.HOME`, `~/`, `$HOME` in the hook line, ...): it may write skills or agent settings user-wide, which the owner rules unwanted (decision 0015, addendum 2026-11-09). A reviewer's note: such code is never S3; [below](#s3-v2-copies-into-the-project-only-2026-11-09) | INFO (weight 0) | live: 311 of 479 versions whose install code names an agent directory (5.6 days), most unreported; reviewed: 148 of 202 | `vm-day1`: 1 of the 433 reported only through install rules (`aicp-tracker@1.0.7`, reported as before) |
-| `npm.install-download` (v14; v14, fix loop F1: fingerprint v5's, [below](#fix-loop-f1-2026-12-24)) | new or changed install code (or a hook command line; since v7, step 4 W11, nothing when `CodeChange.install_unchanged` is True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included, in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install, v8: shipped or downloaded); v8: `#` comments, release pages and an `npx` in a loaded file not run at load don't count; v9 (step 4 W15, form continuity): LOW, weight 1, on an update whose forms are only `own`, `prebuilt`, `tool` or `guard` and whose previous release's install code had them all, with the same repository, homepage host and authors (`own`) and tool words (`tool`); v10 (step 4 review): continuity also needs a package tool's arguments (`pip install kx-cli` is not `pip install evil-stealer`) and a prebuilt's source (`repository`, `binary`), a `#` comment in JavaScript ends at the first quote, and "unchanged" is fingerprint v2's (the package.json fields and data files install code names); v11 (ultrareview of #7): continuity reads a tool's constant argument as its value, compares a prebuilt's `config`, and needs no download host the previous release's install code didn't name, and "unchanged" is fingerprint v3's (also what this rule reads without the code naming it: `artifactDownloadUrls`, declared dependencies `npx` runs, a shipped program in another case); v12 (ultrareview of #7): a `#` comment is blanked only where it is one (in JavaScript only a line of a document kept in a multi-line string; in a script not inside quotes), and an `npx` in a loaded file counts when install code calls into the file; v13 (re-review): continuity compares the account a download URL names on a host that serves anyone's files (`github.com/kxorg` is not `github.com/evil`), and a line inside a shell string that spans lines is no comment; never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3); LOW (weight 1) when continued | live: see the round-6 R proposal; v7: 1,033 → 314 reports in the 24-run window; with fingerprint v2 (step 4 review): 372 | `vm-day1`: adds findings only; v7: `baseline-1217` −14 (`esoftplay` follow-ons; −10 was a miscount, corrected in the step 4 review), 0 OSV-labelled |
+| `npm.install-download` (v15; v15, fix loop F4: environment assignments before the tool start a command, [below](#fix-loop-f4-2026-12-24); v14, fix loop F1: fingerprint v5's, [below](#fix-loop-f1-2026-12-24)) | new or changed install code (or a hook command line; since v7, step 4 W11, nothing when `CodeChange.install_unchanged` is True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included, in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install, v8: shipped or downloaded); v8: `#` comments, release pages and an `npx` in a loaded file not run at load don't count; v9 (step 4 W15, form continuity): LOW, weight 1, on an update whose forms are only `own`, `prebuilt`, `tool` or `guard` and whose previous release's install code had them all, with the same repository, homepage host and authors (`own`) and tool words (`tool`); v10 (step 4 review): continuity also needs a package tool's arguments (`pip install kx-cli` is not `pip install evil-stealer`) and a prebuilt's source (`repository`, `binary`), a `#` comment in JavaScript ends at the first quote, and "unchanged" is fingerprint v2's (the package.json fields and data files install code names); v11 (ultrareview of #7): continuity reads a tool's constant argument as its value, compares a prebuilt's `config`, and needs no download host the previous release's install code didn't name, and "unchanged" is fingerprint v3's (also what this rule reads without the code naming it: `artifactDownloadUrls`, declared dependencies `npx` runs, a shipped program in another case); v12 (ultrareview of #7): a `#` comment is blanked only where it is one (in JavaScript only a line of a document kept in a multi-line string; in a script not inside quotes), and an `npx` in a loaded file counts when install code calls into the file; v13 (re-review): continuity compares the account a download URL names on a host that serves anyone's files (`github.com/kxorg` is not `github.com/evil`), and a line inside a shell string that spans lines is no comment; never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3); LOW (weight 1) when continued | live: see the round-6 R proposal; v7: 1,033 → 314 reports in the 24-run window; with fingerprint v2 (step 4 review): 372 | `vm-day1`: adds findings only; v7: `baseline-1217` −14 (`esoftplay` follow-ons; −10 was a miscount, corrected in the step 4 review), 0 OSV-labelled |
 | `npm.install-persistence` (v12; v12, fix loop F1: a linear talk-line mask, fingerprint v5's; v11, re-review: scripts read as the loader v3 reads them, fingerprint v4's; v9, step 4 review: "unchanged" is fingerprint v2's, so a changed template the installer copies counts; v10, ultrareview of #7: fingerprint v3's) | new or changed install code (or a hook command line; v6, round 8 R: for the `agent` form any install code, changed or not; v7, round 9 Q4: also for `shell-rc`; since v8, step 4 W12, every form only when `CodeChange.install_unchanged` is not True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, writes an AI agent's configuration user-wide, a shell start-up file or the persistent PATH, or installs system packages; v2 (round 5): a system-package command that JavaScript only prints, returns or keeps in a table doesn't count, an argument list (`spawnSync("sudo", ["apt-get", "install", ...])`) does; v3 (round 5 M): changing the global or system git configuration for a key that runs code or redirects data in every repository (`git config --global core.hooksPath`, `credential.helper`, `url.*.insteadOf`, ...), or writing `~/.gitconfig`; v5 (round 6 S): in JavaScript an agent path or shell start-up file counts only when its value reaches a write (`lang/flow.py`), or the install code runs an installer it cannot read; an agent CLI command kept as data does not count; [below](#install-code-that-changes-the-machine-beyond-the-project-npminstall-persistence-2026-11-09) | MEDIUM (weight 3) | live (reviewed versions with install code): see the round-4 proposal | `vm-day1`: adds findings only |
 | `code.unanalysed` (v1, fix loop F1, `rules/unanalysed.py`, [decision 0038](../decisions/0038-per-package-guards.md)) | a file of the version, its install code or its load code was not read whole (`FileCapabilities.unread`: the analysis raised, the tree is nested past the query depth, its folded strings are over the fold budget, or, since extractor 22 (fix loop F2), its calls' arguments are over the reading budget); also the guard's finding when the version's reading or a Stage 3 rule raised; [below](#fix-loop-f1-2026-12-24) | MEDIUM (weight 3) for a file new or changed in the version, LOW (weight 1) for one the previous release shipped unchanged | not measured (fix loop) | n/a |
 | `npm.install-script-loader` (v3; v3, re-review of the ultrareview of #7: a script line inside a string spanning lines is no comment or message) | a shell, PowerShell or batch install script (run by a hook or started by install code) or a hook command line, comments and messages aside, fetches or decodes code and runs it, or hides it: `curl ... \| sh`, `bash -c "$(curl ...)"`, `base64 -d \| sh`, `/dev/tcp/`, `-EncodedCommand`, `irm ... \| iex`, `iex` of decoded text, `[char]` chains, `-join` reversals, `certutil -urlcache`/`-decode`, `bitsadmin /transfer`, `mshta`, `regsvr32 /i:http`, batch substring chains, code behind 100+ spaces that the hidden-code check skips; only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3); LOW (weight 1) for a download piped into a shell from the package's own site | live: 0 of the 3,716 verdicted versions change (64 have install scripts); 0 fires in a day of 2,044 hooked versions | `vm-day1`: fires on 8 malicious samples, all reported already (one, `@optimystic99/dev-utils@1.0.17`, otherwise only by `npm.install-hook`); 0 of 1,452 benign |
@@ -180,8 +180,8 @@ is the malicious set.
 | `npm.install-script-obfuscated` (v2) | a file an install hook runs (as `install-script-code` reads them, first 256 KiB each) has 20+ javascript-obfuscator `_0x` identifiers (`static.obfuscated`'s test) or, with identifiers renamed, the tool's string-array rotation prologue (`while(!![]){try{const x=parseInt(`). On updates, only an obfuscated file that is new to the install code or changed | HIGH | `vm-day1`: 0 of 1,500 | `vm-day1`: 100 of 3,444 |
 | `code.function-constructor` (v2) | a version's code reaches the Function constructor through `constructor` (extractor v5; v12: a variable's own references only, not called with short constant code). New packages count; on an update, only a form the previous version's code didn't use | MEDIUM (a constructor's constructor, or Node's loader handed over) / LOW (a function literal's otherwise) | `vm-day1`: 2 of 1,500 (both LOW); live: ~3 reports a day | `vm-day1`: 4 of 3,443, all LOW (recall unchanged); live: `txnforge`, `mock-datas-lib` and 3 unreviewed |
 | `code.folded-indicator` (v1, step 4 W5) | a string the version's code builds that exists only after folding (extractor v10: concatenation, escapes, `const` names, `join`, reversed splits, `fromCharCode`, `atob`, `Buffer.from(..).toString()`) matches a Stage 2 pattern (`exfil-endpoint`, `webhook-placeholder`, `hardcoded-ip` at their own severity, `sensitive-path`, or `child_process`) across text that no single literal holds. New packages count; on an update, only an indicator the previous version's code didn't build; [below](#folded-strings-codefolded-indicator-extractor-v10-step-4-w5) | MEDIUM (weight 3) | development slices: 3 of 11,677 tarballs as new packages (2.6 per 10k); replay of 4.03 feed-hours: 0 | DataDog at checkpoint 1 |
-| `code.decoded-payload` (v1, step 4 W20a) | text a file decodes from a literal (base64, hex, character codes, gzip; or folded `atob`/`fromCharCode`/`Buffer.from`) reaches `eval`, `Function`, `vm`, `_compile`, a command runner or `require`, and is a command, a module that does something, or code that does something or names an endpoint, URL, credential path or `npm install` (extractor v13); [below](#stage-3-flows-extractor-v13-v16-step-4-w20) | MEDIUM (weight 3) / HIGH (5) at load in load or install code | development slices: 0 of 11,677 tarballs as new packages; replay of 4.03 feed-hours: 0 | DataDog tuning half (rule level): 7 (3 HIGH), 2 step-3 misses (`math-utils-gava`); with the pipeline +1 |
-| `code.download-exec` (v1, step 4 W20b) | a command runtime code (load code, `bin` targets) hands a runner pipes a download into a shell, runs or makes executable a download it saved, or `npm install`s non-dependencies (extractor v14); only new command texts | MEDIUM (weight 3) | development slices: 2 of 11,677 (an `irm ... \| iex` installer, a CLI's `npm install -g` of itself); replay: 0 | tuning half: 15, 9 step-3 misses (`internallib_*`, `mgc`, `sysverify`, `jsonlogbundler`), all OSV-labelled; with the pipeline +8 |
+| `code.decoded-payload` (v2, fix loop F4: sinks past their written name, parameters, joined chunks, [below](#fix-loop-f4-2026-12-24); v1, step 4 W20a) | text a file decodes from a literal (base64, hex, character codes, gzip; or folded `atob`/`fromCharCode`/`Buffer.from`) reaches `eval`, `Function`, `vm`, `_compile`, a command runner or `require`, and is a command, a module that does something, or code that does something or names an endpoint, URL, credential path or `npm install` (extractor v13); [below](#stage-3-flows-extractor-v13-v16-step-4-w20) | MEDIUM (weight 3) / HIGH (5) at load in load or install code | development slices: 0 of 11,677 tarballs as new packages; replay of 4.03 feed-hours: 0 | DataDog tuning half (rule level): 7 (3 HIGH), 2 step-3 misses (`math-utils-gava`); with the pipeline +1 |
+| `code.download-exec` (v2, fix loop F4: clustered and attached output flags, `\| env sh`, backticks, a `bin` command's `npm` form narrowed, scoped values, [below](#fix-loop-f4-2026-12-24); v1, step 4 W20b) | a command runtime code (load code, `bin` targets) hands a runner pipes a download into a shell, runs or makes executable a download it saved, or `npm install`s non-dependencies (extractor v14); only new command texts | MEDIUM (weight 3) | development slices: 2 of 11,677 (an `irm ... \| iex` installer, a CLI's `npm install -g` of itself); replay: 0 | tuning half: 15, 9 step-3 misses (`internallib_*`, `mgc`, `sysverify`, `jsonlogbundler`), all OSV-labelled; with the pipeline +8 |
 | `code.remote-eval` (v1, step 4 W20c) | network data reaches code that runs it (`eval`, `Function`, `vm`, `_compile`), or a file the same file then loads (extractor v15, `lang/taint.py`) | LOW (weight 1; the replay's one added item, 6 a day, is over the brief's 1 a day for MEDIUM) | development slices: 4 of 11,677 (a rule loader, two hot-reload runtimes, a map worker's script loader); replay: 1 (`@ohos-ports/anyproxy`, as MEDIUM) | tuning half: 17, 3 step-3 misses (`snore-log`; `duckdb-wasm` on Emscripten's own loader); with the pipeline +1 as MEDIUM, 0 as LOW |
 | `code.load-exfil` (v1, step 4 W20d) | at load, in load or install code, the whole environment, a secret-like variable, an identity read or a credential file reaches a network call (extractor v16) | MEDIUM (weight 3) / HIGH (5) to a literal IP, OAST endpoint or webhook | development slices: 8 of 11,677 (telemetry with the host name, API keys sent to their own API, a test agent; all updates); replay: 0 | tuning half: 260 (16 HIGH), 6 step-3 misses, all OSV-labelled; with the pipeline +0 (the six are not read by Stage 3) |
 | `npm.undeclared-package` (v2) | loading the version (its `exports`/`main`/`module`/`browser` entry, `index.js` by default, and the package files those load by a constant relative path, `ecosystems/npm/entry.py`) loads a package at module load (not in a `try`, not inside a function that isn't called in place; extractor v7) that `dependencies`, `peerDependencies`, `optionalDependencies` and `bundleDependencies` don't list and the tarball doesn't ship (Node's modules, paths and the package's own name don't count; on an update, only names the previous version's code didn't load). One evidence item per package (at most 10), which Stage 4's `npm.undeclared.missing` looks up | INFO (weight 0) | `vm-day1`: 3 of 1,500 (v1: 61), none for a name npm lacks; live: 204 of 29,470 versions in 29.2 h (v1: 993) | `vm-day1`: 131 of 3,443 (v1: 669); live: `tailwind-animate-engine@1.0.6` (with Stage 4's lookup: reported) |
@@ -664,8 +664,10 @@ no longer runs at load. The change only turns calls from "at load" to "not at lo
 replay and the DataDog results stand; the hit was judged again with the final code.
 #### `code.shipped-exe-run` (W21c, extractor v18)
 
-(v3, fix loop F2: uses are matched to programs through an index, at most `MAX_PAIRS` pairs a
-version, [below](#fix-loop-f2-2026-12-24).)
+(v4, fix loop F4: `./x` and `process.cwd()` name the package's files, aliased and subscripted
+runners, every command of a command line, a name's claim believed only when the header agrees,
+[below](#fix-loop-f4-2026-12-24). v3, fix loop F2: uses are matched to programs through an
+index, at most `MAX_PAIRS` pairs a version, [below](#fix-loop-f2-2026-12-24).)
 
 **Why.** No rule reads a compiled program. Three tuning-half misses ship one under no
 platform's name and run it: `llm-oracle@1.0.2` copies a 16 MB PE named `Base64Decode.ts` to
@@ -2707,6 +2709,95 @@ test in `tests/lang/test_network_sinks.py` or `tests/rules/test_load_exfil.py`.
 `lang.at_load`'s readings: a file nested past the query depth counts as reaching the network
 (U9-1), and a method's object is read as every value its name holds (U9-2).
 
+## Fix loop F4 (2026-12-24)
+
+Download-exec, decoded payloads, shipped programs and install forms (review of #8: R8-10,
+R8-11, R8-12, R8-24; known issues K-1 and K-6's `code.download-exec` shape). See [decision
+0033, addendum 2026-12-24](../decisions/0033-file-type-vs-contents.md#addendum-2026-12-24-fix-loop-f4-a-programs-name-claims-only-what-its-header-agrees-with)
+and [decision 0035, addendum 2026-12-24 (F4)](../decisions/0035-install-code-change-not-state.md#addendum-2026-12-24-fix-loop-f4-command-starts-bin-installs-and-scoped-commands).
+`EXTRACTOR_VERSION` 24; `code.decoded-payload` v2, `code.download-exec` v2,
+`code.shipped-exe-run` v4, `npm.install-download` v15. Each case was reproduced at `87f2267`
+(this loop's F3, on top of `2359a3a`) by a test in `tests/lang/test_payloads.py`,
+`tests/ecosystems/npm/test_download_exec.py`, `test_shipped_exe.py` or
+`test_install_download.py`: 70 of those files' tests fail there (45 new cases, the `bin`
+evidence label, 24 version pins), and the benign twins pass there and here.
+
+- **Sinks and runners past their written name (R8-10, R8-12; `lang/callee.py`).** The sink
+  query of `decoded_payloads` and the call query of `program_uses` matched a callee only as an
+  identifier or a `.name`. They now also read the indirect call `(0, eval)(...)` (bundlers and
+  obfuscators write it), a constant subscript (`global["eval"]`, `cp["spawn"]`; on the global
+  object also a folded key: `globalThis["ev" + "al"]`), `[].constructor.constructor(...)` (the
+  Function constructor) and aliases: a name the file gives a sink (`const E = eval`, `let r; r
+  = cp.spawn`, an alias of an alias, three deep) or a destructured key renamed (`const {
+  runInThisContext: r } = require("vm")`, `{ spawn: go }`). Aliases are found by name over the
+  whole file, not by scope; each such call is still only a candidate, read as before (a
+  decoded payload, a shipped program's path).
+- **A payload passed in as a parameter (R8-10).** A name in a sink's argument that is a plain
+  parameter of the innermost function declaring it, and that function has a name its calls
+  use (`function run(p) { eval(atob(p)) }`, `const run = (p) => ...`), is followed to the
+  arguments its call sites give it: at most `MAX_CALL_SITES` (8), long string literals first
+  (a cap chooses, decision 0038), so 20,000 decoy calls ahead of or after the encoded one
+  don't hide it. The enclosing function is found by byte ranges in an index of the file's
+  parameters, not by climbing `parent` (tree-sitter computes each parent from the root: sinks
+  nested 3,000 deep took 48 s with a climb; 2.6 s now, against 2.0 s at `87f2267`).
+- **Base64 in short chunks (R8-10).** Reading 2 tried only literals of at least 32 characters,
+  so a payload cut into 20-character chunks and joined (`[...].join("")`, `"..." + "..."`,
+  through a `const` array) for a decoder of the file's own was never decoded. A `join` call or
+  the outermost `+` of a chain in a sink's argument is now folded and read as one literal
+  when it reads as encoded data.
+- **Output flags (R8-11, `code.download-exec` v2).** `OUTPUT` needed whitespace and exactly
+  `-o`/`-O`/`--output`, and ` >`: `curl -sLo P`, `curl -fsSLo P`, `wget -qO P`, `-so P`,
+  `-o/tmp/x` (a value attached when it starts like a path) and `curl u>/tmp/x` are read now.
+  The pipe form reads an `env` before the interpreter (`| env bash`, `| /usr/bin/env -i sh`),
+  and the substitution form a backtick (``sh -c "`curl ...`"``, ``eval `wget -qO- ...` ``).
+  Still no form: `-sSLO` (curl's remote name) then `tar`, `2>/dev/null`, `2>&1`, `echo
+  `curl ...``.
+- **A `bin` command's `npm install` (R8-24).** The `npm` form reused install-download's test on
+  `bin` commands, where installing tooling into the user's project is what a scaffolder does
+  (`npx tw-setup init` -> `npm install -D tailwindcss postcss autoprefixer`). For a command
+  only in a `bin` file (not loaded), it now needs `-g`/`--global`/`--location=global` or a spec
+  from outside the registry (`REMOTE_SPEC`: a URL, a git or hosted-git spec, GitHub's
+  `owner/repo`). The same command in the code loading the package still counts. Evidence says
+  `[npm, bin]` for such a command, not `at load`.
+- **Commands scoped to their variable (K-6, `testbud@73.6.3`).** On the held-out slice
+  `code.download-exec` fired on a warning message (`refusing to run ... It feeds "rm -rf /",
+  "curl ... | sh" ... to your hook`): `run_commands` gave a runner's named command every text
+  any variable of that name got anywhere in the file, and a bundle reuses names across
+  functions. A value now counts only when it is given to the same variable as the call's
+  (`at_load._Scopes`: the innermost function whose parameters or own body declare the name,
+  or the file; blocks are not scopes, which only keeps more). A parameter's texts come from
+  its callers, as the wrapper reading (`run(cmd)`) already gave them, and since F4 also from a
+  method's callers (`shell.run(cmd)`, `run: (cmd) => ...`), which only the accidental
+  file-wide reading caught before. A name too deep to scope (`MAX_SCOPE_CLIMB`, 512 levels)
+  keeps every value. The tarball itself was not reread (it is under the data directory), so
+  that its runner's argument was a same-named variable of another scope is the reading the
+  test models, not a confirmed one.
+- **Shipped programs (R8-12, `code.shipped-exe-run` v4).** (1) A token written `./decryptor` is
+  a path (install code runs in the package's directory), and `process.cwd()` stands for the
+  package's directory in `program_uses`, so `execSync("./decryptor &")` and `spawn(path.join(
+  process.cwd(), "decryptor"))` name a program at the package root. (2) Aliased and
+  subscripted runners (above). (3) Every command of a plain-string command line is read for
+  the program it starts (`chmod +x decryptor && ./decryptor` runs it; v3 read only `chmod`
+  and called the program `chmod`'s data), and the plain string is the runner's own argument
+  (`require("child_process").spawn(p)` was read as naming `child_process`, so `p` was data:
+  pre-existing, found while testing). (4) A library's name (`.node`, `.so`, `.dll`, ...)
+  exempts a program only when its header is a library (`util.formats.program_roles`: an ELF
+  shared object without `PT_INTERP`, a Mach-O dylib or bundle, a PE with the DLL flag), a
+  `.exe` only when it is a PE and a `.app/` path only when it is a Mach-O
+  (`CodeChange.program_roles`). An ELF named `svc.exe` or `addon.node` and a PIE named `.node`
+  count; a header too short to tell (a partial read's 512-byte head before a fat Mach-O's
+  first slice) believes no claim.
+- **Install hooks with environment assignments (K-1, `npm.install-download` v15).** `_START`
+  allowed only `sudo` before the tool, so `PLAYWRIGHT_DOWNLOAD_HOST=<url> npx playwright
+  install`, `npm_config_<x>_binary_host=<url> prebuild-install` and `CI=1 npx <package>`
+  matched no form. It now also allows up to 8 of `NAME=value` (bare, quoted), `env [-flags]`
+  and `cross-env`. `echo CI=1 npx x` is still an argument, not a command.
+
+Not measured on live data (the fix loop runs no replay). Expected effect: recall-side for
+R8-10, R8-11, R8-12 and K-1 (shapes no benign twin in the tests matches); R8-24 and K-6 each
+remove one benign shape seen in W24 (`create-wiringkit`-like scaffolders that install
+tooling, `testbud`).
+
 ## Known limits
 
 - Stage 3 flows after fix loop F3: `_Names` reads a name's bindings file-wide (not by scope),
@@ -2760,11 +2851,8 @@ test in `tests/lang/test_network_sinks.py` or `tests/rules/test_load_exfil.py`.
 - `npm.install-download` continuity (v11) reads a constant only within one file and only a
   plain string (`const PKG = "..."`); a value built at run time, read from another file or
   from data stays a placeholder, and a host built at run time (`https://${host}/...`) is no
-  download host. A hook command with an environment assignment before the tool
-  (`PLAYWRIGHT_DOWNLOAD_HOST=<url> npx playwright install`, `npm_config_kx_binary_host=<url>
-  prebuild-install`) is not read as the tool at all (`_START`), so neither the form nor its
-  host is seen; recorded by the ultrareview of #7, not fixed (a detection change, not
-  continuity).
+  download host. (A hook command with an environment assignment before the tool is read as
+  the tool since v15, fix loop F4; the assigned host itself is not compared by continuity.)
 - Recursive tree helpers other than `lang.effects.guard_only` may raise `RecursionError`
   on code nested about 1,000 deep; Stages 2 and 3 have no per-version guard for it (step 4
   review, not fixed).
@@ -2774,7 +2862,10 @@ test in `tests/lang/test_network_sinks.py` or `tests/rules/test_load_exfil.py`.
   decoded (Stage 2's `static.encoded-blob` and `static.disguised-file` read those bytes). A
   program under a platform word (`bin/linux/x`) is assumed to be a platform build, so a
   payload placed there is missed. WebAssembly, shared libraries and addons are not programs
-  here (`static.silent-native-load` reads addons).
+  here (`static.silent-native-load` reads addons); since v4 a file named as one counts unless
+  its header agrees. Aliases are read by name file-wide (`lang.callee`), and a runner reached
+  through `.call`/`.apply`, a property of an object (`tools.run = cp.spawn`) or a key built at
+  run time on an object other than the global one is still missed.
 - `code.agent-config-write` (step 4 W21a) reads code that runs at load: a command-line tool's
   `setup` command, a function nothing at load calls, or a write in install code
   (`npm.install-persistence`'s `agent` form) is not this rule. Targets are matched by the
@@ -2787,7 +2878,10 @@ test in `tests/lang/test_network_sinks.py` or `tests/rules/test_load_exfil.py`.
 - The four Stage 3 flows (step 4 W20) read one file at a time. `code.decoded-payload` decodes
   a literal or what `Folder` folds (a `const`, a `let`/`var` declared once, three names
   deep); a decoder the file defines itself (`const g = h => Buffer.from(h, "hex")` and then
-  `g("...")`, the DataDog pino clones' writer) is not run, so its text is not decoded.
+  `g("...")`, the DataDog pino clones' writer) is not run, so its text is not decoded. Since
+  v2 (fix loop F4) a parameter is followed only for a function called by its name (not a
+  method, a callback or a function passed on), at most 8 call sites; `eval.call(null, x)` and
+  a sink kept in an object property are not sinks.
   `code.download-exec` reads command text a runner is given; a download done in JavaScript
   (`https.get` of a zip, `AdmZip`, then `execSync("node x.js")`: `magala`) is not a command.
   `code.remote-eval` and `code.load-exfil` follow values at most `MAX_HOPS` bindings, through

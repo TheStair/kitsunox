@@ -19,11 +19,14 @@ is given:
 
 The strings are the literals in the argument (string and template text), with a variable
 followed to the values the file gives it (`const`/`let`/`var` and assignments, `MAX_HOPS`
-deep); `__dirname`, `__filename` and `import.meta` stand for the package's own directory and
-are kept as the marker `PACKAGE_DIR`. Identifiers written with escapes
-(`f\u0073.copyFileSync(m\u006fdelFilePath, ...)`, `llm-oracle`) are read as JavaScript reads
-them. Stage 3's `code.shipped-exe-run` compares the strings with the paths of the programs the
-package ships. Nothing runs: tree-sitter parses the file.
+deep); `__dirname`, `__filename`, `import.meta` and `process.cwd()` (install code runs in the
+package's directory; fix loop F4) stand for the package's own directory and are kept as the
+marker `PACKAGE_DIR`. A runner or copy call is found by its callee's name, and since fix loop F4
+(R8-12, `lang.callee`) also through an alias (`const run = cp.spawn`, `{ spawn: run }`), a
+constant subscript (`cp["spawn"]`) or an indirect call (`(0, cp.spawn)`). Identifiers written
+with escapes (`f\u0073.copyFileSync(m\u006fdelFilePath, ...)`, `llm-oracle`) are read as
+JavaScript reads them. Stage 3's `code.shipped-exe-run` compares the strings with the paths of
+the programs the package ships. Nothing runs: tree-sitter parses the file.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ from typing import Final
 import tree_sitter as ts
 
 from kitsunox.lang.at_load import COMMAND_RUNNERS, load_reach
+from kitsunox.lang.callee import aliases, callee_name
 from kitsunox.lang.cursor import cursor
 from kitsunox.lang.work import Work
 
@@ -55,9 +59,11 @@ MAX_STRINGS: Final = 32  # strings kept per call
 MAX_STRING_CHARS: Final = 200
 MAX_VALUES: Final = 8  # values one variable is given that are followed
 _PACKAGE_NAMES: Final = frozenset({"__dirname", "__filename"})
+_CALLED: Final = COMMAND_RUNNERS | COPY_CALLS | WRITE_CALLS
 _CALLS_QUERY: Final = """
 (call_expression
   function: [(identifier) @name (member_expression property: (property_identifier) @name)]) @call
+(call_expression function: [(subscript_expression) (parenthesized_expression)] @function) @call
 """
 _VALUES_QUERY: Final = """
 (variable_declarator name: (identifier) @name value: (_) @value)
@@ -102,9 +108,16 @@ def program_uses(
     work = work if work is not None else Work(root.end_byte)
     calls_query, values_query = _queries(language)
     found: list[tuple[str, ts.Node, ts.Node]] = []
+    named = aliases(root, language, _CALLED)
     for _, match in cursor(calls_query).matches(root):
-        name = _name(match["name"][0]).rstrip("0123456789")  # bundlers number imports
         call = match["call"][0]
+        if "name" in match:
+            name = _name(match["name"][0])
+            if match["name"][0].type == "identifier":
+                name = named.get(name, name)
+        else:  # fix loop F4 (R8-12): `cp["spawn"](...)`, `(0, cp.spawn)(...)`
+            name = callee_name(match["function"][0]) or ""
+        name = name.rstrip("0123456789")  # bundlers number imports
         arguments = call.child_by_field_name("arguments")
         given = [c for c in arguments.named_children if c.type != "comment"] if arguments else []
         if not given:
@@ -210,6 +223,10 @@ def _strings(
         if kind in ("function_expression", "arrow_function", "function", "class"):
             continue
         if kind in ("call_expression", "new_expression"):  # the callee names no path
+            if _text(current.child_by_field_name("function")) == "process.cwd":
+                # Install code runs in the package's directory (fix loop F4, R8-12).
+                yield PACKAGE_DIR
+                continue
             arguments = current.child_by_field_name("arguments")
             stack.extend(reversed(arguments.named_children) if arguments is not None else ())
             continue

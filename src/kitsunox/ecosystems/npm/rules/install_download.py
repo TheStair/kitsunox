@@ -120,8 +120,15 @@ SHELL_SUFFIXES: Final = (".sh", ".bash", ".zsh")
 SNIPPET_RADIUS: Final = 70
 
 # Where a command starts: the start of a string or a line, or after `&&`, `||`, `;`, `|`, `(`,
-# `$(`; a sentence naming one ("Install it with: pip install x") doesn't start a command.
-_START: Final = r"(?:^|[\"'`]|&&|\|\||[;|(]|\$\()\s*(?:sudo\s+(?:-\S+\s+)*)?"
+# `$(`; a sentence naming one ("Install it with: pip install x") doesn't start a command. What
+# may come before the tool (v15, fix loop F4, K-1): `sudo`, and environment assignments, bare
+# or through `env` / `cross-env` (`PLAYWRIGHT_DOWNLOAD_HOST=<url> npx playwright install`,
+# `npm_config_<x>_binary_host=<url> prebuild-install`, `CI=1 npx <package>`), at most 8.
+_ASSIGNMENT: Final = r"[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"'`;&|]*)\s+"
+_PREFIX: Final = (
+    r"(?:sudo\s+(?:-\S+\s+)*|(?:env|cross-env(?:-shell)?)\s+(?:-\S+\s+)*|" + _ASSIGNMENT + r"){0,8}"
+)
+_START: Final = r"(?:^|[\"'`]|&&|\|\||[;|(]|\$\()\s*" + _PREFIX
 _URL: Final = r"https?://[^\s\"'`)<>\\|;]+"
 # A download command with a literal URL: curl, wget, PowerShell's web cmdlets and WebClient.
 FETCH_COMMAND: Final = re.compile(
@@ -1213,10 +1220,14 @@ class InstallDownload(BaseRule):
 
     v14 (2026-12-24, fix loop F1): "unchanged" is `funnel.install_fingerprint` v5 (linear
     `util.volatile` masking, a named data file over 1 MiB hashed as it is), and the manifest
-    fields continuity compares are masked the same linear way."""
+    fields continuity compares are masked the same linear way.
+
+    v15 (2026-12-24, fix loop F4, K-1): a command starts after environment assignments too
+    (`_PREFIX`: `X=<url> npx playwright install`, `env CI=1 npx <package>`, `cross-env ...`),
+    which no form matched before."""
 
     id = "npm.install-download"
-    version = 14
+    version = 15
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"

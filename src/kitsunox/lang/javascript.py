@@ -134,7 +134,15 @@ from kitsunox.lang.work import Work
 #    `process.env`, follow a secret under an authorization-like key unless it is in a headers
 #    object, skip a DNS query whose whole name is the secret or identity read, and choose the
 #    sources past `MAX_SOURCES` by kind, load and both ends of the file, not by position.
-EXTRACTOR_VERSION: Final = 23
+# 24 (fix loop F4, 2026-12-24): a sink or runner reached other than by its written name
+#    (`lang.callee`: `(0, eval)`, `global["eval"]`, `[].constructor.constructor`, an alias,
+#    a renamed destructured key) counts for `decoded_payloads` and `program_uses`; a sink's
+#    parameter is followed to its function's call sites, and base64 joined from short chunks
+#    (`[...].join("")`, a `+` chain) is read as one literal; `program_uses` reads
+#    `process.cwd()` as the package's directory; `run_commands` gives a variable only the
+#    values of its own scope (`testbud`'s message given to a `t` of another function was read
+#    as a wrapper's command) and follows a method wrapper's calls (`shell.run(cmd)`).
+EXTRACTOR_VERSION: Final = 24
 
 
 class Extractor:

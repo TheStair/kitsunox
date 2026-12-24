@@ -374,3 +374,29 @@ install code "changed" (more analysis, never less). `FINGERPRINT_VERSION` 5,
 `npm.install-persistence` v12 (its talk-line mask `^\s*` was quadratic too, and blanked the
 newlines before a talk line). Every input `VOLATILE` masked before is masked the same way
 below the bounds (`tests/rules/test_linear_markers.py`).
+
+## Addendum 2026-12-24: Fix loop F4 (command starts, `bin` installs and scoped commands)
+
+Three readings of commands, the first in `npm.install-download` (this decision's rule), the
+others in its runtime sibling `code.download-exec`, which reuses its `npm` test:
+
+- **K-1, `npm.install-download` v15.** A hook command with an environment assignment before
+  the tool (`PLAYWRIGHT_DOWNLOAD_HOST=<url> npx playwright install`,
+  `npm_config_<x>_binary_host=<url> prebuild-install`, `CI=1 npx <package>`) matched no form:
+  `_START` allowed only `sudo`. It now allows up to 8 assignments (bare or quoted), `env` and
+  `cross-env` before the tool. This adds reports only where a form was hidden behind the
+  assignment; "only new or changed install code" still applies, so an unchanged hook that
+  newly matches is not reported until the install code changes. Continuity reads the same
+  forms on the base, so a base with the same hook continues as before.
+- **R8-24, `code.download-exec` v2.** A `bin` command's `npm install -D <names>` is a
+  scaffolder installing tooling into the user's project, not a download the package runs;
+  for a command only in a `bin` file the `npm` form needs a global install or a spec from
+  outside the registry. Install code and load code keep the plain test: a package that
+  installs foreign packages while it is installed or loaded is the `98router` shape.
+- **K-6, extractor v24.** A command named by a variable is given only the values of that
+  variable's own scope (a parameter's from its callers, including a method's), not every
+  value any same-named variable gets in the file: a bundle's warning message was read as a
+  wrapper's command (`testbud`). A name too deep to scope keeps every value, as before.
+
+Not measured on live data (the fix loop runs no replay). Details:
+[stages/ast.md](../stages/ast.md#fix-loop-f4-2026-12-24).

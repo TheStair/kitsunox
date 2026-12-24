@@ -18,7 +18,9 @@ index (`apollo-ms`).
    (`.node`, `.so`, `.so.N`, `.dylib`, `.dll`: loaded, not run) and whose path names no
    platform: no platform word in a directory or the file name (`PLATFORM`:
    `bin/tool-linux-x64`, `win32-x64/tool`), not a Windows program's own name (`*.exe`) and
-   not inside a macOS application bundle (`*.app/`), `PLATFORM_PROGRAM`. A program named for
+   not inside a macOS application bundle (`*.app/`), `PLATFORM_PROGRAM`; since v4 a library's,
+   a Windows program's or a bundle's name counts only when the program's header agrees
+   (`CodeChange.program_roles`, decision 0033's addendum). A program named for
    its platform is one a launcher picks for the machine; the samples' programs are named for
    nothing (`decryptor`, `FILEBOT-MULTI`) or as something else (`Base64Decode.ts`);
 2. the package is not built for some platforms: no `os` or `cpu` field and no platform in its
@@ -28,13 +30,16 @@ index (`apollo-ms`).
    copies or moves it (`copyFile`, `cp`, `rename`, `fs-extra`'s `copy`/`move`, or a write of
    what `readFile` read): the strings of its path argument (`lang.programs`) end with the
    program's path, by a path with a directory (`scripts/decryptor`), a file name with an
-   extension (`Base64Decode.ts`), or a name joined to the package's own directory
-   (`path.join(__dirname, "decryptor")`). A runner whose first argument is a plain string
-   naming another program (`spawnSync("/usr/bin/codesign", ["--verify", binary])`, `chmod`,
-   `file`) hands the shipped program to that program as data, so it doesn't run it there,
-   unless that program is a shell or a launcher that runs its arguments (`LAUNCHERS`: `sh`,
-   `cmd`, `powershell`, `nohup`, `sudo`, `open`, ...). Only a runner's first argument is
-   tested this way (`command_word`, read from the call's text): a path handed to the child in
+   extension (`Base64Decode.ts`), a relative path (`./decryptor`, v4: install code runs in the
+   package's directory), or a name joined to the package's own directory
+   (`path.join(__dirname, "decryptor")`, `process.cwd()`). A runner whose first argument is a
+   plain string naming another program (`spawnSync("/usr/bin/codesign", ["--verify",
+   binary])`, `chmod`, `file`) hands the shipped program to that program as data, so it
+   doesn't run it there, unless that program is a shell or a launcher that runs its arguments
+   (`LAUNCHERS`: `sh`, `cmd`, `powershell`, `nohup`, `sudo`, `open`, ...); since v4 every
+   command of a command line is read (`chmod +x x && ./x` runs `x`). Only a runner's first
+   argument is tested this way (`command_words`, read from the call's text): a path handed
+   to the child in
    its options (`env: {X: path.join(__dirname, "decryptor")}`) still counts.
 
 Only new or changed code counts: on an update, a program whose bytes the previous release
@@ -45,7 +50,7 @@ MEDIUM, weight 3.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
@@ -109,7 +114,13 @@ LAUNCHERS: Final = frozenset(
     }
 )
 # A runner call whose first argument is a plain string: `spawnSync("/usr/bin/codesign", ...)`.
-_COMMAND: Final = re.compile(r"^[^(]*\(\s*([\"'])((?:[^\"'`$\\]|\\.){1,200})\1\s*[,)]")
+_SEPARATOR: Final = re.compile(r"&&|\|\||[;&|\n]")
+# The runner's own arguments: calls its callee is reached through are skipped (v4:
+# `require("child_process").spawn(p)` named `child_process` as the program, so `p` read as
+# that program's data).
+_COMMAND: Final = re.compile(
+    r"^(?:[^(]*\([^()]*\)\s*\??\.)*+[^(]*\(\s*([\"'])((?:[^\"'`$\\]|\\.){1,200})\1\s*[,)]"
+)
 
 
 def platform_package(manifest: Mapping[str, Any], name: str) -> bool:
@@ -117,13 +128,21 @@ def platform_package(manifest: Mapping[str, Any], name: str) -> bool:
     return bool(manifest.get("os") or manifest.get("cpu")) or PLATFORM.search(name) is not None
 
 
-def candidates(path: str) -> bool:
-    """Whether a shipped program at `path` counts (condition 1)."""
-    return (
-        LIBRARY.search(path) is None
-        and PLATFORM.search(path) is None
-        and PLATFORM_PROGRAM.search(path) is None
-    )
+def candidates(path: str, roles: Collection[str] | None = None) -> bool:
+    """Whether a shipped program at `path` counts (condition 1). `roles`: what its header
+    says it is (`CodeChange.program_roles`); since v4 (fix loop F4, R8-12) a library's name
+    exempts it only when it is a library (`.node`, `.so`, `.dll`: a shared object without an
+    interpreter, a dylib or bundle, a DLL), a Windows program's name (`.exe`) only when it is
+    a PE and a macOS bundle's path only when it is a Mach-O. None: the bytes aren't known, so
+    the names are believed (as before v4)."""
+    if PLATFORM.search(path) is not None:
+        return False
+    if LIBRARY.search(path) is not None:
+        return roles is not None and "library" not in roles
+    if (claim := PLATFORM_PROGRAM.search(path)) is not None:
+        needed = "windows" if claim.group().lower() == ".exe" else "macos"
+        return roles is not None and needed not in roles
+    return True
 
 
 def names(strings: Sequence[str], program: str) -> str | None:
@@ -146,11 +165,15 @@ def _tokens(strings: Sequence[str]) -> Iterator[tuple[str, str]]:
     texts = [*parts, "/".join(p.strip("/\\") for p in parts if p.strip("/\\"))]
     for text in texts:
         for token in text.replace("\\", "/").split():
-            token = token.strip("\"'`").removeprefix("./").lstrip("/")
+            token = token.strip("\"'`")
+            # `./decryptor` is a path (v4, fix loop F4, R8-12): install code runs in the
+            # package's directory, so a relative path names a file the package ships.
+            relative = token.startswith("./")
+            token = token.removeprefix("./").lstrip("/")
             if not token:
                 continue
             base = token.rsplit("/", 1)[-1]
-            if "/" in token or "." in base.lstrip(".") or joined_package:
+            if relative or "/" in token or "." in base.lstrip(".") or joined_package:
                 yield text, token.lower()
 
 
@@ -183,20 +206,32 @@ class _Programs:
 def command_word(snippet: str) -> str | None:
     """The program a runner call names in a plain string as its first argument (its first
     word, without directory or `.exe`), or None: the call's text is `ProgramUse.snippet`."""
+    words = command_words(snippet)
+    return words[0] if words else None
+
+
+def command_words(snippet: str) -> list[str]:
+    """The program of each command in a runner call's plain-string first argument: a shell
+    runs `chmod +x decryptor && ./decryptor` as two commands (v4, fix loop F4, R8-12)."""
     match = _COMMAND.match(snippet)
-    if match is None or not (words := match.group(2).split()):
-        return None
-    word = words[0].replace("\\\\", "/").replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return word.removesuffix(".exe")
+    if match is None:
+        return []
+    out = []
+    for command in _SEPARATOR.split(match.group(2)):
+        if words := command.split():
+            word = words[0].replace("\\\\", "/").replace("\\", "/").rsplit("/", 1)[-1].lower()
+            out.append(word.removesuffix(".exe"))
+    return out
 
 
 def hands_over(item: PathProgramUse, program: str) -> bool:
     """Whether a run call names another program than `program` that doesn't run its
-    arguments (condition 3): then `program` is that program's data."""
-    if item.use.kind != "run" or (word := command_word(item.use.snippet)) is None:
+    arguments (condition 3): then `program` is that program's data. Every command of a
+    command line is read: one that starts `program` or a launcher runs it."""
+    if item.use.kind != "run" or not (words := command_words(item.use.snippet)):
         return False
     base = program.rsplit("/", 1)[-1].lower().removesuffix(".exe")
-    return word != base and word not in LAUNCHERS
+    return all(word != base and word not in LAUNCHERS for word in words)
 
 
 def _scope(change: CodeChange) -> Iterator[PathProgramUse]:
@@ -233,10 +268,15 @@ class ShippedExeRun(BaseRule):
     (`util.formats.program_format`), so copying a `.o` doesn't count. v3 (fix loop F2,
     R8-14): uses are matched to programs through an index of the names that name each
     (`_Programs`), not by testing every pair, and at most `MAX_PAIRS` matching pairs are
-    compared; past them the pair the rule stopped at counts as found."""
+    compared; past them the pair the rule stopped at counts as found. v4 (fix loop F4,
+    R8-12): a relative path (`./decryptor`) and `process.cwd()` name the package's files, a
+    runner reached through an alias or a subscript counts (`lang.programs`), each command of a
+    shell command line is read for the program it starts (`chmod +x x && ./x` runs `x`), and
+    a library's or Windows program's name exempts a program only when its header agrees
+    (`candidates`)."""
 
     id = "code.shipped-exe-run"
-    version = 3
+    version = 4
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Runs or copies a native program it ships"
@@ -245,7 +285,12 @@ class ShippedExeRun(BaseRule):
         manifest, name = change.snapshot.manifest, change.snapshot.ref.name
         if not change.programs or platform_package(manifest, name):
             return ()
-        programs = sorted(p for p in change.programs if candidates(p))
+        roles = change.program_roles
+        programs = sorted(
+            p
+            for p in change.programs
+            if candidates(p, roles.get(p, frozenset()) if roles else None)
+        )
         if not programs:
             return ()
         before = change.programs_before or {}

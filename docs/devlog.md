@@ -2,6 +2,65 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: fix loop F4: download-exec, decoded payloads, shipped programs, install forms
+
+**Stage(s):** Stage 3 (the extractor's `decoded_payloads`, `program_uses`, `run_commands`;
+`code.decoded-payload`, `code.download-exec`, `code.shipped-exe-run`,
+`npm.install-download`).
+**Context:** the review of #8 (R8-10, R8-11, R8-12, R8-24) and known issues K-1 and K-6 (the
+`code.download-exec` shape) listed cheap evasions of three W20/W21 rules (a sink or runner
+reached other than by its written name, a payload passed as a parameter or cut into short
+chunks, `curl -fsSLo`, `./decryptor`, an ELF named `.exe`), a hook form hidden by `CI=1`
+before the tool, and two benign shapes (a scaffolder's `npm install -D` in a `bin`, `testbud`'s
+warning message). Each was reproduced at `87f2267` by a test: 70 tests of the four test files
+fail there (45 new cases, the `bin` evidence label, 24 version pins).
+
+### Decisions
+- **One callee reader** (`lang/callee.py`) for the payload sinks and the program runners:
+  `(0, f)`, a constant subscript (a folded key only on the global object), `constructor`
+  twice, and aliases by name over the file (three deep, renamed destructured keys). Chosen
+  over scoped alias resolution: an alias only adds a candidate call, which the readers still
+  have to decode or match to a shipped program, so file-wide is cheap and noise-safe.
+- **Parameters followed to call sites, long literals first** (cap 8), and the enclosing
+  function found by byte ranges in an index of parameters: the first version climbed
+  `parent` links and took 48 s on 3,000 nested `eval(` (`test_linear_readers`); now 2.6 s
+  (2.0 s at the base).
+- **Short chunks:** a `join` or the outermost `+` in a sink's argument is folded and read as
+  one literal (Stage 2's decoder decides). Inner `+` operands are not refolded.
+- **Output flags:** a short-flag cluster ending in `o`/`O`, `-o` with a path attached, `>`
+  with no space (not `2>` or `&>`), `| env sh`, backtick substitution.
+- **`bin` installs (R8-24):** for a command only in a `bin` file the `npm` form needs `-g` or a
+  spec from outside the registry; install and load code keep the plain test.
+- **Scoped command values (K-6):** a runner's named command takes only its own variable's
+  values. To keep what the file-wide reading caught by accident, method wrappers'
+  callers (`shell.run(cmd)`) are now followed too.
+- **Names vs bytes (R8-12, decision 0033 addendum):** a library's, `.exe` or `.app/` name
+  exempts a program only when `program_roles` agrees (ELF `ET_DYN` without `PT_INTERP`, Mach-O
+  dylib/bundle, PE DLL flag; any PE; any Mach-O); a header too short to tell believes no
+  claim.
+- **K-1:** `_START` reads up to 8 assignments, `env` and `cross-env` before the tool.
+
+### Challenges
+- **`require("child_process").spawn(p)` read as handing `p` to `child_process`.**
+  `shipped_exe._COMMAND` took the first parenthesis of the snippet, the `require`'s, so its
+  string was "the program" and the shipped program its data. Found while testing the `.exe`
+  case. **Resolution:** the callee's own calls are skipped (possessively); a test pins it.
+- **`function` is not a node type of this grammar:** the parameter index query built from
+  `FUNCTION_NODES` failed to compile; only kinds the language knows are queried.
+- **The `testbud` tarball was not reread** (it is under the data directory, which this loop
+  doesn't read): the scope fix is the reading of its evidence (a message as a runner's
+  first-argument text) that a test models, not a confirmed cause.
+
+### Open questions / next steps
+- Not measured on live data. The next replay should count `code.download-exec` v2 (R8-24 and
+  K-6 should each remove one W24 benign shape) and `npm.install-download` v15 (K-1 adds forms
+  only on changed install code).
+- Known limits (`docs/stages/ast.md`): aliases by name, no `.call`/`.apply` or object-property
+  sinks, parameters only of functions called by name; `run_commands` still climbs `parent`
+  links (F2's known limit: runner calls nested hundreds deep are slow, the scope climb adds
+  about 20%); `code.download-exec`'s runner query does not read aliased runners (only
+  `program_uses` and the payload sinks do).
+
 ## 2026-12-24: fix loop F3: network sinks and canary
 
 **Stage(s):** Stage 3 (the extractor's flows, `lang/taint.py`; `code.load-exfil`), Stage 2
