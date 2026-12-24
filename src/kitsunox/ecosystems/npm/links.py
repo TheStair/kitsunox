@@ -13,7 +13,10 @@
 - **File keys** (`file_keys`): each role file that is new or changed against the previous
   release's same path, with its fingerprints (`util.sketch`) when it has at least
   `sketch.MIN_TOKENS` tokens, and the strong endpoints it names (`links.endpoint_keys`); plus
-  the endpoints of the hook command lines themselves, under `package.json`.
+  the endpoints of the hook command lines themselves, under `package.json`. A changed file
+  whose path the previous release had also carries that file's keys and publish time
+  (`links.PriorKeys`, fix loop F8, U9-4): the package's own history, for the first-owner
+  test.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from __future__ import annotations
 import posixpath
 import threading
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Final
 
@@ -33,7 +37,13 @@ from kitsunox.ecosystems.npm.install import (
     resolve,
 )
 from kitsunox.ecosystems.npm.packument import is_registry_placeholder
-from kitsunox.stages.links import NEW_PACKAGE_DAYS, FileKeys, ReleaseKeys, endpoint_keys
+from kitsunox.stages.links import (
+    NEW_PACKAGE_DAYS,
+    FileKeys,
+    PriorKeys,
+    ReleaseKeys,
+    endpoint_keys,
+)
 from kitsunox.util import jsonsafe
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.sketch import sketch
@@ -150,17 +160,49 @@ def role_hashes(tree: Mapping[str, bytes]) -> dict[str, str]:
     return {path: sha256_hex(tree[path]) for path in role_files(tree)}
 
 
+@dataclass(frozen=True, slots=True)
+class RoleBase:
+    """A release as a later release's base (`role_base`): its role files' hashes and hook
+    lines' hash (`hooks_hash`), and (fix loop F8, U9-4) each role file's keys with the
+    release's publish time (`prior`, empty without one)."""
+
+    hashes: Mapping[str, str]
+    prior: Mapping[str, PriorKeys] = field(default_factory=dict)
+
+
+def role_base(snapshot: VersionSnapshot | None, tree: Mapping[str, bytes]) -> RoleBase:
+    """`tree` (the release `snapshot`) as a later release's base."""
+    published = snapshot.publish.published_at if snapshot is not None else None
+    prior = {}
+    if published is not None:
+        for path in sorted(role_files(tree)):
+            found = sketch(tree[path])
+            endpoints = endpoint_keys(tree[path])
+            if found.linkable or endpoints:
+                prior[path] = PriorKeys(
+                    published_at=published,
+                    sketch=found if found.linkable else None,
+                    endpoints=endpoints,
+                )
+    return RoleBase(hashes=hooks_hash(tree), prior=prior)
+
+
 def file_keys(
     snapshot: VersionSnapshot,
     tree: Mapping[str, bytes],
-    base: Mapping[str, str] | None,
+    base: Mapping[str, str] | RoleBase | None,
 ) -> list[FileKeys]:
     """The release's new or changed role files as `FileKeys` (`base`: the previous release's
-    `role_hashes`; None for a new package or no base), and its hook command lines' endpoints
-    when those changed. A file of too few tokens keeps its endpoints, without a sketch."""
+    `role_base`, or its `role_hashes` alone; None for a new package or no base), and its hook
+    command lines' endpoints when those changed. A file of too few tokens keeps its
+    endpoints, without a sketch. A changed file carries the base's keys of its path, when the
+    base has them (`RoleBase.prior`)."""
     published = snapshot.publish.published_at
     if published is None:
         return []
+    priors = base.prior if isinstance(base, RoleBase) else {}
+    if isinstance(base, RoleBase):
+        base = base.hashes
     out = []
     for path, role in sorted(role_files(tree).items()):
         content = tree[path]
@@ -180,6 +222,7 @@ def file_keys(
                 role=role,
                 sketch=found if found.linkable else None,
                 endpoints=endpoints,
+                prior=priors.get(path),
             )
         )
     commands = "\n".join(c for _, c in sorted(install_commands(tree).items())).encode()
@@ -217,14 +260,14 @@ class FileKeySink:
         self._lock = threading.Lock()
         self._files: list[FileKeys] = []
 
-    def base(self, tree: Mapping[str, bytes]) -> dict[str, str]:
-        return hooks_hash(tree)
+    def base(self, snapshot: VersionSnapshot, tree: Mapping[str, bytes]) -> RoleBase:
+        return role_base(snapshot, tree)
 
     def __call__(
         self,
         snapshot: VersionSnapshot,
         tree: Mapping[str, bytes],
-        base: Mapping[str, str] | None,
+        base: RoleBase | None,
     ) -> None:
         found = file_keys(snapshot, tree, base)
         if found:

@@ -39,7 +39,11 @@ the run's `as_of` gets a `campaign.*` finding (`rules/campaign.py`) in Stage 4's
 - **endpoint**: a role file names the same strong endpoint as a seed's role file;
 - **first owner**: a code or endpoint key the release's package already had in a release
   published before the seed's links nothing: the seed copied it from that package (a
-  typosquat of the victim's entry file names the victim's own service);
+  typosquat of the victim's entry file names the victim's own service). Since fix loop F8
+  (U9-4) the package's own history says so too: with each changed role file Stage 3 records
+  the same path's file in the previous release (`PriorKeys`, `prior_file`/`prior_key`), so
+  ownership no longer depends on the store still holding (or ever having read) the victim's
+  earlier release;
 - **document frequency**: a code or endpoint key that the store holds (published by A) in at
   least `DF_LIMIT` other packages that are unrelated to the seed (no account key in common with
   the seed's release) and unlabelled (not a seed, and no OSV record covering it by A when the
@@ -111,6 +115,12 @@ _SCHEMA: Final = (
     "CREATE TABLE IF NOT EXISTS endpoint_key ("
     " key INTEGER NOT NULL, file INTEGER NOT NULL, PRIMARY KEY (key, file)) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS endpoint_key_file ON endpoint_key (file, key)",
+    # The same path's file in the release's previous release (fix loop F8, U9-4): its publish
+    # time, sketch and code and endpoint keys, for the first-owner test only.
+    "CREATE TABLE IF NOT EXISTS prior_file ("
+    " file INTEGER PRIMARY KEY, published_at TEXT NOT NULL, sketch BLOB)",
+    "CREATE TABLE IF NOT EXISTS prior_key ("
+    " key INTEGER NOT NULL, file INTEGER NOT NULL, PRIMARY KEY (key, file)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS seed ("
     " package TEXT NOT NULL, version TEXT NOT NULL, source TEXT NOT NULL,"
     " known_at TEXT NOT NULL, retracted_at TEXT, note TEXT NOT NULL DEFAULT '',"
@@ -136,8 +146,20 @@ class ReleaseKeys:
 
 
 @dataclass(frozen=True, slots=True)
+class PriorKeys:
+    """A role file's same path in the release's previous release, published at `published_at`
+    (fix loop F8, U9-4): what the package itself had before, for the first-owner test. Never
+    linked on."""
+
+    published_at: datetime
+    sketch: CodeSketch | None
+    endpoints: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class FileKeys:
-    """One role file as Stage 3 records it (`sketch` None: too few tokens to link on)."""
+    """One role file as Stage 3 records it (`sketch` None: too few tokens to link on;
+    `prior`: the same path in the previous release, when it had one)."""
 
     package: str
     version: str
@@ -146,6 +168,18 @@ class FileKeys:
     role: str
     sketch: CodeSketch | None
     endpoints: tuple[tuple[str, str], ...] = ()
+    prior: PriorKeys | None = None
+
+
+def _code_keys(sketch: CodeSketch | None) -> list[tuple[str, str]]:
+    """A sketch's code keys: the raw hash, the identifier-normalised hash, the bands."""
+    if sketch is None:
+        return []
+    keys = [("sha256", sketch.sha256)]
+    if sketch.ident is not None:
+        keys.append(("ident", sketch.ident))
+    keys.extend(("band", band) for band in sketch.bands())
+    return keys
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,13 +442,7 @@ class LinkStore:
                         "SELECT id FROM file WHERE release = ? AND path = ?", (rid, item.path)
                     ).fetchone()[0]
                 )
-                keys: list[tuple[str, str]] = []
-                if sketch is not None:
-                    keys.append(("sha256", sketch.sha256))
-                    if sketch.ident is not None:
-                        keys.append(("ident", sketch.ident))
-                    keys.extend(("band", band) for band in sketch.bands())
-                for kind, value in keys:
+                for kind, value in _code_keys(sketch):
                     cursor.execute(
                         "INSERT OR IGNORE INTO code_key (key, file) VALUES (?, ?)",
                         (self._key(cursor, kind, value), fid),
@@ -424,6 +452,18 @@ class LinkStore:
                         "INSERT OR IGNORE INTO endpoint_key (key, file) VALUES (?, ?)",
                         (self._key(cursor, kind, value), fid),
                     )
+                if (prior := item.prior) is not None:
+                    blob = prior.sketch.packed() if prior.sketch and prior.sketch.mins else None
+                    cursor.execute(
+                        "INSERT OR IGNORE INTO prior_file (file, published_at, sketch)"
+                        " VALUES (?, ?, ?)",
+                        (fid, _iso(prior.published_at), blob),
+                    )
+                    for kind, value in [*_code_keys(prior.sketch), *prior.endpoints]:
+                        cursor.execute(
+                            "INSERT OR IGNORE INTO prior_key (key, file) VALUES (?, ?)",
+                            (self._key(cursor, kind, value), fid),
+                        )
                 count += 1
         return count
 
@@ -510,7 +550,7 @@ class LinkStore:
                 ]
                 for fchunk in _chunks(files):
                     fmarks = ",".join("?" * len(fchunk))
-                    for table in ("code_key", "endpoint_key"):
+                    for table in ("code_key", "endpoint_key", "prior_key", "prior_file"):
                         cursor.execute(
                             f"DELETE FROM {table} WHERE file IN ({fmarks})",  # noqa: S608
                             tuple(fchunk),
@@ -532,6 +572,7 @@ class LinkStore:
                     "DELETE FROM key WHERE NOT EXISTS (SELECT 1 FROM link_key l WHERE l.key ="
                     " key.id) AND NOT EXISTS (SELECT 1 FROM code_key c WHERE c.key = key.id)"
                     " AND NOT EXISTS (SELECT 1 FROM endpoint_key e WHERE e.key = key.id)"
+                    " AND NOT EXISTS (SELECT 1 FROM prior_key p WHERE p.key = key.id)"
                 )
         return len(doomed)
 
@@ -569,6 +610,8 @@ class LinkStore:
                     "file",
                     "code_key",
                     "endpoint_key",
+                    "prior_file",
+                    "prior_key",
                     "seed",
                 )
             }
@@ -808,6 +851,8 @@ class _Lookup:
         self.as_of = as_of
         self.seeded_packages = frozenset(linker.seeds[sid][0].package for sid in active)
         self._generic: dict[tuple[str, int, int], frozenset[str]] = {}
+        self._history: dict[str, list[tuple[datetime, tuple[int, ...], dict[int, str]]]] = {}
+        self._seed_file_keys: dict[int, frozenset[int]] = {}
 
     def _link(
         self,
@@ -939,12 +984,62 @@ class _Lookup:
         key (`endpoint`) in a release published before the seed's release: the seed copied it
         from `package` (a typosquat or starjacking clone of the victim's entry file, which
         names the victim's own service), so it says nothing about `package` (review fix: the
-        victim linked to its own copy)."""
+        victim linked to its own copy). Since fix loop F8 (U9-4) also from the package's own
+        history (`_had_before`), as the store rarely holds the victim's earlier release."""
         published = self.linker.seeds[seed][0].published_at
         return any(
             name == package and when < published
             for _, name, _, when in self.linker.matches(what, item, seed)
-        )
+        ) or self._had_before(what, item, package, published)
+
+    def _had_before(self, what: str, item: int, package: str, published: datetime) -> bool:
+        """Whether a previous release of `package` published before `published` (a role
+        file's `PriorKeys`, recorded with any release of the package the store holds) had the
+        seed file's code (`what` `code`: an equal hash, or a shared band and Jaccard at least
+        `JACCARD`) or the endpoint key `item` (`endpoint`)."""
+        history = self._prior_files(package)
+        if what == "endpoint":
+            return any(when < published and item in keys for when, _, keys in history)
+        linker = self.linker
+        if item not in self._seed_file_keys:
+            self._seed_file_keys[item] = frozenset(
+                k for k, files in linker.code_keys.items() if item in files
+            )
+        seed_keys = self._seed_file_keys[item]
+        smins = linker.seed_files[item][2]
+        for when, mins, keys in history:
+            if when >= published:
+                continue
+            shared = {keys[k] for k in seed_keys & keys.keys()}
+            if shared - {"band"} or ("band" in shared and jaccard(mins, smins) >= JACCARD):
+                return True
+        return False
+
+    def _prior_files(self, package: str) -> list[tuple[datetime, tuple[int, ...], dict[int, str]]]:
+        """`package`'s prior files: (published, MinHash, key id -> kind), cached."""
+        if package not in self._history:
+            store = self.linker.store
+            rows = store._rows(
+                "SELECT p.file, p.published_at, p.sketch FROM release r JOIN file f"
+                " ON f.release = r.id JOIN prior_file p ON p.file = f.id WHERE r.package = ?",
+                (package,),
+            )
+            keys: dict[int, dict[int, str]] = {}
+            for fid, key, kind in store._in(
+                "SELECT p.file, p.key, k.kind FROM prior_key p JOIN key k ON k.id = p.key"
+                " WHERE p.file IN ({in})",
+                [int(str(r[0])) for r in rows],
+            ):
+                keys.setdefault(int(str(fid)), {})[int(str(key))] = str(kind)
+            self._history[package] = [
+                (
+                    _time(str(when)),
+                    unpack(blob if isinstance(blob, bytes) else None),
+                    keys.get(int(str(fid)), {}),
+                )
+                for fid, when, blob in rows
+            ]
+        return self._history[package]
 
     def _is_generic(self, what: str, item: int, package: str, seed: int) -> bool:
         """Whether the seed file's code (`what` `code`, `item` its file id) or the endpoint key

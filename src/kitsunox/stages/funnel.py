@@ -163,8 +163,8 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # (ultrareview of #7, re-review): `install_fingerprint` v4; 7 (fix loop F1, 2026-12-24):
 # `install_fingerprint` v5, and gate 2 passes a version whose files it couldn't read on its
 # `static.unanalysed` finding (`core.guard`); 8 (fix loop F7, 2026-12-24): `install_fingerprint`
-# v6.
-GATES_VERSION: Final = 8
+# v6; 9 (fix loop F8, 2026-12-24): `install_fingerprint` v7.
+GATES_VERSION: Final = 9
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -355,8 +355,11 @@ InstallSources = Callable[[Tree], Mapping[str, bytes]]
 # data file over `MAX_MASKED_BYTES` (1 MiB) is hashed unmasked. 6 (fix loop F7, 2026-12-24):
 # Stage 3's install files take in more of the files run as code under another name
 # (`code_files`: a binary-looking head, `path.join(__dirname, ...)`, `createRequire`, `node <
-# x`, `cat x | node`, `sh -c 'node x'`, `.JSON`).
-FINGERPRINT_VERSION: Final = 6
+# x`, `cat x | node`, `sh -c 'node x'`, `.JSON`). 7 (fix loop F8, 2026-12-24, U9-6): a string or
+# command names data files by its paths whole and their base names (`_path_names`), no longer
+# by every word: `node dist/postinstall.js` or `node-gyp-build` named the directories `dist` and
+# `build`, so every shipped data file below them was an install input rebuilt each release.
+FINGERPRINT_VERSION: Final = 7
 # package.json fields left out of the fingerprint although install code may read them: ones
 # nearly every release changes and that can't name a download source (the version a download
 # URL is built from is the release's own; dependencies are registry packages, other rules'),
@@ -404,6 +407,8 @@ _NOT_INPUT: Final = re.compile(
     re.IGNORECASE,
 )
 _WORDS: Final = (re.compile(r"[\w$]+"), re.compile(r"[\w$-]+"), re.compile(r"[\w$.-]+"))
+# A path as a string or a command gives it (v7): no quotes, spaces, `=`, `:`, `*`, braces.
+_PATH_TOKEN: Final = re.compile(r"[\w$.@+~/-]+")
 # A string literal in install code (a path is one; an identifier that happens to match a
 # directory's name is not). Possessive and line-bounded: an unclosed quote costs its line.
 _STRING: Final = re.compile(r""""[^"\n]*+"|'[^'\n]*+'|`[^`]*+`""")
@@ -416,8 +421,9 @@ def install_inputs(
     (from the tarball's `package.json`) that the install code (`found`) or the hook and gyp
     commands (`text`) name as a word, or that a tool they run reads (`_TOOL_FIELDS`), other
     than `_VOLATILE_FIELDS`, as field -> JSON; and the shipped data files (not code, not
-    documentation, `_NOT_INPUT`) whose base name or one of whose directories a string literal
-    of the install code or a command names (`_STRING`; an identifier is no path), as
+    documentation, `_NOT_INPUT`) that a string literal of the install code or a command names
+    (`_STRING`; an identifier is no path) by a path, its base name or a directory named whole
+    (since v7 not a directory a longer path passes through: `_path_names`), as
     path -> SHA-256 (`_data_hash`; an omitted file's recorded SHA-256). Both are compared with
     the strings that change with every release masked (`util.volatile`). A cargo-dist
     installer's `artifactDownloadUrls`, a `binary.host`, a
@@ -443,8 +449,7 @@ def _inputs(
         for pattern in _WORDS:
             words.update(pattern.findall(chunk))
     for chunk in [m.group(0) for c in code for m in _STRING.finditer(c)] + commands:
-        for pattern in _WORDS:
-            names.update(pattern.findall(chunk))
+        names.update(_path_names(chunk))
         packages.update(name.lower() for name in _PACKAGE_NAME.findall(chunk))
     programs = {n.lower() for n in names if n.lower().endswith(_PROGRAM_SUFFIXES)}
     texts = code + commands
@@ -469,6 +474,22 @@ def _inputs(
         if _named_data(o.path, found, names, programs)
     )
     return dict(sorted(fields.items())), dict(sorted(data.items())), packages
+
+
+def _path_names(chunk: str) -> set[str]:
+    """The names a string or a command gives files by (v7): each path in it (`_PATH_TOKEN`,
+    `\\` read as `/`, without `.`/`..` parts and empty ones) whole and its base name.
+    `dist/postinstall.js` names `dist/postinstall.js` and `postinstall.js`, not the directory
+    `dist` (U9-6: v2-v6 took every word, so a path's directories named every data file below
+    them); a directory named alone (`"templates"`, `"./assets/"`, `"lib/tpl"`) still names
+    the files below it."""
+    out: set[str] = set()
+    for token in _PATH_TOKEN.findall(chunk.replace("\\", "/")):
+        parts = [p for p in token.split("/") if p not in ("", ".", "..")]
+        if parts:
+            out.add("/".join(parts))
+            out.add(parts[-1])
+    return out
 
 
 def _declared_run(manifest: Mapping[str, Any], packages: set[str]) -> list[str]:
@@ -497,14 +518,25 @@ def _data_hash(path: str, content: bytes) -> str:
 
 
 def _named_data(path: str, found: Mapping[str, bytes], names: set[str], programs: set[str]) -> bool:
-    """Whether a shipped file is a data file a string or command names: its base name or a
-    directory, or (v3) a program's name in any case (`programs`, the `.exe`/`.msi` names,
-    lower case), as `npm.install-download`'s `[exe]` finds it (`exe_runs`)."""
+    """Whether a shipped file is a data file a string or command names (`_path_names`): one
+    of its directories or its base name, or (v7) consecutive parts of its path
+    (`assets/tpl/a.txt` for `assets/tpl`), or (v3) a program's name in any case (`programs`,
+    the `.exe`/`.msi` names, lower case), as `npm.install-download`'s `[exe]` finds it
+    (`exe_runs`)."""
     if path == "package.json" or path in found or language_for(path) is not None:
         return False
     if path.lower().endswith(GYP_SUFFIXES) or _NOT_INPUT.search(path):
         return False
-    return any(part in names or part.lower() in programs for part in path.split("/"))
+    parts = path.split("/")
+    if any(part in names or part.lower() in programs for part in parts):
+        return True
+    lengths = {n.count("/") + 1 for n in names if "/" in n}
+    return any(
+        "/".join(parts[i : i + length]) in names
+        for length in lengths
+        if length <= len(parts)
+        for i in range(len(parts) - length + 1)
+    )
 
 
 def install_fingerprint(

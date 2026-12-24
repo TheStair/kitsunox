@@ -47,7 +47,7 @@ from typing import Final, Literal
 from pydantic import Field
 
 from kitsunox.core.models import Candidate, Change, Finding, Persisted, Severity
-from kitsunox.ecosystems.npm.links import file_keys, hooks_hash, release_keys
+from kitsunox.ecosystems.npm.links import file_keys, release_keys, role_base
 from kitsunox.evaluation.dataset import EvalDataset, EvalSample
 from kitsunox.evaluation.funnel_eval import Decided, decide_row, outcome
 from kitsunox.evaluation.labels import LabelSet
@@ -104,8 +104,8 @@ def sample_keys(files: StaticRules, change: Change, sample: EvalSample) -> Sampl
         files.note("links: files unreadable")
         return SampleKeys(release=release, files=())
     if not isinstance(new, Unavailable):
-        base_hashes = None if isinstance(base, Unavailable) else hooks_hash(base)
-        found = tuple(file_keys(change.new, new, base_hashes))
+        known = None if isinstance(base, Unavailable) else role_base(change.previous, base)
+        found = tuple(file_keys(change.new, new, known))
     missing = change.previous is not None and isinstance(base, Unavailable)
     return SampleKeys(release=release, files=found, base_missing=missing)
 
@@ -259,8 +259,9 @@ class LinkEvaluation(Persisted):
 
 
 # Bumped when what `sample_keys` records changes, so a cached key store is rebuilt. 2 (step 4
-# review fixes): the name also hashes the key code itself (`keys_code`).
-KEYS_VERSION: Final = 2
+# review fixes): the name also hashes the key code itself (`keys_code`). 3 (fix loop F8, U9-4):
+# a changed role file carries its previous release's keys (`PriorKeys`).
+KEYS_VERSION: Final = 3
 # The modules whose code decides a sample's keys: the role files and account keys, the
 # sketch (tokens, `MIN_TOKENS`, `BINS`, `JACCARD`, normalisation), the endpoint keys and the
 # store's `new_like`, and the code that turns a sample into keys (this module).

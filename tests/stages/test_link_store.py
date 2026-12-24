@@ -2,6 +2,7 @@
 document-frequency drop, time order, retention, and Stage 4's campaign pass. Inert fixtures
 only: `example.invalid` hosts, TEST-NET addresses, made-up code."""
 
+import dataclasses
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -33,13 +34,14 @@ from kitsunox.stages.links import (
     Family,
     FileKeys,
     LinkStore,
+    PriorKeys,
     ReleaseKeys,
     Seed,
     endpoint_keys,
     seeds_from_verdicts,
 )
 from kitsunox.stages.review import StoreCampaign
-from kitsunox.util.sketch import sketch
+from kitsunox.util.sketch import JACCARD, jaccard, sketch
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 PAYLOAD = b"""
@@ -386,6 +388,63 @@ def test_a_seed_that_copied_a_package_s_code_never_links_that_package() -> None:
     )
     found.replace_seeds([seed("vicitm", 11)])
     assert found.links([("victim", "1.1.0")], T0 + timedelta(hours=20)) == {}
+
+
+def prior(
+    hours: float, content: bytes = PAYLOAD, endpoints: tuple[tuple[str, str], ...] = ()
+) -> PriorKeys:
+    return PriorKeys(
+        published_at=T0 + timedelta(hours=hours), sketch=sketch(content), endpoints=endpoints
+    )
+
+
+def test_a_victim_owns_what_its_own_previous_release_had() -> None:
+    """U9-4: the store rarely holds the victim's earlier release (only changed role files of
+    releases Stage 3 read, pruned at 90 days), so `_owned_before` found no owner and the
+    victim's next release linked to the typosquat that copied it. The changed file's previous
+    version (`PriorKeys`) is the package's own history: published before the seed with the
+    code (equal or near) or the endpoint, the victim owns it. A previous version published
+    after the seed, or without that code or endpoint (a release taken over to carry the
+    payload), still links."""
+    host = (("ip", "203.0.113.20"),)
+    near = PAYLOAD + b"//v2"
+    assert jaccard(sketch(near).mins, sketch(PAYLOAD + b"//payload").mins) >= JACCARD
+
+    def victim(file_prior: PriorKeys | None) -> LinkStore:
+        clone = code("vicitm", 10, PAYLOAD + b"//payload", endpoints=host)
+        later = code("victim", 20, near, version="1.1.0", endpoints=host)
+        later = dataclasses.replace(later, prior=file_prior)
+        found = store(rel("vicitm", 10), rel("victim", 20, version="1.1.0"), files=[clone, later])
+        found.replace_seeds([seed("vicitm", 11)])
+        return found
+
+    as_of = T0 + timedelta(hours=20)
+    key = ("victim", "1.1.0")
+    assert victim(prior(-2000, PAYLOAD, host)).links([key], as_of) == {}
+    assert victim(prior(-2000, PAYLOAD + b"//old", host)).links([key], as_of) == {}
+    families = {
+        "none": None,
+        "after the seed": prior(12, PAYLOAD, host),
+        "other code": prior(-2000, OTHER),
+    }
+    for why, before in families.items():
+        links = victim(before).links([key], as_of)
+        assert {link.family for link in links[key]} == {"code", "endpoint"}, why
+    # The code was the victim's but the endpoint is new: only the endpoint links.
+    links = victim(prior(-2000, PAYLOAD)).links([key], as_of)
+    assert {link.family for link in links[key]} == {"endpoint"}
+
+
+def test_prune_drops_prior_keys_with_their_file() -> None:
+    old = -24 * (KEY_DAYS + 1)
+    found = store(
+        rel("old-pkg", old),
+        files=[dataclasses.replace(code("old-pkg", old), prior=prior(old - 1, OTHER))],
+    )
+    assert found.counts()["prior_file"] == 1 and found.counts()["prior_key"] > 0
+    assert found.prune(T0) == 1
+    counts = found.counts()
+    assert counts["prior_file"] == 0 and counts["prior_key"] == 0 and counts["key"] == 0
 
 
 # ---- retention -------------------------------------------------------------------------

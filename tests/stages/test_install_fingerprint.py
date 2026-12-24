@@ -442,12 +442,13 @@ def test_a_changed_data_file_the_install_code_names_is_a_change() -> None:
     assert both(later, base) == (True, True)
 
 
-def test_the_gates_and_fingerprint_versions_say_v6() -> None:
+def test_the_gates_and_fingerprint_versions_say_v7() -> None:
     """v3 (ultrareview of #7): the fields, dependencies and programs the install rules read; v4
     (its re-review): scripts are followed past a string that spans lines; v5 (fix loop F1):
     linear masking, big data files hashed as they are; v6 (fix loop F7): Stage 3's install
-    files include more files run as code under another name (`code_files`)."""
-    assert funnel.FINGERPRINT_VERSION == 6 and funnel.GATES_VERSION == 8
+    files include more files run as code under another name (`code_files`); v7 (fix loop F8):
+    data files are named by whole paths and base names."""
+    assert funnel.FINGERPRINT_VERSION == 7 and funnel.GATES_VERSION == 9
 
 
 def test_an_omitted_data_file_the_install_code_names_counts_by_its_recorded_hash() -> None:
@@ -622,3 +623,56 @@ def test_a_shipped_program_named_in_another_case_is_a_change() -> None:
     assert both(lower, base) == (False, False)  # v2 already
     # Another program, or a file of another name, is no input.
     assert both(base | {"bin/other.exe": b"MZ"}, base) == (True, True)
+
+
+# ---- fingerprint v7: names are whole paths and base names (fix loop F8, U9-6) -------------
+
+
+def test_a_directory_in_a_named_path_does_not_sweep_in_its_other_files() -> None:
+    """U9-6: v2-v6 split every string and command into words, so `node dist/postinstall.js`
+    named the directory `dist` and every shipped data file below it (CSS, JSON, fonts) was an
+    install input, rebuilt with each release: "unchanged" never held. `node-gyp-build` named
+    `build` the same way. A path names that file (and its base name), not its directories."""
+    for hook, files, changed in (
+        (
+            "node dist/postinstall.js",
+            {"dist__postinstall.js": SETUP, "dist__style.css": b"a{}", "dist__meta.json": b"{}"},
+            {"dist/style.css": b"a{color:red}", "dist/meta.json": b'{"b": 1}'},
+        ),
+        (
+            "node-gyp-build",
+            {"build__config.json": b"{}", "binding.gyp": b"{'targets': []}"},
+            {"build/config.json": b'{"x": 2}'},
+        ),
+        (
+            "node ./lib/install/run.js",
+            {"lib__install__run.js": SETUP, "lib__data.json": b"{}"},
+            {"lib/data.json": b"[1]"},
+        ),
+    ):
+        base = manifest_tree({}, hook, **files)
+        later = base | changed
+        assert both(later, base) == (True, True), hook
+
+
+def test_a_named_path_still_counts_whole() -> None:
+    """The names v7 keeps (ultrareview of #7, finding 1): a file named by its path or base
+    name, a directory named whole (a string, or the path of a directory), a path through a
+    template or a Windows separator, a glob under a directory."""
+    cases = (
+        (b'require("fs").readFileSync(__dirname + "/conf/kx.json");\n', "conf/kx.json"),
+        (b'require("fs").readFileSync("kx.json");\n', "deep/kx.json"),
+        (b"require('fs').cpSync(`${__dirname}/assets/tpl`, '/tmp/x');\n", "assets/tpl/a.txt"),
+        (b'require("fs").cpSync("assets\\\\tpl", "/tmp/x");\n', "assets/tpl/b.txt"),
+        (b'require("fs").cpSync("./assets/", "/tmp/x");\n', "assets/c.txt"),
+        (b'require("glob").sync("dist/**/*.css");\n', "dist/x/a.css"),
+    )
+    for code, path in cases:
+        base = manifest_tree({}, "node install.js", **{"install.js": code, path: b"a"})
+        assert both(base | {path: b"b"}, base) == (False, False), (code, path)
+    # A hook command names a data file by its path; one of its directories is no name.
+    hook = "node setup.js --config conf/kx.json"
+    files = {"setup.js": SETUP, "conf__kx.json": b"{}", "conf__other.json": b"{}"}
+    base = manifest_tree({}, hook, **files)
+    assert both(base | {"conf/kx.json": b"[]"}, base) == (False, False)
+    assert both(base | {"conf/other.json": b"[]"}, base) == (True, True)

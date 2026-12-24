@@ -435,18 +435,17 @@ LoadEntries = SourcesOf
 MAX_INSTALL_FILE_BYTES: Final = 256 * 1024  # of each install file kept for the diff
 
 
-class LinkSink(Protocol):
+class LinkSink[B](Protocol):
     """Where Stage 3 hands each version it reads for the link store (step 4 W23,
     `stages/links.py`; npm: `ecosystems.npm.links.FileKeySink`). `base` gives what a later
-    version is compared with (its role files' hashes); the call records the version's new or
-    changed role files against its previous release's `base` (None: no base). Must be
-    thread-safe."""
+    version is compared with (its role files' hashes; since fix loop F8 also their keys and
+    the release's publish time, the package's own history for the first-owner test); the
+    call records the version's new or changed role files against its previous release's
+    `base` (None: no base). Must be thread-safe."""
 
-    def base(self, tree: Tree, /) -> Mapping[str, str]: ...
+    def base(self, snapshot: VersionSnapshot, tree: Tree, /) -> B: ...
 
-    def __call__(
-        self, snapshot: VersionSnapshot, tree: Tree, base: Mapping[str, str] | None, /
-    ) -> None: ...
+    def __call__(self, snapshot: VersionSnapshot, tree: Tree, base: B | None, /) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -564,7 +563,7 @@ def analyse_batch(
     threshold: Severity = DEFAULT_THRESHOLD,
     salt: bytes = TEST_SALT,
     mode: FunnelMode = "shadow",
-    links: LinkSink | None = None,
+    links: LinkSink[Any] | None = None,
 ) -> PackageBatch:
     """Run Stage 3 on a batch. Each version is compared with its `change.previous` (the base,
     or an earlier version in the batch), so a capability is attributed to the version that
@@ -588,7 +587,7 @@ def analyse_batch(
     ecosystem = Ecosystem(install_entries, load_entries, code_files)
     readings: dict[str, Reading] = {}
     unavailable: set[str] = set()
-    link_bases: dict[str, Mapping[str, str]] = {}
+    link_bases: dict[str, Any] = {}
 
     def load(snapshot: VersionSnapshot) -> None:
         tree = trees(snapshot)
@@ -605,7 +604,7 @@ def analyse_batch(
             unavailable.add(snapshot.ref.version)
             return
         if links is not None:
-            _link_base(links, link_bases, snapshot.ref.version, tree)
+            _link_base(links, link_bases, snapshot, tree)
 
     if batch.base is not None:
         load(batch.base)
@@ -686,17 +685,17 @@ def analyse_batch(
                 raise
             except Exception:  # noqa: S110 - the link store misses this version, nothing else
                 pass
-            _link_base(links, link_bases, snapshot.ref.version, tree)
+            _link_base(links, link_bases, snapshot, tree)
     return batch.model_copy(update={"versions": tuple(updated)})
 
 
 def _link_base(
-    links: LinkSink, bases: dict[str, Mapping[str, str]], version: str, tree: Tree
+    links: LinkSink[Any], bases: dict[str, Any], snapshot: VersionSnapshot, tree: Tree
 ) -> None:
-    """`links.base(tree)` kept as `version`'s; a tree whose keys can't be read has none (a
-    later version is then compared with no base: all its role files count as new)."""
+    """`links.base(snapshot, tree)` kept as the version's; a tree whose keys can't be read has
+    none (a later version is then compared with no base: all its role files count as new)."""
     try:
-        bases[version] = links.base(tree)
+        bases[snapshot.ref.version] = links.base(snapshot, tree)
     except PASS_THROUGH:
         raise
     except Exception:  # noqa: S110 - `core.guard`: one package never fails the stage
@@ -803,7 +802,7 @@ def ast_run(
     workers: int = 8,
     salt: bytes = TEST_SALT,
     mode: FunnelMode = "shadow",
-    links: LinkSink | None = None,
+    links: LinkSink[Any] | None = None,
 ) -> tuple[PackageBatch, ...]:
     """Stage 3 over a run that Stage 2 has processed: reads `static.jsonl`, writes `ast.jsonl`
     (the same batches in the same order, with Stage 3 findings and decisions, gate 3's
@@ -847,7 +846,7 @@ def record_ast(
     workers: int = 8,
     client: httpx.Client | None = None,
     mode: FunnelMode = "shadow",
-    links: LinkSink | None = None,
+    links: LinkSink[Any] | None = None,
 ) -> tuple[PackageBatch, ...]:
     """Stage 3 on a run Stage 2 has processed (`mode`: the funnel's, `ast_run`; `links`: the
     link store's writer, which the caller empties into the store). Tarballs come

@@ -105,6 +105,7 @@ from kitsunox.ecosystems.npm.rules.install_shapes import URL, _home_host, _own_k
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts, snippet
 from kitsunox.lang.javascript import (
     Capability,
+    ExportReach,
     handed_to_runner,
     language_for,
     local_paths,
@@ -496,7 +497,7 @@ def downloads(
             network,
             at_load=at_load.get(path, ()) if at_load is not None and loaded_only else None,
             exe=lambda word: exe_runs(word, shipped, texts),
-            called=_once(_called(path, install_files, texts)),
+            called=_called(path, install_files, texts),
         )
 
     urls = manifest.get("artifactDownloadUrls")  # cargo-dist's installer downloads these
@@ -594,11 +595,11 @@ def _npx_at_load(line: int, package: str, at_load: Sequence[tuple[int, str]]) ->
     return any(0 <= line - start <= 3 or runner.search(text) for start, text in at_load)
 
 
-def _once(test: Callable[[], bool]) -> Callable[[], bool]:
-    """`test`, run at most once (`called_into` parses the install files)."""
-    result: list[bool] = []
+def _once[T](test: Callable[[], T]) -> Callable[[], T]:
+    """`test`, run at most once (`called_exports` parses the install files)."""
+    result: list[T] = []
 
-    def once() -> bool:
+    def once() -> T:
         if not result:
             result.append(test())
         return result[0]
@@ -608,19 +609,59 @@ def _once(test: Callable[[], bool]) -> Callable[[], bool]:
 
 def _called(
     path: str, install_files: Mapping[str, bytes], texts: Mapping[str, str]
-) -> Callable[[], bool]:
-    return lambda: called_into(path, install_files, texts)
+) -> Callable[[int], bool]:
+    """Whether install code may run the code at an offset of `texts[path]` by calling into
+    the loaded file `path` (v12; v16, K-3: only the exports it calls, `called_exports`, and
+    what they can reach, `lang.javascript.ExportReach`)."""
+    exports = _once(lambda: called_exports(path, install_files, texts))
+    reach = _once(lambda: _reach(path, install_files, texts))
+
+    def at(offset: int) -> bool:
+        called = exports()
+        if called is None:
+            return True
+        if not called:
+            return False
+        found = reach()
+        text = texts.get(path, "")
+        return found is None or found.reached(len(text[:offset].encode("utf-8")), called)
+
+    return at
+
+
+def _reach(
+    path: str, install_files: Mapping[str, bytes], texts: Mapping[str, str]
+) -> ExportReach | None:
+    """`path`'s `ExportReach`, None when offsets in its text are not its bytes', or when it
+    loads itself (`import * as self from "./x.js"` reaches its exports by any name)."""
+    data, text, language = install_files.get(path), texts.get(path), language_for(path)
+    if data is None or text is None or language is None:
+        return None
+    if len(text.encode("utf-8")) != len(data):
+        return None
+    if any(resolve(path, s, install_files) == path for s in local_paths(data, language)):
+        return None
+    return ExportReach(data, language)
 
 
 def called_into(path: str, install_files: Mapping[str, bytes], texts: Mapping[str, str]) -> bool:
-    """Whether install code may call into the loaded install file `path` (v12): another install
-    file loads it (`lang.javascript.local_paths`, `install.resolve`) other than only for its
-    top-level code (`_only_loads`). Unknown counts as called: a load by a path built at run
-    time (`path.join`, a `+` of strings), a dynamic `import()`, a re-export, the module handed
-    on (`module.exports = require(...)`, `f(require(...))`). Over-inclusive on purpose: a call
-    of any export, or a use of the module in a function never called, counts too. A file no
-    JavaScript install file loads (one a script runs as a program, `node lib/x.js`) is not
-    called into; what runs then is its top level."""
+    """Whether install code may call into the loaded install file `path` at all (v12): any
+    export, or one it can't tell (`called_exports`)."""
+    return called_exports(path, install_files, texts) != frozenset()
+
+
+def called_exports(
+    path: str, install_files: Mapping[str, bytes], texts: Mapping[str, str]
+) -> frozenset[str] | None:
+    """The exports of the loaded install file `path` that other install files may call (v16,
+    K-3; v12 asked only whether they call any): `require("./x").start()`, `x.start()` on a
+    bound module, a destructured or imported `start` used again (`_called_names`). Empty:
+    only loaded for its top-level code (`_only_loads`). None (any): a load by a path built at
+    run time (`path.join`, a `+` of strings), a dynamic `import()`, a re-export, the module
+    handed on (`module.exports = require(...)`, `f(require(...))`), indexed or iterated, a
+    rest pattern, `default`. A file no JavaScript install file loads (one a script runs as a
+    program, `node lib/x.js`) is not called into; what runs then is its top level."""
+    names: set[str] = set()
     for importer, data in sorted(install_files.items()):
         language = "javascript" if virtual_path(importer) else language_for(importer)
         if importer == path or language is None:
@@ -629,9 +670,12 @@ def called_into(path: str, install_files: Mapping[str, bytes], texts: Mapping[st
             s for s in local_paths(data, language) if resolve(importer, s, install_files) == path
         ]
         text = texts.get(importer) or data.decode("utf-8", "replace")
-        if any(not _only_loads(text, specifier) for specifier in specifiers):
-            return True
-    return False
+        for specifier in specifiers:
+            found = _called_names(text, specifier)
+            if found is None:
+                return None
+            names |= found
+    return frozenset(names)
 
 
 _ID: Final = r"[A-Za-z_$][\w$]*"
@@ -652,6 +696,10 @@ _BOUND_IMPORT: Final = re.compile(
 _REQUIRE_END: Final = re.compile(r"\A\s*\)[ \t]*(?:;|\}|\Z|\n(?=\s*(?:[}]|(?!in\b)" + _ID + r")))")
 # After a `require("./x"` bound to a name: its `)`, not called, read or tagged.
 _BOUND_END: Final = re.compile(r"\A\s*\)(?!\s*(?:[.(\[`]|\?\.))")
+# After a `require("./x"`: its `)` and one of its exports read (v16).
+_REQUIRE_MEMBER: Final = re.compile(r"\A\s*\)\s*\??\.\s*(" + _ID + r")")
+# After a use of a bound module: one of its exports read (v16).
+_MEMBER: Final = re.compile(r"\s*\??\.\s*(" + _ID + r")")  # `match(text, pos)`: no `\A`
 _LOOKBACK: Final = 400
 
 
@@ -660,9 +708,21 @@ def _only_loads(text: str, specifier: str) -> bool:
     top-level code: a bare `require`/`import` statement, or names bound to the module that
     `text` never uses again (`_BOUND_REQUIRE`, `_BOUND_IMPORT`). No such place (the path built
     at run time) is not only loading (v12)."""
+    return _called_names(text, specifier) == frozenset()
+
+
+def _called_names(text: str, specifier: str) -> frozenset[str] | None:
+    """The exports of the module `specifier` names that `text` may call (v16, K-3): empty when
+    every place only loads it (`_only_loads`); the name `x` of `require("./m").x`, of
+    `m.x` for a bound `m` (every use of `m` must read a plain name), or of a destructured or
+    imported `x` (`{ x }`, `{ x: y }`, `{ x as y }`) whose local name is used again. None
+    (any export): no place names it as a quoted string (built at run time), the module
+    handed on, called, indexed or tagged, a binding not read here (a nested or rest pattern),
+    and `default` (CommonJS interop: the whole module)."""
     places = list(re.finditer(r"([\"'`])" + re.escape(specifier) + r"\1", text))
     if not places:
-        return False
+        return None
+    names: set[str] = set()
     for place in places:
         start = max(0, place.start() - _LOOKBACK)
         # `\A` is the file's start: a window cut from inside the file starts with a stop.
@@ -670,36 +730,61 @@ def _only_loads(text: str, specifier: str) -> bool:
         after = text[place.end() : place.end() + _LOOKBACK]
         if _BARE_IMPORT.search(before):
             continue
-        if _BARE_REQUIRE.search(before) and _REQUIRE_END.match(after):
+        bare = _BARE_REQUIRE.search(before)
+        if bare and _REQUIRE_END.match(after):
             continue
         bound = _BOUND_REQUIRE.search(before)
+        if (bare or bound) and (member := _REQUIRE_MEMBER.match(after)):
+            names.add(member.group(1))  # `require("./x").start(...)`: the result is bound
+            continue
         if bound is not None and not _BOUND_END.match(after):
-            return False
+            return None
         bound = bound or _BOUND_IMPORT.search(before)
-        names = _bound_names(bound.group(1)) if bound is not None else None
-        if bound is None or not names:
-            return False
+        pairs = _bound_pairs(bound.group(1)) if bound is not None else None
+        if bound is None or not pairs:
+            return None
         declared_at = place.start() - (len(before) - bound.start())
         rest = text[:declared_at] + " " * (place.end() - declared_at) + text[place.end() :]
-        if any(re.search(r"(?<![\w$./])" + re.escape(n) + r"(?![\w$])", rest) for n in names):
-            return False
-    return True
+        for key, local in pairs:
+            uses = list(re.finditer(r"(?<![\w$./])" + re.escape(local) + r"(?![\w$])", rest))
+            if key is not None:
+                if uses:
+                    names.add(key)
+                continue
+            for use in uses:
+                member = _MEMBER.match(rest, use.end())
+                if member is None:
+                    return None  # the module itself handed on, called or indexed
+                names.add(member.group(1))
+    return None if "default" in names else frozenset(names)
 
 
-def _bound_names(binding: str) -> list[str] | None:
-    """The local names a `require` or `import` binding gives (`x`, `{ a, b: c, d = 1 }`,
-    `* as x`, `{ a, b as c }`, `x, { a }`); None when one can't be read (a nested pattern)."""
-    names = []
-    for part in re.split(r"[,{}]", binding):
-        part = part.split("=")[0].strip()
-        part = re.split(r"\s+as\s+|:", part)[-1].strip().removeprefix("...").strip()
-        part = re.sub(r"^(?:\*\s*as\s+|type\s+)", "", part).strip()
+def _bound_pairs(binding: str) -> list[tuple[str | None, str]] | None:
+    """What a `require` or `import` binding gives, as (export, local name): `(None, x)` for
+    the whole module (`x`, `* as x`), `("a", "b")` for `{ a: b }` / `{ a as b }`, and
+    `{ a = 1 }` too; None when one can't be read (a nested or rest pattern, a computed key)."""
+    out: list[tuple[str | None, str]] = []
+    head, _, braced = binding.partition("{")
+    for part in head.split(","):
+        part = re.sub(r"^\s*\*\s*as\s+", "", part).strip()
         if not part:
             continue
         if not re.fullmatch(_ID, part):
             return None
-        names.append(part)
-    return names
+        out.append((None, part))
+    if braced:
+        inner, _, tail = braced.partition("}")
+        if tail.strip():
+            return None
+        for part in inner.split(","):
+            part = re.sub(r"^\s*type\s+", "", part.split("=")[0]).strip()
+            if not part:
+                continue
+            match = re.fullmatch(r"(" + _ID + r")(?:\s*(?::|\s+as\s+)\s*(" + _ID + r"))?", part)
+            if match is None:
+                return None  # `...rest`, a nested pattern, a string key
+            out.append((match.group(1), match.group(2) or match.group(1)))
+    return out
 
 
 def _text_downloads(
@@ -712,7 +797,7 @@ def _text_downloads(
     *,
     at_load: Sequence[tuple[int, str]] | None = None,
     exe: Callable[[str], bool] = lambda _: True,
-    called: Callable[[], bool] = lambda: True,
+    called: Callable[[int], bool] = lambda _: True,
 ) -> list[Found]:
     runs = _runs(path, data, text)
     found: list[Found] = []
@@ -759,9 +844,9 @@ def _text_downloads(
         if (
             at_load is not None
             and not _npx_at_load(text.count("\n", 0, match.start()) + 1, package, at_load)
-            and not called()
+            and not called(match.start(1))
         ):
-            continue  # v8: only loaded, not run at load; v12: and never called into
+            continue  # v8: only loaded, not run at load; v12/v16: and not reached by a call
         form = "guard" if package.lower().split("@")[0] in GUARDS else "npx"
         if form == "npx" or GUARDS_COUNT:
             add(form, match)
@@ -1059,12 +1144,20 @@ def prebuilt_source(manifest: Mapping[str, Any]) -> tuple[str | None, str, str]:
     declared `repository` (or `binary.host`), `node-pre-gyp` from `binary` (`host`,
     `remote_path`, `package_name`); v11 also `config`, which `prebuild-install` reads too
     (the fields `funnel._TOOL_FIELDS` hashes), each with the strings that follow the release
-    masked (`util.volatile`), as the install fingerprint compares them."""
+    masked (`util.volatile`), as the install fingerprint compares them. v16 (fix loop F8,
+    U9-10): the repository without its commit-ish (`#v1.0.1`, `#main`), which names no
+    download source: `prebuild-install` builds its URL from the owner and name, and a
+    non-GitHub repository pinned to the release's tag broke continuity. The rest of the URL
+    is compared as it is (masking it would read an owner whose name looks like a hash as
+    any other)."""
 
     def field(key: str) -> str:
         return masked(json.dumps(manifest.get(key), sort_keys=True, default=str))
 
-    return repository_url(manifest), field("binary"), field("config")
+    repository = repository_url(manifest)
+    if repository is not None:
+        repository = repository.split("#", 1)[0]
+    return repository, field("binary"), field("config")
 
 
 def continued(change: CodeChange, found: Sequence[Found]) -> bool:
@@ -1224,10 +1317,19 @@ class InstallDownload(BaseRule):
 
     v15 (2026-12-24, fix loop F4, K-1): a command starts after environment assignments too
     (`_PREFIX`: `X=<url> npx playwright install`, `env CI=1 npx <package>`, `cross-env ...`),
-    which no form matched before."""
+    which no form matched before.
+
+    v16 (2026-12-24, fix loop F8): (1) K-3: an `npx` in a file the install code only loads
+    counts when install code calls the export it is in, or one that can reach it
+    (`called_exports`, `lang.javascript.ExportReach`), no longer whenever install code calls
+    any export: `spaces.start()` doesn't run `stop`'s `npx`. What can't be decided (a
+    computed name, the module handed on, a class, a callback, `this`, `eval`) still counts.
+    (2) U9-10: continuity compares a prebuilt's repository without its commit-ish
+    (`prebuilt_source`). (3) "Unchanged" is `funnel.install_fingerprint` v7 (U9-6: data
+    files named by whole paths and base names)."""
 
     id = "npm.install-download"
-    version = 15
+    version = 16
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"

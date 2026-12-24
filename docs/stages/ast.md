@@ -2302,7 +2302,10 @@ identifier-normalised token stream; a 64-bin one-permutation MinHash over 5-toke
 (path `package.json#hooks`). Files over 1 MiB keep only their raw hash. `run_code_stage`
 writes them to `data/links.sqlite` after the stage, in one transaction, and records the count
 (or the store's error) in `ast-links.json`. Findings, decisions and `ast.jsonl` don't change
-([decision 0037](../decisions/0037-campaign-links.md)).
+([decision 0037](../decisions/0037-campaign-links.md)). Since fix loop F8 (U9-4) the base is
+the previous release's `RoleBase` (`LinkSink.base(snapshot, tree)`): its hashes and each role
+file's keys with its publish time, and a changed role file carries its path's previous
+version (`PriorKeys`), the package's own history for Stage 4's first-owner test.
 
 ## Evaluation
 
@@ -2930,6 +2933,64 @@ addendum 2026-12-24 (F7)](../decisions/0038-per-package-guards.md).
   if any reports move); `code.unanalysed` from the two new unread reasons needs a file no
   ordinary package ships.
 
+## Fix loop F8 (2026-12-24)
+
+Install fingerprint names, prebuilt continuity, loaded helpers and the link store's history
+(ultrareview #9: U9-6, U9-10, U9-4; known issue K-3). `FINGERPRINT_VERSION` 7, `GATES_VERSION`
+9, `npm.install-download` v16, `npm.install-persistence` v14, link keys `KEYS_VERSION` 3.
+Tests: `tests/stages/test_install_fingerprint.py` (v7 section),
+`tests/ecosystems/npm/test_install_download.py` (F8 sections),
+`tests/ecosystems/npm/test_npm_links.py`, `tests/stages/test_link_store.py`; their new
+reproductions fail at `817ca02` (F7) and the twins pass there and here. See [decision 0035,
+addendum 2026-12-24 (F8)](../decisions/0035-install-code-change-not-state.md) and [decision
+0037, addendum 2026-12-24 (F8)](../decisions/0037-campaign-links.md).
+
+- **Fingerprint v7: names are whole paths and base names (U9-6).** v2-v6 split each string of
+  the install code and each command into words (`[\w$]+` and two wider forms), so `node
+  dist/postinstall.js` named the directory `dist` and `node-gyp-build` named `build`: every
+  shipped data file below them (CSS, JSON, fonts) was an install input, rebuilt with each
+  release, so "unchanged" never held for those packages. `_path_names` now takes each path
+  (`[\w$.@+~/-]+`, `\` read as `/`, without `.`/`..` and empty parts) whole and its base name:
+  `dist/postinstall.js` names that file and `postinstall.js`, not `dist`. A directory named on
+  its own (`"templates"`, `"./assets/"`, `` `${__dirname}/assets/tpl` ``, `"assets\\tpl"`, a
+  glob's `dist/`) still names every file below it, and a file matches a name by consecutive
+  parts of its path (`assets/tpl/a.txt` for `assets/tpl`). What ultrareview #7 finding 1 made
+  count (fields install code reads, `templates/settings.json`, `rc.txt`, `checksums.json`, a
+  `cpSync` of `'dist'`, a program named in another case) still counts. Fields still come
+  from every word of the install code (`artifactDownloadUrls` read by name). This can only
+  turn "changed" into "unchanged" for a release whose named inputs are a path's siblings;
+  the install code itself, the hooks and every file named whole are compared as before.
+- **Prebuilt continuity compares the repository without its commit-ish (U9-10).** v11
+  already masked the `binary` and `config` blocks (`util.volatile`, as the fingerprint does);
+  the repository was compared raw, so a non-GitHub repository pinned to the release's tag
+  (`git+https://gitlab.com/kx/kx.git#v1.0.1`) broke continuity: MEDIUM for a prebuilt
+  downloaded from where it always was. `prebuilt_source` drops the `#...` part (it names no
+  download source); the rest is compared as written, not masked, so an owner whose name looks
+  like a hash can't stand in for another. Another owner or host still does not continue.
+- **`called_into` narrowed to the exports install code calls (K-3).** v12 counted every `npx`
+  of a loaded file once install code called any export. v16 records which exports it calls
+  (`called_exports`: `require("./x").start()`, `x.start()` on a bound module whose every use
+  reads a plain name, a destructured or imported `start` used again; `default`, a rest
+  pattern, a computed member, the module handed on, called or iterated: any export) and, in
+  the loaded file (`lang.javascript.ExportReach`), counts an `npx` unless it is inside a
+  top-level function (a declaration, a `const` function, `exports.K = function`, a method or
+  value of the `module.exports = {...}` object) exported under none of those names and named
+  nowhere else in the file except where it is exported (comments and string text aside: a
+  module-scoped function is no global, so only `eval` could run a string naming it). A
+  class, a callback, an IIFE, top-level code, a file with `this` (other than `this.name`),
+  `eval`, `Function`, `with`, `require.cache`/`require.main`, `module`/`exports` read rather
+  than assigned, a file that loads itself, a parse error, and a file past the reader's
+  bounds (`MAX_REACH_BYTES` 1 MiB, `MAX_REACH_DEPTH` 1,000 levels, since `Node.parent` walks
+  from the root, `MAX_REACH_MENTIONS` 2,000): counted, as before. `@jlongo78/agent-spaces`' cut (W13d) and the review's evasion (ultrareview #7
+  finding 5: the helper install code calls) are unchanged.
+- **The link store's base carries the previous release's keys (U9-4).** See Link store keys
+  above and [correlate](correlate.md#fix-loop-f8-2026-12-24).
+- **Not measured** on live data or a replay (the fix loop runs none). U9-6 and K-3 can only
+  remove: fewer data files named (more releases "unchanged"), fewer `npx` matches in loaded
+  files; U9-10 only lowers a prebuilt that continues to LOW. The W10-W12 measurement of
+  fingerprint v2 (`/srv/kitsunox/notes/step4/review-fixes.md`) listed "whole directories a
+  string names" among the flips that stay; a path's directory is what this removes.
+
 ## Known limits
 
 - Stage 3 flows after fix loop F3: `_Names` reads a name's bindings file-wide (not by scope),
@@ -2969,12 +3030,14 @@ addendum 2026-12-24 (F7)](../decisions/0038-per-package-guards.md).
 - `agent.hostile-instructions` v4's file-wide test knows a download or decoded text piped
   into a shell; a concealment several sentences from a command that runs without a pipe
   (`npx kx-helper init`, `node ~/.cache/kx/agent.js`) is still plain.
-- `npm.install-download` v12's `called_into` is over-inclusive: install code that calls any
-  export of a loaded file, or uses its module in a function nothing calls, makes every `npx`
-  in that file count, not only the one in the function called (a CLI module whose postinstall
-  calls `cli.setup()` brings in its `start` command's `npx next start`). Not measured: it can
-  only add reports; W13d's live case (`@jlongo78/agent-spaces`, as its test models it) does
-  not call into the loaded file. A file a
+- `npm.install-download` v16's `called_into` (fix loop F8, K-3) counts an `npx` of a loaded
+  file only in the exports install code calls and what they can reach, where that can be
+  decided; it stays over-inclusive where it can't: a call of an export inside a function
+  nothing calls still counts, as does any `npx` in a class, a callback, an IIFE, a file that
+  uses `this`, `eval`, `module`/`exports` other than assigning them, or one whose module is
+  handed on, indexed or iterated by install code. A function reached only through a local
+  alias (`const f = stop; module.exports = { start: () => f() }`) is reached (the alias is a
+  use). A file a
   script runs as a program (`node lib/x.js` from a shell script) is not called into; its top
   level is what runs (`Profile.commands`), and inline `node -e` code inside a shell script is
   not read as an importer. In JavaScript a YAML line with a quote before its trailing comment

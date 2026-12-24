@@ -16,8 +16,10 @@ from kitsunox.ecosystems.npm.links import (
     new_like,
     normalise_email,
     release_keys,
+    role_base,
     role_files,
 )
+from kitsunox.util.sketch import sketch
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 BODY = b"""
@@ -158,8 +160,8 @@ def test_sink_collects_in_order() -> None:
     sink = FileKeySink()
     files = {"package.json": b'{"main": "index.js"}', "index.js": BODY}
     sink(snap(name="pkg-b"), files, None)
-    sink(snap(name="pkg-a"), files, sink.base({}))
-    sink(snap(name="pkg-c"), files, sink.base(files))  # unchanged: nothing
+    sink(snap(name="pkg-a"), files, sink.base(snap(name="pkg-a"), {}))
+    sink(snap(name="pkg-c"), files, sink.base(snap(name="pkg-c"), files))  # unchanged: nothing
     assert [f.package for f in sink.taken()] == ["pkg-a", "pkg-b"]
     assert sink.taken() == []
 
@@ -167,3 +169,25 @@ def test_sink_collects_in_order() -> None:
 def test_registry_placeholders_are_not_recorded() -> None:
     stage = snap({"stub": True}, version="0.0.0-stage")
     assert release_keys(Change(new=stage), seen_at=T0, run_id="r", first_release=None) is None
+
+
+def test_a_changed_role_file_carries_its_previous_version() -> None:
+    """Fix loop F8 (U9-4): the base's keys of a changed file's path ride with it
+    (`PriorKeys`, with the base's publish time), so the link store knows what the package
+    had before a seed copied it. A new path, a base without a publish time, carry none."""
+    manifest = {"main": "index.js", "bin": "cli.js"}
+    base = {"package.json": json.dumps(manifest).encode(), "index.js": BODY}
+    new = {**base, "index.js": BODY + b"\n// v2\n", "cli.js": BODY}
+    sink = FileKeySink()
+    sink(snap(manifest, version="1.1.0"), new, sink.base(snap(at=T0 - timedelta(days=400)), base))
+    by_path = {f.path: f for f in sink.taken()}
+    before = by_path["index.js"].prior
+    assert before is not None and before.published_at == T0 - timedelta(days=400)
+    assert before.sketch is not None and before.sketch.sha256 == sketch(BODY).sha256
+    assert by_path["cli.js"].prior is None
+    undated = snap().model_copy(update={"publish": PublishInfo(published_at=None)})
+    assert role_base(undated, base).prior == {}
+    assert [f.prior for f in file_keys(snap(manifest), new, role_base(undated, base))] == [
+        None,
+        None,
+    ]

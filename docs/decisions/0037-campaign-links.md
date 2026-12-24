@@ -141,3 +141,27 @@ reviewer confirms them.
 - **Sketch tokens.** `util.sketch`'s tokeniser no longer reads an unclosed comment, string or
   template quadratically; an unclosed one is now one token to the end of its line or file, so
   a malformed file's sketch and link keys can differ from those the W23 store recorded.
+
+## Addendum 2026-12-24: Fix loop F8 (first owner from history, the campaign pass and follow-ons)
+
+- **U9-4, `campaign.code` v3, `campaign.endpoint` v3, `KEYS_VERSION` 3.** The first-owner
+  rule (2026-12-21) needed the store to hold an earlier release of the victim with the copied
+  code; the store keeps only the new or changed role files of releases Stage 3 read, for 90
+  days, so a typosquat seed that copied a victim's entry file still linked the victim's next
+  release. Stage 3 now records with each changed role file the same path's file in the
+  previous release (`PriorKeys`: publish time, sketch, endpoints; never linked on, pruned with
+  the file), and the first-owner test also reads those: published before the seed with the
+  seed's code (equal, or near at Jaccard 0.8) or endpoint, the key is the package's own.
+  Options rejected: storing the previous release as a release of its own (its row would be
+  pruned by its old publish time at the next prune, and it would count in the
+  document-frequency drop); taking ownership from the package's age alone (a long-lived
+  package taken over to carry a worm's payload would be spared). Limits: the same path only,
+  and only when Stage 3 had the previous release's files; a taken-over victim whose payload
+  is appended to its own file near-matches its previous version by code (the endpoint the
+  payload adds still links).
+- **U9-5.** The campaign pass re-entered a version into the follow-on index without the
+  evidence it carried as a follow-on, so the next run's follow-on of it carried nothing. It
+  passes the version's `FollowOn` now. `STAGE_VERSION` stays 32: no decision changes.
+
+Not measured (no `eval links` or replay in the fix loop; the key store rebuilds with
+`KEYS_VERSION` 3). Details: [stages/correlate.md](../stages/correlate.md#fix-loop-f8-2026-12-24).

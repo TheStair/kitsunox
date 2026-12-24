@@ -2,6 +2,61 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: fix loop F8: install fingerprint names and campaign links
+
+**Stage(s):** Stage 3 (`funnel.install_fingerprint`, `npm.install-download`,
+`npm.install-persistence`, the link store's writer), gate 2 (the same fingerprint), Stage 4
+(the campaign pass, `stages.links`).
+**Context:** ultrareview #9 found four defects in this area (U9-4, U9-5, U9-6, U9-10) and
+known issue K-3 carried an over-inclusive cut from the #7 fixes. Each was reproduced at
+`817ca02` (F7): the U9-6, U9-10 and U9-5 tests and 7 of K-3's cases fail there (K-3's 16
+twins pass there and here); U9-4's test needs the new `PriorKeys`, and its "no history"
+case is the HEAD behaviour (the victim links).
+
+### Decisions
+- **Fingerprint names are whole paths and base names (U9-6, fingerprint v7, gates v9):** a
+  path's directories (`dist` of `node dist/postinstall.js`, `build` of `node-gyp-build`) no
+  longer name every data file below them; a directory named on its own still does. The
+  review-fixes "parent directory only" variant was not taken for the same reason as then.
+- **Prebuilt continuity drops the commit-ish (U9-10, install-download v16):** the `binary`
+  and `config` masking the review asked for was already there (v11, `3dab5ac`); the
+  repository's `#v1.0.1` was not. Masking the whole URL was rejected: it would read a
+  hash-like owner as any other.
+- **Ownership from the package's own history (U9-4, campaign v3, `KEYS_VERSION` 3):** Stage 3
+  records, with a changed role file, the previous release's file at that path
+  (`PriorKeys`); the first-owner test reads it with its publish time. Rejected: storing the
+  previous release as a release row (pruned at once by its old publish time, and counted by
+  the document-frequency drop) and ownership by package age (a taken-over package would be
+  spared). `LinkSink` is generic now (`base(snapshot, tree)`), so Stage 3 stays
+  ecosystem-free.
+- **The campaign pass passes the `FollowOn` (U9-5):** a one-argument fix; `STAGE_VERSION`
+  stays 32 since no decision changes.
+- **`called_into` narrowed where it can be decided (K-3):** importers say which exports they
+  call (`called_exports`), and the loaded file says which top-level function an `npx` is in
+  and whether anything but its export names it (`lang.javascript.ExportReach`, a
+  tree-sitter walk). Everything it can't read counts. A call graph inside the module was not
+  built: a class, a callback, `this` or a computed name stay "reached", by the owner's rule
+  that a cut that hides malware is worse than noise.
+
+### Challenges
+- **A helper named `_text` already existed in `lang/javascript.py`** (returning `""` for
+  None); the new one shadowed nothing at run time (the later definition won) but mypy saw
+  two signatures. Renamed to `_name_text`, and the K-3 tests rerun with the intended
+  semantics.
+- **`re.match(pattern, text, pos)` and `\A`:** the member test of a bound module used `\A`,
+  which never matches at `pos`, so every bound use read as "the module handed on" (all
+  counted: conservative, but the narrowing did nothing). Found by the K-3 tests; dropped.
+
+### Open questions / next steps
+- Not measured on live data, DataDog or a replay. U9-6 and K-3 only remove matches (more
+  releases "unchanged", fewer `npx` in loaded files); U9-10 lowers a continued prebuilt to
+  LOW; U9-4 only removes links; U9-5 only adds carried evidence. The next replay should count
+  `npm.install-download` and gate 2 `install-code:unchanged` against W24, and `eval links`
+  needs a rebuilt key store (`KEYS_VERSION` 3, about 40 minutes).
+- Known limits kept: K-3 stays over-inclusive for calls inside functions nothing calls and
+  for classes and callbacks; U9-4 follows the same path only and needs Stage 3 to have had
+  the previous release's files.
+
 ## 2026-12-24: fix loop F7: code files, folding, encoded volume, oversized files
 
 **Stage(s):** Stage 3 (`ecosystems.npm.code_files`, the extractor's `local_loads` and

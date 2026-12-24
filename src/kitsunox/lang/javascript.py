@@ -27,7 +27,7 @@ import bisect
 import posixpath
 import re
 import threading
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from enum import StrEnum
 from functools import cache
 from typing import Final
@@ -617,6 +617,312 @@ def local_paths(content: bytes, language: str) -> tuple[str, ...]:
         elif (value := fold_string(match["arg"][0])) is not None and value.startswith("."):
             found.setdefault(value, None)
     return tuple(found)
+
+
+# Mentions of a function's name that can't call it (`ExportReach`): a comment, or a string's
+# text (a module-scoped function is no global, so only `eval`, which `_self_reaching` rules out,
+# could run a string naming it).
+_INERT_TYPES: Final = frozenset({"comment", "string_fragment", "regex_pattern"})
+_FUNCTION_TYPES: Final = frozenset(
+    {
+        "function_declaration",
+        "generator_function_declaration",
+        "function_expression",
+        "generator_function",
+        "arrow_function",
+        "method_definition",
+    }
+)
+_CLASS_TYPES: Final = frozenset({"class_declaration", "class", "class_body"})
+# `ExportReach`'s bounds, past which every offset is reached (counted, as before K-3): a loaded
+# file over 1 MiB, nested deeper than 1,000 levels (each `Node.parent` walks from the root),
+# or with more than 2,000 mentions of the function's names to read.
+MAX_REACH_BYTES: Final = 1024 * 1024
+MAX_REACH_DEPTH: Final = 1_000
+MAX_REACH_MENTIONS: Final = 2_000
+
+
+class ExportReach:
+    """Which code of a module that install code loads the calls of its exports can reach
+    (fix loop F8, K-3; `npm.install-download`'s `called_into`). Code at an offset is out of
+    reach of the exports `called` only when it is inside a top-level function (a function
+    declaration, a `const` function, `exports.K = function`, a method or value of the
+    `module.exports = {...}` object) that is exported under none of `called` and whose name
+    the rest of the file mentions only where it exports it (`exports.K = f`, `{ f }`,
+    `{ K: f }`, `export { f as K }`): no other code of the file can call it then. Anything
+    else is reached: top-level code (it runs at load), a class, a callback, an IIFE, a
+    file past `MAX_REACH_BYTES`, `MAX_REACH_DEPTH` or `MAX_REACH_MENTIONS`, one not parsed
+    cleanly, and a file that can reach its own exports by a computed name (`eval`,
+    `Function`, `this`, `module`, `exports` read rather than assigned, `require.cache`)."""
+
+    def __init__(self, content: bytes, language: str) -> None:
+        self.content = content
+        self.root: ts.Node | None = None
+        if len(content) > MAX_REACH_BYTES:
+            return
+        parser, _ = _parser(language)
+        root = parsed(parser, content).root_node
+        if root.has_error or too_deep(root, MAX_REACH_DEPTH) or _self_reaching(root):
+            return
+        self.root = root
+
+    def reached(self, offset: int, called: frozenset[str]) -> bool:
+        """Whether the code at byte `offset` may run when the exports `called` are called."""
+        if self.root is None:
+            return True
+        node: ts.Node | None = self.root.descendant_for_byte_range(offset, offset)
+        outer = None
+        while node is not None:  # at most `MAX_REACH_DEPTH` parents
+            if node.type in _CLASS_TYPES:
+                return True
+            if node.type in _FUNCTION_TYPES:
+                outer = node
+            node = node.parent
+        site = _definition(outer) if outer is not None else None
+        if outer is None or site is None:
+            return True
+        names, exported, skip = site
+        seen = 0
+        for name in names:
+            word = re.compile(rb"(?<![\w$])" + re.escape(name.encode()) + rb"(?![\w$])")
+            for match in word.finditer(self.content):
+                if outer.start_byte <= match.start() < outer.end_byte or match.start() in skip:
+                    continue
+                seen += 1
+                if seen > MAX_REACH_MENTIONS:
+                    return True
+                at = self.root.descendant_for_byte_range(match.start(), match.end())
+                if at is not None and at.type in _INERT_TYPES:
+                    continue
+                key = _export_position(at) if at is not None else None
+                if key is None:
+                    return True  # a use that may call it
+                if key:
+                    exported.add(key)
+        return bool(exported & called)
+
+
+def _self_reaching(root: ts.Node) -> bool:
+    """Whether the module may call its own code by a name built at run time or hand its
+    exports around: `eval` or `Function` named at all, `this` other than `this.name`, a `with`
+    block, `require.cache`/`require.main`, or `exports` / `module` other than assigned to
+    (`exports =`, `exports.K =`, `module.exports =`, `module.exports.K =`). Walked without
+    recursion, each node's ancestors kept on a stack (`Node.parent` walks from the root)."""
+    walker = root.walk()
+    stack = [root]
+    while True:
+        if _reaches_self(stack):
+            return True
+        if walker.goto_first_child():
+            stack.append(walker.node or root)
+            continue
+        while not walker.goto_next_sibling():
+            if not walker.goto_parent():
+                return False
+            stack.pop()
+        stack[-1] = walker.node or root
+
+
+def _reaches_self(stack: Sequence[ts.Node]) -> bool:
+    """`_self_reaching` for the last node of `stack` (its ancestors before it)."""
+    node = stack[-1]
+    parent = stack[-2] if len(stack) > 1 else None
+    if node.type == "with_statement":
+        return True
+    if node.type == "this":
+        return not _member_of(node, parent)
+    if node.type != "identifier":
+        return False
+    if node.text in (b"eval", b"Function"):
+        return True
+    if node.text == b"require":
+        return (
+            _member_of(node, parent)
+            and parent is not None
+            and _name_text(parent.child_by_field_name("property")) in ("cache", "main")
+        )
+    if node.text == b"exports":
+        return not _assigned(node, parent, stack[-3] if len(stack) > 2 else None)
+    if node.text == b"module":
+        if not (_member_of(node, parent) and parent is not None and _is_exports(parent)):
+            return True
+        above = stack[-3] if len(stack) > 2 else None
+        return not _assigned(parent, above, stack[-4] if len(stack) > 3 else None)
+    return False
+
+
+def _member_of(node: ts.Node, parent: ts.Node | None) -> bool:
+    return (
+        parent is not None
+        and parent.type == "member_expression"
+        and parent.child_by_field_name("object") == node
+    )
+
+
+def _assigned(node: ts.Node, parent: ts.Node | None, above: ts.Node | None) -> bool:
+    """`node` (`exports`, `module.exports`; `parent`, `above`: its parent and grandparent)
+    assigned to, itself or a property of it."""
+    if parent is not None and _member_of(node, parent):
+        node, parent = parent, above
+    return (
+        parent is not None
+        and parent.type == "assignment_expression"
+        and parent.child_by_field_name("left") == node
+    )
+
+
+def _name_text(node: ts.Node | None) -> str | None:
+    return node.text.decode("utf-8", "replace") if node is not None and node.text else None
+
+
+def _top_statement(node: ts.Node) -> bool:
+    """Whether `node` (an assignment, perhaps chained) is a statement of the program."""
+    parent = node.parent
+    while parent is not None and parent.type == "assignment_expression":
+        parent = parent.parent
+    return (
+        parent is not None
+        and parent.type == "expression_statement"
+        and parent.parent is not None
+        and parent.parent.type == "program"
+    )
+
+
+def _is_exports(node: ts.Node | None) -> bool:
+    """`exports` or `module.exports`."""
+    if node is None:
+        return False
+    if node.type == "identifier":
+        return node.text == b"exports"
+    if node.type == "member_expression":
+        target, prop = node.child_by_field_name("object"), node.child_by_field_name("property")
+        return (
+            target is not None
+            and target.type == "identifier"
+            and target.text == b"module"
+            and prop is not None
+            and prop.text == b"exports"
+        )
+    return False
+
+
+def _exports_key(left: ts.Node | None) -> ts.Node | None:
+    """The `K` of `exports.K` / `module.exports.K`."""
+    if left is None or left.type != "member_expression":
+        return None
+    prop = left.child_by_field_name("property")
+    if not _is_exports(left.child_by_field_name("object")) or prop is None:
+        return None
+    return prop if prop.type == "property_identifier" else None
+
+
+def _exports_object(node: ts.Node | None) -> bool:
+    """Whether `node` is the object of a top-level `module.exports = {...}`."""
+    parent = node.parent if node is not None else None
+    return (
+        node is not None
+        and node.type == "object"
+        and parent is not None
+        and parent.type == "assignment_expression"
+        and parent.child_by_field_name("right") == node
+        and _is_exports(parent.child_by_field_name("left"))
+        and _top_statement(parent)
+    )
+
+
+def _property_key(node: ts.Node | None) -> ts.Node | None:
+    """A pair's or method's key, when it is a plain name."""
+    key = node.child_by_field_name("key" if node.type == "pair" else "name") if node else None
+    return key if key is not None and key.type == "property_identifier" else None
+
+
+def _definition(function: ts.Node) -> tuple[set[str], set[str], set[int]] | None:
+    """A top-level function's names (what the file may call it by), the keys it is exported
+    under, and where its names are defined (offsets `ExportReach` skips); None when it is no
+    top-level function of a shape read here."""
+    parent = function.parent
+    if parent is None:
+        return None
+    top = parent.parent
+    exported = top is not None and top.type == "program" and parent.type == "export_statement"
+    if function.type in ("function_declaration", "generator_function_declaration"):
+        name = function.child_by_field_name("name")
+        text = _name_text(name)
+        if text is None or not (parent.type == "program" or exported) or name is None:
+            return None
+        return {text}, ({text} if exported else set()), {name.start_byte}
+    if parent.type == "variable_declarator" and parent.child_by_field_name("value") == function:
+        name = parent.child_by_field_name("name")
+        declaration = parent.parent
+        outer = declaration.parent if declaration is not None else None
+        text = _name_text(name) if name is not None and name.type == "identifier" else None
+        if text is None or name is None or outer is None:
+            return None
+        on_top = outer.type == "program"
+        export = outer.type == "export_statement" and outer.parent is not None
+        if not on_top and not (
+            export and outer.parent is not None and outer.parent.type == "program"
+        ):
+            return None
+        return {text}, ({text} if export else set()), {name.start_byte}
+    if parent.type == "assignment_expression" and parent.child_by_field_name("right") == function:
+        key = _exports_key(parent.child_by_field_name("left"))
+        text = _name_text(key)
+        if key is None or text is None or not _top_statement(parent):
+            return None
+        return {text}, {text}, {key.start_byte}
+    holder = parent if function.type == "method_definition" else None
+    if parent.type == "pair" and parent.child_by_field_name("value") == function:
+        holder = parent
+    if holder is not None and _exports_object(holder.parent):
+        key = _property_key(holder)
+        text = _name_text(key)
+        if key is None or text is None:
+            return None
+        return {text}, {text}, {key.start_byte}
+    return None
+
+
+def _export_position(node: ts.Node) -> str | None:
+    """What a mention of a function's name (`node`) does: exports it under a key (the key),
+    names an exported key of something else (`""`: no call), or anything else (None: a use
+    that may call it)."""
+    parent = node.parent
+    if parent is None:
+        return None
+    if node.type == "shorthand_property_identifier" and _exports_object(parent):
+        return _name_text(node)
+    if node.type == "identifier" and parent.type == "pair":
+        if parent.child_by_field_name("value") == node and _exports_object(parent.parent):
+            return _name_text(_property_key(parent))
+        return None
+    if node.type == "property_identifier" and parent.type in ("pair", "method_definition"):
+        return "" if _property_key(parent) == node and _exports_object(parent.parent) else None
+    if node.type == "identifier" and parent.type == "assignment_expression":
+        key = _exports_key(parent.child_by_field_name("left"))
+        if parent.child_by_field_name("right") == node and _top_statement(parent):
+            return _name_text(key)
+        return None
+    if node.type == "property_identifier" and parent.type == "member_expression":
+        assignment = parent.parent
+        if (
+            assignment is not None
+            and assignment.type == "assignment_expression"
+            and assignment.child_by_field_name("left") == parent
+            and _exports_key(parent) == node
+            and _top_statement(assignment)
+        ):
+            return ""
+        return None
+    if node.type == "identifier" and parent.type == "export_specifier":
+        clause = parent.parent
+        statement = clause.parent if clause is not None else None
+        if statement is None or statement.child_by_field_name("source") is not None:
+            return None
+        if parent.child_by_field_name("name") == node:
+            return _name_text(parent.child_by_field_name("alias") or node)
+        return None
+    return None
 
 
 def _first_byte(match: dict[str, list[ts.Node]]) -> int:

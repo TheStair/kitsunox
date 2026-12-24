@@ -112,8 +112,10 @@ class CampaignAccount(CampaignRule):
 class CampaignCode(CampaignRule):
     id = "campaign.code"
     # v2 (step 4 review fixes): code the release's package had before the seed was published
-    # is the package's own, copied by the seed (`stages.links`, first owner): no link.
-    version = 2
+    # is the package's own, copied by the seed (`stages.links`, first owner): no link. v3 (fix
+    # loop F8, U9-4): the package's own history says so too (the changed file's previous
+    # version, `PriorKeys`), not only an earlier release the store still holds.
+    version = 3
     severity = Severity.LOW
     weight = 1.0
     title = "Runs the same code as a confirmed malicious package"
@@ -129,7 +131,8 @@ class CampaignEndpoint(CampaignRule):
     id = "campaign.endpoint"
     # v2 (step 4 review fixes): an endpoint the release's package named before the seed was
     # published is the package's own (a typosquat copied the victim's entry file): no link.
-    version = 2
+    # v3 (fix loop F8, U9-4): also from the package's own history (`PriorKeys`).
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Names the endpoint of a confirmed malicious package"

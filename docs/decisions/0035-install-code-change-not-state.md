@@ -400,3 +400,37 @@ others in its runtime sibling `code.download-exec`, which reuses its `npm` test:
 
 Not measured on live data (the fix loop runs no replay). Details:
 [stages/ast.md](../stages/ast.md#fix-loop-f4-2026-12-24).
+
+## Addendum 2026-12-24: Fix loop F8 (install fingerprint v7, prebuilt continuity, loaded helpers)
+
+Three changes to what "changed install code" and its forms read (ultrareview #9, U9-6 and
+U9-10; known issue K-3):
+
+- **U9-6, `FINGERPRINT_VERSION` 7, `GATES_VERSION` 9.** The fingerprint's data files were
+  named by every word of a string or command, so the directories of a path (`dist` of `node
+  dist/postinstall.js`, `build` of `node-gyp-build`) named every shipped data file below them,
+  and those packages' install code was "changed" with every release (volume). A string or
+  command now names files by each path whole and its base name; a directory named on its own
+  still names its files. Chosen over "parent directory only" (the review-fixes variant that
+  missed files deeper in a directory the installer copies whole) and over dropping directory
+  names altogether (a `cpSync("templates", ...)` copies every file below it). Ultrareview #7
+  finding 1's inputs (fields read by name, named data files, a whole directory a string names)
+  still count. `npm.install-download` v16 and `npm.install-persistence` v14 read the new
+  "unchanged".
+- **U9-10, `npm.install-download` v16.** Continuity compared a prebuilt's repository raw while
+  the fingerprint masks it: a non-GitHub repository pinned to the release's tag broke
+  continuity (MEDIUM for the same prebuilt source). The commit-ish (`#...`) is dropped, the
+  rest compared as written; masking the whole URL was rejected (an owner whose name looks like
+  a hash would compare equal to another). The `binary` and `config` blocks were masked already
+  (v11).
+- **K-3, `npm.install-download` v16.** v12's `called_into` made every `npx` of a loaded file
+  count once install code called any export. It now counts one only in the exports install
+  code calls and what they can reach, when the loaded file's shape lets that be decided (an
+  exported top-level function named nowhere else); anything it can't read counts, so the
+  evasion v12 closed (an exported helper install code calls) stays closed. Kept as an
+  over-inclusive limit rather than followed further: a call of an export inside a function
+  nothing calls still counts, as does an `npx` in a class or a callback (a call graph of the
+  module would be needed, and a missed reach hides a download).
+
+Not measured on live data (the fix loop runs no replay). All three can only remove matches or
+lower a continued prebuilt to LOW. Details: [stages/ast.md](../stages/ast.md#fix-loop-f8-2026-12-24).

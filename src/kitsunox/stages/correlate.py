@@ -1728,10 +1728,11 @@ class _RunReleases:
             if change.previous is not None:
                 self.followers.append((i, *key, change.previous.ref.version))
 
-    def report(self, i: int, candidate: Candidate) -> None:
-        """Version `i` as correlated: a reported release with evidence to carry, if it is."""
+    def report(self, i: int, candidate: Candidate, follow: FollowOn | None = None) -> None:
+        """Version `i` as correlated (with what it carried as a follow-on, `follow`): a
+        reported release with evidence to carry, if it is."""
         key = (candidate.change.new.ref.name, candidate.change.new.ref.version)
-        release = reported_release(candidate)
+        release = reported_release(candidate, follow)
         with self._lock:
             if release is not None and self._reported_at.get(key, i) >= i:
                 self._reported_at[key] = i
@@ -1844,11 +1845,14 @@ def _campaign_pass(
             continue
         families.update({link.family for link in found})
         old = releases.replaced.get(i) or first(i)
-        new = correlated(i, releases.follows.get(i), tuple(found))
+        follow = releases.follows.get(i)
+        new = correlated(i, follow, tuple(found))
         totals.add(old, -1)
         totals.add(new)
         releases.replaced[i] = new
-        releases.report(i, new)
+        # With the follow-on's `FollowOn` (U9-5): without it, the entry the follow-on pass
+        # made (`reported_release(new, follow)`) lost what the version carried on.
+        releases.report(i, new, follow)
         forwarded = new.history[-1].forwarded
         counts["re_correlated"] += 1
         counts["reported"] += forwarded

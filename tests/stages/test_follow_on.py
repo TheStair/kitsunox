@@ -24,6 +24,7 @@ from kitsunox.core.models import (
     Window,
 )
 from kitsunox.core.run import DataDir, RunManifest
+from kitsunox.rules.campaign import RULES as CAMPAIGN_RULES
 from kitsunox.rules.follow_on import FollowOnRelease
 from kitsunox.stages.correlate import (
     ABSENT,
@@ -46,6 +47,7 @@ from kitsunox.stages.correlate import (
     reported_release,
 )
 from kitsunox.stages.ingest import write_jsonl
+from kitsunox.stages.links import CampaignLink
 from kitsunox.stages.review import (
     CORRELATION_RULES,
     declared_dependency,
@@ -821,3 +823,61 @@ def test_enforce_rescues_a_dropped_follower(tmp_path: Path) -> None:
     out = correlate_run(tmp_path, CTX, RULES, follow_on=lookup(TREES), mode="enforce")
     assert not any(c.history[-1].forwarded for c in out)
     out.close()
+
+
+# Fix loop F8 (U9-5): the campaign pass keeps what the follow-on pass carried.
+
+
+class OneLink:
+    """A campaign lookup that links `key` to a seed in another package."""
+
+    def __init__(self, key: tuple[str, str]) -> None:
+        self.key = key
+
+    def __call__(
+        self, releases: Sequence[tuple[str, str]], as_of: datetime
+    ) -> Mapping[tuple[str, str], tuple[CampaignLink, ...]]:
+        found = CampaignLink(
+            family="account",
+            kind="email",
+            key="attacker@example.invalid",
+            seed="seed-pkg@1.0.0",
+            seed_source="verdict",
+            seed_known_at=T0 - timedelta(hours=3),
+            seed_published_at=T0 - timedelta(hours=5),
+            days_after_seed=0.2,
+        )
+        return {self.key: (found,)} if self.key in releases else {}
+
+    def reported(self, releases: Sequence[tuple[str, str]]) -> None:
+        pass
+
+    def stats(self) -> Mapping[str, object]:
+        return {}
+
+
+def test_the_campaign_pass_keeps_the_evidence_a_follow_on_carried(tmp_path: Path) -> None:
+    """U9-5: a follow-on that the campaign pass correlated again was entered into
+    `FOLLOW_ON_INDEX` from its own findings only (`reported_release` without its `FollowOn`),
+    replacing the follow-on pass's entry: the payload it carried was lost, and the next run's
+    follow-on of it carried nothing. 2.0.2 keeps 2.0.1's payload and has a finding of its own."""
+    first = release("2.0.1", 0, *RUN_FINDINGS)
+    own = file_finding("static.channel-follow", "lib/own.js")
+    second = release("2.0.2", 15, own, previous=first.change.new)
+    write_jsonl(tmp_path / "triage.jsonl", [first, second])
+    (tmp_path / "ast.jsonl").write_bytes(b"")
+    out = correlate_run(
+        tmp_path,
+        CTX,
+        (*RULES, *CAMPAIGN_RULES),
+        follow_on=lookup(TREES),
+        campaign=OneLink(("flip", "2.0.2")),
+    )
+    later = out[1]
+    out.close()
+    assert {f.rule_id for f in later.findings} >= {FOLLOW_ON, "campaign.account"}
+    index = {
+        (entry := ReportedRelease.model_validate_json(line)).release.ref.version: entry
+        for line in (tmp_path / FOLLOW_ON_INDEX).read_bytes().splitlines()
+    }
+    assert sorted(c.evidence.path or "" for c in index["2.0.2"].evidence) == [FONT, "lib/own.js"]

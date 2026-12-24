@@ -713,7 +713,9 @@ takedown) is correlated again with the links, after the follow-on pass.
   equal (a shared band and Jaccard ≥ 0.8) to a seed's; an endpoint key in a seed's role file.
   A code or endpoint key two or more other unrelated, unlabelled packages also have is generic
   and links nothing (the document-frequency drop; OSV-labelled releases don't count, read only
-  when there are seeds).
+  when there are seeds). A key the release's own package had before the seed was published
+  links nothing either (first owner): in an earlier release the store holds, or (fix loop F8)
+  in the previous version of the changed role file Stage 3 recorded with it.
 - **`correlate.json` `campaign`:** `looked_up`, `linked`, `re_correlated`, `reported`,
   `newly_reported`, `families` (linked versions per family), `run_reported`, and the lookup's
   `seeds`, `active_seeds`, `labels`, `new_like_marked` and `error` (a store that can't be read
@@ -1313,6 +1315,41 @@ A git dependency's inner analysis (`gitdeps.analyse`) is guarded the same way: i
 is one `correlate.unanalysed` finding naming the dependency and commit. A `DiskSpaceError`
 or a `FetchError` still propagates (the repository comparison's network handling is
 unchanged). Tests: `tests/core/test_guard.py`, `tests/stages/test_gitdeps.py`.
+
+## Fix loop F8 (2026-12-24)
+
+Two fixes to the campaign pass (ultrareview #9, U9-4 and U9-5). `campaign.code` and
+`campaign.endpoint` v3, link keys `KEYS_VERSION` 3; `STAGE_VERSION` stays 32 (no decision
+of a version changes for the same links; the follow-on index keeps what it was meant to).
+Tests: `tests/stages/test_link_store.py` (`test_a_victim_owns_what_its_own_previous_release_had`,
+`test_prune_drops_prior_keys_with_their_file`), `tests/stages/test_follow_on.py`
+(`test_the_campaign_pass_keeps_the_evidence_a_follow_on_carried`, which fails at `817ca02`).
+See [decision 0037, addendum 2026-12-24 (F8)](../decisions/0037-campaign-links.md).
+
+- **First owner from the package's own history (U9-4).** `_owned_before` spared a victim only
+  when the store held an earlier victim release with the copied code, and it rarely does: it
+  keeps only the new or changed role files of releases Stage 3 read, for 90 days. A typosquat
+  seed that copied `victim/index.js` therefore linked the victim's next release (it changed
+  `index.js` a little) to the seed by code and by the victim's own endpoint. Stage 3 now
+  records, with each changed role file, the same path's file in the previous release
+  (`stages.links.PriorKeys`: its publish time, sketch and endpoint keys; tables `prior_file`
+  and `prior_key`, pruned with their file, never linked on). The first-owner test
+  (`_had_before`) also asks whether a prior file of any release of the package the store
+  holds, published before the seed, had the seed file's code (an equal raw or
+  identifier-normalised hash, or a shared band and Jaccard at least 0.8) or the endpoint. A
+  previous version published after the seed, or without that code or endpoint (a release
+  taken over to carry the payload), still links. Limits: only the same path (a file the
+  victim moved is not followed), only when Stage 3 had the previous release's files (no base:
+  no history, links as before), and a victim's taken-over release that only appends a payload
+  to its own file still near-matches its own previous version (as the earlier first-owner test
+  already allowed when the store held that version).
+- **The campaign pass keeps what a follow-on carried (U9-5).** The pass called
+  `releases.report(i, new)` without the version's `FollowOn`, so the entry the follow-on pass
+  had built (`reported_release(new, follow)`) was replaced by one from the version's own
+  findings: the payload it carried was lost from `FOLLOW_ON_INDEX`, and the next run's
+  follow-on chain broke. `_RunReleases.report` now takes the `FollowOn` and the pass passes it.
+- **Not measured** (no replay in the fix loop). U9-4 can only remove links (a victim spared);
+  U9-5 can only add carried evidence to the index.
 
 ## Known limits
 

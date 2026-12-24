@@ -194,10 +194,15 @@ class InstallPersistence(BaseRule):
     v13 (2026-12-24, fix loop F5, R8-13): the agent form's home expressions
     (`lang.agent_paths.HOME_CALL`) include `require("os").homedir()` and
     `os.userInfo().homedir`, and an agent directory added to one with `+`
-    (`os.homedir() + "/.claude/skills"`, `process.env.HOME + "/.codex"`) is an agent path."""
+    (`os.homedir() + "/.claude/skills"`, `process.env.HOME + "/.codex"`) is an agent path.
+
+    v14 (2026-12-24, fix loop F8, U9-6): "unchanged" is `funnel.install_fingerprint` v7, which
+    names data files by whole paths and base names (a directory a longer path passes through,
+    `dist` of `node dist/postinstall.js`, no longer names every file below it). The rule
+    reads nothing new."""
 
     id = "npm.install-persistence"
-    version = 13
+    version = 14
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) changes the user's machine beyond the project"

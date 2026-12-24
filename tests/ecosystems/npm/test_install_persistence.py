@@ -247,7 +247,7 @@ def test_v8_an_agent_installer_that_adds_a_zshrc_write_fires() -> None:
     (finding,) = RULE.evaluate_code(change)
     assert (finding.rule_id, finding.rule_version, finding.severity, finding.weight) == (
         "npm.install-persistence",
-        13,
+        14,
         Severity.MEDIUM,
         3.0,
     )
@@ -293,7 +293,7 @@ def test_v9_the_same_installer_copying_a_changed_template_fires() -> None:
     change = updated(before, after)
     assert change.install_unchanged is False
     (finding,) = RULE.evaluate_code(change)
-    assert finding.rule_version == 13 and "user-wide configuration" in finding.explanation
+    assert finding.rule_version == 14 and "user-wide configuration" in finding.explanation
 
 
 def test_v8_a_new_package_or_no_base_reads_in_full() -> None:
@@ -496,7 +496,7 @@ def test_the_hook_command_line_changing_git_globally() -> None:
 def test_the_rule_names_the_git_change() -> None:
     code = b'spawnSync("git", ["config", "--global", "core.hooksPath", dir])\n'
     (finding,) = RULE.evaluate_code(hooked({"setup.js": code}))
-    assert finding.rule_version == 13
+    assert finding.rule_version == 14
     assert "global git configuration" in finding.explanation
     assert finding.evidence[0].path == "setup.js"
 
