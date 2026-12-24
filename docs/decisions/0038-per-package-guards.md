@@ -172,3 +172,26 @@ package's default entry that rewrites the agent's settings is the shape; the rep
 proxy is answered by its loopback host instead), and skipping self-publish writes into
 subdirectories (the spam that writes copies under made-up names does that). Not measured on
 live data (the fix loop runs no replay).
+
+## Addendum (2026-12-24, fix loop F7): the extractor's own caps
+
+The review of #6 (R6-8, R6-9) found two more caps that read as "nothing more there", both in
+what the extractor keeps per file:
+
+- **Folded strings** (`code.folded-indicator`): the first 256 distinct values, 64 KiB, 4,096
+  characters each, from the first 20,000 fold roots. 256 cheap folds, 17 large ones, or a
+  4 KiB prefix before the payload hid it. The caps now only choose what is kept whole: past
+  them, the parts of folded values around a word an indicator needs (`INDICATOR_ANCHORS`, a
+  superset of the patterns' words that a test checks) are kept as excerpts, at most 256; more
+  makes the file unread (`EXCERPTS_UNREAD`, `code.unanalysed`), and the roots tried are the
+  first and the last 10,000. Rejected: running the rule's patterns inside the extractor (the
+  cached extractor results would then depend on Stage 2's rule versions) and raising the caps
+  (padding scales with them).
+- **Relative loads** (`code_files`): the first 256 distinct specifiers. Now a budget of 1 MiB
+  of specifier text; a file over it is unread (`LOADS_UNREAD`). Rejected: counting only
+  resolved targets (the extractor doesn't see the tree), and marking a file over 256 unread
+  (icon packages re-export 10,000 files).
+
+The same reading applies to content: a loaded file that only looks binary is parsed as code
+unless a binary format really starts it ([0033, F7](0033-file-type-vs-contents.md)). Not
+measured on live data (the fix loop runs no replay).

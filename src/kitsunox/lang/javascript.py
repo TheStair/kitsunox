@@ -24,6 +24,7 @@ hash like Stage 2's.
 from __future__ import annotations
 
 import bisect
+import posixpath
 import re
 import threading
 from collections.abc import Callable, Iterable, Iterator
@@ -149,7 +150,18 @@ from kitsunox.lang.work import Work
 #    `ANTHROPIC_BASE_URL` on this machine (`http://127.0.0.1:...`, `localhost`) is not a
 #    target; a write through a function the file defines (an atomic-write helper) runs at
 #    load only when the call that handed it the path does (`lang.flow.Write.entry`).
-EXTRACTOR_VERSION: Final = 25
+# 26 (fix loop F7, 2026-12-24): `local_loads` reads `path.join(__dirname, ...)`,
+#    `path.resolve(__dirname, ...)`, `__dirname + "/x"` and `` `${__dirname}/x` `` as `./x`, and
+#    a `createRequire(...)` result as `require` (`lang.fold.Folder.canonical`); it keeps
+#    `MAX_LOCAL_LOAD_CHARS` of specifiers, not 256, and a file over that is unread
+#    (`LOADS_UNREAD`); past the folded-string caps (256 strings, 64 KiB, 4,096 characters a
+#    value, and the first and last 10,000 roots) the parts of folded values around an
+#    indicator's word (`INDICATOR_ANCHORS`) are kept as excerpts, at most `MAX_FOLDED_EXCERPTS`
+#    (more: `EXCERPTS_UNREAD`); each folded string keeps the source text around it
+#    (`FoldedString.before`, `.after`); and Stage 3 parses more files run as code under another
+#    name (`ecosystems.npm.code_files`: binary-looking content without a binary format,
+#    `node < x`, `cat x | node`, `sh -c`, `.JSON`, `p#1`).
+EXTRACTOR_VERSION: Final = 26
 
 
 class Extractor:
@@ -169,14 +181,42 @@ MAX_COMMANDS: Final = 50  # commands run at load kept per file (distinct texts)
 MAX_FOLDED_STRINGS: Final = 256  # folded strings kept per file (distinct values, in order)
 MAX_FOLDED_CHARS: Final = 4096  # of each folded value kept
 MAX_FOLDED_TOTAL: Final = 64 * 1024  # characters of folded values kept per file
-MAX_FOLD_ROOTS: Final = 20_000  # expressions tried as folds per file
-MAX_LOCAL_LOADS: Final = 256  # relative specifiers kept per file (distinct, in source order)
+MAX_FOLD_ROOTS: Final = 20_000  # expressions tried as folds per file (its first and last half)
+# Past the caps above (fix loop F7, review of #6, R6-8): the parts of folded values around a
+# word an indicator needs (`INDICATOR_ANCHORS`), each `EXCERPT_RADIUS` characters either side,
+# at most `MAX_FOLDED_EXCERPTS` a file; past that the file is not read whole
+# (`EXCERPTS_UNREAD`).
+MAX_FOLDED_EXCERPTS: Final = 256
+EXCERPT_RADIUS: Final = 256
+CONTEXT_CHARS: Final = 160  # of the source before and after a folded string kept with it
+# Words without which no indicator `code.folded-indicator` reads can match (`rules.folded`:
+# `static.exfil-endpoint`, `static.webhook-placeholder`, `static.hardcoded-ip`,
+# `static.sensitive-path`, `child_process`); `tests/rules/test_folded_caps.py` checks every
+# pattern's examples against it. Case-insensitive: a superset of each pattern's own case.
+INDICATOR_ANCHORS: Final = re.compile(
+    r"://\d|child_process|discord|slack\.com|telegram|paste(?:bin|\.ee)|hastebin"
+    r"|webhook\.site|requestbin|pipedream|\.oast\.|oastify|burpcollaborator|interact\.sh"
+    r"|ngrok|trycloudflare|serveo|npmrc|\.ssh|aws/credentials|git-credentials|_history"
+    r"|docker/config|kube/config|Login Data|Local State|gcloud|exodus|electrum|Keychains"
+    r"|/etc/shadow",
+    re.IGNORECASE,
+)
+# Characters of relative specifiers kept per file (distinct, in source order). Until fix loop F7
+# (review of #6, R6-9) at most 256 specifiers were kept, so 256 dead `require("./jN")` before
+# the payload's load hid it; a file whose loads are over this is not read whole
+# (`LOADS_UNREAD`): an icon package's index of 10,000 re-exports is about 200 KB of them.
+MAX_LOCAL_LOAD_CHARS: Final = 1024 * 1024
 MAX_PAYLOAD_CHARS: Final = 4096  # of each decoded payload's text kept
 MAX_RUN_COMMANDS: Final = 64  # command texts kept per file (distinct, in source order)
 MAX_PROGRAM_USES: Final = 64  # calls running or copying a named path kept per file
 TOO_DEEP_UNREAD: Final = f"nested deeper than {MAX_QUERY_DEPTH:,} levels"
 FOLD_BUDGET_UNREAD: Final = "its folded strings are over the fold budget"
 WORK_UNREAD: Final = "its calls' arguments are over the reading budget"
+EXCERPTS_UNREAD: Final = (
+    f"over {MAX_FOLDED_EXCERPTS} parts of its folded strings name a service, an IP URL, a"
+    " credential store or child_process"
+)
+LOADS_UNREAD: Final = f"its relative loads are over {MAX_LOCAL_LOAD_CHARS:,} characters"
 
 
 class Capability(StrEnum):
@@ -229,6 +269,13 @@ class FoldedString(Record):
     line: int
     snippet: str
     verbatim: tuple[tuple[int, int], ...] = ()
+    # Fix loop F7 (review of #6): the source text right before and after the expression that
+    # builds it (at most CONTEXT_CHARS each; R6-22: a rule reading the string as if written
+    # plainly sees what is around it), and, for an excerpt of a value past the caps (R6-8),
+    # where in the whole value `value` starts.
+    before: str = ""
+    after: str = ""
+    offset: int = 0
 
 
 class DecodedPayload(Record):
@@ -350,7 +397,7 @@ class FileCapabilities(Record):
     # `import ... from "./x"`, `export ... from "./x"`, through the same folds and `require`
     # aliases as package loads; type-only imports and imports with import attributes (data:
     # `with { type: "text" }`) left out. Each distinct value once, in
-    # source order, at most MAX_LOCAL_LOADS. Stage 3 parses the package files they name
+    # source order, at most MAX_LOCAL_LOAD_CHARS. Stage 3 parses the package files they name
     # whatever their extension (an ecosystem's `CodeFiles`).
     local_loads: tuple[str, ...] = ()
     # Text decoded from a literal and handed to a call that runs it (step 4 W20a), in source
@@ -644,16 +691,21 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
                 )
             )
     ordered = tuple(u for capability in Capability for u in uses.get(capability, ()))
-    folded = _folded_strings(folds, content, folder)
+    folded, excerpts_capped = _folded_strings(folds, content, folder)
     # The walks of sink and runner arguments (fix loop F2): each its own budget of nodes.
     payload_work, program_work = Work(len(content)), Work(len(content))
     decoded = _decoded_payloads(tree.root_node, content, language, nested=nested, work=payload_work)
     program_uses = _program_uses(tree.root_node, content, language, program_work)
+    local_loads, loads_capped = _local_loads(loads, content)
     unread = (
         FOLD_BUDGET_UNREAD
         if folder.exhausted
         else WORK_UNREAD
         if payload_work.exhausted or program_work.exhausted
+        else LOADS_UNREAD
+        if loads_capped
+        else EXCERPTS_UNREAD
+        if excerpts_capped
         else ""
     )
     return FileCapabilities(
@@ -665,7 +717,7 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
         identity_at_load=_identity_at_load(tree.root_node, language, content),
         commands_at_load=_commands_at_load(tree.root_node, language, content),
         folded_strings=folded,
-        local_loads=_local_loads(loads, content),
+        local_loads=local_loads,
         decoded_payloads=decoded,
         run_commands=_run_commands(tree.root_node, language, content),
         remote_evals=_remote_evals(tree.root_node, content, language),
@@ -799,20 +851,76 @@ def _decoded_payloads(
     return tuple(out)
 
 
-def _local_loads(loads: list[tuple[str, ts.Node]], content: bytes) -> tuple[str, ...]:
+def _dirname_path(node: ts.Node, folder: Folder) -> str | None:
+    """A package path written from the file's own directory, as a relative specifier (fix
+    loop F7, review of #6, R6-9): `path.join(__dirname, "a", "s.css")` and `path.resolve(...)`
+    as `./a/s.css`, `__dirname + "/s.css"` and `` `${__dirname}/s.css` `` as `./s.css`; None
+    for anything else (a part that doesn't fold, an absolute `resolve` part)."""
+    node = unparenthesized(node) or node
+    if node.type == "call_expression":
+        function = unparenthesized(node.child_by_field_name("function"))
+        name = (
+            function.child_by_field_name("property")
+            if function is not None and function.type == "member_expression"
+            else function
+        )
+        arguments = node.child_by_field_name("arguments")
+        args = [c for c in arguments.named_children if c.type != "comment"] if arguments else []
+        if _text(name) not in ("join", "resolve") or len(args) < 2:
+            return None
+        if args[0].type != "identifier" or _text(args[0]) != "__dirname":
+            return None
+        parts = [folder.value(a) for a in args[1:]]
+        if any(p is None for p in parts):
+            return None
+        if _text(name) == "resolve" and any(p and p.startswith("/") for p in parts):
+            return None
+        joined = "/".join(p for p in parts if p)
+    elif node.type == "binary_expression":
+        left = unparenthesized(node.child_by_field_name("left"))
+        if _text(node.child_by_field_name("operator")) != "+" or left is None:
+            return None
+        if left.type != "identifier" or _text(left) != "__dirname":
+            return None
+        right = folder.value(node.child_by_field_name("right"))
+        if right is None or not right.startswith(("/", "\\")):
+            return None
+        joined = right
+    elif node.type == "template_string":
+        children = node.named_children
+        if not children or children[0].type != "template_substitution":
+            return None
+        inner = [c for c in children[0].named_children if c.type != "comment"]
+        if len(inner) != 1 or inner[0].type != "identifier" or _text(inner[0]) != "__dirname":
+            return None
+        if any(c.type == "template_substitution" for c in children[1:]):
+            return None
+        rest = _text(node)[len(_text(children[0])) + 1 : -1]
+        if not rest.startswith(("/", "\\")):
+            return None
+        joined = rest
+    else:
+        return None
+    normal = posixpath.normpath("./" + joined.replace("\\", "/").lstrip("/"))
+    return normal if normal.startswith("..") else "./" + normal.removeprefix("./")
+
+
+def _local_loads(loads: list[tuple[str, ts.Node]], content: bytes) -> tuple[tuple[str, ...], bool]:
     """The distinct relative specifiers (`./x`, `../x`) of `loads`, in source order, without
     imports that carry import attributes (`with { type: "text" }`, `assert { type: "json" }`):
-    those load the file as data."""
+    those load the file as data; and whether more were left out (`MAX_LOCAL_LOAD_CHARS`)."""
     found: dict[str, None] = {}
+    chars = 0
     for specifier, node in sorted(loads, key=lambda load: load[1].start_byte):
         if not specifier.startswith(("./", "../")) and specifier not in (".", ".."):
             continue
-        if _with_attributes(node, content):
+        if specifier in found or _with_attributes(node, content):
             continue
-        found.setdefault(specifier, None)
-        if len(found) >= MAX_LOCAL_LOADS:
-            break
-    return tuple(found)
+        chars += len(specifier)
+        if chars > MAX_LOCAL_LOAD_CHARS:
+            return tuple(found), True
+        found[specifier] = None
+    return tuple(found), False
 
 
 _ATTRIBUTES: Final = re.compile(rb"\s*(?:with|assert)\s*\{")
@@ -991,7 +1099,10 @@ def _uses(
         if "import" in match or ("call" in match and _text(match["callee"][0]) in _LOADERS):
             node = match["import" if "import" in match else "call"][0]
             source = match["source"][0] if "source" in match else match.get("arg", [None])[0]
-            if (specifier := folder.value(source)) is not None and not _type_only(node):
+            specifier = folder.value(source)
+            if specifier is None and source is not None and "call" in match:
+                specifier = _dirname_path(source, folder)
+            if specifier is not None and not _type_only(node):
                 loads.append((specifier, node))
         if "ctor_access" in match:
             if _is_constructor_access(match["ctor_access"][0]):
@@ -1448,6 +1559,8 @@ def _reached_uses(
             specifier = folder.value(given[0]) if given else None
             if specifier is not None:
                 loads.append((specifier, parent))
+            elif given and (local := _dirname_path(given[0], folder)) is not None:
+                loads.append((local, parent))
             yield from _loaded("require", parent, specifier)
         return
     if (
@@ -1508,7 +1621,7 @@ def _aliases(
         declaration = match["declarator"][0].parent
         if declaration is not None:
             candidates.append((match["alias_name"][0], match["alias_value"][0], declaration))
-    known = set(CANONICAL_NAMES | NODE_GLOBALS | BROWSER_GLOBALS)
+    known = set(CANONICAL_NAMES | NODE_GLOBALS | BROWSER_GLOBALS) | {"createRequire"}
     out: list[tuple[Capability, str, ts.Node]] = []
     aliases: dict[int, tuple[ts.Node, ts.Node, ts.Node, str]] = {}
     for _ in range(MAX_FOLD_DEPTH):
@@ -1611,7 +1724,7 @@ def _root_name(node: ts.Node) -> str:
 
 def _folded_strings(
     folds: list[dict[str, list[ts.Node]]], content: bytes, folder: Folder
-) -> tuple[FoldedString, ...]:
+) -> tuple[tuple[FoldedString, ...], bool]:
     """The strings the file builds that exist only after folding (step 4 W5): outermost
     first, each fold grown through the `+` around it while that still folds. A lone string
     or template counts only with an escape that hides an ordinary character (`\\x63`, not
@@ -1638,12 +1751,16 @@ def _folded_strings(
             continue
         nodes[(node.start_byte, -node.end_byte)] = node
     out: dict[str, FoldedString] = {}
+    excerpts: list[FoldedString] = []
+    seen: set[str] = set()
     total = 0
+    capped = False
     covered = -1
     done: set[tuple[int, int]] = set()
-    for tried, key in enumerate(sorted(nodes)):
-        if tried >= MAX_FOLD_ROOTS or len(out) >= MAX_FOLDED_STRINGS:
-            break
+    keys = sorted(nodes)
+    if len(keys) > MAX_FOLD_ROOTS:  # a payload is often appended: try both ends
+        keys = keys[: MAX_FOLD_ROOTS // 2] + keys[-(MAX_FOLD_ROOTS // 2) :]
+    for key in keys:
         node = nodes[key]
         if node.start_byte < covered or (node.start_byte, node.end_byte) in done:
             continue
@@ -1664,13 +1781,39 @@ def _folded_strings(
             top, folded = prefix
         top, folded = _grown(top, folded, folder)
         covered = top.end_byte
-        if ((lone and top is node) or folded.hidden) and folded.value not in out:
-            item = _folded_string(folded, top, content)
-            total += len(item.value)
-            if total > MAX_FOLDED_TOTAL:
-                break
-            out[folded.value] = item
-    return tuple(out.values())
+        if not ((lone and top is node) or folded.hidden) or folded.value in seen:
+            continue
+        seen.add(folded.value)
+        read = 0  # how much of the value the kept item holds
+        cut = min(len(folded.value), MAX_FOLDED_CHARS)
+        if len(out) < MAX_FOLDED_STRINGS and total + cut <= MAX_FOLDED_TOTAL:
+            out[folded.value] = _folded_string(folded, top, content)
+            total += cut
+            read = cut
+        if read < len(folded.value) and not capped:
+            for start, end in _anchor_windows(folded.value, read):
+                if len(excerpts) >= MAX_FOLDED_EXCERPTS:
+                    capped = True
+                    break
+                excerpts.append(_folded_string(folded, top, content, (start, end)))
+    return (*out.values(), *excerpts), capped
+
+
+def _anchor_windows(value: str, read: int) -> list[tuple[int, int]]:
+    """The parts of `value` past its first `read` characters (less a margin, so a word cut
+    there is whole) around each `INDICATOR_ANCHORS` word, `EXCERPT_RADIUS` either side, merged
+    where they overlap."""
+    windows: list[tuple[int, int]] = []
+    for match in INDICATOR_ANCHORS.finditer(value, max(0, read - 64)):
+        start = max(0, match.start() - EXCERPT_RADIUS)
+        end = min(len(value), match.end() + EXCERPT_RADIUS)
+        if windows and start <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+        else:
+            windows.append((start, end))
+        if len(windows) > MAX_FOLDED_EXCERPTS:
+            break
+    return windows
 
 
 def _folding_prefix(
@@ -1731,15 +1874,28 @@ def _grown(top: ts.Node, folded: Fold, folder: Folder) -> tuple[ts.Node, Fold]:
     return top, folded
 
 
-def _folded_string(folded: Fold, node: ts.Node, content: bytes) -> FoldedString:
-    cut = folded.value[:MAX_FOLDED_CHARS]
+def _folded_string(
+    folded: Fold, node: ts.Node, content: bytes, window: tuple[int, int] | None = None
+) -> FoldedString:
+    """The folded string kept: its value cut at MAX_FOLDED_CHARS, or the excerpt `window` of
+    it, with the verbatim spans inside it and the source text around `node`."""
+    low, high = window if window is not None else (0, min(len(folded.value), MAX_FOLDED_CHARS))
     return FoldedString(
-        value=cut,
+        value=folded.value[low:high],
         line=node.start_point.row + 1,
         snippet=_snippet(content, node),
         verbatim=tuple(
-            (start, min(end, len(cut))) for start, end in folded.verbatim if start < len(cut)
+            (max(start, low) - low, min(end, high) - low)
+            for start, end in folded.verbatim
+            if start < high and end > low
         ),
+        before=content[max(0, node.start_byte - CONTEXT_CHARS) : node.start_byte].decode(
+            "utf-8", errors="replace"
+        ),
+        after=content[node.end_byte : node.end_byte + CONTEXT_CHARS].decode(
+            "utf-8", errors="replace"
+        ),
+        offset=low,
     )
 
 

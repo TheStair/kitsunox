@@ -45,6 +45,7 @@ from kitsunox.core.rules import FileMatch
 from kitsunox.util.binary import looks_binary, without_nul
 from kitsunox.util.encoded import (
     MAX_DECODED_BYTES,
+    PEM_MIME,
     PREFIX_BYTES,
     Decoded,
     Segment,
@@ -119,6 +120,12 @@ DECODE_CALL: Final = re.compile(
     r"""Buffer\s*\.\s*from\s*\([^)]{0,200}["'`](?:base64|hex)["'`]|(?<![\w$])atob\s*\("""
     r"|base64[-_]?decode|fromCharCode"
 )
+# A decoding call a segment is handed (`_decoded_first`): the text right before it.
+_FED: Final = re.compile(
+    r"""(?:\batob|Buffer\s*+\.\s*+from|base64[-_]?decode\w*|\bunescape|fromCharCode"""
+    r"""(?:\s*+\.\s*+apply)?|Uint8Array\s*+\.\s*+from|decode\w*)\s*+\(\s*+(?:null\s*+,\s*+)?"""
+    r"""["'`]?\Z"""
+)
 RUN_CALL: Final = re.compile(
     r"(?<![\w.$])eval\s*\(|new\s+Function\s*\(|(?<![\w$.])Function\s*\(|vm\.runIn\w*Context"
     r"|vm\.Script|\._compile\s*\(|\bexecSync\s*\(|\bspawn\w*\s*\(|child_process"
@@ -138,6 +145,7 @@ _KINDS: Final = {
     "chain": "a chain of strings",
     "bare": "a run",
     "array": "an array",
+    "wrapped": "a wrapped run",
 }
 _ZLIB_HEADS: Final = (b"\x1f\x8b", b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda")
 _VOLUME: Final = re.compile(r"\A([\d,]+) encoded characters")
@@ -188,6 +196,8 @@ def classify(data: bytes, mime: str = "", *, truncated: bool = False) -> Content
     if fmt in ARCHIVES:
         return Content("archive", f"{fmt} archive")
     if looks_binary(data):
+        if mime == PEM_MIME:
+            return Content("explained", "a PEM certificate or key")
         return Content("binary", "binary data")
     text = without_nul(data).decode("utf-8", errors="replace")
     if text.count("\ufffd") > max(8, len(text) // 100):
@@ -279,24 +289,42 @@ def _needs_whole(head: bytes) -> bool:
     return head[:2] in _ZLIB_HEADS or not looks_binary(head[:PREFIX_BYTES])
 
 
+def _decoded_first(text: str, ordered: list[Segment]) -> list[Segment]:
+    """The `MAX_DECODED_SEGMENTS` segments decoded, from `ordered` (largest first): fix loop
+    F7 (review of #6, R6-16), so that explained decoys larger than a payload (64 image `data:`
+    URIs) don't take every place, first those a decoding call is handed (`atob("...")`,
+    `Buffer.from("...", "base64")`: `_FED`), then the largest, and as many places for the
+    largest whose `data:` media type doesn't explain them."""
+    fed = [s for s in ordered if _FED.search(text, max(0, s.start - 80), s.start)]
+    plain = [s for s in ordered if not _explaining_mime(s.mime)]
+    third = MAX_DECODED_SEGMENTS // 3
+    chosen = dict.fromkeys([*fed[:third], *ordered[:third], *plain[:third]])
+    for segment in ordered:
+        if len(chosen) >= MAX_DECODED_SEGMENTS:
+            break
+        chosen.setdefault(segment)
+    return list(chosen)[:MAX_DECODED_SEGMENTS]
+
+
 def survey(text: str) -> Survey:
-    """`text`'s encoded segments read: the `MAX_DECODED_SEGMENTS` largest decoded (at most
-    `MAX_DECODED_BYTES` in all) and classified, for the escalations. The volume counts the
-    segments of at least `MIN_COUNTED` characters: those decoded by what they are, the rest as
-    unexplained unless their `data:` media type explains them."""
+    """`text`'s encoded segments read: `MAX_DECODED_SEGMENTS` of them decoded (at most
+    `MAX_DECODED_BYTES` in all; `_decoded_first` chooses) and classified, for the escalations.
+    The volume counts the segments of at least `MIN_COUNTED` characters: those decoded by what
+    they are, the rest as unexplained unless their `data:` media type explains them."""
     ordered = sorted(segments(text), key=lambda s: (-s.chars, s.start))
+    decoded = set(_decoded_first(text, ordered))
     budget = MAX_DECODED_BYTES
     read: list[_Read] = []
     unexplained = explained = 0
-    for rank, segment in enumerate(ordered):
+    for segment in ordered:
         counted = segment.chars >= MIN_COUNTED
-        if rank < MAX_DECODED_SEGMENTS:
+        if segment in decoded:
             reading, spent = _read(segment, budget)
             budget -= spent
         elif counted:
             reading = _Read(segment, None)
         else:
-            break  # the rest are shorter still: neither decoded nor counted
+            continue  # neither decoded nor counted
         read.append(reading)
         if not counted:
             continue
@@ -309,6 +337,16 @@ def survey(text: str) -> Survey:
         else:
             unexplained += segment.chars
     return Survey(tuple(read), unexplained, explained)
+
+
+def runs_code(text: str) -> bool:
+    """E2's run test: a `RUN_CALL` match that isn't `Function("return this")`, the global
+    object lookup of bundlers' runtimes (fix loop F7, review of #6, R6-15: v4 exempted it for
+    E1 only, as `static.dynamic-code` does)."""
+    return any(not _POLYFILL.match(text, m.start()) for m in RUN_CALL.finditer(text))
+
+
+_POLYFILL: Final = re.compile(r"(?:new\s+)?Function\s*\(\s*[\"']return this[\"']\s*\)")
 
 
 def _line_and_snippet(text: str, start: int, end: int) -> tuple[int, str]:
@@ -329,9 +367,13 @@ class EncodedBlob:
     # v5 (fix loop F1, review of #6, R6-3): the script and source markers are linear: a
     # line-start marker indents with `[ \t]*`, and `import ... from` reads at most 64 words
     # (one base64 literal of `import ` repeated took 21 s for 187 KB).
+    # v6 (fix loop F7, review of #6): segments wrapped at one width, arrays in chunks and of
+    # hex numbers, and literals added with `push` (R6-13; a wrapped run after a PEM header is
+    # explained); E2's run test leaves out `Function("return this")` as E1's does (R6-15);
+    # the segments a decoding call is handed are decoded first (R6-16).
 
     id: ClassVar[str] = "static.encoded-blob"
-    version: ClassVar[int] = 5
+    version: ClassVar[int] = 6
     severity: ClassVar[Severity] = Severity.LOW
     weight: ClassVar[float] = 1.0
     escalated_weight: ClassVar[float] = 3.0
@@ -355,7 +397,7 @@ class EncodedBlob:
         largest = found.largest_unexplained
         if largest is None or found.unexplained < VOLUME_TIERS[0]:
             return out
-        if found.unexplained >= RUN_VOLUME and DECODE_CALL.search(text) and RUN_CALL.search(text):
+        if found.unexplained >= RUN_VOLUME and DECODE_CALL.search(text) and runs_code(text):
             out.append(self._runs(text, largest, found.unexplained))
         out.append(self._volume(text, largest, found))
         return out

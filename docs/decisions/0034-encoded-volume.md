@@ -124,3 +124,27 @@ in [stages/static.md](../stages/static.md#encoded-volume-staticencoded-blob-v3-s
   language has a bracketed part over 200 characters, read it as a script where v3 read it as
   that language's source. The volume tiers are unchanged (boundary tests added at exactly
   10,000 and 1,000,000 characters).
+
+## Addendum 2026-12-24: fix loop F7 (`static.encoded-blob` v6, `static.text-reading` v4, `static.file-demotion` v6)
+
+Review of #6 R6-13, R6-15, R6-16, R6-18, R6-21. Details and limits:
+[static.md, fix loop F7](../stages/static.md#fix-loop-f7-2026-12-24).
+
+- **Segments the way tools write them** (R6-13): wrapped base64 or hex (lines of one width, as
+  `base64`, `openssl` and `xxd -p` write them), arrays in chunks and of hex numbers, and
+  literals added with `push`. The volume and E1-E3 read them as they read unbroken runs. A
+  wrapped run after a PEM header that decodes to binary is explained (certificates and keys).
+- **E2 leaves out the global-object polyfill** (R6-15), as the 2026-12-21 addendum said it did:
+  it applied only to E1. Bare `fromCharCode` stays a decoding call (dropping it would lose a
+  `String.fromCharCode(...codes)` loader; E2 needs a real run call besides).
+- **Decoded places** (R6-16): a third go to segments a decoding call is handed, a third to the
+  largest, a third to the largest a `data:` type doesn't explain, so explained decoys don't
+  push a payload out. A small payload in a file no decoding call reads, behind 64 larger plain
+  decoys, is still not decoded (counted in the volume): documented, not fixed.
+- **An oversized file's tail** (R6-18) starts after a base64 run that crosses its start: that
+  run's head is in the unread middle, and its rest read as unexplained binary data. The file
+  keeps `static.oversized-source`, the "not read whole" signal.
+- **glTF and Jest snapshots** (R6-21) are plain data for E3, as this decision listed glTF among
+  the formats that explain themselves; their volume stays LOW.
+
+Not measured on the development slices, DataDog or live data (the fix loop runs no replay).

@@ -771,8 +771,10 @@ file-type check (W7) can see them.
   `require` aliases as package loads (`FileCapabilities.local_loads`, extractor v11). Loads are
   followed from the files found in turn.
 
-Not code: JSON, native addons (`.node`), WebAssembly, binary content (`util.binary`), a
-specifier with a query (`./x.css?raw`), type-only imports, and imports with import
+Not code: JSON, native addons (`.node`), WebAssembly (as written: Node's extension table is
+case-sensitive), content that starts with a binary format (since extractor v26 not content
+that only looks binary: see [fix loop F7](#fix-loop-f7-2026-12-24)), a specifier with a query
+that names no file (`./x.css?raw`), type-only imports, and imports with import
 attributes (`with { type: "text" }`: `axstack` imports a shell script as text). Type
 declarations loaded by name are parsed as TypeScript, everything else as JavaScript. At most
 `MAX_CODE_FILES` (300) a version. Flagging by extension alone was rejected: in the 1,454
@@ -850,7 +852,8 @@ name. Every other way (a variable, a template, `join`, a reversed split,
    or more literals, by a decoder, or a lone literal with an escape that hides an ordinary
    character (`\x63`, `\/`; not `\n` or `\"`). Each keeps the spans of its value written
    as they are within one literal (`verbatim`). At most 256 distinct values and 64 KiB per
-   file, each cut at 4,096 characters.
+   file, each cut at 4,096 characters; past those caps, excerpts around an indicator's word
+   (extractor v26, [fix loop F7](#fix-loop-f7-2026-12-24)).
 5. **`code.folded-indicator`** (`rules/folded.py`, MEDIUM 3): Stage 2's own patterns run over
    the folded strings: `static.exfil-endpoint`, `static.webhook-placeholder` and
    `static.hardcoded-ip` (a match they keep at their own severity; the "file collects
@@ -2847,6 +2850,86 @@ configuration, a remote base URL) pass there and here.
 Not measured on live data (the fix loop runs no replay). Expected effect: R8-13 is
 recall-side; R8-20 and K-6 each remove a benign shape seen live or in review.
 
+## Fix loop F7 (2026-12-24)
+
+Files run as code under other names (W8), the parse memo, and `code.folded-indicator` (review
+of #6: R6-2, R6-8, R6-9, R6-14, R6-17, R6-19, R6-22). `EXTRACTOR_VERSION` 26,
+`code.folded-indicator` v2, `install_fingerprint` v6 and `GATES_VERSION` 8 (Stage 3's install
+files take in more files run as code). Tests: `tests/stages/test_code_files_f7.py` and
+`tests/rules/test_folded_caps.py`; 39 of their cases failed at `24e0b32` (this loop's F6), the
+others are benign twins and regression cases that pass there and here. See [decision 0033,
+addendum 2026-12-24 (F7)](../decisions/0033-file-type-vs-contents.md) and [decision 0038,
+addendum 2026-12-24 (F7)](../decisions/0038-per-package-guards.md).
+
+- **Binary-looking code is code (R6-2, high).** `code_files` dropped a loaded or hook-run file
+  that `looks_binary` (under 70% printable in its first 8 KB), so `/*` + 9,000 control bytes +
+  `*/` before the payload hid it from Stage 2, `static.disguised-file`, `format-mismatch` and
+  Stage 3 at once, although JavaScript allows any code point in a comment. A file loaded or
+  run as code is now parsed unless it starts with a binary format's magic number that can't
+  begin text (`util.binary.binary_format`) or with a text-like one (`wOF2`, `RIFF`, `GIF8`)
+  whose structure walks to an end (`util.formats.walk`): `wOF2/*...*/payload` is an
+  identifier, a comment and code. Node's exact-name-first resolution was already followed
+  (`require("./lib")` with both `lib` and `lib.js` reads `lib`). Stage 2's text rules still
+  skip binary-looking content not named as code (known limit, `static.md`); Stage 3 now reads
+  what runs.
+- **Loads written through `__dirname` and `createRequire` (R6-9).** `local_loads` reads
+  `require(path.join(__dirname, "s.css"))`, `path.resolve(__dirname, ...)` (not an absolute
+  part), `__dirname + "/s.css"` and `` `${__dirname}/s.css` `` as `./s.css`, the most common way
+  to load a sibling, which `local_paths` already folded for the install followers but W8 never
+  saw. `Folder.canonical` reads `createRequire(...)` and `module.createRequire(...)` as
+  `require`, so `const r = createRequire(import.meta.url); r("./s.css")` is a load (and
+  `r("child_process")` the capability it is). The 256-specifier cap is a budget of
+  `MAX_LOCAL_LOAD_CHARS` (1 MiB) of distinct specifiers; over it the file is unread
+  (`LOADS_UNREAD`, `code.unanalysed`): 256 dead `require("./jN")` no longer push the real one
+  out, and an icon package's 10,000 re-exports (about 200 KB) fit. A specifier with `#` or `?`
+  is followed when a file of exactly that name exists (Node's CommonJS loads `./p#1` as it
+  is); `./x.css?raw` with no such file is still a bundler's query. Node's extension table is
+  case-sensitive, so `s.JSON` and `s.Node` run as JavaScript; only `.json`, `.node` and
+  `.wasm` as written are its own loaders.
+- **More ways a hook runs node (R6-17).** `node_run_files` tokenises with the shell's
+  operators: `node < x` and `node <x` (stdin), `cat x | node` and `cat x | node -` (a pipe from
+  `cat`), a value-taking option before the script (`--disable-warning DEP0040`, a list in
+  `_OTHER_VALUE`; any other long option followed by a bare word that names no package file
+  takes it as its value), `"$npm_node_execpath" x`, `$NODE`, `${NODE}`, and the command of
+  `sh -c`/`bash -lc` (`MAX_SHELL_DEPTH` 4 shells deep). `node -r x` was already read. Any word
+  `node` on the line still counts (`cross-env A=1 node x`), as before; a script's own
+  arguments (`node index.js x.foo`) don't.
+- **The parse memo is keyed by content (R6-14).** `Parsed` was keyed by (path, grammar), and
+  inline hook code has a virtual path (`package.json#scripts.postinstall.js`) a tarball can
+  ship as a real file: the decoy's parse stood in for the hook's code, and the install
+  profile lost `process`. The key is (path, grammar, content) now; the bytes are not copied.
+- **`code.folded-indicator` v2.**
+  - *Caps choose, never hide (R6-8).* The first 256 folded values (64 KiB, 4,096 characters
+    each) are kept whole as before. Past those caps the extractor keeps going: for each further
+    value, and for the part of a kept value past its cut, the parts around a word an indicator
+    needs (`INDICATOR_ANCHORS`: `://` before a digit, `child_process`, the services of
+    `static.exfil-endpoint`, the credential stores of `static.sensitive-path`) are kept as
+    excerpts, 256 characters either side, with their verbatim spans and `FoldedString.offset`.
+    More than `MAX_FOLDED_EXCERPTS` (256) makes the file unread (`EXCERPTS_UNREAD`). Of the
+    20,000 fold roots a file tries, the first and last 10,000 are tried (a payload appended
+    to a bundle). `tests/rules/test_folded_caps.py` checks that every indicator pattern's
+    examples hold an anchor; a new pattern must keep that true. Cost: a synthetic 3.2 MB file of
+    80,000 constant folds 3.75 -> 4.15 s; 4.2 MB of non-folding `+` chains unchanged (6.4 s).
+  - *Read as the plain twin (R6-22).* A match ran over the folded value alone, so the
+    lowerings that read around it (an environment variable's fallback, a comparison, an
+    option's default, an `example` field) never applied: `process.env.API_URL || "http://" + H
+    + ":8080"` was MEDIUM where the plain string is LOW. Each folded string now keeps up to
+    160 characters of source before and after it (`FoldedString.before`, `.after`), and the
+    patterns run over `before + '"' + value + '"' + after`, matches inside the value only. The
+    deliberate exceptions stay: a service named in pieces is no notifier
+    (`FILE_CONTEXT_NOTES`). A decoded payload (`code.decoded-payload`) has no context and is
+    read alone, as before.
+  - *Files that never run (R6-19).* An indicator whose every place is a documentation, test
+    or example path (`util.shipped.non_executing`) that neither the install nor the load
+    profile reads is LOW, weight 1, with a note, as Stage 2 lowers the plain string there; a
+    place in a running file is preferred as the evidence. A file the install or load code
+    reads stays MEDIUM wherever it is.
+- **Not measured** on live data or a replay (the fix loop runs none). Expected: R6-2, R6-9,
+  R6-17 and R6-8 can only add files and folded strings Stage 3 reads (recall); R6-19 and
+  R6-22 can only lower (W5's dev-slice pass had 3 fires, none in test or docs paths, so few
+  if any reports move); `code.unanalysed` from the two new unread reasons needs a file no
+  ordinary package ships.
+
 ## Known limits
 
 - Stage 3 flows after fix loop F3: `_Names` reads a name's bindings file-wide (not by scope),
@@ -2974,8 +3057,11 @@ recall-side; R8-20 and K-6 each remove a benign shape seen live or in review.
   (`const {env} = process`) is not followed, nor an alias handed to a function (`f(p)`).
 - Folded strings (extractor v10) are capped per file: at most 256 distinct values and 64 KiB
   of them in source order, each cut at 4,096 characters, from at most 20,000 expressions
-  tried. A file that pads the start with that many folds hides later ones from
-  `code.folded-indicator` (not from the capabilities). Each fold stops at 64 KiB and 8
+  tried. Since extractor v26 (fix loop F7) the caps choose what is kept whole and hide
+  nothing an indicator needs: past them, the parts of folded values around an indicator's
+  word are kept (at most 256 excerpts; more makes the file unread), and the 20,000
+  expressions are the file's first and last 10,000, so a payload padded into the middle of a
+  file with more fold roots than that is still not tried. Each fold stops at 64 KiB and 8
   nested steps (names, decoders, substitutions).
 - The Function constructor through `constructor` (extractor v5) follows one variable only when
   it is declared (`const`, `let`, `var`) in the same function as its use: a `c` declared in an
@@ -3008,13 +3094,17 @@ recall-side; R8-20 and K-6 each remove a benign shape seen live or in review.
   is reported by the install rules today). A name bound twice in a file reads the first
   binding.
 - Install-entry detection reads command lines. `node -e "<code>"` and shell scripts are not
-  parsed.
+  parsed (a hook's own `sh -c '...'` string is, since extractor v26).
 - Files run as code under other names (extractor v11, step 4 W8) are found from constant
   relative specifiers that name the very file, hook and gyp command lines, and the entry
-  fields. Not found: a file a shell script runs with `node` (`script_started` follows only
-  `.js`, `.cjs` and `.mjs` names), a `bin` target (it runs when someone types the command),
-  a load through `createRequire`, `Module._load` or a computed specifier, a specifier with a
-  query (`./x.css?raw`), and anything past `MAX_CODE_FILES` (300) a version. Stage 2's
+  fields (since extractor v26 also `path.join`/`path.resolve(__dirname, ...)`, `__dirname +
+  "/x"`, a `createRequire(...)` result, `node < x`, `cat x | node`, `sh -c 'node x'`,
+  `$npm_node_execpath`). Not found: a file a shell script runs with `node` (`script_started`
+  follows only `.js`, `.cjs` and `.mjs` names), a `bin` target (it runs when someone types
+  the command), a load through `Module._load` or a computed specifier, a `createRequire`
+  result handed on (`f(createRequire(u))`) or reached through `let`/`var`, a specifier with
+  a query that names no file (`./x.css?raw`), and anything past `MAX_CODE_FILES` (300) a
+  version. Stage 2's
   "loaded" tests and the funnel's install-code hash (gate 2) still go by names, so a `.css`
   payload a hook loads is Stage 3 install code but not gate 2's.
 - **tree-sitter 0.26.0 is excluded** (`pyproject.toml`). Using nodes from query matches

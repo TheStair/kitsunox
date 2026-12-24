@@ -178,10 +178,12 @@ class TextReading:
     in its first 8 KB, not by one NUL byte; a source or script file is always read, its NUL
     bytes as spaces (`util.binary`).
     3 (step 4 W6): a file over `MAX_FILE_BYTES` is read in its first and last 2 MiB
-    (`analyse`), no longer skipped."""
+    (`analyse`), no longer skipped.
+    4 (fix loop F7, review of #6, R6-18): the last excerpt starts past a base64 run that
+    crosses its start (`_run_end`)."""
 
     id: Final = "static.text-reading"
-    version: Final = 3
+    version: Final = 4
 
 
 TEXT_READING: Final = TextReading()
@@ -252,10 +254,12 @@ class FileDemotion:
     5 (step 4 W9): `static.encoded-blob` by the file's path (`_encoded_by_path`): nothing in a
     file whose encoded text its path explains (`EXPLAINED_PATHS`), code encoded in a
     `package.json` raised to MEDIUM, volume in a documentation or test path under a name that
-    is neither code nor plain data raised to MEDIUM (E3) and never lowered as documentation."""
+    is neither code nor plain data raised to MEDIUM (E3) and never lowered as documentation.
+    6 (fix loop F7, review of #6, R6-21): glTF models and Jest snapshots are plain data for
+    E3 (`PLAIN_EXTENSIONS`)."""
 
     id: Final = "static.file-demotion"
-    version: Final = 5
+    version: Final = 6
 
 
 FILE_DEMOTION: Final = FileDemotion()
@@ -589,6 +593,9 @@ PLAIN_EXTENSIONS: Final = frozenset(
         *("html", "htm", "css", "scss", "less", "svg", "vue", "svelte", "astro"),
         *("hex", "jsonl", "ndjson", "csv", "tsv", "lock", "pem", "crt", "key", "txt", "md"),
         *("xml", "yml", "yaml", "graphql", "proto"),
+        # Fix loop F7 (review of #6, R6-21): glTF models (JSON, embedded buffers of vertex
+        # data, `examples/models/Duck.gltf`) and Jest snapshots (`__snapshots__/*.snap`).
+        *("gltf", "snap"),
     }
 )
 
@@ -764,7 +771,7 @@ def analyse(
     if len(content) <= MAX_FILE_BYTES:
         return _matches(content, rules)
     excerpt = OversizedSource.excerpt_bytes
-    tail = len(content) - excerpt
+    tail = _run_end(content, len(content) - excerpt)
     lines_before = content.count(b"\n", 0, tail)
     head_matches = _matches(content[:excerpt], rules)
     tail_matches = tuple(
@@ -777,6 +784,24 @@ def analyse(
         if isinstance(rule, OversizedSource)
     )
     return head_matches + tail_matches + oversized
+
+
+_RUN_BYTES: Final = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-"
+)
+_RUN: Final = re.compile(rb"[A-Za-z0-9+/=_\-]*+")
+
+
+def _run_end(content: bytes, at: int) -> int:
+    """Where the tail excerpt starts (`analyse`): `at`, or past the rest of a run of base64
+    characters that crosses it (fix loop F7, review of #6, R6-18). That rest continues a run
+    from the unread middle, misaligned and without its `data:` head, so `static.encoded-blob`
+    read an embedded WebAssembly or font as megabytes of unexplained binary data; the file is
+    `static.oversized-source` all the same."""
+    if at <= 0 or content[at - 1] not in _RUN_BYTES:
+        return at
+    found = _RUN.match(content, at)
+    return found.end() if found else at
 
 
 def _matches(content: bytes, rules: Sequence[FileRule]) -> tuple[FileMatch, ...]:

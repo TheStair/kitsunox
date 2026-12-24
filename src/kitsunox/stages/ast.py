@@ -225,7 +225,11 @@ class Profile(Record):
 # parse them (step 4 W8; npm: `ecosystems.npm.code_files.code_files`). The second argument
 # gives a file's relative loads: (path, content, grammar) -> `FileCapabilities.local_loads`.
 CodeFiles = Callable[[Tree, Callable[[str, bytes, str], Sequence[str]]], Mapping[str, str]]
-Parsed = dict[tuple[str, str], FileCapabilities]  # one tree's results by (path, grammar)
+# One tree's results by (path, grammar, content). The content is part of the key (fix loop
+# F7, review of #6, R6-14): inline hook code has a virtual path (`package.json#scripts.<hook>.js`)
+# that a tarball may also ship as a real file, and keyed by path alone the decoy's result stood
+# in for the hook's code. A `bytes` key costs one hash per object; the bytes are not copied.
+Parsed = dict[tuple[str, str, bytes], FileCapabilities]
 
 
 def _parse(
@@ -235,7 +239,7 @@ def _parse(
     once however many of the version's profiles read it."""
     if parsed is None:
         return cache.get(content, language)
-    key = (path, language)
+    key = (path, language, content)
     if key not in parsed:
         parsed[key] = cache.get(content, language)
     return parsed[key]

@@ -1095,9 +1095,14 @@ decodes and runs it.
 
 **Segments** (`util/encoded.py`, shared with Stage 3's decoded payloads): a string literal of
 64+ base64 or hex characters; a chain of literals joined by `+` or `,` (2+ pieces of 16+, or
-8+ of 4+); an unquoted run of 200+ (a `data:` URI's body, with its media type); an array of
-256+ integers 0-255. Base64 must mix upper case, lower case and digits. The 64 largest
-segments of a file are decoded (base64, hex or bytes, then gzip, zlib or nested base64/hex:
+8+ of 4+; since v6 also literals added with `push`); an unquoted run of 200+ (a `data:`
+URI's body, with its media type); since v6 a run of base64 or hex lines of one width (40+,
+200+ in all: `base64`'s 76 columns, `openssl`'s 64, `xxd -p`'s 60; after a PEM header it is
+explained when it decodes to binary data); an array of 256+ integers 0-255 (since v6 also hex
+numbers, and arrays of 16+ values at most 48 characters apart counted as one). Base64 must mix
+upper case, lower case and digits. 64 segments of a file are decoded (since v6 first those a
+decoding call is handed, then the largest, with places kept for the largest whose `data:` type
+doesn't explain them; until v6 the 64 largest) (base64, hex or bytes, then gzip, zlib or nested base64/hex:
 three layers at most, 4 MiB decoded a file; a binary format is told from its first 64 KiB).
 
 **Explained, and subtracted:** source maps and `data:application/json` URIs; images, fonts,
@@ -2171,7 +2176,8 @@ without it, and each rule whose findings change has a new version.
   `code.shipped-exe-run` v2 reads the same test.
 - **The global-object lookup.** `Function("return this")()`, the polyfill every bundler
   ships to find the global object, is no dynamic code: `static.disguised-file` v4 and
-  `static.encoded-blob` v4 apply `DynamicCode`'s exemption, as `static.dynamic-code` does.
+  `static.encoded-blob` v4 apply `DynamicCode`'s exemption, as `static.dynamic-code` does
+  (for E1 only until v6: E2's run test still counted it; fix loop F7).
 - **SVG namespaces.** `static.format-mismatch` v2 removes `www.w3.org` namespace URLs from an
   SVG's script before it looks for network use: every interactive SVG names its namespace.
 - **Self-publishing.** `static.self-publish` v2 counts a renamed package only when the value
@@ -2395,6 +2401,55 @@ and three false-positive shapes W24 found (K-6). Tests: `tests/rules/test_format
   whose last dot is followed by a word that is neither a version nor a platform are still
   read as an extension (rare; not measured). Not measured on live data or a replay.
 
+## Fix loop F7 (2026-12-24)
+
+Encoded volume and an oversized file's tail (review of #6: R6-13, R6-15, R6-16, R6-18, R6-21);
+the Stage 3 items of the same loop are in [ast.md](ast.md#fix-loop-f7-2026-12-24). Tests:
+`tests/rules/test_encoded_f7.py` (13 of its 19 cases fail at `24e0b32`; the rest are benign
+twins). [Decision 0034, addendum 2026-12-24 (F7)](../decisions/0034-encoded-volume.md).
+
+- **`static.encoded-blob` v6.**
+  - *Encodings the way tools write them (R6-13).* Segments came only from unbroken runs, so
+    base64 wrapped at 76 or 64 columns (the default of `base64` and `openssl`) in a template
+    literal gave nothing: 1.6M wrapped characters and `eval(Buffer.from(p,"base64"))` were
+    `unexplained = 0`, a wrapped zlib payload no E1. `util.encoded` now reads a **wrapped** run
+    (lines of one width, 40 or more, the first and last no longer; indentation allowed; 200+
+    characters in all), arrays **in chunks** (`[...],[...]`, `a.push([...])`: arrays of 16+
+    values 0-255 at most 48 characters apart, 256+ values in all) and of **hex numbers**
+    (`0x4d`), and literals added with **`push`** (8+ pieces of 4+ characters, read as a
+    chain). A wrapped run after a `-----BEGIN ...-----` header (a certificate bundle, a key)
+    has the media type `application/x-pem-file` and is explained when it decodes to binary
+    data (DER), so CA bundles shipped as `.pem` or in JavaScript add no volume.
+  - *The polyfill in E2 (R6-15).* E2's run test (`RUN_CALL`) still counted
+    `Function("return this")`, so 1M+ characters of model weights in a bundle with core-js's
+    global lookup and `String.fromCharCode.apply` were MEDIUM "decoded and run". The run test
+    (`runs_code`) now leaves out the polyfill, as E1 and `static.dynamic-code` do. Bare
+    `fromCharCode` stays a decoding call: E2 needs a real `eval`, `new Function(code)`, `vm`,
+    `_compile`, `execSync`, `spawn` or `child_process` besides.
+  - *Decoys in the decoded places (R6-16).* 64 image `data:` URIs larger than a payload took
+    every decoded place, and a 332-character `eval(Buffer.from("...","base64"))` dropper was
+    never decoded. The places go first to segments a decoding call is handed (`atob(`,
+    `Buffer.from(`, `fromCharCode(`, `decode...(` right before the literal; at most a third),
+    then to the largest (a third) and to the largest whose `data:` type doesn't explain them (a
+    third), the rest by size. A payload under an image type that is among the largest is still
+    decoded. Known limit: in a file no decoding call reads (a data file another file loads), 64
+    larger plain decoys still push a small payload out; it then counts in the volume.
+- **`static.text-reading` v4 (R6-18).** The last 2 MiB excerpt of a file over 16 MiB usually
+  started inside a base64 run (an Emscripten bundle's WebAssembly `data:` URI), misaligned and
+  without its `data:` head, so ~2M characters were "binary data nothing explains" (LOW 3) where
+  the same text read whole had none. The excerpt now starts after the rest of a run that crosses
+  its start (`stages.static._run_end`): that run continues from the unread middle. The file is
+  `static.oversized-source` all the same (MEDIUM when its install or entry code loads it), the
+  signal that it was not read whole.
+- **`static.file-demotion` v6 (R6-21).** glTF models (`.gltf`: JSON whose buffers are
+  embedded `data:application/octet-stream` URIs of vertex data) and Jest snapshots (`.snap`)
+  are plain data for E3: `examples/models/Duck.gltf` and `test/__snapshots__/*.snap` were
+  MEDIUM 3 "encoded data nothing explains, where nothing should need it". Their volume is
+  still LOW 1-3 like the same file under `assets/`.
+- **Not measured** on live data or a replay. R6-13 can only add segments (more LOW volume, and
+  E1 on payloads it hides); the PEM exemption and R6-15, R6-18, R6-21 can only remove
+  findings; R6-16 changes which 64 segments are decoded only in files with more than 64.
+
 ## Known limits
 
 - `dist.unpackedSize` is declared by the publisher, so an attacker can understate growth to
@@ -2420,7 +2475,9 @@ and three false-positive shapes W24 found (K-6). Tests: `tests/rules/test_format
   `\x89PNG` or 3 KB of invalid bytes in a comment, in a file a loader `require`s under another
   name (`lib/x.dat`), is skipped by the file rules (step 4 W3). One NUL byte no longer does
   that. Stage 3's parse of loaded files whatever their extension (W8) and the format checks
-  (W7) are meant to close it. Text in a legacy 8-bit encoding (KOI8-R, ISO-8859-8 and GBK test
+  (W7) are meant to close it; since fix loop F7 W8 parses a loaded or hook-run file that only
+  looks binary (no binary format starts it, or a text-like magic number with no structure
+  behind it), so its capabilities are Stage 3's, while Stage 2's text rules still skip it. Text in a legacy 8-bit encoding (KOI8-R, ISO-8859-8 and GBK test
   files in `kiokuko-dsh`'s partial reads) reads under 70% printable and is skipped too, unless
   named as code. On the development slices 9 files that were read became binary (PDF.js
   cmaps, Kotlin build caches, signatures), none of them with a finding.

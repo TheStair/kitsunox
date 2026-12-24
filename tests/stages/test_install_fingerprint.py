@@ -442,11 +442,12 @@ def test_a_changed_data_file_the_install_code_names_is_a_change() -> None:
     assert both(later, base) == (True, True)
 
 
-def test_the_gates_and_fingerprint_versions_say_v5() -> None:
+def test_the_gates_and_fingerprint_versions_say_v6() -> None:
     """v3 (ultrareview of #7): the fields, dependencies and programs the install rules read; v4
     (its re-review): scripts are followed past a string that spans lines; v5 (fix loop F1):
-    linear masking, big data files hashed as they are."""
-    assert funnel.FINGERPRINT_VERSION == 5 and funnel.GATES_VERSION == 7
+    linear masking, big data files hashed as they are; v6 (fix loop F7): Stage 3's install
+    files include more files run as code under another name (`code_files`)."""
+    assert funnel.FINGERPRINT_VERSION == 6 and funnel.GATES_VERSION == 8
 
 
 def test_an_omitted_data_file_the_install_code_names_counts_by_its_recorded_hash() -> None:

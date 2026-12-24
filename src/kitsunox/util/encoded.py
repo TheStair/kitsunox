@@ -13,7 +13,15 @@ A file's segments (`segments`):
 - **bare:** an unquoted run of at least `MIN_BARE` base64 or `MIN_BARE` hex characters
   (`static.encoded-blob` v2's runs; a `data:` URI's body is one, with its media type kept);
 - **array:** an array literal of at least `MIN_ARRAY` integers, all 0-255: bytes or character
-  codes.
+  codes;
+- since fix loop F7 (review of #6, R6-13), what those runs miss when a payload is written the
+  way tools write it: **wrapped**, a run of base64 or hex lines of one width (`base64` and
+  `openssl` wrap at 76 and 64 columns, `xxd -p` at 60) of at least `MIN_BARE` characters in
+  all; arrays in chunks (`[...],[...]`, `a.push([...])`, at least `MIN_ARRAY_PART` values
+  each, at most `MAX_ARRAY_GAP` characters apart) and of hex numbers (`0x4d`), at least
+  `MIN_ARRAY` values in all; and literals added with `push` (`p.push("..."); p.push("...")`,
+  `CHAIN_SHORT` pieces or more), read as a chain. A wrapped run after a PEM header
+  (`-----BEGIN CERTIFICATE-----`) has the media type `PEM_MIME`.
 
 Base64 must mix upper case, lower case and digits (a long identifier, a word list or a run of
 one letter doesn't); hex needs digits and letters.
@@ -37,6 +45,10 @@ from typing import Final, Literal
 MIN_QUOTED: Final = 64
 MIN_BARE: Final = 200
 MIN_ARRAY: Final = 256
+MIN_ARRAY_PART: Final = 16  # values of each array of a run in chunks
+MAX_ARRAY_GAP: Final = 48  # characters between two arrays of one run
+MIN_WRAP_WIDTH: Final = 40  # characters of each full line of a wrapped run
+PEM_MIME: Final = "application/x-pem-file"
 # Chains: (pieces, characters per piece).
 CHAIN_LONG: Final = (2, 16)
 CHAIN_SHORT: Final = (8, 4)
@@ -60,8 +72,26 @@ _PIECE: Final = re.compile(rf"""["'`]({_CHARS}+)["'`]""")
 # and each such start would rescan it (`static.encoded-blob` v2's lookbehind). A hex run is a
 # base64 run too, so one form finds both (`segments` tells them apart).
 _BARE: Final = re.compile(rf"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{{{MIN_BARE},}}+={{0,2}}")
-_ARRAY: Final = re.compile(rf"\[\s*(?:\d{{1,3}}\s*,\s*){{{MIN_ARRAY - 1},}}\d{{1,3}}\s*,?\s*\]")
-_INTEGER: Final = re.compile(r"\d+")
+# An array of byte values, decimal or hex: a part of a run (`_array_runs`).
+_BYTE: Final = r"(?:0[xX][0-9a-fA-F]{1,2}|\d{1,3})"
+_ARRAY: Final = re.compile(
+    rf"\[\s*+{_BYTE}(?:\s*+,\s*+{_BYTE}){{{MIN_ARRAY_PART - 1},}}+\s*+,?\s*+\]"
+)
+_INTEGER: Final = re.compile(r"0[xX][0-9a-fA-F]+|\d+")
+# Lines of base64 or hex of one width (`_wrapped`): at least two full lines, then the last.
+_WRAPPED: Final = re.compile(
+    rf"(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{{{MIN_WRAP_WIDTH},}}+[ \t]*+\r?\n[ \t]*+){{2,}}+"
+    r"[A-Za-z0-9+/]*+={0,2}"
+)
+_LINE: Final = re.compile(r"[A-Za-z0-9+/=]+")
+_PEM_BEFORE: Final = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{1,40}-----[ \t]*+\r?\n(?:[\w-]+:[^\n]*\n)*\s*\Z"
+)
+# Literals added one by one: `p.push("..."); p.push("...")` (`CHAIN_SHORT` of them or more).
+_PUSHED: Final = re.compile(
+    rf"""(?<![\w$.])(?:[\w$.]{{1,40}}\.push\(\s*+["'`]{_CHARS}{{{CHAIN_SHORT[1]},}}+["'`]"""
+    rf"""\s*+\)\s*+[;,]?\s*+){{{CHAIN_SHORT[0]},}}+"""
+)
 # A `data:` URI's head right before a body, or before the literal a body is joined to.
 _URI_BEFORE: Final = re.compile(
     r"data:([\w.+/-]{1,80})(?:;[\w=.+-]{1,40})*;base64,(?:[\"'`]\s*\+\s*)?[\"'`]?\Z"
@@ -72,7 +102,7 @@ _ZLIB_HEADS: Final = (b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda")
 # How far before a segment its `data:` URI's media type is looked for.
 _URI_WINDOW: Final = 140
 
-SegmentKind = Literal["quoted", "chain", "bare", "array"]
+SegmentKind = Literal["quoted", "chain", "bare", "array", "wrapped"]
 
 
 @dataclass(frozen=True)
@@ -164,6 +194,7 @@ def _spans(text: str) -> list[tuple[int, int]]:
         # Joined pieces are shorter than their chain: a short chain can't be a segment.
         if match.end() - match.start() > MIN_QUOTED:
             found.extend(_chain_spans(text, match))
+    found.extend((m.start(), m.end()) for m in _PUSHED.finditer(text))
     merged: list[tuple[int, int]] = []
     for start, end in sorted(found):
         if merged and start < merged[-1][1]:
@@ -183,6 +214,7 @@ def segments(text: str) -> list[Segment]:
         if len(body) >= MIN_QUOTED and encoded_text(body):
             kind: SegmentKind = "quoted" if len(pieces) == 1 else "chain"
             out.append(Segment(start, end, kind, len(pieces), body, _mime(text, start + 1)))
+    out.extend(_wrapped(text))
     covered = sorted((s.start, s.end) for s in out)
     starts = [start for start, _ in covered]
     for match in _BARE.finditer(text):
@@ -194,17 +226,69 @@ def segments(text: str) -> list[Segment]:
             out.append(
                 Segment(match.start(), match.end(), "bare", 1, body, _mime(text, match.start()))
             )
+    out.extend(_array_runs(text))
+    return out
+
+
+def _wrapped(text: str) -> list[Segment]:
+    """The wrapped runs of `text` (module doc): lines of base64 or hex of one width of at
+    least `MIN_WRAP_WIDTH`, the last no longer, `MIN_BARE` characters in all."""
+    out = []
+    for match in _WRAPPED.finditer(text):
+        lines = _LINE.findall(match.group(0))
+        # The first line may start after other text (`p = \``, a `data:` head): no longer.
+        width = len(lines[1]) if len(lines) > 2 else len(lines[0])
+        if (
+            any(len(line) != width for line in lines[1:-1])
+            or max(len(lines[0]), len(lines[-1])) > width
+        ):
+            continue
+        body = "".join(lines)
+        if len(body) < MIN_BARE or not (is_hex(body) or _mixed(body)):
+            continue
+        before = text[max(0, match.start() - _URI_WINDOW) : match.start()]
+        mime = PEM_MIME if _PEM_BEFORE.search(before) else _mime(text, match.start())
+        out.append(Segment(match.start(), match.end(), "wrapped", len(lines), body, mime))
+    return out
+
+
+def _array_runs(text: str) -> list[Segment]:
+    """The byte arrays of `text`: runs of arrays of values 0-255 (decimal or hex), each of
+    at least `MIN_ARRAY_PART`, at most `MAX_ARRAY_GAP` characters apart, with `MIN_ARRAY`
+    values in all; the segment's body is the arrays' text, without what is between them."""
+    out = []
+    run: list[re.Match[str]] = []
+    count = 0
+
+    def close() -> None:
+        if run and count >= MIN_ARRAY:
+            body = "".join(m.group(0) for m in run)
+            out.append(Segment(run[0].start(), run[-1].end(), "array", count, body))
+
     for match in _ARRAY.finditer(text):
-        values = [int(v) for v in _INTEGER.findall(match.group(0))]
-        if max(values) <= 255:
-            out.append(Segment(match.start(), match.end(), "array", len(values), match.group(0)))
+        values = [
+            int(v, 0) if v[:2] in ("0x", "0X") else int(v) for v in _INTEGER.findall(match.group(0))
+        ]
+        if max(values) > 255:
+            close()
+            run, count = [], 0
+            continue
+        if run and match.start() - run[-1].end() > MAX_ARRAY_GAP:
+            close()
+            run, count = [], 0
+        run.append(match)
+        count += len(values)
+    close()
     return out
 
 
 def _first_layer(segment: Segment, limit: int) -> tuple[bytes, str, bool] | None:
     """The segment's own encoding undone, at most `limit` bytes: (data, layer, truncated)."""
     if segment.kind == "array":
-        values = bytes(int(v) for v in _INTEGER.findall(segment.body)[:limit])
+        values = bytes(
+            int(v, 16) if v[:2] in ("0x", "0X") else int(v)
+            for v in _INTEGER.findall(segment.body)[:limit]
+        )
         return values, "byte array", segment.pieces > limit
     return _decode_text(segment.body, limit)
 

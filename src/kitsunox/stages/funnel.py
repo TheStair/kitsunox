@@ -162,8 +162,9 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # rules read besides (`_READ_FIELDS`, `_declared_run`, a program named in another case); 6
 # (ultrareview of #7, re-review): `install_fingerprint` v4; 7 (fix loop F1, 2026-12-24):
 # `install_fingerprint` v5, and gate 2 passes a version whose files it couldn't read on its
-# `static.unanalysed` finding (`core.guard`).
-GATES_VERSION: Final = 7
+# `static.unanalysed` finding (`core.guard`); 8 (fix loop F7, 2026-12-24): `install_fingerprint`
+# v6.
+GATES_VERSION: Final = 8
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -351,8 +352,11 @@ InstallSources = Callable[[Tree], Mapping[str, bytes]]
 # (`lang.shell.mask_script_messages`), so a script named on a line of a string spanning lines
 # is no longer missed. 5 (fix loop F1, 2026-12-24): `util.volatile` masking is linear (a
 # prerelease or build is masked up to 256 characters, a content hash at most 64), and a named
-# data file over `MAX_MASKED_BYTES` (1 MiB) is hashed unmasked.
-FINGERPRINT_VERSION: Final = 5
+# data file over `MAX_MASKED_BYTES` (1 MiB) is hashed unmasked. 6 (fix loop F7, 2026-12-24):
+# Stage 3's install files take in more of the files run as code under another name
+# (`code_files`: a binary-looking head, `path.join(__dirname, ...)`, `createRequire`, `node <
+# x`, `cat x | node`, `sh -c 'node x'`, `.JSON`).
+FINGERPRINT_VERSION: Final = 6
 # package.json fields left out of the fingerprint although install code may read them: ones
 # nearly every release changes and that can't name a download source (the version a download
 # URL is built from is the release's own; dependencies are registry packages, other rules'),

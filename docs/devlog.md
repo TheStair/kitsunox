@@ -2,6 +2,65 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: fix loop F7: code files, folding, encoded volume, oversized files
+
+**Stage(s):** Stage 3 (`ecosystems.npm.code_files`, the extractor's `local_loads` and
+`folded_strings`, `stages.ast._parse`, `code.folded-indicator`), Stage 2 (`static.encoded-blob`,
+`util.encoded`, the oversized tail excerpt, E3's plain names).
+**Context:** the review of #6 listed twelve items in this area (R6-2, R6-8, R6-9, R6-13 to
+R6-19, R6-21, R6-22): a cheap comment prefix that hid a loaded payload from every rule, caps
+that blinded `code.folded-indicator` and W8's load following, encodings written the way
+`base64` and `openssl` write them, decoys in the decoded places, and four benign shapes (the
+polyfill in E2, an oversized bundle's tail, glTF/snapshot files in examples, folded strings in
+test fixtures and next to an environment fallback). Each was reproduced at `24e0b32` (F6) by
+`tests/stages/test_code_files_f7.py`, `tests/rules/test_folded_caps.py` and
+`tests/rules/test_encoded_f7.py`: 52 of their 110 cases fail there; the rest are benign twins
+and regression cases (`node -r x`, `--disable-warning=X` and exact-name-first resolution
+already worked).
+
+### Decisions
+- **What runs is parsed unless a binary format starts it (R6-2):** `_runs_as_code` drops a
+  loaded file only for a magic number that can't begin text, or a text-like one whose
+  structure walks (`util.formats.walk`): `wOF2/*junk*/payload` is code. Chosen over keeping
+  `looks_binary` with a deeper sniff (any window can be padded past) and over parsing every
+  binary-looking file (cost, and nothing runs most of them). Node's extension table is
+  case-sensitive, so `.JSON` runs as JavaScript.
+- **Loads through `__dirname` and `createRequire` (R6-9)** are folded into `local_loads`
+  (`path.join`/`path.resolve`/`+`/template), the cap is 1 MiB of specifier text (over it:
+  unread), and a `#`/`?` name is followed when that exact file exists.
+- **Shell forms of running node (R6-17):** stdin redirects, `cat x | node`, value options,
+  `$npm_node_execpath`/`$NODE`, `sh -c` (4 deep), using the shell lexer's operators.
+- **Parse memo by content (R6-14):** the simplest fix; virtual paths with an impossible
+  prefix would have changed every inline hook's evidence path.
+- **Caps choose, never hide (R6-8):** excerpts around indicator words past the folded caps,
+  first and last 10,000 fold roots, more than 256 excerpts is unread. Running Stage 2's
+  patterns inside the extractor was rejected (cached results would depend on rule versions);
+  the anchor list is a tested superset instead.
+- **Folded strings read as their plain twin (R6-22)** with 160 characters of context, and LOW
+  only in files that never run and no install or load code reads (R6-19).
+- **Encoded volume (R6-13, 15, 16, 18, 21):** wrapped runs, chunked and hex arrays, `push`
+  pieces; PEM bodies explained; E2 leaves out the polyfill; decoder-fed segments are decoded
+  first; the tail excerpt skips a run it starts in; `.gltf` and `.snap` are plain data for E3.
+
+### Challenges
+- **A text-like magic number is an identifier.** The first cut used `binary_format` alone, and
+  a real WOFF2 (`wOF2` is printable) became code; using `looks_binary` instead would reopen the
+  comment prefix. The structure walk settles it.
+- **`echo node x`** counts as running node (any `node` word on the line, as before F7: it keeps
+  `cross-env A=1 node x`, `sudo node x`); the new test of non-scripts was narrowed, not the rule.
+- **The anchor test caught nothing but has to be kept true:** a new pattern in
+  `rules/folded.py` needs an anchor word in `INDICATOR_ANCHORS`.
+
+### Open questions / next steps
+- Not measured on live data, DataDog or a replay. Recall-side changes (R6-2, R6-8, R6-9,
+  R6-13, R6-17) can add reports; the next replay should count `code.folded-indicator`,
+  `code.unanalysed` (new reasons `LOADS_UNREAD`, `EXCERPTS_UNREAD`) and `static.encoded-blob`
+  LOW volume (wrapped runs) against W24.
+- Synthetic cost: 80,000 constant folds in 3.2 MB, 3.75 -> 4.15 s for the extractor.
+- Known limits kept: Stage 2's text rules still skip binary-looking content not named as code;
+  a small payload in a file no decoder reads, behind 64 larger plain decoys; fold roots in the
+  middle of a file with more than 20,000.
+
 ## 2026-12-24: fix loop F6: file types, formats and disguised files
 
 **Stage(s):** Stage 2 (`static.format-mismatch`, `static.disguised-file`, `static.padded-code`,

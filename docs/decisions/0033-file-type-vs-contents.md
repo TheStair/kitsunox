@@ -181,3 +181,20 @@ are all static libraries or objects is not a program (`static.disguised-file` v6
 is not visual padding (`static.padded-code` v3): a tar archive read as text was MEDIUM.
 Details and limits: [static.md, fix loop F6](../stages/static.md#fix-loop-f6-2026-12-24). Not
 measured on live data.
+
+## Addendum 2026-12-24: Fix loop F7 (a file that runs is read as code whatever it looks like)
+
+Review of #6 R6-2. This decision trusts a binary format's magic number over a name; W8
+(`ecosystems.npm.code_files`) went further and dropped every loaded or hook-run file that only
+*looked* binary (under 70% printable in its first 8 KB). A block comment of control bytes is
+legal JavaScript, so `/*` + 9,000 bytes of `0x01` + `*/` before a payload under `.woff2`, `.css`
+or no name at all hid it from every rule at once. Node doesn't sniff: what it loads under a
+name it has no loader for, it parses. So a file that code loads or a hook runs is now parsed
+as code unless a binary format starts it: a magic number that can't begin text, or a text-like
+one (`wOF2`, `RIFF`, `GIF8`) whose structure walks to an end (`util.formats.walk`). Node's
+extension table is case-sensitive (`x.JSON` runs as JavaScript), and so is the check. Stage 2's
+file rules still skip binary-looking content not named as code (a known limit in
+[static.md](../stages/static.md#known-limits)); Stage 3 now reads what runs. Rejected: parsing
+every binary-looking file of a package (most are data no code runs, and the parse of 16 MiB of
+noise is not free). Details: [ast.md, fix loop F7](../stages/ast.md#fix-loop-f7-2026-12-24).
+Not measured on live data.

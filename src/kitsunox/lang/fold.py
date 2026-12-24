@@ -714,6 +714,10 @@ class Folder:
         if node.type == "call_expression":
             function = unparenthesized(node.child_by_field_name("function"))
             args = _arguments(node)
+            if _creates_require(function):
+                # `createRequire(import.meta.url)`, `module.createRequire(__filename)`: a
+                # `require` of its own (fix loop F7, review of #6, R6-9)
+                return "require"
             if (
                 function is not None
                 and len(args) == 1
@@ -728,6 +732,18 @@ class Folder:
         if access.type == "member_expression":
             return _text(access.child_by_field_name("property"))
         return self.value(access.child_by_field_name("index"), depth)
+
+
+def _creates_require(function: ts.Node | None) -> bool:
+    """`createRequire` called by its name, or as a property (`module.createRequire`,
+    `require("module").createRequire`)."""
+    if function is None:
+        return False
+    if function.type == "identifier":
+        return _text(function) == "createRequire"
+    if function.type == "member_expression":
+        return _text(function.child_by_field_name("property")) == "createRequire"
+    return False
 
 
 def reached(owner: str, key: str | None) -> str | None:

@@ -534,8 +534,9 @@ def test_shown_or_kept_follows_one_variable(after: str, kept: bool) -> None:
 
 def test_local_loads_lists_relative_specifiers_once_in_order() -> None:
     """Step 4 W8: what a file loads by a relative specifier, through folds and `require`
-    aliases; packages, type-only imports, `path.join` and `new URL` are not loads."""
-    from kitsunox.lang.javascript import MAX_LOCAL_LOADS, analyse_source
+    aliases; packages, type-only imports and `new URL` are not loads. Since fix loop F7
+    (R6-9) `path.join(__dirname, ...)` is one."""
+    from kitsunox.lang.javascript import analyse_source
 
     source = (
         b'const r = require; r("./a.css"); require("./b" + ".foo"); require("./a.css");\n'
@@ -544,9 +545,9 @@ def test_local_loads_lists_relative_specifiers_once_in_order() -> None:
         b'new URL("./w.wasm", import.meta.url); require("."); require(".."); require(name);\n'
     )
     loads = analyse_source(source, "typescript").local_loads
-    assert loads == ("./a.css", "./b.foo", "./c.vue", "../d.txt", "./e", ".", "..")
-    many = "".join(f'require("./f{i}.foo");' for i in range(MAX_LOCAL_LOADS + 5)).encode()
-    assert len(analyse_source(many, "javascript").local_loads) == MAX_LOCAL_LOADS
+    assert loads == ("./a.css", "./b.foo", "./c.vue", "../d.txt", "./e", "./z.foo", ".", "..")
+    many = "".join(f'require("./f{i}.foo");' for i in range(300)).encode()
+    assert len(analyse_source(many, "javascript").local_loads) == 300
 
 
 def test_local_loads_leave_out_imports_with_attributes() -> None:
