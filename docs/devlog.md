@@ -2,6 +2,54 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: fix loop F3: network sinks and canary
+
+**Stage(s):** Stage 3 (the extractor's flows, `lang/taint.py`; `code.load-exfil`), Stage 2
+(`npm.canary-callback`'s reader, `lang/at_load.py`).
+**Context:** ultrareview #9 (U9-1, U9-2), the review of #8 (R8-2, R8-3, R8-4, R8-9, R8-21) and
+known issues K-2 and K-7 listed ways a load-time network call or a secret's flow was missed
+because a name was read by how it is spelled (`r.write(...)`, `h.request(...)`, a destructured
+`NPM_TOKEN`), because a key happened to look like a header (`{ token: ... }` in a body),
+because a limit read as "nothing" (a file too deep, the first 16 sources by position), and
+one benign shape that kept `code.load-exfil` over budget. Every case was reproduced at
+`2359a3a` by a test (`tests/lang/test_network_sinks.py`, `tests/rules/test_load_exfil.py`,
+`tests/ecosystems/npm/test_canary.py`): 43 of those files' tests fail there (two of them
+the version pins) and all pass now.
+
+### Decisions
+- **Resolve names lazily through the word index** (`lang.taint._Names`): what a name is
+  bound to is found from its occurrences when first asked (8 values, 4 names deep), not by
+  `at_load`'s alias query, which is a full tree traversal (seconds on a large bundle) and
+  would run twice per file. Objects are read as HTTP client / DNS / socket / network module by
+  text or by what they hold; `write`/`end`/`send` receivers by what a network call returned.
+- **DNS bare names are not exfiltration** (R8-21): only the query's name is sent; the whole
+  name being the hostname or secret means the local resolver, unless the file sets servers.
+  Narrower than dropping DNS: `os.hostname() + ".x"` and templates still count.
+- **Headers only** for the authorization-key exemption (R8-2), as its docstring always said.
+- **The cap chooses** (R8-9, decision 0038 addendum F3): kind, then load, then both ends.
+- **Own-vendor keys** (K-7, `code.load-exfil` v2, decision 0032 addendum): token match of
+  the variable's vendor words against the host's registered label, a five-entry table, and a
+  `NEVER_OWN` list for publish tokens and content hosts. Chosen over a vendor table alone,
+  which matches none of the W24 cases.
+- **canary v7:** too deep counts as calling (U9-1); `_Bindings` keeps every binding, reads
+  names through names and the name itself (U9-2).
+
+### Challenges
+- **Cost on bundles:** the first version doubled the flows' time on a synthetic 3 MB bundle
+  with 18,000 sources (0.55 -> 2.05 s): every `x = y.get(z)` was an alias candidate and every
+  source was asked whether it runs at load. **Resolution:** the alias hint skips call results
+  (`(?!\s*\()`), the load test is asked of a pool of 64, words are memoised by name.
+  **Result:** 1.16 / 1.10 s against 0.55 / 0.61 s; files with at most 16 sources pay only
+  for the names asked about.
+- **A quadratic hint:** `_ALIAS_HINT`'s bounded gap still rescanned from every `=` (2 MB of
+  `a=a=...`: 5.2 s). The gap now stops at `=` (0.14 s; a test bounds it).
+
+### Open questions / next steps
+- Not measured on live data: the next replay should count `code.load-exfil` with v2's cut and
+  the new sinks together, and `code.remote-eval` (LOW) with the new sources.
+- Known limits in `docs/stages/ast.md`: names file-wide, not by scope; a payload behind more
+  than 16 higher-ranked sources from both ends; `process.env` destructured from `process`.
+
 ## 2026-12-24: fix loop F2: rule time and memory
 
 **Stage(s):** Stage 2 (`static.html-redirector`, `static.self-publish`,

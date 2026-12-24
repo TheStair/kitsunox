@@ -189,4 +189,14 @@ fetch("https://status.example.invalid/ping");
 
 
 def test_version_5() -> None:
-    assert CanaryCallback.version == 6  # fix loop F2: bound values read as their readings
+    assert CanaryCallback.version == 7  # fix loop F3: too deep counts; every binding read
+
+
+def test_a_beacon_in_a_file_too_deep_to_read_fires() -> None:
+    """v7 (fix loop F3, U9-1): a long `"a"+"a"+...` chain made the file the stand-in tree, so
+    its load-time call counted as none."""
+    from kitsunox.lang.cursor import MAX_QUERY_DEPTH
+
+    chain = b'"a"' + b'+"a"' * (MAX_QUERY_DEPTH + 1000)
+    deep = BEACON + b"const pad = " + chain + b";\n"
+    assert fire(package({"index.js": deep}))

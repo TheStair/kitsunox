@@ -108,3 +108,27 @@ literal reading, and each sink's walk is cheap.
 Not measured on live data (the fix loop runs no evaluation); the budgets are far over what
 ordinary files use, and `tests/lang/test_linear_readers.py` and
 `tests/rules/test_linear_rules.py` hold each crafted input under a loose time bound.
+
+## Addendum (2026-12-24, fix loop F3): a cap chooses, it never hides
+
+Ultrareview #9 (U9-1) and the review of #8 (R8-9) found two places where a limit read as
+"nothing there":
+
+- **Too deep to read** (`lang.javascript.network_at_load`, `npm.canary-callback` v7): a file
+  nested past `MAX_QUERY_DEPTH` was the stand-in tree, so "no network call at load", while a
+  file too large to parse already counted as one. It now counts as reaching the network, under
+  this decision's rule: what is not read is treated as possibly matching. The rule still needs
+  a canary host outside a comment, so this adds no report for an ordinary deep file.
+- **The flows' source cap** (`lang.taint`, extractor v23): only the first `MAX_SOURCES` (16)
+  sources by byte position were followed, so harmless network calls or secret reads placed
+  ahead of a payload hid it, with no sign the file was cut. A cap is still needed (each source
+  is a follower run in a shared step budget), but it now chooses: the whole environment and
+  credential files first, then sources that run at load, then from both ends of the file in
+  turn. Rejected: raising the cap alone (padding scales with it), marking every file over the
+  cap unread (most SDK bundles have more than 16 network calls: `code.unanalysed` noise), and a
+  per-source budget (a decoy can still spend the file's steps; the order puts the likely payload
+  first instead). Known limit: a file with more than 16 sources of the top kind, all at load
+  and ahead of the payload from both ends, still hides it ([ast.md known
+  limits](../stages/ast.md#known-limits)).
+
+Not measured on live data (the fix loop runs no replay).

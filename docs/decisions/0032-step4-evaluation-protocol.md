@@ -268,3 +268,37 @@ compares two sides of the same copied runs (default base: the ticks' own outcome
   gaps. The first run of a workspace also writes the immutable index (about 100,000 entries;
   written and renamed without a sync, since it is rebuilt from the copy when in doubt).
 - Notes: `/srv/kitsunox/notes/step4/w2-replay.json` and `w2-baseline-summary.{json,md}` on the VM.
+
+## Addendum 2026-12-24 (fix loop F3): own-vendor keys in `code.load-exfil`
+
+The W24 evaluation found `code.load-exfil` over the brief's budget for a new MEDIUM rule (4.8
+benign review items a day against 3, known issue K-7): mostly a client sending its own API key
+to its own service (`FLYING_FREE_TOKEN`, `TSCRUB_API_TOKEN`, `PULSE_SECRET_KEY`,
+`RAYBASE_ADMIN_COOKIE`, a test fake's `GEMINI_API_KEY`). In the same fix loop the rule gained
+sinks (module aliases, DNS, sockets, secrets under `token`/`apikey` keys in a body) that can
+only add such fires.
+
+**Decision.** `code.load-exfil` v2 does not count a flow that sends one environment variable
+to the vendor it is named for: the variable's vendor words (not `API`, `KEY`, `TOKEN`, ...)
+equal the label the host's owner registered, or the host is in a short table for vendors whose
+API host doesn't carry the word (`GEMINI` -> `generativelanguage.googleapis.com`). The host is
+read only from a URL at the start of the call's first argument or one `host`/`hostname` field.
+The cut never applies to a destination Stage 2 rates (an IP, an OAST endpoint, a webhook stay
+HIGH), to the whole environment, identity reads or credential files, to an unknown host, or to
+the vendors in `NEVER_OWN`: npm, git hosts and registries (a worm sends a stolen `NPM_TOKEN` or
+`GITHUB_TOKEN` to their own APIs) and platforms whose hosts serve anyone's content (cloud
+buckets and functions, app hosts, tunnels, chat webhooks, paste sites).
+
+**Why this cut.** A key sent to its vendor's API reaches the vendor, not the attacker: the
+owner's priority ranks a cut that quietly hides malware below a little noise, and this one
+hides only a flow whose receiver is the party the secret already belongs to. A token-match
+rule covers the long tail of small services (most W24 cases are not in any table); the
+exclusions cover the vendors where "its own service" can still be the attacker's endpoint.
+Rejected: a table of vendors only (misses the W24 cases), matching any host label (a
+look-alike `openai.example.invalid` would pass), cutting by the package's name (a typosquat
+names itself after its victim).
+
+**Consequences.** Not measured: the fix loop runs no replay; the next W24-style replay should
+count `code.load-exfil` again with both v2's cut and F3's added sinks. Known limit: an attacker
+who registers `<vendor>.<tld>` for a vendor outside `NEVER_OWN` and sends that vendor's key
+there is not counted ([ast.md](../stages/ast.md#fix-loop-f3-2026-12-24)).

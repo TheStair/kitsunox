@@ -207,10 +207,10 @@ class _Flow:
                 if kind == "pair" and parent.child_by_field_name("value") != node:
                     return None
                 key = parent.child_by_field_name("key") if kind == "pair" else node
-                if not self.through_property(_text(key).strip("\"'`")):
+                literal = parent.parent if kind == "pair" else parent
+                if not self.through_property(_text(key).strip("\"'`"), literal):
                     return None
                 self.bind_property(_text(key).strip("\"'`"))
-                literal = parent.parent if kind == "pair" else parent
                 if literal is None or literal.parent is None:
                     return None
                 if literal.parent.type != "arguments" and not self.carries_objects():
@@ -259,9 +259,9 @@ class _Flow:
             node = parent
         return None
 
-    def through_property(self, name: str) -> bool:
-        """Whether the value goes on as the property `name` of an object literal (here:
-        always; `lang.taint` stops a secret sent as an authorization header)."""
+    def through_property(self, name: str, literal: ts.Node | None) -> bool:
+        """Whether the value goes on as the property `name` of the object literal `literal`
+        (here: always; `lang.taint` stops a secret set as an authorization header)."""
         return True
 
     def carries_objects(self) -> bool:

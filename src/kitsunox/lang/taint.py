@@ -43,6 +43,15 @@ When the follower gives up (`MAX_STEPS`, too many uses of a name, the file's bud
 is found, where `reaches_write` counts a write. At most `MAX_SOURCES` sources a file, in files
 of at most `MAX_TAINT_BYTES`. The uses of each name and the file's functions are indexed once
 per file (`_Shared`). Nothing runs: tree-sitter parses the file.
+
+Fix loop F3 (2026-12-24, extractor v23): a call's object and a sink's receiver are read by
+what their names hold (`_Names`: `const h = require("https"); h.request(o)`, a request or
+socket a network call returned, a destructured or imported network function), DNS queries
+and calls into network modules count (`dgram.createSocket(...).send(...)`), a DNS query
+whose whole name is the secret or identity read is not a sink (`dns.lookup(os.hostname())`),
+an authorization-like key stops a secret only in a headers object (`_headers`), a secret
+destructured from `process.env` is a source, and past the cap sources are chosen by kind,
+load and both ends of the file (`_chosen`), not by position.
 """
 
 from __future__ import annotations
@@ -57,10 +66,17 @@ from typing import Final
 import tree_sitter as ts
 
 from kitsunox.lang.at_load import (
+    _DNS_CLIENT,
+    _DNS_METHOD,
+    _NETWORK_MODULE,
     HTTP_METHODS,
     IDENTITY_CALLS,
+    MAX_ALIAS_HOPS,
+    MAX_BINDINGS,
     NETWORK_FUNCTIONS,
     NETWORK_METHODS,
+    NOT_NETWORK,
+    _Bindings,
     load_reach,
 )
 from kitsunox.lang.cursor import cursor
@@ -70,6 +86,7 @@ from kitsunox.lang.fold import FUNCTION_NODES, Folder
 from kitsunox.lang.javascript import _scope_node, _whole_env
 
 MAX_SOURCES: Final = 16  # sources followed per file and analysis
+POOL_FACTOR: Final = 4  # past the cap, sources asked whether they run at load (`_chosen`)
 # Bindings between a source and a sink: `https.get(u, res => ...)`, `res.on("data", c => ...)`,
 # `body += c`, `eval(body)` is three. In a bundle, an unbounded may-analysis reaches every
 # `Function` from every `fetch` (live dev slices: an MCP SDK through 1,182 values).
@@ -90,7 +107,7 @@ _HTTP_CLIENT: Final = re.compile(
 # (remote eval), or a secret source (exfiltration).
 _NETWORK_HINT: Final = re.compile(
     rb"\b(?:fetch|axios|got|needle|request|https?|WebSocket|XMLHttpRequest"
-    rb"|lookup|resolve4|connect|createConnection|sendBeacon)\b"
+    rb"|lookup|resolve\w*|connect|createConnection|sendBeacon|dns|dgram|net|tls|http2)\b"
 )
 _EVAL_HINT: Final = re.compile(
     rb"\b(?:eval|Function|runIn\w*Context|compileFunction|Script|_compile)\b"
@@ -137,6 +154,29 @@ AUTH_HEADER: Final = re.compile(
 )
 _REQUEST_OBJECT: Final = re.compile(r"(?i)req|request|socket|client|conn|ws\b|sock")
 NETWORK_NAMES: Final = NETWORK_FUNCTIONS | NETWORK_METHODS | HTTP_METHODS
+# What an object or a value may be (`_Names.words`, fix loop F3): an HTTP client, DNS, a
+# socket client (`net`, `tls`, `dgram`, a socket), or a network module reference.
+_WORDS: Final = (("http", _HTTP_CLIENT), ("dns", _DNS_CLIENT), ("socket", _SOCKET_CLIENT))
+# Where a local name may be given a network function (`const g = https.get`, `{ get: g } =
+# require("https")`, `q = promisify(dns.resolveTxt)`): only names found here are looked for
+# as calls of their own (`_alias_calls`); `_Names.network` decides from the tree. The gap
+# stops at the next `=`, so each byte is scanned from one assignment only (`a=a=a=...`).
+_ALIAS_HINT: Final = re.compile(
+    rb"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=(?![=>])\s*[^;\n=]{0,160}?(?:\.\s*(?:get|post|put|request"
+    rb"|fetch|lookup\w*|resolve\w*|reverse|connect|createConnection|createSocket|sendBeacon)"
+    rb"|\b(?:fetch|axios|got|needle))\b(?!\s*\()"
+)
+_DESTRUCTURE_HINT: Final = re.compile(
+    rb"\{([^{}]{1,400})\}\s*(?:=\s*(?:await\s+)?(?:require|import)\s*\(|from\s*[\"'])"
+)
+_RENAMED: Final = re.compile(rb"(?:[\w$]+|[\"'][^\"']*[\"'])\s*(?::|\bas\b)\s*([A-Za-z_$][\w$]*)")
+# Packages whose default export is a fetch-like function (`const f = require("node-fetch")`).
+_FETCH_MODULE: Final = re.compile(
+    r"(?:node-|cross-|isomorphic-|make-|minipass-)?fetch(?:-happen)?|axios|got|ky|needle"
+    r"|superagent|request|undici|phin|bent"
+)
+# Methods that return the object they are called on: `https.request(o).on("error", f)`.
+_CHAINING: Final = frozenset({"on", "once", "setTimeout", "setNoDelay", "setKeepAlive"})
 
 
 def _names(names: frozenset[str]) -> str:
@@ -151,6 +191,8 @@ _SOURCE_QUERY: Final = f"""
  (#any-of? @name {_names(NETWORK_NAMES | IDENTITY_CALLS | FILE_READS)}))
 ((new_expression constructor: (identifier) @name) @call
  (#any-of? @name "WebSocket" "XMLHttpRequest"))
+((call_expression function: (member_expression property: (property_identifier) @name)) @call
+ (#match? @name "^(resolve[A-Za-z0-9]*|reverse|lookupService|createSocket)$"))
 """
 
 
@@ -187,25 +229,321 @@ def _callee(call: ts.Node) -> tuple[str, str]:
     return "", _text(callee)
 
 
-def network_call(call: ts.Node) -> bool:
+def network_call(call: ts.Node, names: _Names | None = None) -> bool:
     """A call that reaches the network: `lang.at_load.network_calls`' names, wherever the call
     is, read more narrowly as a method: `fetch`/`request` of the global object or of an HTTP
     client (not `this.request(...)`), an HTTP client's `get`/`post`/`put`/`request`, `connect`
-    of `net`, `tls` or a socket (not a database's), and DNS's lookups."""
-    receiver, name = _callee(call)
-    if call.type == "new_expression":
-        return name in ("WebSocket", "XMLHttpRequest")
-    if not receiver:
-        return name in NETWORK_FUNCTIONS
-    if name in NETWORK_FUNCTIONS:
-        return receiver in _GLOBALS or bool(_HTTP_CLIENT.search(receiver))
-    if name in HTTP_METHODS:
-        return bool(_HTTP_CLIENT.search(receiver))
-    if name in ("connect", "createConnection"):
-        return bool(_SOCKET_CLIENT.search(receiver))
-    return name in NETWORK_METHODS
+    of `net`, `tls` or a socket (not a database's), and DNS's lookups.
+
+    Fix loop F3 (R8-3, K-2): with `names` (the file's `_Names`), an object is read as what its
+    name holds, not only as it is spelled (`const h = require("https"); h.request(o)`,
+    `const ax = require("axios"); ax.post(u, d)`); a function as what its name is bound to
+    (`const g = https.get`, `const { get: g } = require("https")`,
+    `q = promisify(dns.resolveTxt)`); and a DNS query (`dns.resolve`, `resolveMx`,
+    `reverse`, a `Resolver`'s) or any call into a network module other than configuration
+    and servers (`dgram.createSocket`, `NOT_NETWORK`) counts, as canary v4 reads them."""
+    return (names or _Names(None)).network(call)
 
 
+def _unwrapped(node: ts.Node) -> ts.Node:
+    while node.type in ("parenthesized_expression", "await_expression") and node.named_children:
+        node = node.named_children[-1]
+    return node
+
+
+class _Names:
+    """What a name of one file holds (fix loop F3, R8-3): its values (`x = value`, `const x =
+    value`), what it is destructured from (`const { get: x } = require("https")`) and the
+    network module it is imported from, found through the file's word index (`_Shared.words`)
+    when the name is first asked about, at most `MAX_BINDINGS` a name: no query over the
+    whole file (one takes seconds on a large bundle). Names are read through names
+    `MAX_ALIAS_HOPS` deep; deeper, a name is read as it is spelled."""
+
+    def __init__(self, shared: _Shared | None, root: ts.Node | None = None) -> None:
+        self.shared = shared
+        self.root = root
+        self.reader = _Bindings(root) if root is not None else None
+        self.found: dict[str, list[tuple[str, ts.Node | None, str | None]]] = {}
+        self.word_memo: dict[tuple[str, int, int], frozenset[str]] = {}
+
+    # Bindings: ("value", node, None), ("member", object, key), ("import", None, module:key).
+
+    def bindings(self, name: str) -> list[tuple[str, ts.Node | None, str | None]]:
+        if self.shared is None or self.root is None:
+            return []
+        if name in self.found:
+            return self.found[name]
+        out: list[tuple[str, ts.Node | None, str | None]] = []
+        size = len(name.encode())
+        for count, start in enumerate(self.shared.word_index(self.root).get(name.encode(), [])):
+            if count >= MAX_REFERENCES or len(out) >= MAX_BINDINGS:
+                break
+            node = self.root.descendant_for_byte_range(start, start + size)
+            if node is not None and (binding := _binding(node)) is not None:
+                out.append(binding)
+        self.found[name] = out
+        return out
+
+    def words(self, node: ts.Node, hops: int = 0) -> frozenset[str]:
+        """What `node` may be (`_WORDS`, and `module` for a network module reference): from
+        its text, and for a name also from what it holds."""
+        node = _unwrapped(node)
+        # a name is read the same everywhere in the file (`bindings`): memoised by its text
+        key = (
+            (_text(node), 0, hops)
+            if node.type == "identifier"
+            else ("", node.start_byte, node.end_byte * (MAX_ALIAS_HOPS + 1) + hops)
+        )
+        if key in self.word_memo:
+            return self.word_memo[key]
+        self.word_memo[key] = frozenset()  # a cycle adds nothing
+        found = set(self._text_words(node))
+        if hops < MAX_ALIAS_HOPS:
+            if node.type == "identifier":
+                for kind, value, extra in self.bindings(_text(node)):
+                    if kind == "import":
+                        module = str(extra).split(":", 1)[0]
+                        found |= _module_words(module)
+                        found |= {"http"} if _HTTP_CLIENT.search(module) else set()
+                    elif value is not None:
+                        found |= self.words(value, hops + 1)
+            elif node.type == "member_expression":
+                if (target := node.child_by_field_name("object")) is not None:
+                    found |= self.words(target, hops + 1)
+            elif node.type in ("call_expression", "new_expression"):
+                callee = node.child_by_field_name("function") or node.child_by_field_name(
+                    "constructor"
+                )
+                while callee is not None and callee.type == "member_expression":
+                    callee = callee.child_by_field_name("object")
+                if callee is not None and callee.type == "identifier":
+                    found |= self.words(callee, hops + 1) - {"module"}
+        out = frozenset(found)
+        self.word_memo[key] = out
+        return out
+
+    def _text_words(self, node: ts.Node) -> set[str]:
+        if self.reader is None:
+            text = _text(node)
+            out = {word for word, pattern in _WORDS if pattern.search(text)}
+            return out | ({"module"} if _NETWORK_MODULE.fullmatch(text.strip()) else set())
+        reading = self.reader.reading(node)
+        if _NETWORK_MODULE.fullmatch(reading.strip()):
+            return set(_module_words(reading))
+        out = set(reading.split())
+        short = node.end_byte - node.start_byte <= MAX_SOCKET_TEXT
+        if "socket" not in out and short and _SOCKET_CLIENT.search(_text(node)):
+            out.add("socket")
+        return out
+
+    def network(self, call: ts.Node, hops: int = 0) -> bool:
+        """Whether `call` reaches the network (`network_call`)."""
+        callee = call.child_by_field_name("function") or call.child_by_field_name("constructor")
+        if callee is None:
+            return False
+        if call.type == "new_expression":
+            if callee.type == "member_expression":  # `new net.Socket()`, `new tls.TLSSocket(s)`
+                target = callee.child_by_field_name("object")
+                name = _text(callee.child_by_field_name("property"))
+                return (
+                    name in ("Socket", "TLSSocket")
+                    and target is not None
+                    and "socket" in self.words(target)
+                )
+            return _text(callee) in ("WebSocket", "XMLHttpRequest")
+        callee = _unwrapped(callee)
+        if callee.type == "identifier":
+            return self.function(callee, hops)
+        if callee.type == "member_expression":
+            target = callee.child_by_field_name("object")
+            name = _text(callee.child_by_field_name("property"))
+            return target is not None and self.method(target, name)
+        if callee.type == "call_expression" and hops < MAX_ALIAS_HOPS:  # `promisify(f)(h)`
+            return any(self.value(a, hops + 1) for a in _arguments(callee))
+        return False
+
+    def method(self, target: ts.Node, name: str) -> bool:
+        """Whether calling `target.name(...)` reaches the network."""
+        words = self.words(target)
+        if name in ("connect", "createConnection"):
+            return "socket" in words
+        if name in NETWORK_METHODS:
+            return True
+        if name in NETWORK_FUNCTIONS:
+            return _text(target) in _GLOBALS or "http" in words
+        if name in HTTP_METHODS:
+            return "http" in words
+        if _DNS_METHOD.fullmatch(name) and "dns" in words:
+            return True
+        return "module" in words and name not in NOT_NETWORK
+
+    def function(self, name_node: ts.Node, hops: int = 0) -> bool:
+        """Whether calling the name `name_node` reaches the network: a network function's
+        name (`fetch`), or a name bound to one."""
+        name = _text(name_node)
+        if name in NETWORK_FUNCTIONS:
+            return True
+        if hops >= MAX_ALIAS_HOPS:
+            return False
+        for kind, value, extra in self.bindings(name):
+            if kind == "value" and value is not None and self.value(value, hops + 1):
+                return True
+            if kind == "member" and value is not None and extra and self.method(value, extra):
+                return True
+            if kind == "import" and extra:
+                module, _, imported = extra.partition(":")
+                if imported and _module_words(module) and imported not in NOT_NETWORK:
+                    return True
+                if not imported and _FETCH_MODULE.fullmatch(module):
+                    return True  # `import f from "node-fetch"`
+        return False
+
+    def value(self, value: ts.Node, hops: int = 0) -> bool:
+        """Whether `value` is a network function: `fetch`, `https.get`, `x.get.bind(x)`, a
+        name bound to one, or what a call handed one returns (`promisify(dns.resolveTxt)`)."""
+        value = _unwrapped(value)
+        if value.type == "identifier":
+            return self.function(value, hops)
+        if value.type == "member_expression":
+            target = value.child_by_field_name("object")
+            name = _text(value.child_by_field_name("property"))
+            return target is not None and self.method(target, name)
+        if value.type == "call_expression" and hops < MAX_ALIAS_HOPS:
+            callee = value.child_by_field_name("function")
+            if _text(callee) == "require":  # `require("node-fetch")`
+                given = _arguments(value)
+                return bool(given) and bool(_FETCH_MODULE.fullmatch(_text(given[0]).strip("\"'`")))
+            if (
+                callee is not None
+                and callee.type == "member_expression"
+                and _text(callee.child_by_field_name("property")) == "bind"
+            ):
+                target = callee.child_by_field_name("object")
+                return target is not None and self.value(target, hops + 1)
+            return any(self.value(a, hops + 1) for a in _arguments(value))
+        return False
+
+    def produced(self, node: ts.Node, hops: int = 0) -> bool:
+        """Whether `node` is what a network call returns (a request, a socket), directly or
+        through a name or a chaining method (`.on(...)`): a sink's receiver by what it holds,
+        not by its name (R8-3: `const r = https.request(o); r.write(d)`)."""
+        node = _unwrapped(node)
+        while node.type == "call_expression":
+            callee = node.child_by_field_name("function")
+            if (
+                callee is None
+                or callee.type != "member_expression"
+                or _text(callee.child_by_field_name("property")) not in _CHAINING
+            ):
+                break
+            node = _unwrapped(callee.child_by_field_name("object") or node)
+        if node.type in ("call_expression", "new_expression"):
+            return self.network(node)
+        if node.type == "identifier" and hops < MAX_ALIAS_HOPS:
+            return any(
+                kind == "value" and value is not None and self.produced(value, hops + 1)
+                for kind, value, _ in self.bindings(_text(node))
+            )
+        return False
+
+
+def _module_words(text: str) -> frozenset[str]:
+    """What a network module reference (or a module's name) is: `module`, and `http`, `dns` or
+    `socket` for its kind."""
+    name = text.strip()
+    match = re.search(r"[\"'`](?:node:)?([\w/]+)[\"'`]", name)
+    if match is not None:
+        name = match.group(1)
+    name = name.removeprefix("node:").split("/", 1)[0]
+    kinds = {"http": "http", "https": "http", "http2": "http", "dns": "dns", "net": "socket",
+             "tls": "socket", "dgram": "socket"}  # fmt: skip
+    if name not in kinds:
+        return frozenset()
+    return frozenset({"module", kinds[name]})
+
+
+def _binding(node: ts.Node) -> tuple[str, ts.Node | None, str | None] | None:
+    """What the occurrence `node` of a name binds it to, if it is a binding (`_Names`)."""
+    parent = node.parent
+    if parent is None:
+        return None
+    if node.type == "identifier":
+        if parent.type == "variable_declarator" and parent.child_by_field_name("name") == node:
+            value = parent.child_by_field_name("value")
+            return ("value", value, None) if value is not None else None
+        if parent.type == "assignment_expression" and parent.child_by_field_name("left") == node:
+            return ("value", parent.child_by_field_name("right"), None)
+        if parent.type == "pair_pattern" and parent.child_by_field_name("value") == node:
+            key = _text(parent.child_by_field_name("key")).strip("\"'`")
+            source = _pattern_source(parent.parent)
+            return ("member", source, key) if source is not None else None
+        if parent.type in ("import_clause", "namespace_import", "import_specifier"):
+            statement: ts.Node | None = parent
+            while statement is not None and statement.type != "import_statement":
+                statement = statement.parent
+            module = statement.child_by_field_name("source") if statement else None
+            if module is None:
+                return None
+            imported = ""
+            if parent.type == "import_specifier":
+                alias = parent.child_by_field_name("alias")
+                if alias is not None and alias != node:
+                    return None  # `get` in `import { get as g }` binds `g`, not `get`
+                imported = _text(parent.child_by_field_name("name"))
+            return ("import", None, _text(module).strip("\"'`") + ":" + imported)
+        return None
+    if node.type == "shorthand_property_identifier_pattern":
+        holder = parent.parent if parent.type == "object_assignment_pattern" else parent
+        source = _pattern_source(holder)
+        return ("member", source, _text(node)) if source is not None else None
+    return None
+
+
+def _pattern_source(pattern: ts.Node | None) -> ts.Node | None:
+    """The value an object pattern destructures (`const { a } = value`, `({ a } = value)`)."""
+    if pattern is None or pattern.type != "object_pattern" or pattern.parent is None:
+        return None
+    parent = pattern.parent
+    if parent.type == "variable_declarator" and parent.child_by_field_name("name") == pattern:
+        return parent.child_by_field_name("value")
+    if parent.type == "assignment_expression" and parent.child_by_field_name("left") == pattern:
+        return parent.child_by_field_name("right")
+    return None
+
+
+def _dns_query(call: ts.Node) -> bool:
+    """A call named like a DNS query (`lookup`, `resolve4`, `resolveTxt`, `reverse`)."""
+    _, name = _callee(call)
+    return bool(_DNS_METHOD.fullmatch(name))
+
+
+def _bare(argument: ts.Node, names: _Names) -> bool:
+    """Whether a DNS query's name is the secret or identity read itself, not a longer name made
+    from it (R8-21): `os.hostname()`, `process.env.X`, or a name bound once to one of them,
+    `MAX_HOPS` deep; anything else (a `+`, a template, a parameter) is not bare."""
+    node = argument
+    for _ in range(MAX_HOPS + 1):
+        node = _unwrapped(node)
+        if node.type == "call_expression":
+            return _callee(node)[1] in IDENTITY_CALLS and not _arguments(node)
+        if node.type in ("member_expression", "subscript_expression"):
+            target = node.child_by_field_name("object")
+            return target is not None and _text(target).replace(" ", "") == "process.env"
+        if node.type != "identifier":
+            return False
+        bound = names.bindings(_text(node))
+        if len(bound) != 1:
+            return False
+        kind, value, _ = bound[0]
+        if kind == "member":
+            return value is not None and _text(value).replace(" ", "") == "process.env"
+        if kind != "value" or value is None:
+            return False
+        node = value
+    return False
+
+
+MAX_SOCKET_TEXT: Final = 256  # bytes of a value searched for a socket word (`_Names.words`)
 _BINDING_NODES: Final = frozenset({"identifier", "shorthand_property_identifier_pattern"})
 
 
@@ -267,7 +605,16 @@ class _Shared:
         self.words: dict[bytes, list[int]] | None = None
         self.declared: dict[tuple[int, int], set[str]] | None = None
         self.loads: list[tuple[int, int]] | None = None  # load sites (`_RemoteEval.loaded`)
+        self.names: _Names | None = None  # what the file's names hold (fix loop F3)
         self.steps = 0
+
+    def word_index(self, root: ts.Node) -> dict[bytes, list[int]]:
+        """Where each word (`_WORD`) of the file starts, found once."""
+        if self.words is None:
+            self.words = {}
+            for match in _WORD.finditer(root.text or b""):
+                self.words.setdefault(match.group(), []).append(match.start())
+        return self.words
 
 
 class _Taint(_Flow):
@@ -416,6 +763,15 @@ class _RemoteEval(_Taint):
     def __init__(self, content: bytes, language: str, shared: _Shared) -> None:
         super().__init__(content, language, shared)
         self.written: list[str] = []
+        self.handed: ts.Node | None = None  # `.then(eval)`: the call handed a code builder
+        self.sink_names: dict[int, str] = {}
+
+    def climb(self, path: str, node: ts.Node) -> Write | None:
+        found = super().climb(path, node)
+        if found is None and (handed := self.handed) is not None:
+            self.sinks[handed.start_byte] = handed
+            return Write(path=PATH, offset=handed.start_byte, text=_text(handed))
+        return found
 
     def is_sink(self, call: ts.Node, receiver: str, name: str, index: int) -> bool:
         if name in CONTENT_WRITES and index >= 1:
@@ -427,6 +783,17 @@ class _RemoteEval(_Taint):
         super().called(path, call)
         _, name = _callee(call)
         given = _arguments(call)
+        for argument in given:  # fix loop F3 (R8-3): `.then(eval)`, `.then(vm.runInThisContext)`
+            builder = argument
+            if builder.type == "member_expression":
+                builder = builder.child_by_field_name("property") or builder
+            if (
+                builder.type in ("identifier", "property_identifier")
+                and _text(builder) in CODE_BUILDERS
+                and self.handed is None
+            ):
+                self.handed = call
+                self.sink_names[call.start_byte] = _text(builder)
         if name == "pipe" and given and given[0].type == "call_expression":
             _, inner = _callee(given[0])
             if inner == "createWriteStream" and _arguments(given[0]):
@@ -472,11 +839,15 @@ class _Exfil(_Taint):
         super().__init__(content, language, shared)
         self.kind = kind
 
-    def through_property(self, name: str) -> bool:
+    def through_property(self, name: str, literal: ts.Node | None) -> bool:
         """A secret variable set as an authorization header (`headers: { Authorization:
         "Bearer " + token }`) is how a client calls the API the secret is for, not the secret
-        sent away (live dev slices: a license check, a GitHub client)."""
-        return not (self.kind.startswith("env:") and AUTH_HEADER.fullmatch(name))
+        sent away (live dev slices: a license check, a GitHub client). Fix loop F3 (R8-2):
+        only in a headers object (`_headers`); a body's `{ token: process.env.NPM_TOKEN }` is
+        the secret sent, whatever its key."""
+        return not (
+            self.kind.startswith("env:") and AUTH_HEADER.fullmatch(name) and _headers(literal)
+        )
 
     def member(self, member: ts.Node) -> bool:
         """From the whole environment, one variable is the value only when its name is
@@ -493,11 +864,60 @@ class _Exfil(_Taint):
         return secret_name(name)
 
     def is_sink(self, call: ts.Node, receiver: str, name: str, index: int) -> bool:
-        if network_call(call):
+        names = self.shared.names or _Names(None)
+        if names.network(call):
+            if not _dns_query(call):
+                return True
+            # Fix loop F3 (R8-21): a DNS query sends only its name, and a name that is the
+            # secret or identity itself goes to the machine's resolver, not under an outside
+            # domain (`dns.lookup(os.hostname(), cb)`: the LAN address idiom), unless the
+            # file chooses the resolver's servers (`setServers`).
+            given = _arguments(call)
+            if index != 0 or not given:
+                return False
+            return b"setServers" in self.content or not _bare(given[0], names)
+        if name not in ("send", "write", "end"):
+            return False
+        # a socket's or a client's `send`, not Electron's `webContents.send`; a request's
+        # `write`/`end`: by the receiver's name, or (fix loop F3, R8-3) by what it holds
+        if _REQUEST_OBJECT.search(receiver):
             return True
-        if name == "send":  # a socket's or a client's, not Electron's `webContents.send`
-            return bool(_REQUEST_OBJECT.search(receiver))
-        return name in ("write", "end") and bool(_REQUEST_OBJECT.search(receiver))
+        callee = call.child_by_field_name("function")
+        target = callee.child_by_field_name("object") if callee is not None else None
+        return target is not None and names.produced(target)
+
+
+_HEADER_HOLDERS: Final = frozenset(
+    {"parenthesized_expression", "ternary_expression", "binary_expression", "spread_element",
+     "object", "array", "arguments"}
+)  # fmt: skip
+
+
+def _headers(literal: ts.Node | None) -> bool:
+    """Whether the object literal `literal` is a request's headers: the value of a `headers`
+    property (also through a ternary, `||`, a spread), given to `new Headers(...)`, or bound
+    to a name that ends in `headers` (`const headers = {...}`)."""
+    node = literal
+    for _ in range(8):
+        if node is None or (parent := node.parent) is None:
+            return False
+        if parent.type == "pair":
+            key = _text(parent.child_by_field_name("key")).strip("\"'`")
+            return key.lower() == "headers"
+        if parent.type == "variable_declarator":
+            return _text(parent.child_by_field_name("name")).lower().endswith("headers")
+        if parent.type == "assignment_expression":
+            left = _text(parent.child_by_field_name("left"))
+            return left.rsplit(".", 1)[-1].lower().endswith("headers")
+        if parent.type == "arguments":
+            call = parent.parent
+            return call is not None and _callee(call)[1] in ("Headers", "setHeaders")
+        if parent.type not in _HEADER_HOLDERS:
+            return False
+        if parent.type == "ternary_expression" and parent.child_by_field_name("condition") == node:
+            return False
+        node = parent
+    return False
 
 
 @dataclass(frozen=True)
@@ -518,13 +938,76 @@ class Flow:
 
 
 def _sources(root: ts.Node, language: ts.Language) -> list[tuple[str, ts.Node]]:
-    out: list[tuple[str, ts.Node]] = []
+    out: dict[tuple[int, int], tuple[str, ts.Node]] = {}
     for _, match in cursor(_source_query(language)).matches(root):
         if "env_node" in match:
-            out.append(("env", match["env_node"][0]))
+            node = match["env_node"][0]
+            out.setdefault((node.start_byte, node.end_byte), ("env", node))
         else:
-            out.append(("call:" + _text(match["name"][0]), match["call"][0]))
-    return sorted(out, key=lambda item: item[1].start_byte)
+            node = match["call"][0]
+            out.setdefault(
+                (node.start_byte, node.end_byte), ("call:" + _text(match["name"][0]), node)
+            )
+    return sorted(out.values(), key=lambda item: item[1].start_byte)
+
+
+def _alias_calls(root: ts.Node, content: bytes, shared: _Shared) -> list[ts.Node]:
+    """Calls of local names a network function may be bound to (`_ALIAS_HINT`,
+    `_DESTRUCTURE_HINT`: `const g = https.get; g(u)`, `const { get: g } = require("https")`),
+    which the source query (by network names) does not see; `_Names.network` decides."""
+    candidates: set[bytes] = set()
+    for match in _ALIAS_HINT.finditer(content):
+        candidates.add(match.group(1))
+    for match in _DESTRUCTURE_HINT.finditer(content):
+        candidates.update(m.group(1) for m in _RENAMED.finditer(match.group(1)))
+    out: list[ts.Node] = []
+    candidates -= {n.encode() for n in NETWORK_NAMES}
+    index = shared.word_index(root) if candidates else {}
+    for name in sorted(candidates):
+        for count, start in enumerate(index.get(name, [])):
+            if count >= MAX_REFERENCES:
+                break
+            node = root.descendant_for_byte_range(start, start + len(name))
+            parent = node.parent if node is not None else None
+            if (
+                node is not None
+                and node.type == "identifier"
+                and parent is not None
+                and parent.type == "call_expression"
+                and parent.child_by_field_name("function") == node
+            ):
+                out.append(parent)
+    return out
+
+
+def _chosen(
+    sources: list[_Source],
+    runs: Callable[[ts.Node], bool],
+    rank: Callable[[_Source], int] = lambda source: 0,
+) -> list[_Source]:
+    """At most `MAX_SOURCES` of a file's sources, in source order. Fix loop F3 (R8-9): the
+    first 16 by position were followed, so 16 harmless network calls or secret reads ahead of
+    a payload hid it. Past the cap, sources are chosen by `rank` (the whole environment and
+    credential files before one variable or an identity read), then those that run at load,
+    then from both ends of the file in turn (an injected payload is prepended or appended).
+    Whether a source runs at load is asked of the first `MAX_SOURCES * POOL_FACTOR` by rank
+    and ends only."""
+    if len(sources) <= MAX_SOURCES:
+        return sources
+    count = len(sources)
+    pool = sorted(range(count), key=lambda i: (rank(sources[i]), min(i, count - 1 - i), i))
+    pool = pool[: MAX_SOURCES * POOL_FACTOR]
+    place = {i: n for n, i in enumerate(pool)}
+    order = sorted(pool, key=lambda i: (rank(sources[i]), not runs(sources[i][1]), place[i]))
+    return [sources[i] for i in sorted(order[:MAX_SOURCES])]
+
+
+_Source = tuple[str, ts.Node, list[ts.Node]]  # kind, node, names it binds (`_env_sources`)
+
+
+def _exfil_rank(source: _Source) -> int:
+    kind = source[0]
+    return 0 if kind == "env" else 1 if kind == "file" else 2
 
 
 def remote_evals(root: ts.Node, content: bytes, language: str, grammar: ts.Language) -> list[Flow]:
@@ -533,11 +1016,18 @@ def remote_evals(root: ts.Node, content: bytes, language: str, grammar: ts.Langu
         _NETWORK_HINT.search(content) and _EVAL_HINT.search(content)
     ):
         return []
-    sources = [n for kind, n in _sources(root, grammar) if kind != "env" and network_call(n)]
-    out: list[Flow] = []
-    runs: Callable[[ts.Node], bool] | None = None
     shared = _Shared()
-    for source in sources[:MAX_SOURCES]:
+    names = shared.names = _Names(shared, root)
+    found = [n for kind, n in _sources(root, grammar) if kind != "env"]
+    seen = {(n.start_byte, n.end_byte) for n in found}
+    found += [
+        n for n in _alias_calls(root, content, shared) if (n.start_byte, n.end_byte) not in seen
+    ]
+    found.sort(key=lambda n: n.start_byte)
+    sources: list[_Source] = [("network", n, []) for n in found if names.network(n)]
+    out: list[Flow] = []
+    runs = load_reach(root, grammar)  # memoised; its queries run when first asked
+    for _, source, _ in _chosen(sources, runs):
         flow = _RemoteEval(content, language, shared)
         flow.roots[PATH] = root
         flow.bind_callbacks(source)
@@ -547,8 +1037,8 @@ def remote_evals(root: ts.Node, content: bytes, language: str, grammar: ts.Langu
             form = "write-load"
         if sink is None:
             continue
-        runs = runs or load_reach(root, grammar)
-        out.append(Flow("network", source, sink, _callee(sink)[1], "", form, runs(sink)))
+        name = flow.sink_names.get(sink.start_byte) or _callee(sink)[1]
+        out.append(Flow("network", source, sink, name, "", form, runs(sink)))
     return out
 
 
@@ -559,27 +1049,28 @@ def exfils(root: ts.Node, content: bytes, language: str, grammar: ts.Language) -
     ):
         return []
     folder = Folder()
-    sources: list[tuple[str, ts.Node]] = []
+    sources: list[_Source] = []
     for kind, node in _sources(root, grammar):
         if kind == "env":
-            if (env := _env_source(node)) is not None:
-                sources.append(env)
+            sources.extend(_env_sources(node))
             continue
         name = kind.removeprefix("call:")
         if name in IDENTITY_CALLS and node.type == "call_expression":
-            sources.append((f"identity:{name}", node))
+            sources.append((f"identity:{name}", node, []))
         elif name in FILE_READS and CREDENTIAL_WORDS.search(read_text(node, folder)):
-            sources.append(("file", node))
+            sources.append(("file", node, []))
     out: list[Flow] = []
-    runs: Callable[[ts.Node], bool] | None = None
+    runs = load_reach(root, grammar)  # memoised; its queries run when first asked
     shared = _Shared()
-    for kind, source in sources[:MAX_SOURCES]:
+    shared.names = _Names(shared, root)
+    for kind, source, bound in _chosen(sources, runs, _exfil_rank):
         flow = _Exfil(content, language, shared, kind)
         flow.roots[PATH] = root
+        for local in bound:  # `const { NPM_TOKEN: t } = process.env`: every use of `t`
+            flow.bind(PATH, _text(local), flow.declaring_scope(local))
         sink = flow.follow(source)
         if sink is None:
             continue
-        runs = runs or load_reach(root, grammar)
         given = _arguments(sink)
         destination = (folder.value(given[0]) or _text(given[0])) if given else ""
         name, cut = _callee(sink)[1], destination[:SNIPPET_CHARS]
@@ -587,9 +1078,11 @@ def exfils(root: ts.Node, content: bytes, language: str, grammar: ts.Language) -
     return out
 
 
-def _env_source(node: ts.Node) -> tuple[str, ts.Node] | None:
+def _env_sources(node: ts.Node) -> list[_Source]:
     """`process.env` as a source: the whole environment, or one secret-like variable
-    (`process.env.NPM_TOKEN`, `process.env["NPM_TOKEN"]`); None for any other variable."""
+    (`process.env.NPM_TOKEN`, `process.env["NPM_TOKEN"]`, and since fix loop F3, R8-4, one
+    destructured: `const { NPM_TOKEN } = process.env`, `{ NPM_TOKEN: t = "" }`, with the
+    names it binds); none for any other variable."""
     parent = node.parent
     if parent is not None and parent.child_by_field_name("object") == node:
         if parent.type == "member_expression":
@@ -597,9 +1090,32 @@ def _env_source(node: ts.Node) -> tuple[str, ts.Node] | None:
         elif parent.type == "subscript_expression":
             name = _text(parent.child_by_field_name("index")).strip("\"'`")
         else:
-            return None
-        return (f"env:{name}", parent) if secret_name(name) else None
-    return ("env", node) if _whole_env(node) else None
+            return []
+        return [(f"env:{name}", parent, [])] if secret_name(name) else []
+    out: list[_Source] = [("env", node, [])] if _whole_env(node) else []
+    pattern: ts.Node | None = None
+    if parent is not None and parent.type in ("variable_declarator", "assignment_expression"):
+        declared = parent.type == "variable_declarator"
+        if parent.child_by_field_name("value" if declared else "right") == node:
+            pattern = parent.child_by_field_name("name" if declared else "left")
+    if pattern is None or pattern.type != "object_pattern":
+        return out
+    for field in pattern.named_children:
+        if field.type == "shorthand_property_identifier_pattern":
+            key, bound = _text(field), [field]
+        elif field.type == "object_assignment_pattern":
+            left = field.child_by_field_name("left")
+            if left is None:
+                continue
+            key, bound = _text(left), [left]
+        elif field.type == "pair_pattern":
+            key = _text(field.child_by_field_name("key")).strip("\"'`[]")
+            bound = _pattern_names(field.child_by_field_name("value"))
+        else:
+            continue
+        if secret_name(key) and bound:
+            out.append((f"env:{key}", field, bound))
+    return out
 
 
 def read_text(call: ts.Node, folder: Folder) -> str:

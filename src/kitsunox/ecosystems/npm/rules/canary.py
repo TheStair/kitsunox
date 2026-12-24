@@ -137,10 +137,18 @@ class CanaryCallback(BaseRule):
     client or DNS; `lang.at_load._Bindings`), not every value's text: 2,000 nested functions
     (45 KB) held 45 M characters. A value over `MAX_VALUE_TEXT` (4 KiB) is searched for those
     words in the file's bytes instead (ASCII case and word rules, where the text's search used
-    Unicode's); nothing else changes."""
+    Unicode's); nothing else changes.
+
+    v7 (fix loop F3, 2026-12-24): a JavaScript file nested deeper than the queries follow
+    (`lang.cursor.MAX_QUERY_DEPTH`) counts as reaching the network at load, as a file too
+    large to parse does (U9-1: v2-v6 read it as the stand-in tree, so a long `"a"+"a"+...`
+    chain hid the call); and a method's object is read as every value its name is bound to,
+    through names, and as its own name (U9-2: `let https = null; try { https =
+    require("https") } catch {}` or `const lib = require("https"); const https = lib` then
+    `https.get(...)` was no network call in v3-v6, `lang.at_load._Bindings`)."""
 
     id = "npm.canary-callback"
-    version = 6
+    version = 7
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Tiny package that calls a random-id callback host (a probe's canary)"

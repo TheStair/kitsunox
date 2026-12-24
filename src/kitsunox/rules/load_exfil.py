@@ -23,6 +23,7 @@ MEDIUM or above as a literal IP (`static.hardcoded-ip`), an OAST or exfiltration
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Final
 
@@ -60,6 +61,98 @@ def destination(item: PathExfil) -> str | None:
     return None
 
 
+# Own-vendor keys (v2, fix loop F3, K-7). The words of a variable name that say what a
+# secret is, not whose: `OPENAI_API_KEY` names the vendor `openai`.
+_GENERIC_WORDS: Final = frozenset(
+    {"API", "APIKEY", "KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "ACCESS", "AUTH",
+     "OAUTH", "PRIVATE", "CLIENT", "ID", "APP", "PASSWORD", "PASSWD", "PASS", "COOKIE", "ADMIN",
+     "USER", "SERVICE", "BEARER", "REFRESH", "SESSION", "PAT", "PERSONAL", "CREDENTIAL",
+     "CREDENTIALS", "ACCOUNT", "PROJECT", "ORG", "ENV", "PROD", "DEV", "TEST", "LIVE",
+     "SANDBOX", "BASE", "URL", "HOST", "SERVER", "MCP", "SDK", "SIGNING", "ENCRYPTION",
+     "MASTER", "ROOT", "LICENSE", "WEBHOOK", "NEXT", "VITE", "REACT", "NUXT", "EXPO", "MY",
+     "DEFAULT", "GLOBAL", "LOCAL", "REMOTE", "V1", "V2", "V3"}
+)  # fmt: skip
+# Vendors never taken as the key's own: their tokens publish packages or push to repositories
+# (a worm sends a stolen `NPM_TOKEN` or `GITHUB_TOKEN` to npm's and GitHub's own APIs), or
+# their hosts serve what anyone puts there (buckets, pages, workers, apps, webhooks), so a
+# secret sent to them may be sent to the attacker.
+NEVER_OWN: Final = frozenset(
+    {"npm", "npmjs", "yarn", "yarnpkg", "pnpm", "github", "gh", "githubusercontent", "gitlab",
+     "bitbucket", "gitea", "codeberg", "pypi", "docker", "aws", "amazon", "amazonaws",
+     "cloudfront", "azure", "microsoft", "windows", "azurewebsites", "google", "googleapis",
+     "gcp", "gcloud", "firebase", "firebaseio", "firebaseapp", "web", "appspot", "cloudflare",
+     "workers", "pages", "r2", "vercel", "netlify", "heroku", "herokuapp", "render",
+     "onrender", "railway", "fly", "deno", "supabase", "glitch", "replit", "repl",
+     "digitalocean", "ngrok", "discord", "telegram", "slack", "pastebin", "webhook",
+     "pipedream", "requestbin"}
+)  # fmt: skip
+# Vendors whose API host is not named by the word their variables use.
+VENDOR_HOSTS: Final = {
+    "gemini": ("generativelanguage.googleapis.com",),
+    "claude": ("api.anthropic.com",),
+    "hf": ("huggingface.co",),
+    "datadog": ("datadoghq.com", "datadoghq.eu"),
+    "dd": ("datadoghq.com", "datadoghq.eu"),
+}
+_URL_HOST: Final = re.compile(
+    r"[\s\"'`(]*(?:https?|wss?)://([A-Za-z0-9.-]+)(?::\d+)?(?=[/?#\"'`]|\s*$)"
+)
+_FIELD_HOST: Final = re.compile(r"\bhost(?:name)?\s*:\s*[\"'`]([A-Za-z0-9.-]+)[\"'`]")
+_SECOND_LEVEL: Final = frozenset({"co", "com", "net", "org", "gov", "ac", "edu", "ne", "or"})
+_NO_URL_SINKS: Final = frozenset({"write", "end", "send"})  # told data, not where it goes
+
+
+def host(item: PathExfil) -> str | None:
+    """The host a flow's network call is told, when its first argument names exactly one: a
+    URL at its start (`"https://api.x.com/v1"`, a template starting so) or one `host`/
+    `hostname` field (`https.request({ hostname: "api.x.com" })`); else None."""
+    if item.flow.sink in _NO_URL_SINKS:
+        return None
+    text = item.flow.destination
+    if (match := _URL_HOST.match(text)) is not None:
+        return match.group(1).lower().strip(".")
+    fields = {m.group(1).lower().strip(".") for m in _FIELD_HOST.finditer(text)}
+    return fields.pop() if len(fields) == 1 and text.lstrip().startswith("{") else None
+
+
+def _registrable(host_name: str) -> str | None:
+    """The label a host's owner registered (`api.openai.com` -> `openai`, `x.co.uk` -> `x`),
+    approximately: no public-suffix list; None for an address or a one-label name."""
+    labels = [label for label in host_name.split(".") if label]
+    if len(labels) < 2 or all(label.isdigit() for label in labels):
+        return None
+    if len(labels) >= 3 and labels[-2] in _SECOND_LEVEL and len(labels[-1]) == 2:
+        return labels[-3]
+    return labels[-2]
+
+
+def own_vendor(item: PathExfil) -> bool:
+    """Whether a flow sends one environment variable to the vendor it is named for (v2, K-7):
+    a client sending its own API key to its own service (`OPENAI_API_KEY` to
+    `api.openai.com`, `FLYING_FREE_TOKEN` to `flying-free.app`). The variable's vendor words
+    (its `_`-separated words that are not `_GENERIC_WORDS`, each and run together) must equal
+    the label the host's owner registered, or the host must be one of `VENDOR_HOSTS`' for a
+    word; never a vendor in `NEVER_OWN`, never for the whole environment, an identity read or
+    a credential file, and never when the host is unknown."""
+    if not item.flow.source.startswith("env:") or (where := host(item)) is None:
+        return False
+    words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+", item.flow.source[4:]) if w]
+    vendor = [w for w in words if w.upper() not in _GENERIC_WORDS]
+    for word in vendor:
+        if any(where == h or where.endswith("." + h) for h in VENDOR_HOSTS.get(word, ())):
+            return True
+    if not vendor or any(w in NEVER_OWN for w in vendor):
+        return False
+    label = _registrable(where)
+    if label is None or label in NEVER_OWN:
+        return False
+    names = {w for w in vendor if len(w) >= 3}
+    names |= {
+        "".join(vendor[i:j]) for i in range(len(vendor)) for j in range(i + 2, len(vendor) + 1)
+    }
+    return label.replace("-", "") in names
+
+
 def _running(change: CodeChange) -> list[PathExfil]:
     profiles: list[Profile] = [p for p in (change.load, change.install) if p is not None]
     seen: set[tuple[str, int, str]] = set()
@@ -77,17 +170,27 @@ class LoadExfil(BaseRule):
     """A secret reaches the network at load (module docstring). New packages count; on an
     update, only a flow (its source, sink and the sink's code) the previous version's code
     didn't have. MEDIUM, weight 3; HIGH, weight 5, to a literal IP, an OAST endpoint or a
-    webhook. Step 4 W20d; measurements in `docs/stages/ast.md`."""
+    webhook. Step 4 W20d; measurements in `docs/stages/ast.md`.
+
+    v2 (fix loop F3, 2026-12-24, K-7): a flow that sends one environment variable to the
+    vendor it is named for (`own_vendor`: `OPENAI_API_KEY` to `api.openai.com`) is a client
+    calling its own service, not counted; a key sent to anyone else, any flow to a
+    destination Stage 2 rates (an IP, an OAST endpoint, a webhook), and npm's, git hosts',
+    clouds' and hosting platforms' keys (`NEVER_OWN`) still count."""
 
     id = "code.load-exfil"
-    version = 1
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Sends secrets to the network at load"
 
     def evaluate_code(self, change: CodeChange) -> Sequence[Finding]:
         seen = {key(r) for r in change.before.exfils} if change.before else set()
-        found = [item for item in _running(change) if key(item) not in seen]
+        found = [
+            item
+            for item in _running(change)
+            if key(item) not in seen and (destination(item) is not None or not own_vendor(item))
+        ]
         if not found:
             return ()
         rated = [(item, destination(item)) for item in found]

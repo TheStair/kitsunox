@@ -642,29 +642,39 @@ def _network_value(value: ts.Node, values: _Bindings, depth: int = 0) -> bool:
 
 
 MAX_VALUE_TEXT: Final = 4096  # bytes of a bound value read as text (`_Bindings`)
+MAX_BINDINGS: Final = 8  # values kept per name (`_Bindings`, fix loop F3)
+MAX_ALIAS_HOPS: Final = 4  # names read through names (`const h = lib`, `_Bindings.held`)
 
 
 class _Bindings(Mapping[str, str]):
-    """Each name's first binding (`_ALIAS_QUERY`), as the readers of a name's value need it:
+    """Each name's bindings (`_ALIAS_QUERY`), as the readers of a name's value need them:
     whether it names an HTTP client (`_HTTP_CLIENT`) or something DNS (`_DNS_CLIENT`), and
     the text of a network module reference (`_NETWORK_MODULE`). Fix loop F2 (U9-9): the text
     of every value was kept, and a value holds the declarations nested in it, so 2,000 nested
     functions (45 KB) held 45 M characters and a 1.2 MB file about 10 GB. A value is read
-    once per name and kept as `reading` gives it; one over `MAX_VALUE_TEXT` bytes is not
-    decoded at all (`_Clients` answers for its bytes)."""
+    once and kept as `reading` gives it; one over `MAX_VALUE_TEXT` bytes is not decoded at
+    all (`_Clients` answers for its bytes).
+
+    Fix loop F3 (U9-2): a name is read as every value it is bound to (its first
+    `MAX_BINDINGS`), through names bound to names (`MAX_ALIAS_HOPS`), and as its own name, as
+    canary v2 read it: v3-v6 read only the first binding, so `let https = null; try { https =
+    require("https") } catch {}` or `const lib = require("https"); const https = lib` and then
+    `https.get(...)` was no network call. The mapping itself (`values[name]`) is still the
+    reading of the first binding."""
 
     def __init__(self, root: ts.Node) -> None:
-        self._nodes: dict[str, ts.Node] = {}
-        self._read: dict[str, str] = {}
+        self._nodes: dict[str, list[ts.Node]] = {}
+        self._read: dict[tuple[int, int], str] = {}
+        self._held: dict[str, tuple[str, ...]] = {}
         self._clients = _Clients(root)
 
     def bind(self, name: str, value: ts.Node) -> None:
-        self._nodes.setdefault(name, value)
+        values = self._nodes.setdefault(name, [])
+        if len(values) < MAX_BINDINGS:
+            values.append(value)
 
     def __getitem__(self, name: str) -> str:
-        if name not in self._read:
-            self._read[name] = self.reading(self._nodes[name])
-        return self._read[name]
+        return self.reading(self._nodes[name][0])
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._nodes)
@@ -672,24 +682,65 @@ class _Bindings(Mapping[str, str]):
     def __len__(self) -> int:
         return len(self._nodes)
 
+    def readings(self, node: ts.Node) -> tuple[str, ...]:
+        """Every reading of `node`: for a bound name, its own name's and each of its values'
+        (a value that is a name read in turn, `MAX_ALIAS_HOPS` deep); else `node`'s."""
+        if node.type != "identifier" or (name := _text(node)) not in self._nodes:
+            return (self.reading(node),)
+        if name in self._held:
+            return self._held[name]
+        self._held[name] = (self.reading(node),)  # a cycle reads as the name alone
+        out: list[str] = [self.reading(node)]
+        names, seen = [(name, 0)], {name}
+        while names:
+            current, hops = names.pop()
+            for value in self._nodes.get(current, ()):
+                out.append(self.reading(value))
+                inner = _text(value) if value.type == "identifier" else ""
+                if inner in self._nodes and inner not in seen and hops + 1 < MAX_ALIAS_HOPS:
+                    seen.add(inner)
+                    names.append((inner, hops + 1))
+        held = tuple(dict.fromkeys(r for r in out if r))
+        self._held[name] = held
+        return held
+
     def held(self, node: ts.Node) -> str:
-        """What `node` is read as: a bound name's value, else `node` itself (`reading`)."""
-        if node.type == "identifier" and (name := _text(node)) in self._nodes:
-            return self[name]
-        return self.reading(node)
+        """What `node` is read as, for a search of client words: its readings together."""
+        return " ".join(self.readings(node))
+
+    def module(self, node: ts.Node) -> str | None:
+        """The network module reference `node` is (or one of the values it is bound to is),
+        as its text; else None."""
+        for reading in self.readings(node):
+            if _NETWORK_MODULE.fullmatch(reading.strip()):
+                return reading.strip()
+        return None
+
+    def bound_module(self, name: str) -> str | None:
+        """`module` of what the name `name` is bound to (not of its own name)."""
+        for value in self._nodes.get(name, ()):
+            if (found := self.module(value)) is not None:
+                return found
+        return None
 
     def reading(self, node: ts.Node) -> str:
         """`node`'s text where every reader of it gives the same answer: the text of a network
         module reference (its readers take it apart), else `"http"` and/or `"dns"` for the
         client words it holds (its readers only search it for them)."""
+        key = (node.start_byte, node.end_byte)
+        if key in self._read:
+            return self._read[key]
         if node.end_byte - node.start_byte <= MAX_VALUE_TEXT:
             text = _text(node)
             if _NETWORK_MODULE.fullmatch(text.strip()):
+                self._read[key] = text
                 return text
             http, dns = bool(_HTTP_CLIENT.search(text)), bool(_DNS_CLIENT.search(text))
         else:  # no module reference is that long
             http, dns = self._clients.within(node.start_byte, node.end_byte)
-        return " ".join(word for word, found in (("http", http), ("dns", dns)) if found)
+        out = " ".join(word for word, found in (("http", http), ("dns", dns)) if found)
+        self._read[key] = out
+        return out
 
 
 class _Clients:
@@ -756,14 +807,14 @@ def _module_names(root: ts.Node, language: ts.Language, values: _Bindings) -> fr
     `values` reads a name as what it holds (`const x = require("https"); const { get } = x`).
     A destructured or imported name in `NOT_NETWORK` is left out."""
     names: set[str] = set()
-    for name, value in values.items():
-        value = value.strip()
-        if _NETWORK_MODULE.fullmatch(value) and value.rsplit(".", 1)[-1] not in NOT_NETWORK:
+    for name in values:
+        value = values.bound_module(name)
+        if value is not None and value.rsplit(".", 1)[-1] not in NOT_NETWORK:
             names.add(name)
     for _, match in cursor(_alias_queries(language)[0]).matches(root):
         if "pattern" not in match:
             continue
-        if not _NETWORK_MODULE.fullmatch(values.held(match["value"][0]).strip()):
+        if values.module(match["value"][0]) is None:
             continue
         for field in match["pattern"][0].named_children:
             if field.type == "shorthand_property_identifier_pattern":

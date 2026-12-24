@@ -127,7 +127,14 @@ from kitsunox.lang.work import Work
 #    over it says so (`WORK_UNREAD`). `remote_evals` tries all written paths at once at each
 #    load site, and `agent_writes` maps offsets to bytes in one pass. Ordinary files read the
 #    same.
-EXTRACTOR_VERSION: Final = 22
+# 23 (fix loop F3, 2026-12-24): the flows (`remote_evals`, `exfils`) read a call's object and
+#    a sink's receiver by what its name holds (`lang.taint._Names`: a module alias, a request
+#    or socket a network call returned, a destructured or imported network function), count
+#    DNS queries and calls into network modules, take a secret destructured from
+#    `process.env`, follow a secret under an authorization-like key unless it is in a headers
+#    object, skip a DNS query whose whole name is the secret or identity read, and choose the
+#    sources past `MAX_SOURCES` by kind, load and both ends of the file, not by position.
+EXTRACTOR_VERSION: Final = 23
 
 
 class Extractor:
@@ -1890,11 +1897,16 @@ _STATEMENT_PARENTS: Final = frozenset(
 def network_at_load(content: bytes, language: str) -> bool:
     """Whether loading (or running) the file reaches the network: a network call
     (`lang.at_load.network_calls`) or a command (`lang.at_load.commands`) that runs at load
-    (step 4 W13f)."""
+    (step 4 W13f). A file too large to parse, or nested deeper than the queries follow
+    (`too_deep`, fix loop F3, U9-1: it was read as the stand-in tree, so no call), counts as
+    one that does."""
     if len(content) > MAX_SOURCE_BYTES:
         return True  # not parsed: as if it did
     parser, _ = _parser(language)
-    root = parsed(parser, content).root_node
+    tree = parser.parse(content)
+    if too_deep(tree.root_node):
+        return True  # not read: as if it did
+    root = tree.root_node
     lang = _language(language)[0]
     if next(network_calls(root, lang), None) is not None:
         return True
