@@ -149,6 +149,9 @@ _KINDS: Final = {
 }
 _ZLIB_HEADS: Final = (b"\x1f\x8b", b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda")
 _VOLUME: Final = re.compile(r"\A([\d,]+) encoded characters")
+# The part of a volume in byte arrays and wrapped runs (v7), which E3 doesn't count.
+_LISTED: Final = re.compile(r"; ([\d,]+) of them are in byte arrays or wrapped runs")
+LISTED_KINDS: Final = frozenset({"array", "wrapped"})
 
 
 @dataclass(frozen=True)
@@ -252,6 +255,7 @@ class Survey:
     read: tuple[_Read, ...]
     unexplained: int
     explained: int
+    listed: int = 0  # of `unexplained`, in arrays and wrapped runs (`LISTED_KINDS`, v7)
 
     @property
     def largest_unexplained(self) -> _Read | None:
@@ -315,7 +319,7 @@ def survey(text: str) -> Survey:
     decoded = set(_decoded_first(text, ordered))
     budget = MAX_DECODED_BYTES
     read: list[_Read] = []
-    unexplained = explained = 0
+    unexplained = explained = listed = 0
     for segment in ordered:
         counted = segment.chars >= MIN_COUNTED
         if segment in decoded:
@@ -336,7 +340,11 @@ def survey(text: str) -> Survey:
             explained += segment.chars
         else:
             unexplained += segment.chars
-    return Survey(tuple(read), unexplained, explained)
+            if segment.kind in LISTED_KINDS and (
+                reading.content is None or not reading.content.escalates
+            ):
+                listed += segment.chars
+    return Survey(tuple(read), unexplained, explained, listed)
 
 
 def runs_code(text: str) -> bool:
@@ -371,9 +379,11 @@ class EncodedBlob:
     # hex numbers, and literals added with `push` (R6-13; a wrapped run after a PEM header is
     # explained); E2's run test leaves out `Function("return this")` as E1's does (R6-15);
     # the segments a decoding call is handed are decoded first (R6-16).
+    # v7 (review round 1 of the fix loop): E3 counts the volume outside byte arrays and wrapped
+    # runs (`placed_volume`): v6's new kinds raised test vectors and mail fixtures to MEDIUM.
 
     id: ClassVar[str] = "static.encoded-blob"
-    version: ClassVar[int] = 6
+    version: ClassVar[int] = 7
     severity: ClassVar[Severity] = Severity.LOW
     weight: ClassVar[float] = 1.0
     escalated_weight: ClassVar[float] = 3.0
@@ -431,13 +441,19 @@ class EncodedBlob:
             else ""
         )
         segment = largest.segment
+        listed = (
+            f"; {found.listed:,} of them are in byte arrays or wrapped runs (test vectors, mail"
+            " attachments), which don't count for where the file is"
+            if found.listed
+            else ""
+        )
         return self._match(
             text,
             segment,
             Severity.LOW,
             weight,
-            f"{found.unexplained:,} encoded characters that nothing explains{explained}; the"
-            f" largest is {_KINDS[segment.kind]} of {segment.chars:,}"
+            f"{found.unexplained:,} encoded characters that nothing explains{explained}{listed};"
+            f" the largest is {_KINDS[segment.kind]} of {segment.chars:,}"
             f"{_what(largest)}. Volume alone is LOW (weight 1 from 10k, 2 from 100k, 3 from 1M).",
         )
 
@@ -486,6 +502,19 @@ class EncodedBlob:
             return None
         found = _VOLUME.match(match.explanation)
         return int(found.group(1).replace(",", "")) if found else None
+
+    @classmethod
+    def placed_volume(cls, match: FileMatch) -> int | None:
+        """`volume` without what byte arrays and wrapped runs hold (v7, review round 1 of the
+        fix loop): E3's count. A test vector written as `0x..` bytes in `test/vectors.py`, or
+        a mail fixture's wrapped attachment, is how such data is written, not data placed
+        where nothing should need it; v6's new array and wrapped kinds raised them to MEDIUM.
+        An array that decodes to code or a program escalates by E1 and counts here too."""
+        volume = cls.volume(match)
+        if volume is None:
+            return None
+        listed = _LISTED.search(match.explanation)
+        return volume - (int(listed.group(1).replace(",", "")) if listed else 0)
 
     @classmethod
     def code(cls, match: FileMatch) -> bool:

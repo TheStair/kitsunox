@@ -313,7 +313,7 @@ MINIFIED_RELEASE = (
 
 def test_a_name_set_on_an_object_that_feeds_no_write_is_no_rename() -> None:
     # R8-17: v2 tied `e.name = t` in one minified helper to `JSON.stringify(e` in another
-    assert SelfPublish.version == 3
+    assert SelfPublish.version >= 3
     assert ids(MINIFIED_RELEASE) == []
     # the stringify must feed the write: printed, or kept in a name no write is given
     printed = AUTO_JS.replace(

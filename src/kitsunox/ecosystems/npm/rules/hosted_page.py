@@ -118,7 +118,7 @@ NAV_SITE: Final = re.compile(
     r"|\blocation\s*(?:\.\s*href|\[\s*[\"'`]href[\"'`]\s*\])\s*=(?!=)\s*"
     r"|\b(?:window|document|top|self|parent)\s*(?:\.\s*location|\[\s*[\"'`]location[\"'`]\s*\])"
     r"\s*=(?!=)\s*"
-    r"|(?<![\w$.])(?<!var )(?<!let )(?<!const )location\s*=(?![=>])\s*"
+    r"|(?<![\w$.])(?<!var )(?<!let )(?<!const )(?P<bare>location)\s*=(?![=>])\s*"
     r"|\bwindow\s*\.\s*open\s*\(\s*"
     r"(?=[^;\n]{0,300}?,\s*[\"'`]_(?:self|top|parent)[\"'`]\s*[,)])"
 )
@@ -376,6 +376,55 @@ class AtLoad:
         self._runs = load_reach(self._root, _language(language)[0], browser=True)
 
 
+# What may come before a bare `location = ...` that assigns the page's location, in a page's
+# markup (v5): the start, a statement's end, a block's brace, a condition's parenthesis or a
+# `<script>` tag's end.
+_STATEMENT_END: Final = frozenset(";{})>")
+
+
+class _BareAssignments:
+    """Whether a bare `location = ...` at an offset of a file assigns the global `location`
+    (`static.html-redirector` v5, review round 1 of the fix loop). In JavaScript or TypeScript,
+    by the tree: an assignment expression whose left side is the name, not a class field, a
+    default value of a parameter or a destructured name, or a later declarator of a `var`
+    list (`class Geo { location = "https://..." }` was MEDIUM). In a page's markup, by the
+    character before it (`_STATEMENT_END`, or none). A file too deep to parse counts every
+    such site."""
+
+    def __init__(self, path: str, text: str) -> None:
+        self.text = text
+        self.root: ts.Node | None = None
+        self.everywhere = False
+        self.ascii = text.isascii()
+        self.language = language_for(path)
+        if self.language is not None:
+            parser, _ = _parser(self.language)
+            tree = parser.parse(text.encode("utf-8", "replace"))
+            if too_deep(tree.root_node):
+                self.everywhere = True
+            else:
+                self.root = tree.root_node
+
+    def __call__(self, at: int) -> bool:
+        if self.everywhere:
+            return True
+        if self.root is None:
+            before = self.text[max(0, at - 4096) : at].rstrip()
+            return not before or before[-1] in _STATEMENT_END or before.endswith("=>")
+        offset = at if self.ascii else len(self.text[:at].encode("utf-8", "replace"))
+        node = self.root.descendant_for_byte_range(offset, offset + len("location"))
+        if node is None or node.type != "identifier":
+            return False
+        parent = node.parent
+        if parent is None or parent.type != "assignment_expression":
+            return False
+        left = parent.child_by_field_name("left")
+        return left is not None and (left.start_byte, left.end_byte) == (
+            node.start_byte,
+            node.end_byte,
+        )
+
+
 def library_keep(path: str, text: str) -> Keep | None:
     """For a JavaScript file that exports something (`MODULE_EXPORTS`): which of its sites
     count, those that run at load (`AtLoad`); None (every site counts) for a page, an SVG
@@ -392,7 +441,12 @@ def navigation(
     `keep` takes (v4: in a library, those that run at load, `library_keep`; v3 skipped a file
     that exports anything)."""
     values = values if values is not None else Values(text)
+    assigns: _BareAssignments | None = None
     for site in NAV_SITE.finditer(text):
+        if site.group("bare") is not None:
+            assigns = assigns or _BareAssignments(path, text)
+            if not assigns(site.start()):
+                continue
         head = values.head(site.end())
         host = external_host(head.text) if head is not None else None
         if head is None or host is None or (keep is not None and not keep(site.start())):
@@ -525,7 +579,11 @@ class HtmlRedirector(BaseRule):
     # output), each of the three shapes counts only at a site that runs at load (`AtLoad`:
     # R8-18, R8-19, U9-3); more navigation forms, joined, decoded and partly built URLs, SVG
     # files, and the size cap without inline `data:` payloads (R8-23).
-    version = 4
+    # v5 (review round 1 of the fix loop): a function handed on by name (`addEventListener(
+    # "submit", send)`, `setTimeout(go)`, `window.onload = go`) runs when that does, as an
+    # inline one did (`lang.at_load`); a bare `location = ...` counts only as an assignment
+    # (not a class field, a default value or a later declarator; `_BareAssignments`).
+    version = 5
     severity = Severity.MEDIUM
     weight = 3.0
     title = "The package is a web page that sends its visitors elsewhere or collects passwords"

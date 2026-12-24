@@ -195,3 +195,32 @@ what the extractor keeps per file:
 The same reading applies to content: a loaded file that only looks binary is parsed as code
 unless a binary format really starts it ([0033, F7](0033-file-type-vs-contents.md)). Not
 measured on live data (the fix loop runs no replay).
+
+## Addendum (2026-12-24, review round 1 of the fix loop): the fixes' own costs and caps
+
+A review of the F1-F8 fixes found that several of them broke this decision's rule in new code:
+
+- **Memos that were missing or too big.** `_Names.function`/`value` (F3) fanned out over every
+  argument of every binding with no memo (28 s for 6.5 KB); `_call_site_arguments` (F4) sorted
+  every call site per sink (30 s for 170 KB); `_Scopes` (F4) climbed every value's scope per
+  call (20 s for 100 KB); `ExportReach` (F8) rescanned the file per `npx` site. Each is now
+  memoised (by name or node and hops, by function and index, by name and scope, by enclosing
+  function), and scanning call sites counts as work. The payload walk memo (F2) held up to
+  4,096 nodes per walk (1.1 KB per byte of source, several GB for a few MB, and an OOM kill is
+  no exception a guard catches); nothing read the nodes, so a walk now keeps their count.
+  `static.self-publish`'s `written_back` (F2/F5) kept every prefix of a target (770 MB for
+  40 KB); each target now adds a bounded number of prefixes and past 1 MiB every target counts
+  as written back.
+- **Backtracking patterns.** The command start's assignment prefix (F4, K-1), a line start's
+  `^\s*` (older), `_RENAMED` (F3) and `util.jsonsafe`'s string token (F1) were quadratic on
+  crafted text; each is possessive, bounded or anchored now.
+- **Caps that read as "clean".** `_Bindings` (F3) dropped a name's ninth value and its fifth
+  alias silently, so the name read as no client: the eighth `d = 0;` hid `d =
+  require("https")`. Past the caps a client's value is still kept, aliases are read through 64
+  names, and past those the name reads as any client, the conservative reading this decision
+  asks for.
+
+Tests bound time or memory loosely (seconds; `tracemalloc` for the walk memo) against inputs
+that took seconds to minutes, or GB, at `3790315`. Not measured on live data (the fix loop
+runs no replay). Details: [stages/ast.md](../stages/ast.md#review-round-1-of-the-fix-loop-2026-12-24),
+[stages/static.md](../stages/static.md#review-round-1-of-the-fix-loop-2026-12-24).

@@ -702,6 +702,7 @@ ProgramRole = Literal["program", "library", "windows", "macos"]
 _ELF_EXEC: Final = 2
 _ELF_DYN: Final = 3
 _PT_INTERP: Final = 3
+_PT_LOAD: Final = 1
 _MACHO_EXECUTE: Final = 2
 _MACHO_LIBRARIES: Final = frozenset({6, 8})  # MH_DYLIB, MH_BUNDLE (a Node addon on macOS)
 _PE_DLL: Final = 0x2000  # IMAGE_FILE_DLL in the COFF header's characteristics
@@ -748,20 +749,32 @@ def program_roles(content: bytes) -> frozenset[ProgramRole]:
 
 
 def _elf_interpreter(content: bytes, order: Literal["little", "big"], *, wide: bool) -> bool | None:
-    """Whether an ELF's program headers name an interpreter (`PT_INTERP`), or None when they
-    are not all in `content`."""
+    """Whether an ELF's program headers name an interpreter (`PT_INTERP`), or None when the
+    headers read can't tell. The ELF specification puts `PT_INTERP`, when there is one,
+    before any loadable segment (`PT_LOAD`), so when the headers are cut off (a partial read
+    keeps a 512-byte head, which holds 8 of a modern shared object's 9 to 12 headers; review
+    round 1 of the fix loop: v4 then believed no `.node` name of a partially read package)
+    those up to the first `PT_LOAD` tell. When all are there all are read, as Linux reads
+    them: a crafted file may put its `PT_INTERP` later."""
     if wide:
         offset = int.from_bytes(content[32:40], order)
         size, count = int.from_bytes(content[54:56], order), int.from_bytes(content[56:58], order)
     else:
         offset = int.from_bytes(content[28:32], order)
         size, count = int.from_bytes(content[42:44], order), int.from_bytes(content[44:46], order)
-    if size < 4 or count > MAX_PROGRAM_HEADERS or offset + size * count > len(content):
+    if size < 4 or count > MAX_PROGRAM_HEADERS:
         return None
-    return any(
-        int.from_bytes(content[offset + i * size : offset + i * size + 4], order) == _PT_INTERP
-        for i in range(count)
-    )
+    whole = offset + size * count <= len(content)
+    for i in range(count):
+        at = offset + i * size
+        if at + 4 > len(content):
+            return None
+        kind = int.from_bytes(content[at : at + 4], order)
+        if kind == _PT_INTERP:
+            return True
+        if kind == _PT_LOAD and not whole:
+            return False  # cut off after it: only the order tells (Linux reads every header)
+    return False
 
 
 def _macho_roles(content: bytes, offset: int) -> set[ProgramRole]:

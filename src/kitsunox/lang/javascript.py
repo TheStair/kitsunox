@@ -29,7 +29,7 @@ import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from enum import StrEnum
-from functools import cache
+from functools import cache, lru_cache
 from typing import Final
 
 import tree_sitter as ts
@@ -161,7 +161,19 @@ from kitsunox.lang.work import Work
 #    (`FoldedString.before`, `.after`); and Stage 3 parses more files run as code under another
 #    name (`ecosystems.npm.code_files`: binary-looking content without a binary format,
 #    `node < x`, `cat x | node`, `sh -c`, `.JSON`, `p#1`).
-EXTRACTOR_VERSION: Final = 26
+# 27 (review round 1 of the fix loop, 2026-12-24): a runner's named command keeps the file's
+#    values of its name when its wrapper is handed on (`setTimeout(run, 0, c)`, `.forEach(run)`,
+#    `run.call`, an inline callback; `at_load._Scopes`), and a parameter's default value is one
+#    of its values; a function handed on by name runs when the call it is given runs (and in a
+#    page when it is made a handler), as an inline one did (`at_load._Reach`); a name keeps a
+#    client's value past its first eight and is read through 64 names (`_Bindings`); a secret
+#    sent only as an authorization header is kept as such (`Exfil.header`), a held, spread,
+#    returned or `Object.assign` header object is a header, and a later options object that
+#    may redirect a call starts its `destination` (`lang.taint`); a loopback base URL must end
+#    its authority at the host (`agent_writes.LOOPBACK`); the readers are linear on the
+#    review's crafted inputs (`_Names` memoised, payload walks hold counts, call-site
+#    arguments found once, `_RENAMED` anchored, `_Scopes` grouped).
+EXTRACTOR_VERSION: Final = 27
 
 
 class Extractor:
@@ -334,7 +346,10 @@ class Exfil(Record):
     name a credential store; `source_snippet` is the read with what its named path holds),
     the call that sends it (`sink`, with its line and code), what that call is told
     (`destination`: its first argument, folded when it is a constant) and whether the call
-    runs when the file is loaded."""
+    runs when the file is loaded. `header` (review round 1 of the fix loop): the secret
+    reaches the call only as an authorization header (`lang.taint`), which `code.load-exfil`
+    counts only to a destination Stage 2 rates; since then `destination` starts with a later
+    options object that may change where the call goes (`https.request(url, { hostname })`)."""
 
     source: str
     source_line: int
@@ -344,6 +359,7 @@ class Exfil(Record):
     snippet: str
     destination: str
     at_load: bool
+    header: bool = False
 
 
 class AgentWrite(Record):
@@ -653,11 +669,16 @@ class ExportReach:
     else is reached: top-level code (it runs at load), a class, a callback, an IIFE, a
     file past `MAX_REACH_BYTES`, `MAX_REACH_DEPTH` or `MAX_REACH_MENTIONS`, one not parsed
     cleanly, and a file that can reach its own exports by a computed name (`eval`,
-    `Function`, `this`, `module`, `exports` read rather than assigned, `require.cache`)."""
+    `Function`, `this`, `module`, `exports` read rather than assigned, `require.cache`; since
+    review round 1 of the fix loop also `__filename`, `import.meta` and a `require(...)` or
+    `import(...)` of a path built at run time, any of which may load the file itself).
+    `reached` is memoised by the enclosing top-level function and `called` (every site in
+    one function has one answer; review round 1: 2,000 npx sites rescanned the file each)."""
 
     def __init__(self, content: bytes, language: str) -> None:
         self.content = content
         self.root: ts.Node | None = None
+        self._memo: dict[tuple[int, int, frozenset[str]], bool] = {}
         if len(content) > MAX_REACH_BYTES:
             return
         parser, _ = _parser(language)
@@ -678,8 +699,16 @@ class ExportReach:
             if node.type in _FUNCTION_TYPES:
                 outer = node
             node = node.parent
-        site = _definition(outer) if outer is not None else None
-        if outer is None or site is None:
+        if outer is None:
+            return True
+        key = (outer.start_byte, outer.end_byte, called)
+        if key not in self._memo:
+            self._memo[key] = self._outer_reached(outer, called)
+        return self._memo[key]
+
+    def _outer_reached(self, outer: ts.Node, called: frozenset[str]) -> bool:
+        site = _definition(outer)
+        if site is None or self.root is None:
             return True
         names, exported, skip = site
         seen = 0
@@ -727,15 +756,19 @@ def _reaches_self(stack: Sequence[ts.Node]) -> bool:
     """`_self_reaching` for the last node of `stack` (its ancestors before it)."""
     node = stack[-1]
     parent = stack[-2] if len(stack) > 1 else None
-    if node.type == "with_statement":
-        return True
+    if node.type in ("with_statement", "meta_property"):
+        return True  # `import.meta`: `import(import.meta.url)` loads the module itself
     if node.type == "this":
         return not _member_of(node, parent)
+    if node.type == "import":
+        return parent is not None and parent.type == "call_expression" and _computed_load(parent)
     if node.type != "identifier":
         return False
-    if node.text in (b"eval", b"Function"):
-        return True
+    if node.text in (b"eval", b"Function", b"__filename"):
+        return True  # `require(__filename)['st' + 'op']()` (review round 1)
     if node.text == b"require":
+        if parent is not None and parent.type == "call_expression":
+            return _computed_load(parent)
         return (
             _member_of(node, parent)
             and parent is not None
@@ -749,6 +782,20 @@ def _reaches_self(stack: Sequence[ts.Node]) -> bool:
         above = stack[-3] if len(stack) > 2 else None
         return not _assigned(parent, above, stack[-4] if len(stack) > 3 else None)
     return False
+
+
+def _computed_load(call: ts.Node) -> bool:
+    """Whether a `require(...)` or `import(...)` loads a path built at run time (review round 1
+    of the fix loop): anything but one string, or a template without substitutions; it may be
+    the module itself (`require(path.join(__dirname, name))`)."""
+    arguments = call.child_by_field_name("arguments")
+    given = [c for c in arguments.named_children if c.type != "comment"] if arguments else []
+    if not given:
+        return False
+    first = given[0]
+    if first.type == "string":
+        return False
+    return not (first.type == "template_string" and not first.named_children)
 
 
 def _member_of(node: ts.Node, parent: ts.Node | None) -> bool:
@@ -1109,6 +1156,7 @@ def _exfils(root: ts.Node, content: bytes, language: str) -> tuple[Exfil, ...]:
             snippet=_snippet(content, flow.sink),
             destination=flow.destination,
             at_load=flow.at_load,
+            header=flow.header,
         )
         for flow in exfils(root, content, language, _language(language)[0])
     )
@@ -2425,8 +2473,7 @@ def shown_not_run(content: bytes, language: str, offset: int) -> bool:
     table value or returned string that the code later passes to `exec` is not followed."""
     if len(content) > MAX_SOURCE_BYTES:
         return False
-    parser, _ = _parser(language)
-    node: ts.Node | None = parsed(parser, content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = _runner_tree(content, language).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     while node is not None and node.type not in ("string", "template_string"):
@@ -2538,6 +2585,14 @@ _TO_RUNNER: Final = frozenset(
 )
 
 
+@lru_cache(maxsize=4)
+def _runner_tree(content: bytes, language: str) -> ts.Tree:
+    """`content` parsed once for all of its sites (`handed_to_runner`; review round 1 of the
+    fix loop: `npm.install-download` asks per command match, and each ask parsed the file)."""
+    parser, _ = _parser(language)
+    return parsed(parser, content)
+
+
 def handed_to_runner(content: bytes, language: str, offset: int) -> bool:
     """Whether the string at byte `offset` is handed to a call that runs it (`exec*`,
     `spawn*`, `execa*`, `run*`, `fork`, `sh`, `shell`, `$`): as an argument, in an argument
@@ -2548,8 +2603,7 @@ def handed_to_runner(content: bytes, language: str, offset: int) -> bool:
     run."""
     if len(content) > MAX_SOURCE_BYTES:
         return False
-    parser, _ = _parser(language)
-    node: ts.Node | None = parsed(parser, content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = _runner_tree(content, language).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     while node is not None and node.type not in ("string", "template_string"):

@@ -15,8 +15,10 @@ from kitsunox.lang.taint import MAX_SOURCES
 
 
 def sent(source: str) -> list[tuple[str, str, bool]]:
+    """The flows that send a secret other than as an authorization header (a header's flow is
+    kept as `header` since review round 1 of the fix loop, for a destination Stage 2 rates)."""
     result = analyse_source(source.encode(), "javascript")
-    return [(f.source, f.sink, f.at_load) for f in result.exfils]
+    return [(f.source, f.sink, f.at_load) for f in result.exfils if not f.header]
 
 
 def evals(source: str) -> list[tuple[str, str, bool]]:

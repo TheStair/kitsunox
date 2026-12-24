@@ -35,6 +35,7 @@ Decoded bytes count only as text (`text_like`): mostly printable UTF-8 of at lea
 from __future__ import annotations
 
 import bisect
+import heapq
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -240,6 +241,7 @@ class _Finder:
         self.query = declarations_query
         self.language = language
         self._sites: dict[str, list[ts.Node]] | None = None
+        self._site_arguments: dict[tuple[str, int], list[ts.Node]] = {}
         self._parameter_index: (
             dict[str, tuple[list[int], list[tuple[int, int, int, ts.Node]]]] | None
         ) = None
@@ -293,45 +295,46 @@ class _Finder:
         with the first decoder call's index and the string literals that read as encoded data
         (`_encoded`). What a name holds is walked once per value and hop count (`_walks`);
         each node visited counts against `work`."""
-        out: list[ts.Node] = []
+        count = 0  # the nodes walked; only their number is kept (review round 1 of the fix
+        # loop: each memoised walk held its up to 4,096 nodes, 1.1 KB per byte of a crafted file)
         decoder_at = MAX_NODES
-        at: list[int] = []  # the encoded literals' indexes in `out`
+        at: list[int] = []  # the encoded literals' indexes in the walk
         encoded: list[ts.Node] = []
         stack = [start]
-        while stack and len(out) < MAX_NODES:
+        while stack and count < MAX_NODES:
             node = stack.pop()
             if not self.work.spend():
                 break
-            out.append(node)
+            count += 1
             kind = node.type
             if kind == "identifier":
                 for value in self._values(node) if hops < MAX_HOPS else ():
-                    if len(out) >= MAX_NODES:
+                    if count >= MAX_NODES:
                         break
                     key = (value.id, hops + 1)
                     held = self._walks.get(key)
                     if held is None:
                         held = self._walks[key] = self._walk(value, hops + 1)
-                    offset, taken = len(out), MAX_NODES - len(out)
+                    offset, taken = count, MAX_NODES - count
                     if decoder_at == MAX_NODES and held.decoder_at < taken:
                         decoder_at = offset + held.decoder_at
                     kept = bisect.bisect_left(held.at, taken)
                     at.extend(map(offset.__add__, held.at[:kept]))
                     encoded.extend(held.encoded[:kept])
-                    out.extend(held.nodes[:taken])
+                    count += min(taken, held.size)
                 continue
             if kind in ("string", "template_string"):
                 if self._encoded(node) is not None:
-                    at.append(len(out) - 1)
+                    at.append(count - 1)
                     encoded.append(node)
                 continue  # a literal is read whole; its fragments are not nodes to follow
             if decoder_at == MAX_NODES and self._decoder(node):
-                decoder_at = len(out) - 1
+                decoder_at = count - 1
             if self._joined(node) and self._encoded(node) is not None:
-                at.append(len(out) - 1)
+                at.append(count - 1)
                 encoded.append(node)
             stack.extend(reversed(node.named_children))
-        return _Walk(tuple(out), decoder_at, tuple(at), tuple(encoded))
+        return _Walk(count, decoder_at, tuple(at), tuple(encoded))
 
     def _joined(self, node: ts.Node) -> bool:
         """Whether `node` builds one string from pieces the fold reads whole (fix loop F4,
@@ -431,6 +434,13 @@ class _Finder:
         return self._parameter_index
 
     def _call_site_arguments(self, function: str, index: int) -> list[ts.Node]:
+        """The arguments the call sites of `function` give its parameter `index`, at most
+        `MAX_CALL_SITES`, long string literals first; found once per function and index
+        (review round 1 of the fix loop: 10,000 sinks in a function with 10,000 call sites
+        sorted every site's argument per sink, 30 s), each site scanned counting as work."""
+        key = (function, index)
+        if (known := self._site_arguments.get(key)) is not None:
+            return known
         if self._sites is None:
             self._sites = {}
             if self.language is not None:
@@ -441,11 +451,16 @@ class _Finder:
                     self.work.spend()
         given = []
         for arguments in self._sites.get(function, ()):
+            if not self.work.spend():
+                break
             children = [c for c in arguments.named_children if c.type != "comment"]
             if index < len(children):
                 given.append(children[index])
-        given.sort(key=lambda a: (not _long_literal(a), a.start_byte))
-        return given[:MAX_CALL_SITES]
+        chosen = heapq.nsmallest(
+            MAX_CALL_SITES, given, key=lambda a: (not _long_literal(a), a.start_byte)
+        )
+        self._site_arguments[key] = chosen
+        return chosen
 
     def _value(self, identifier: ts.Node) -> ts.Node | None:
         """What a name holds: its `const` (`Folder.binding`), else a `let`/`var` declared once
@@ -534,11 +549,11 @@ def _long_literal(node: ts.Node) -> bool:
 
 @dataclass(frozen=True)
 class _Walk:
-    """An argument's (or a value's) nodes as `_Finder._walk` reads them, in preorder; the
-    index of its first decoder call (`MAX_NODES` when none); its string literals that read as
-    encoded data, and their indexes."""
+    """An argument's (or a value's) walk as `_Finder._walk` reads it, in preorder: how many
+    nodes it has (`size`), the index of its first decoder call (`MAX_NODES` when none), its
+    string literals that read as encoded data, and their indexes."""
 
-    nodes: tuple[ts.Node, ...]
+    size: int
     decoder_at: int
     at: tuple[int, ...]
     encoded: tuple[ts.Node, ...]

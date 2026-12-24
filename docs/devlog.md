@@ -2,6 +2,45 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: review round 1 of the fix loop: the F-fixes' regressions and costs
+
+**Stage(s):** Stage 2 (`static.self-publish` v4, `static.html-redirector` v5,
+`static.encoded-blob` v7, `util.jsonsafe`), Stage 3 (`EXTRACTOR_VERSION` 27,
+`code.download-exec` v3, `code.load-exfil` v3, `code.agent-config-write` v3,
+`code.shipped-exe-run` v6, `npm.install-download` v17, `npm.canary-callback` v8), gate 2 and
+the install rules (`FINGERPRINT_VERSION` 8, `GATES_VERSION` 10).
+**Context:** a review of F1-F8 confirmed 23 defects: recall the fixes cut (K-6 scoping lost
+handed-on wrappers, R8-17's tie lost wrapped stringifies, `own_vendor` read the URL but not
+the options Node merges over it, fingerprint v7 lost listed and joined names, F8's
+`ExportReach` missed `require(__filename)`, `_Bindings` capped silently, a partial read's
+shared object lost its name), noise they added (R8-2's header test, R8-23's bare `location`,
+F7's arrays and wrapped runs in E3's test paths, a too-wide `LOOPBACK`) and costs they
+added (quadratic or exponential readers, a GB-sized walk memo and prefix set). Each is
+reproduced at `3790315` (F8) by tests in `tests/lang/test_round1_lang.py`,
+`tests/rules/test_round1_rules.py` and `tests/ecosystems/npm/test_round1_npm.py`.
+
+### Decisions
+- **A wrapper handed on keeps every value of its parameter (round1-1):** any mention of the
+  wrapper's name other than a call, its declaration, an object's property or an export hands
+  it on. Rejected: following each handing-on form (`setTimeout`'s extra arguments, `forEach`'s
+  array) to its values: too many forms, and a missed one hides a download.
+- **An authorization header counts only to a rated destination (round1-10, pre-existing):**
+  counting it everywhere (or outside an owner-vendor test, as the review suggested) brings
+  back the GitHub-token installers R8-2 cut. Known limit for unrated hosts.
+- **Fingerprint v8 names a listing install file's siblings and joined literals (round1-6):**
+  not v6's every word (U9-6's volume) nor every install file's directory.
+- **E3 counts volume outside byte arrays and wrapped runs (round1-22):** rather than more
+  plain extensions, which would drop the quoted-base64 raise E3 had before F7.
+- **Caps past which a name reads as any client (round1-8)** and bounded prefixes past which
+  every target is written back (round1-13): the conservative reading of decision 0038.
+
+### Not done
+- No measurement on live data or a replay (the fix loop runs none). The known limits added
+  (ast.md and static.md, "Review round 1") are: a header to an unrated host, a substituted
+  loopback port, a stream's `.end(JSON.stringify(...))`, a markup class field named
+  `location`, a name read from arguments or the environment, a bare tarball path, a fat
+  Mach-O's partial head.
+
 ## 2026-12-24: fix loop F8: install fingerprint names and campaign links
 
 **Stage(s):** Stage 3 (`funnel.install_fingerprint`, `npm.install-download`,

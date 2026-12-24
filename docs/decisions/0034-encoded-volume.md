@@ -148,3 +148,17 @@ Review of #6 R6-13, R6-15, R6-16, R6-18, R6-21. Details and limits:
   the formats that explain themselves; their volume stays LOW.
 
 Not measured on the development slices, DataDog or live data (the fix loop runs no replay).
+
+## Addendum 2026-12-24: review round 1 of the fix loop (`static.encoded-blob` v7)
+
+F7's new segment kinds (byte arrays, wrapped runs) fed E3 like any other volume, so a
+4,000-byte `0x..` test vector in `test/vectors.py` (or `.rb`) and a 76-column base64 attachment
+in `test/fixtures/attachment.eml` were MEDIUM 3 "encoded data where nothing should need it":
+that is how such data is written. Options: add every source language and mail/vCard fixture
+to `PLAIN_EXTENSIONS` (also drops E3 for a quoted base64 blob in `test/x.py`, which E3 raised
+before F7), or keep the new kinds out of E3's count. **Decision:** E3 counts the volume
+outside byte arrays and wrapped runs (`EncodedBlob.placed_volume`); the volume finding's
+explanation states how much the arrays and runs hold. An array or run that decodes to code or
+a program still escalates by E1, and its volume stays in the LOW 1-3 count, so nothing F7
+started seeing is hidden; only the path raise is narrowed back to what it was before F7. Not
+measured on live data (the fix loop runs no replay). Details: [stages/static.md](../stages/static.md#review-round-1-of-the-fix-loop-2026-12-24).

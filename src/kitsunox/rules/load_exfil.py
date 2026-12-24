@@ -102,13 +102,27 @@ _SECOND_LEVEL: Final = frozenset({"co", "com", "net", "org", "gov", "ac", "edu",
 _NO_URL_SINKS: Final = frozenset({"write", "end", "send"})  # told data, not where it goes
 
 
+# Options that send a request somewhere its host field doesn't say (v3, review round 1 of the
+# fix loop): a resolver, an agent or a proxy, a socket path, a connection factory, a spread.
+_ELSEWHERE: Final = re.compile(
+    r"(?:^|[{,\s])[\"'`]?(?:lookup|agent|proxy|socketPath|createConnection)[\"'`]?\s*[:,}(]"
+    r"|\.\.\."
+)
+
+
 def host(item: PathExfil) -> str | None:
     """The host a flow's network call is told, when its first argument names exactly one: a
     URL at its start (`"https://api.x.com/v1"`, a template starting so) or one `host`/
-    `hostname` field (`https.request({ hostname: "api.x.com" })`); else None."""
+    `hostname` field (`https.request({ hostname: "api.x.com" })`); else None. Since v3 a
+    later options object that may redirect the call (`lang.taint._redirecting`: Node merges
+    `https.request(url, { hostname })` over the URL) starts the destination, so its host
+    field is the one read; an object with a resolver, agent, proxy, socket path, connection
+    factory or spread names no host."""
     if item.flow.sink in _NO_URL_SINKS:
         return None
     text = item.flow.destination
+    if text.lstrip().startswith("{") and _ELSEWHERE.search(text):
+        return None
     if (match := _URL_HOST.match(text)) is not None:
         return match.group(1).lower().strip(".")
     fields = {m.group(1).lower().strip(".") for m in _FIELD_HOST.finditer(text)}
@@ -176,10 +190,20 @@ class LoadExfil(BaseRule):
     vendor it is named for (`own_vendor`: `OPENAI_API_KEY` to `api.openai.com`) is a client
     calling its own service, not counted; a key sent to anyone else, any flow to a
     destination Stage 2 rates (an IP, an OAST endpoint, a webhook), and npm's, git hosts',
-    clouds' and hosting platforms' keys (`NEVER_OWN`) still count."""
+    clouds' and hosting platforms' keys (`NEVER_OWN`) still count.
+
+    v3 (review round 1 of the fix loop, 2026-12-24): the host is read from a later options
+    object that can override the URL (`https.request(vendorUrl, { hostname: other })`), and
+    an options object with `lookup`, an agent, a proxy, a socket path, a connection factory
+    or a spread names no host, so none of those is cut as the key's own vendor. A secret that
+    reaches the call only as an authorization header (`Exfil.header`; a client calling its
+    API, `lang.taint`) counts when Stage 2 rates the destination: `Authorization: "Bearer " +
+    NPM_TOKEN` to a literal IP is HIGH. Since then a header object held in a name, spread,
+    returned by a helper or built with `Object.assign` and handed to `headers` is a header.
+    """
 
     id = "code.load-exfil"
-    version = 2
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Sends secrets to the network at load"
@@ -189,7 +213,8 @@ class LoadExfil(BaseRule):
         found = [
             item
             for item in _running(change)
-            if key(item) not in seen and (destination(item) is not None or not own_vendor(item))
+            if key(item) not in seen
+            and (destination(item) is not None or (not item.flow.header and not own_vendor(item)))
         ]
         if not found:
             return ()

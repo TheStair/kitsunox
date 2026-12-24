@@ -77,6 +77,7 @@ from kitsunox.lang.at_load import (
     NETWORK_METHODS,
     NOT_NETWORK,
     _Bindings,
+    _same,
     load_reach,
 )
 from kitsunox.lang.cursor import cursor
@@ -95,6 +96,7 @@ MAX_FILE_STEPS: Final = 6000  # values followed per file and analysis, all sourc
 MIN_FUNCTION_NAME: Final = 2  # function names this long or shorter are not followed by name
 MAX_TAINT_BYTES: Final = 4 * 1024 * 1024  # files larger than this are not followed
 SNIPPET_CHARS: Final = 200
+MAX_OPTIONS_CHARS: Final = 2000  # of an options object read for `_REDIRECT_KEY`
 PATH = "file.js"  # the one file `_Flow` is given
 _GLOBALS: Final = frozenset({"globalThis", "window", "self", "global"})
 _SOCKET_CLIENT: Final = re.compile(r"\b(?:net|tls|dgram)\b|socket", re.IGNORECASE)
@@ -169,7 +171,11 @@ _ALIAS_HINT: Final = re.compile(
 _DESTRUCTURE_HINT: Final = re.compile(
     rb"\{([^{}]{1,400})\}\s*(?:=\s*(?:await\s+)?(?:require|import)\s*\(|from\s*[\"'])"
 )
-_RENAMED: Final = re.compile(rb"(?:[\w$]+|[\"'][^\"']*[\"'])\s*(?::|\bas\b)\s*([A-Za-z_$][\w$]*)")
+# A key starts at a word's start and is read once (review round 1 of the fix loop: unanchored,
+# a 400-letter key without `:` was tried from each of its letters).
+_RENAMED: Final = re.compile(
+    rb"(?<![\w$])(?:[\w$]++|[\"'][^\"']*+[\"'])\s*+(?::|\bas\b)\s*+([A-Za-z_$][\w$]*)"
+)
 # Packages whose default export is a fetch-like function (`const f = require("node-fetch")`).
 _FETCH_MODULE: Final = re.compile(
     r"(?:node-|cross-|isomorphic-|make-|minipass-)?fetch(?:-happen)?|axios|got|ky|needle"
@@ -265,6 +271,11 @@ class _Names:
         self.reader = _Bindings(root) if root is not None else None
         self.found: dict[str, list[tuple[str, ts.Node | None, str | None]]] = {}
         self.word_memo: dict[tuple[str, int, int], frozenset[str]] = {}
+        # `function` by name and `value` by node, each per hop count (review round 1 of the fix
+        # loop): unmemoised, 8 bindings of calls with 200 arguments each cost millions of
+        # steps per network test, 28 s for a 6.5 KB file.
+        self.function_memo: dict[tuple[str, int], bool] = {}
+        self.value_memo: dict[tuple[int, int, str, int], bool] = {}
 
     # Bindings: ("value", node, None), ("member", object, key), ("import", None, module:key).
 
@@ -385,6 +396,13 @@ class _Names:
             return True
         if hops >= MAX_ALIAS_HOPS:
             return False
+        key = (name, hops)
+        if (known := self.function_memo.get(key)) is None:
+            self.function_memo[key] = False  # a cycle adds nothing
+            known = self.function_memo[key] = self._function(name, hops)
+        return known
+
+    def _function(self, name: str, hops: int) -> bool:
         for kind, value, extra in self.bindings(name):
             if kind == "value" and value is not None and self.value(value, hops + 1):
                 return True
@@ -402,6 +420,15 @@ class _Names:
         """Whether `value` is a network function: `fetch`, `https.get`, `x.get.bind(x)`, a
         name bound to one, or what a call handed one returns (`promisify(dns.resolveTxt)`)."""
         value = _unwrapped(value)
+        if value.type == "identifier":
+            return self.function(value, hops)
+        key = (value.start_byte, value.end_byte, value.type, hops)
+        if (known := self.value_memo.get(key)) is None:
+            self.value_memo[key] = False  # a cycle adds nothing
+            known = self.value_memo[key] = self._value(value, hops)
+        return known
+
+    def _value(self, value: ts.Node, hops: int) -> bool:
         if value.type == "identifier":
             return self.function(value, hops)
         if value.type == "member_expression":
@@ -835,19 +862,44 @@ _LOAD_SITE: Final = re.compile(rb"\b(?:require|import|fork)\s*\(\s*")
 
 
 class _Exfil(_Taint):
-    def __init__(self, content: bytes, language: str, shared: _Shared, kind: str) -> None:
+    def __init__(
+        self, content: bytes, language: str, shared: _Shared, kind: str, headers: bool = True
+    ) -> None:
         super().__init__(content, language, shared)
         self.kind = kind
+        self.headers = headers  # whether an authorization header stops the value
+        self.stopped = False  # whether one did
 
     def through_property(self, name: str, literal: ts.Node | None) -> bool:
         """A secret variable set as an authorization header (`headers: { Authorization:
         "Bearer " + token }`) is how a client calls the API the secret is for, not the secret
         sent away (live dev slices: a license check, a GitHub client). Fix loop F3 (R8-2):
         only in a headers object (`_headers`); a body's `{ token: process.env.NPM_TOKEN }` is
-        the secret sent, whatever its key."""
-        return not (
-            self.kind.startswith("env:") and AUTH_HEADER.fullmatch(name) and _headers(literal)
-        )
+        the secret sent, whatever its key. Review round 1: `exfils` follows a value stopped
+        here again without the stop, and records such a flow as `header`, which
+        `code.load-exfil` counts when Stage 2 rates the destination (an IP, an OAST endpoint,
+        a webhook)."""
+        if not (
+            self.headers
+            and self.kind.startswith("env:")
+            and AUTH_HEADER.fullmatch(name)
+            and _headers(literal, self._uses)
+        ):
+            return True
+        self.stopped = True
+        return False
+
+    def _uses(self, name: str) -> list[ts.Node]:
+        """The identifiers named `name` in the file, at most `MAX_HEADER_USES` (`_headers`)."""
+        root = self.root(PATH)
+        starts = self.shared.word_index(root).get(name.encode(), [])
+        size = len(name.encode())
+        out = []
+        for start in starts[:MAX_HEADER_USES]:
+            node = root.descendant_for_byte_range(start, start + size)
+            if node is not None and node.type == "identifier" and _text(node) == name:
+                out.append(node)
+        return out
 
     def member(self, member: ts.Node) -> bool:
         """From the whole environment, one variable is the value only when its name is
@@ -891,12 +943,26 @@ _HEADER_HOLDERS: Final = frozenset(
     {"parenthesized_expression", "ternary_expression", "binary_expression", "spread_element",
      "object", "array", "arguments"}
 )  # fmt: skip
+MAX_HEADER_USES: Final = 64  # uses of a name holding an object read for a `headers` use
+# A held object's name that says it holds headers (review round 1: `const auth = {...}`,
+# `hdrs`, `authHeader`).
+_HEADER_NAME: Final = re.compile(r"(?i)head|hdr|auth")
 
 
-def _headers(literal: ts.Node | None) -> bool:
+def _headers(
+    literal: ts.Node | None,
+    uses: Callable[[str], list[ts.Node]] | None = None,
+    follow: bool = True,
+) -> bool:
     """Whether the object literal `literal` is a request's headers: the value of a `headers`
-    property (also through a ternary, `||`, a spread), given to `new Headers(...)`, or bound
-    to a name that ends in `headers` (`const headers = {...}`)."""
+    property (also through a ternary, `||`, a spread, `Object.assign(...)`), given to `new
+    Headers(...)`, or bound to a name that ends in `headers` (`const headers = {...}`).
+    Review round 1 of the fix loop: also bound to a name that says it holds headers or
+    authorization (`_HEADER_NAME`: `auth`, `hdrs`, `authHeader`), or to any name, or returned
+    by a function, one of whose uses (`uses`: the file's identifiers by name, at most
+    `MAX_HEADER_USES`) is in such a place (`headers: auth`, `headers: {...hdrs}`, `headers:
+    getAuthHeaders()`); a name or function used only elsewhere (`axios.post(u, payload)`,
+    `JSON.stringify(...)`) holds a body."""
     node = literal
     for _ in range(8):
         if node is None or (parent := node.parent) is None:
@@ -904,14 +970,38 @@ def _headers(literal: ts.Node | None) -> bool:
         if parent.type == "pair":
             key = _text(parent.child_by_field_name("key")).strip("\"'`")
             return key.lower() == "headers"
-        if parent.type == "variable_declarator":
-            return _text(parent.child_by_field_name("name")).lower().endswith("headers")
-        if parent.type == "assignment_expression":
-            left = _text(parent.child_by_field_name("left"))
-            return left.rsplit(".", 1)[-1].lower().endswith("headers")
+        if parent.type in ("variable_declarator", "assignment_expression"):
+            declared = parent.type == "variable_declarator"
+            if not _same(node, parent.child_by_field_name("value" if declared else "right")):
+                return False
+            target = parent.child_by_field_name("name" if declared else "left")
+            name = _text(target).rsplit(".", 1)[-1]
+            if name.lower().endswith("headers") or _HEADER_NAME.search(name):
+                return True
+            return (
+                target is not None
+                and target.type == "identifier"
+                and _used_as(name, target, uses, follow)
+            )
+        if parent.type == "return_statement":
+            enclosing: ts.Node | None = parent
+            while enclosing is not None and enclosing.type not in FUNCTION_NODES:
+                enclosing = enclosing.parent
+            called = _function_name(enclosing) if enclosing is not None else None
+            if called is None or _HEADER_NAME.search(called):
+                return called is not None
+            return _used_as(called, None, uses, follow, called=True)
         if parent.type == "arguments":
             call = parent.parent
-            return call is not None and _callee(call)[1] in ("Headers", "setHeaders")
+            if call is None:
+                return False
+            callee = call.child_by_field_name("function")
+            if call.type == "call_expression" and _text(callee).replace(" ", "") == (
+                "Object.assign"
+            ):
+                node = call
+                continue
+            return _callee(call)[1] in ("Headers", "setHeaders")
         if parent.type not in _HEADER_HOLDERS:
             return False
         if parent.type == "ternary_expression" and parent.child_by_field_name("condition") == node:
@@ -920,13 +1010,54 @@ def _headers(literal: ts.Node | None) -> bool:
     return False
 
 
+def _used_as(
+    name: str,
+    declared: ts.Node | None,
+    uses: Callable[[str], list[ts.Node]] | None,
+    follow: bool,
+    called: bool = False,
+) -> bool:
+    """Whether a use of `name` (a call of it, with `called`) is a request's headers
+    (`_headers`, one name deep)."""
+    if uses is None or not follow:
+        return False
+    for use in uses(name):
+        if declared is not None and _same(use, declared):
+            continue
+        if called:
+            call = use.parent
+            if call is None or call.type != "call_expression":
+                continue
+            if not _same(use, call.child_by_field_name("function")):
+                continue
+            use = call
+        if _headers(use, uses, follow=False):
+            return True
+    return False
+
+
+def _function_name(function: ts.Node) -> str | None:
+    """The name a function is called by: its own, or the name it is bound to."""
+    name = function.child_by_field_name("name")
+    if name is not None and name.type in ("identifier", "property_identifier"):
+        return _text(name)
+    parent = function.parent
+    while parent is not None and parent.type == "parenthesized_expression":
+        parent = parent.parent
+    if parent is not None and parent.type == "variable_declarator":
+        bound = parent.child_by_field_name("name")
+        return _text(bound) if bound is not None and bound.type == "identifier" else None
+    return None
+
+
 @dataclass(frozen=True)
 class Flow:
     """A source's value reaching a sink in one file: the source's kind (`remote-eval`: the
     network; exfiltration: `env`, `env:NAME`, `identity:hostname`, `file`), the source and sink
     nodes, the sink's name, what the sink is told (for exfiltration, the network call's first
     argument, folded when it is a constant), the form (`eval`, `write-load` or `send`) and
-    whether the sink runs at load."""
+    whether the sink runs at load. `header` (exfiltration, review round 1): the value reaches
+    the sink only through an authorization header (`_Exfil.through_property`)."""
 
     kind: str
     source: ts.Node
@@ -935,6 +1066,7 @@ class Flow:
     destination: str
     form: str
     at_load: bool
+    header: bool = False
 
 
 def _sources(root: ts.Node, language: ts.Language) -> list[tuple[str, ts.Node]]:
@@ -1064,18 +1196,56 @@ def exfils(root: ts.Node, content: bytes, language: str, grammar: ts.Language) -
     shared = _Shared()
     shared.names = _Names(shared, root)
     for kind, source, bound in _chosen(sources, runs, _exfil_rank):
+        header = False
         flow = _Exfil(content, language, shared, kind)
-        flow.roots[PATH] = root
-        for local in bound:  # `const { NPM_TOKEN: t } = process.env`: every use of `t`
-            flow.bind(PATH, _text(local), flow.declaring_scope(local))
-        sink = flow.follow(source)
+        sink = _exfil_sink(flow, root, source, bound)
+        if sink is None and flow.stopped:
+            # stopped at an authorization header: followed again through it (review round 1)
+            flow = _Exfil(content, language, shared, kind, headers=False)
+            sink, header = _exfil_sink(flow, root, source, bound), True
         if sink is None:
             continue
         given = _arguments(sink)
         destination = (folder.value(given[0]) or _text(given[0])) if given else ""
+        if (options := _redirecting(given[1:], folder)) is not None:
+            destination = f"{options} {destination}"
         name, cut = _callee(sink)[1], destination[:SNIPPET_CHARS]
-        out.append(Flow(kind, source, sink, name, cut, "send", runs(sink)))
+        out.append(Flow(kind, source, sink, name, cut, "send", runs(sink), header))
     return out
+
+
+def _exfil_sink(
+    flow: _Exfil, root: ts.Node, source: ts.Node, bound: list[ts.Node]
+) -> ts.Node | None:
+    flow.roots[PATH] = root
+    for local in bound:  # `const { NPM_TOKEN: t } = process.env`: every use of `t`
+        flow.bind(PATH, _text(local), flow.declaring_scope(local))
+    return flow.follow(source)
+
+
+# An options object's keys that say where a request goes, over its URL argument (review
+# round 1 of the fix loop): Node merges `https.request(url, options)`'s options over the URL,
+# `lookup` resolves the host, an agent or a proxy carries the request elsewhere; a spread may
+# hold any of them.
+_REDIRECT_KEY: Final = re.compile(
+    r"(?:^|[{,\s])[\"'`]?(?:host|hostname|lookup|agent|proxy|socketPath|createConnection)"
+    r"[\"'`]?\s*[:,}(]|\.\.\."
+)
+
+
+def _redirecting(options: list[ts.Node], folder: Folder) -> str | None:
+    """The text of a later argument of a network call that may change where it sends: an
+    object literal (or a name bound to one) with a `_REDIRECT_KEY` key, or None. A flow's
+    destination then starts with it, so the rule reads that host (or none) and rates it."""
+    for option in options:
+        if option.type == "identifier" and (bound := folder.binding(option)) is not None:
+            option = bound
+        if option.type != "object":
+            continue
+        text = _text(option)[:MAX_OPTIONS_CHARS]
+        if _REDIRECT_KEY.search(text):
+            return " ".join(text.split())
+    return None
 
 
 def _env_sources(node: ts.Node) -> list[_Source]:

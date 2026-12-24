@@ -149,11 +149,19 @@ def runs_file(text: str, path: str, skip: int | None = None) -> bool:
 
 # A spec `npm install` fetches from outside the registry: a URL, a git or hosted-git spec, a
 # remote tarball, GitHub's `owner/repo` shorthand (v2, fix loop F4, R8-24).
+# v3 (review round 1 of the fix loop): also a `file:` spec and a tarball's path
+# (`npm install file:/tmp/x.tgz`, `./x.tar.gz`), which a CLI fetched first.
 REMOTE_SPEC: Final = re.compile(
-    r"^(?:https?:|git(?:\+[a-z]+)?:|(?:github|gitlab|bitbucket|gist):|[a-z0-9][\w.-]*/[\w.-]+(?:#\S*)?$)",
+    r"^(?:https?:|git(?:\+[a-z]+)?:|(?:github|gitlab|bitbucket|gist):|file:"
+    r"|[a-z0-9][\w.-]*/[\w.-]+(?:#\S*)?$|\S+\.(?:tgz|tar\.gz)$)",
     re.IGNORECASE,
 )
-GLOBAL_FLAG: Final = re.compile(r"(?:^|\s)(?:-g|--global|--location[= ]global)(?=\s|$)")
+# An install outside the user's project (v3 adds `--global=true`, a cluster of short flags
+# with `g` (`-gf`) and `--prefix`/`-C` with an absolute or home path).
+GLOBAL_FLAG: Final = re.compile(
+    r"(?:^|\s)(?:(?:-[a-zA-Z]*g[a-zA-Z]*|--global(?:=(?!false\b|0\b)\S*)?|--location[= ]global)"
+    r"(?=\s|$)|(?:--prefix|-C)(?:=|\s+)(?:/|~|\$\{?HOME\b|%\w+%|[A-Za-z]:[\\/]))"
+)
 
 
 def forms(
@@ -223,10 +231,17 @@ class DownloadExec(BaseRule):
     (R8-11); a `bin` command's `npm` form needs `-g` or a spec from outside the registry
     (R8-24), and its evidence says `bin`, not `at load`; with extractor v24 a variable's
     values are those of its own scope (K-6) and `npm.install-download`'s command start reads
-    environment assignments (K-1)."""
+    environment assignments (K-1).
+
+    v3 (review round 1 of the fix loop, extractor v27): a wrapper handed its command through
+    a callback (`setTimeout(run, 0, c)`, `[c].forEach(run)`, `run.call(null, c)`) or an
+    inline callback's parameter keeps the file's values of its name, and a parameter's
+    default value is one of its values (`lang.at_load._Scopes`); a `bin` command's global
+    install also by `--global=true`, `-gf` or `--prefix /abs`, and a `file:` or tarball
+    spec counts as from outside the registry."""
 
     id = "code.download-exec"
-    version = 2
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Runtime code downloads something and runs it"

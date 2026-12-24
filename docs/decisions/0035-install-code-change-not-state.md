@@ -434,3 +434,34 @@ U9-10; known issue K-3):
 
 Not measured on live data (the fix loop runs no replay). All three can only remove matches or
 lower a continued prebuilt to LOW. Details: [stages/ast.md](../stages/ast.md#fix-loop-f8-2026-12-24).
+
+## Addendum 2026-12-24: Review round 1 of the fix loop (fingerprint v8, `npm.install-download` v17, `code.download-exec` v3)
+
+A review of the fix loop's own changes found three of them cutting too much here:
+
+- **Fingerprint v8 (round1-6).** v7 (U9-6) named data files only by whole paths and base
+  names. An install file that lists its directory (`for (f of readdirSync(__dirname)) ...
+  new Function(readFileSync(f))`) or joins a name (`"pay" + "load.dat"`) reads a data file no
+  string names whole, so a release that swapped only that file was "unchanged" and gate 2 and
+  the install rules skipped it. Options: v6's every word (U9-6's volume again), every data
+  file in every install file's directory (most of `dist/` for bundled packages), or only
+  where the code shows it builds names. **Decision:** an install file that lists a directory
+  (`readdir`, `opendir`, `glob`) names every data file beside it, and string literals joined
+  with `+` name what they spell. `GATES_VERSION` 10. A name taken from arguments or the
+  environment is still not seen (known limit).
+- **Self-loading modules (round1-4).** F8's `ExportReach` kept an uncalled export's `npx` out
+  unless the module could reach itself by a computed name, but `require(__filename)` and
+  `import(import.meta.url)` were not among the ways it knew. They are now, with a
+  `require`/`import` of any built path: such a module is undecidable and counts.
+- **Scoped commands (round1-1, `code.download-exec` v3).** F4's K-6 scoping followed a wrapper's
+  callers only by name; a wrapper handed on (`setTimeout(run, 0, c)`, `forEach(run)`,
+  `run.call`, an inline callback) lost its parameter's values. Such a parameter keeps every
+  value of its name again; only a wrapper called by name, exported or kept in an object stays
+  scoped (`testbud`'s shape). A `bin` command's global install also takes `--global=true`,
+  `-gf` and `--prefix /abs`, and a `file:` spec is from outside the registry (round1-9).
+
+The command start (`_START`) is possessive and bounded, and a line start no longer runs over
+the blank lines after it (round1-11: quadratic, seconds per pattern on 32 KB). Not measured on
+live data (the fix loop runs no replay); all of these can only add inputs or findings, except
+the cost change, which changes no output on the tests. Details:
+[stages/ast.md](../stages/ast.md#review-round-1-of-the-fix-loop-2026-12-24).

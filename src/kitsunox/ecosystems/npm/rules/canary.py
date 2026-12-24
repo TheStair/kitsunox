@@ -145,10 +145,16 @@ class CanaryCallback(BaseRule):
     chain hid the call); and a method's object is read as every value its name is bound to,
     through names, and as its own name (U9-2: `let https = null; try { https =
     require("https") } catch {}` or `const lib = require("https"); const https = lib` then
-    `https.get(...)` was no network call in v3-v6, `lang.at_load._Bindings`)."""
+    `https.get(...)` was no network call in v3-v6, `lang.at_load._Bindings`).
+
+    v8 (review round 1 of the fix loop, extractor v27): a name keeps a client's value bound
+    past its first eight (`d = 0` eight times, then `d = require("https")`), is read through
+    names up to 64 deep (`a5 = a4`), and past either cap reads as any client; a function
+    handed on by name (`setTimeout(beacon, 0)`, `.then(beacon)`) runs when the call it is
+    given runs, as an inline one did."""
 
     id = "npm.canary-callback"
-    version = 7
+    version = 8
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Tiny package that calls a random-id callback host (a probe's canary)"

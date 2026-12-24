@@ -275,10 +275,14 @@ class ShippedExeRun(BaseRule):
     a library's or Windows program's name exempts a program only when its header agrees
     (`candidates`). v5 (fix loop F6, K-6): a fat Mach-O whose slices are all static libraries
     or object files is no program (`util.formats.program_format`), so copying a fat `.a`
-    doesn't count."""
+    doesn't count. v6 (review round 1 of the fix loop): an ELF whose program headers a partial
+    read's 512-byte head cuts off is a library when no `PT_INTERP` comes before its first
+    `PT_LOAD` (`util.formats._elf_interpreter`; the specification's order), so a partially
+    read package's `addon.node` is exempt by its name again; a fat Mach-O's first slice
+    (at 4 KiB or later) is still past the head (known limit)."""
 
     id = "code.shipped-exe-run"
-    version = 5
+    version = 6
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Runs or copies a native program it ships"

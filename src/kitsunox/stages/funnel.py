@@ -163,8 +163,9 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # (ultrareview of #7, re-review): `install_fingerprint` v4; 7 (fix loop F1, 2026-12-24):
 # `install_fingerprint` v5, and gate 2 passes a version whose files it couldn't read on its
 # `static.unanalysed` finding (`core.guard`); 8 (fix loop F7, 2026-12-24): `install_fingerprint`
-# v6; 9 (fix loop F8, 2026-12-24): `install_fingerprint` v7.
-GATES_VERSION: Final = 9
+# v6; 9 (fix loop F8, 2026-12-24): `install_fingerprint` v7; 10 (review round 1 of the fix
+# loop, 2026-12-24): `install_fingerprint` v8.
+GATES_VERSION: Final = 10
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -358,8 +359,12 @@ InstallSources = Callable[[Tree], Mapping[str, bytes]]
 # x`, `cat x | node`, `sh -c 'node x'`, `.JSON`). 7 (fix loop F8, 2026-12-24, U9-6): a string or
 # command names data files by its paths whole and their base names (`_path_names`), no longer
 # by every word: `node dist/postinstall.js` or `node-gyp-build` named the directories `dist` and
-# `build`, so every shipped data file below them was an install input rebuilt each release.
-FINGERPRINT_VERSION: Final = 7
+# `build`, so every shipped data file below them was an install input rebuilt each release. 8
+# (review round 1 of the fix loop, 2026-12-24): an install file that lists a directory
+# (`readdirSync`, `opendir`, `glob`) names the data files beside it (`_LISTS`), and string
+# literals joined with `+` name the path they spell (`"pay" + "load.dat"`): a payload swapped
+# into a data file such code reads by a name built at run time read as unchanged.
+FINGERPRINT_VERSION: Final = 8
 # package.json fields left out of the fingerprint although install code may read them: ones
 # nearly every release changes and that can't name a download source (the version a download
 # URL is built from is the release's own; dependencies are registry packages, other rules'),
@@ -412,6 +417,14 @@ _PATH_TOKEN: Final = re.compile(r"[\w$.@+~/-]+")
 # A string literal in install code (a path is one; an identifier that happens to match a
 # directory's name is not). Possessive and line-bounded: an unclosed quote costs its line.
 _STRING: Final = re.compile(r""""[^"\n]*+"|'[^'\n]*+'|`[^`]*+`""")
+# Literals joined with `+` (v8): `"pay" + "load.dat"` names `payload.dat`.
+_JOINED: Final = re.compile(
+    r"""(?:"[^"\n]*+"|'[^'\n]*+')(?:\s*+\+\s*+(?:"[^"\n]*+"|'[^'\n]*+')){1,32}+"""
+)
+_PIECE: Final = re.compile(r""""([^"\n]*+)"|'([^'\n]*+)'""")
+# Code that lists a directory (v8): what it then reads is named at run time, so every data file
+# beside the install file counts (`readdirSync(__dirname)`, `fs.promises.opendir(dir)`, a glob).
+_LISTS: Final = re.compile(rb"\b(?:readdir|opendir|glob|globSync|readdirSync|opendirSync)\b")
 
 
 def install_inputs(
@@ -451,6 +464,15 @@ def _inputs(
     for chunk in [m.group(0) for c in code for m in _STRING.finditer(c)] + commands:
         names.update(_path_names(chunk))
         packages.update(name.lower() for name in _PACKAGE_NAME.findall(chunk))
+    for chunk in code:
+        for pieces in _JOINED.finditer(chunk):
+            spelled = "".join(a or b for a, b in _PIECE.findall(pieces.group(0)))
+            names.update(_path_names(spelled))
+    listing = {
+        path.rsplit("/", 1)[0] if "/" in path else ""
+        for path, content in found.items()
+        if _LISTS.search(content)
+    }
     programs = {n.lower() for n in names if n.lower().endswith(_PROGRAM_SUFFIXES)}
     texts = code + commands
     manifest = read_manifest(tree.get("package.json")) or {}
@@ -466,12 +488,12 @@ def _inputs(
     data = {
         path: _data_hash(path, content)
         for path, content in tree.items()
-        if _named_data(path, found, names, programs)
+        if _named_data(path, found, names, programs, listing)
     }
     data.update(
         (o.path, o.sha256)
         for o in omitted_files(tree)
-        if _named_data(o.path, found, names, programs)
+        if _named_data(o.path, found, names, programs, listing)
     )
     return dict(sorted(fields.items())), dict(sorted(data.items())), packages
 
@@ -517,16 +539,25 @@ def _data_hash(path: str, content: bytes) -> str:
     return sha256_hex(masked(content.decode("utf-8", "replace")).encode())
 
 
-def _named_data(path: str, found: Mapping[str, bytes], names: set[str], programs: set[str]) -> bool:
+def _named_data(
+    path: str,
+    found: Mapping[str, bytes],
+    names: set[str],
+    programs: set[str],
+    listing: set[str],
+) -> bool:
     """Whether a shipped file is a data file a string or command names (`_path_names`): one
     of its directories or its base name, or (v7) consecutive parts of its path
     (`assets/tpl/a.txt` for `assets/tpl`), or (v3) a program's name in any case (`programs`,
     the `.exe`/`.msi` names, lower case), as `npm.install-download`'s `[exe]` finds it
-    (`exe_runs`)."""
+    (`exe_runs`), or (v8) a file in a directory an install file that lists directories sits
+    in (`listing`)."""
     if path == "package.json" or path in found or language_for(path) is not None:
         return False
     if path.lower().endswith(GYP_SUFFIXES) or _NOT_INPUT.search(path):
         return False
+    if (path.rsplit("/", 1)[0] if "/" in path else "") in listing:
+        return True
     parts = path.split("/")
     if any(part in names or part.lower() in programs for part in parts):
         return True

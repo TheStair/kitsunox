@@ -125,11 +125,20 @@ SNIPPET_RADIUS: Final = 70
 # may come before the tool (v15, fix loop F4, K-1): `sudo`, and environment assignments, bare
 # or through `env` / `cross-env` (`PLAYWRIGHT_DOWNLOAD_HOST=<url> npx playwright install`,
 # `npm_config_<x>_binary_host=<url> prebuild-install`, `CI=1 npx <package>`), at most 8.
-_ASSIGNMENT: Final = r"[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"'`;&|]*)\s+"
-_PREFIX: Final = (
-    r"(?:sudo\s+(?:-\S+\s+)*|(?:env|cross-env(?:-shell)?)\s+(?:-\S+\s+)*|" + _ASSIGNMENT + r"){0,8}"
+# Possessive and bounded (review round 1 of the fix loop): `(A=x` repeated without a space
+# backtracked over the rest of the text at every `(`, 1 s per pattern for 32 KB.
+_ASSIGNMENT: Final = (
+    r"[A-Za-z_][A-Za-z0-9_]{0,255}+="
+    r"(?:\"[^\"\n]{0,1024}+\"|'[^'\n]{0,1024}+'|[^\s\"'`;&|]{0,1024}+)\s++"
 )
-_START: Final = r"(?:^|[\"'`]|&&|\|\||[;|(]|\$\()\s*" + _PREFIX
+_FLAGS: Final = r"\s++(?:-\S{1,256}+\s++){0,16}+"
+_PREFIX: Final = (
+    r"(?:sudo" + _FLAGS + r"|(?:env|cross-env(?:-shell)?)" + _FLAGS + r"|" + _ASSIGNMENT + r"){0,8}"
+)
+# A line's start takes only its own indentation (review round 1: `^\s*` ran over every blank
+# line after it from each line start, quadratic in a run of blank lines; the next line's
+# start matches the command there).
+_START: Final = r"(?:^[ \t]*+|(?:[\"'`]|&&|\|\||[;|(]|\$\()\s*+)" + _PREFIX
 _URL: Final = r"https?://[^\s\"'`)<>\\|;]+"
 # A download command with a literal URL: curl, wget, PowerShell's web cmdlets and WebClient.
 FETCH_COMMAND: Final = re.compile(
@@ -973,11 +982,13 @@ def _runs(path: str, data: bytes | None, text: str) -> Callable[[int], bool]:
     a file; in a hook command line or a script, always (messages are blanked)."""
     language = language_for(path)
     mapped = language is not None and data is not None and len(text.encode("utf-8")) == len(data)
+    ascii_text = text.isascii()  # a character offset is the byte offset
 
     def runs(offset: int) -> bool:
         if not mapped or data is None or language is None:
             return True
-        return handed_to_runner(data, language, len(text[:offset].encode("utf-8")))
+        at = offset if ascii_text else len(text[:offset].encode("utf-8"))
+        return handed_to_runner(data, language, at)
 
     return runs
 
@@ -1326,10 +1337,17 @@ class InstallDownload(BaseRule):
     computed name, the module handed on, a class, a callback, `this`, `eval`) still counts.
     (2) U9-10: continuity compares a prebuilt's repository without its commit-ish
     (`prebuilt_source`). (3) "Unchanged" is `funnel.install_fingerprint` v7 (U9-6: data
-    files named by whole paths and base names)."""
+    files named by whole paths and base names).
+
+    v17 (review round 1 of the fix loop, extractor v27): `lang.javascript.ExportReach` also
+    counts a file that may load itself by a computed name (`require(__filename)[...]`,
+    `import(import.meta.url)`, a `require`/`import` of a built path); the command start
+    (`_START`, `_PREFIX`) is possessive and bounded, linear on `(A=x` repeated and on runs of
+    blank lines, which took seconds per pattern; and the install fingerprint is v8 (data
+    files beside an install file that lists or builds its paths, `funnel._path_names`)."""
 
     id = "npm.install-download"
-    version = 16
+    version = 17
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"

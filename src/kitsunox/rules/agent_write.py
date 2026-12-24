@@ -45,7 +45,10 @@ class AgentConfigWrite(BaseRule):
     # (R8-13), a loopback `ANTHROPIC_BASE_URL` set in the environment is no target (R8-20),
     # and a write in a helper (write a temporary file, then rename) runs at load only when
     # the call handing it the agent's path does (K-6).
-    version = 2
+    # v3 (review round 1 of the fix loop, extractor v27): a loopback base URL must end its
+    # authority at the host (a port, then `/`, `?`, `#` or the quote): `http://127.0.0.1@
+    # 192.0.2.7` and `` `https://localhost${s}` `` are another host.
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Writes an AI coding agent's configuration when loaded"

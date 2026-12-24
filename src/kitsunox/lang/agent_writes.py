@@ -99,9 +99,13 @@ DECLARED_STRING: Final = re.compile(r"\b(?:const|let|var)\s+([\w$]+)\s*=\s*(?=[\
 # clients at a proxy it runs on this machine (the "local proxy for Claude Code" CLIs) sends
 # nothing elsewhere by that assignment. Only for the environment assignment, which lasts as
 # long as the process; a line written to a file persists and still counts.
+# The host must end the URL's authority (review round 1 of the fix loop): only a port (digits,
+# or one name substituted, `:${port}`) may follow it, then a path, a query, a fragment or the
+# closing quote. `http://127.0.0.1@192.0.2.7` (the host is after the `@`) and
+# `https://localhost${s}` (`s` may go on with `.attacker.example`) are not on this machine.
 LOOPBACK: Final = re.compile(
-    r"[\"'`](?:https?|wss?)://(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)"
-    r"(?![\w.-])",
+    r"([\"'`])(?:https?|wss?)://(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)"
+    r"(?::(?:\d{1,5}|\$\{\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?\s*\}))?(?=[/?#]|\1)",
     re.IGNORECASE,
 )
 BASE_URL_WRITE: Final = re.compile(

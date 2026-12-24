@@ -187,7 +187,7 @@ def _renamed(text: str) -> re.Match[str] | None:
         if re.search(rf"""(?<![\w$.]){own}(?:\.name\b|\[\s*["'`]name)""", value):
             continue
         written = written if written is not None else written_back(text)
-        if target in written.targets:
+        if written.holds(target):
             return found
     if "name" not in text or ("..." not in text and "assign" not in text):
         return None
@@ -209,7 +209,17 @@ _ASSIGNED: Final = re.compile(r"(?<![\w$.])(?P<name>[A-Za-z_$][\w$]*)\s*=(?![=>]
 _WRITE_JSON: Final = re.compile(r"(?:write|output)J(?:son|SON)(?:Sync)?\s*\(")
 _WRITE_WINDOW: Final = 200
 _FEED_WINDOW: Final = 300
-_FED_NAME: Final = re.compile(r"[,(]\s*(?P<name>[A-Za-z_$][\w$]*)\s*(?=[,)+])")
+# A name handed to a write, or a member of it (review round 1: `writeFileSync(p, out.body)`).
+_FED_NAME: Final = re.compile(
+    r"[,(]\s*(?P<name>[A-Za-z_$][\w$]*)(?:\s*\.\s*[A-Za-z_$][\w$]*){0,4}\s*(?=[,)+])"
+)
+# What one `JSON.stringify(X` adds to the targets (review round 1: a path `a$a$...` has a
+# word boundary at every character, and each prefix was kept: 770 MB for a 40 KB file): the
+# boundaries within its first `MAX_TARGET_CHARS` characters, at most `MAX_TARGET_ENDS`, and
+# `MAX_TARGETS_CHARS` in all; past that every target counts as written back.
+MAX_TARGET_CHARS: Final = 256
+MAX_TARGET_ENDS: Final = 8
+MAX_TARGETS_CHARS: Final = 1 << 20
 _TARGET: Final = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
 _WORD: Final = re.compile(r"\w")
 _NOT_MEMBER: Final = re.compile(r"\b(?!\s*\.)")
@@ -232,12 +242,23 @@ _ASSIGN_RENAME: Final = re.compile(
 class Written:
     """What a file writes back (`written_back`): the targets, and where values handed straight
     to a write start (a fed `JSON.stringify(`'s argument, a write call's argument), and
-    the names given a value (`name = `, by where the value starts)."""
+    the names given a value (`name = `, by where the value starts). `everything`: too many
+    targets to keep (`MAX_TARGETS_CHARS`), so any target counts as written back."""
 
-    def __init__(self, targets: frozenset[str], fed: frozenset[int], names: dict[int, str]):
+    def __init__(
+        self,
+        targets: frozenset[str],
+        fed: frozenset[int],
+        names: dict[int, str],
+        everything: bool = False,
+    ):
         self.targets = targets
         self.fed = fed
         self.names = names
+        self.everything = everything
+
+    def holds(self, target: str) -> bool:
+        return self.everything or target in self.targets
 
 
 def _renames(text: str, found: re.Match[str], written: Written) -> bool:
@@ -254,9 +275,9 @@ def _renames(text: str, found: re.Match[str], written: Written) -> bool:
                 return False
     if found.start() in written.fed:
         return True
-    if (name := written.names.get(found.start())) is not None and name in written.targets:
+    if (name := written.names.get(found.start())) is not None and written.holds(name):
         return True
-    return found.re is _ASSIGN_RENAME and target in written.targets
+    return found.re is _ASSIGN_RENAME and written.holds(target)
 
 
 def _windows(text: str) -> list[tuple[int, int]]:
@@ -285,34 +306,51 @@ def written_back(text: str) -> Written:
     has `JSON.stringify(X` not followed by a member (`X\\b(?!\\s*\\.)`) that feeds a file write
     (v3), or a `writeJson`/`outputJson`-style call whose arguments hold `, X)` or `(X,`-like
     (`[,(]\\s*X\\s*[,)]`) within `_WRITE_WINDOW` characters: the set one search per target
-    found, read in one pass over the text."""
+    found, read in one pass over the text. A `JSON.stringify(` feeds a write when it is in the
+    write's arguments, or anywhere in the value of a name the write is given up to the
+    statement's `;` (v4, review round 1: `Buffer.from(JSON.stringify(pkg))`, a template, `"" +
+    JSON.stringify(pkg)`, `{ body: JSON.stringify(pkg) }` handed on as `out.body`)."""
     out: set[str] = set()
+    kept = 0
+    everything = False
     windows = _windows(text)
     starts = [start for start, _ in windows]
     fed_names = {
         m.group("name") for m in _FED_NAME.finditer(text) if _inside(windows, starts, m.start())
     }
     names = {m.end(): m.group("name") for m in _ASSIGNED.finditer(text)}
+    ends = sorted(names)
     fed: set[int] = set()
     for call in _STRINGIFY.finditer(text):
-        if not _inside(windows, starts, call.start()) and names.get(call.start()) not in fed_names:
+        if not _inside(windows, starts, call.start()) and not _held_by_fed(
+            text, call.start(), names, ends, fed_names
+        ):
             continue
         fed.add(call.end())
         chain = _TARGET.match(text, call.end())
-        if chain is None:
+        if chain is None or everything:
             continue
         start, path = call.end(), chain.group(0)
         # A target ends where `\b` holds and no `.` follows: the whole path (when no member
         # follows it), or inside one of its words where a `$` meets a word character.
-        for end in range(1, len(path)):
+        found = 0
+        for end in range(1, min(len(path), MAX_TARGET_CHARS)):
             if (
                 path[end - 1] != "."
                 and path[end] != "."
                 and bool(_WORD.match(path, end - 1)) != bool(_WORD.match(path, end))
             ):
                 out.add(path[:end])
+                kept += end
+                found += 1
+                if found >= MAX_TARGET_ENDS:
+                    break
         if _NOT_MEMBER.match(text, start + len(path)):
             out.add(path)
+            kept += len(path)
+        if kept > MAX_TARGETS_CHARS:
+            everything = True
+            out.clear()
     for call in _WRITE_JSON.finditer(text):
         for at in range(call.end(), min(call.end() + _WRITE_WINDOW + 1, len(text))):
             if text[at] == ";":
@@ -323,9 +361,22 @@ def written_back(text: str) -> Written:
             begin = first.end() if first is not None else at + 1
             fed.add(begin)
             chain = _TARGET.match(text, begin)
-            if chain is not None and _ARGUMENT_END.match(text, chain.end()):
-                out.add(chain.group(0))
-    return Written(frozenset(out), frozenset(fed), names)
+            if chain is not None and _ARGUMENT_END.match(text, chain.end()) and not everything:
+                out.add(chain.group(0)[:MAX_TARGETS_CHARS])
+    return Written(frozenset(out), frozenset(fed), names, everything)
+
+
+def _held_by_fed(
+    text: str, at: int, names: dict[int, str], ends: list[int], fed_names: set[str]
+) -> bool:
+    """The `JSON.stringify(` at `at` is in the value of the nearest assignment before it
+    (`name = ...`, no `;` between and at most `_FEED_WINDOW` characters) to a name a write is
+    given (`fed_names`)."""
+    index = bisect.bisect_right(ends, at) - 1
+    if index < 0:
+        return False
+    begin = ends[index]
+    return at - begin <= _FEED_WINDOW and ";" not in text[begin:at] and names[begin] in fed_names
 
 
 class SelfPublish:
@@ -342,7 +393,10 @@ class SelfPublish:
     # helper's `e.name = t` and another helper's `JSON.stringify(e)` were one package); a
     # renamed copy (`{...pkg, name}`, `Object.assign`), a command held in a variable, and a
     # runner subscripted or given another name count (R8-22).
-    version: ClassVar[int] = 3
+    # v4 (review round 1 of the fix loop): a `JSON.stringify(` anywhere in the value of a name
+    # handed to the write counts (`Buffer.from(...)`, a template, a `+`, an object whose
+    # member is written); what one stringify's target adds is bounded (`MAX_TARGET_CHARS`).
+    version: ClassVar[int] = 4
     severity: ClassVar[Severity] = Severity.MEDIUM
     weight: ClassVar[float] = 3.0
     title: ClassVar[str] = "Renames or re-versions its own package and publishes it"

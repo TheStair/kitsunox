@@ -606,14 +606,15 @@ def _encoded_by_path(match: FileMatch, path: str) -> FileMatch | None:
     segment decodes to code raised to MEDIUM in a `package.json` and dropped elsewhere; a volume
     of at least 10k unexplained characters raised to MEDIUM (E3) in a documentation or test
     path (`non_executing`) under a name that is neither code nor plain data
-    (`PLAIN_EXTENSIONS`)."""
+    (`PLAIN_EXTENSIONS`); since `static.encoded-blob` v7 the volume outside byte arrays and
+    wrapped runs (`EncodedBlob.placed_volume`)."""
     if match.rule_id != EncodedBlob.id:
         return match
     if EXPLAINED_PATHS.search(path):
         return None
     if EncodedBlob.code(match):
         return EncodedBlob.in_manifest(match) if path.endswith("package.json") else None
-    volume = EncodedBlob.volume(match)
+    volume = EncodedBlob.placed_volume(match)  # v7: not byte arrays or wrapped runs
     if (
         volume is not None
         and volume >= VOLUME_TIERS[0]

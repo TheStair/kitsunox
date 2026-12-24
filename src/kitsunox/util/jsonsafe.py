@@ -27,8 +27,10 @@ from typing import Any, Final
 # Under pydantic's ~200 with the records that wrap a manifest (a candidate, a batch).
 MAX_JSON_DEPTH: Final = 128
 _INT_DIGITS: Final = 4000  # under Python's 4,300-digit limit for `int(str)`
-# What changes the nesting: a string (skipped whole) or a bracket.
-_TOKEN: Final = re.compile(r'"(?:[^"\\]|\\.)*+"|[\[\]{}]', re.DOTALL)
+# What changes the nesting: a string (skipped whole) or a bracket. A string never closed runs
+# to the end, so it is read once (review round 1 of the fix loop: a failed string token was
+# tried again at every later `"`, quadratic in `\\"` x N after a deep prefix).
+_TOKEN: Final = re.compile(r'"(?:[^"\\]|\\.)*+(?:"|\\?\Z)|[\[\]{}]', re.DOTALL)
 
 
 def _number(text: str) -> int | float:
