@@ -41,7 +41,11 @@ class AgentConfigWrite(BaseRule):
     didn't write. MEDIUM, weight 3. Step 4 W21a; measurements in `docs/stages/ast.md`."""
 
     id = "code.agent-config-write"
-    version = 1
+    # v2 (fix loop F5, extractor v25): more home expressions and a split settings name
+    # (R8-13), a loopback `ANTHROPIC_BASE_URL` set in the environment is no target (R8-20),
+    # and a write in a helper (write a temporary file, then rename) runs at load only when
+    # the call handing it the agent's path does (K-6).
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Writes an AI coding agent's configuration when loaded"

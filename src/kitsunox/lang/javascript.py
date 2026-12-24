@@ -142,7 +142,14 @@ from kitsunox.lang.work import Work
 #    `process.cwd()` as the package's directory; `run_commands` gives a variable only the
 #    values of its own scope (`testbud`'s message given to a `t` of another function was read
 #    as a wrapper's command) and follows a method wrapper's calls (`shell.run(cmd)`).
-EXTRACTOR_VERSION: Final = 24
+# 25 (fix loop F5, 2026-12-24): `agent_writes` reads more home expressions
+#    (`require("os").homedir()`, `os.homedir() + "/.claude/..."`, `process.env.HOME + ...`,
+#    a variable given one), a settings name in two pieces (`"settings" + ".json"`), and an
+#    `ANTHROPIC_BASE_URL` set from a variable the file declares with a string; an environment
+#    `ANTHROPIC_BASE_URL` on this machine (`http://127.0.0.1:...`, `localhost`) is not a
+#    target; a write through a function the file defines (an atomic-write helper) runs at
+#    load only when the call that handed it the path does (`lang.flow.Write.entry`).
+EXTRACTOR_VERSION: Final = 25
 
 
 class Extractor:

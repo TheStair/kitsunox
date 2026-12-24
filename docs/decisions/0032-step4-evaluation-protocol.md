@@ -302,3 +302,19 @@ names itself after its victim).
 count `code.load-exfil` again with both v2's cut and F3's added sinks. Known limit: an attacker
 who registers `<vendor>.<tld>` for a vendor outside `NEVER_OWN` and sends that vendor's key
 there is not counted ([ast.md](../stages/ast.md#fix-loop-f3-2026-12-24)).
+
+## Addendum 2026-12-24 (fix loop F5): step-4 rules changed after their measurements
+
+Fix loop F5 changed three step-4 rules whose W18, W19 and W21a numbers above and in the stage
+docs were measured on the earlier versions: `static.self-publish` v3 (the renamed object's
+`JSON.stringify` must feed a file write; more command, runner and rename forms),
+`static.html-redirector` v4 (a library's sites count only at load; more navigation forms,
+SVG, the size cap without inline `data:` payloads) and `code.agent-config-write` v2 (more
+home expressions, a loopback base URL is no target, a helper's write is placed by the call
+that hands it the path). The fix loop runs no evaluation, so these numbers are not
+re-measured. The self-publish tie is the one change that can lose a W18 catch (a sample
+whose stringify reaches the write some other way, such as a helper `toJson(pkg)`); the next
+`eval run --subset tune` should count W18's 23 tuning-half catches again before a held-out
+look, and the W19/W21a counts with it. Each change is otherwise covered by inert fixture
+tests that fail at `be3d039` ([static.md](../stages/static.md#fix-loop-f5-2026-12-24),
+[ast.md](../stages/ast.md#fix-loop-f5-2026-12-24)).

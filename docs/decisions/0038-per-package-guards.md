@@ -144,3 +144,31 @@ is found through an index of the file's parameters (every step counts against th
 levels keeps every value (as before F4); a program header too short to read believes no
 name's claim. None of them raises on a file's content: each walks iteratively and indexes
 bytes only within the content it has.
+
+## Addendum (2026-12-24, fix loop F5): static rules read where code runs
+
+Fix loop F5 replaced two "does the file have X anywhere" tests with "does the code that runs
+have X" (`static.html-redirector` v4: a library's sites count only at load; extractor v25's
+`agent_writes`: a write through a helper runs at load when the call handing it the path
+does). Both narrow on evidence of where code runs, so both follow this decision's rule for
+what can't be read:
+
+- **`static.html-redirector`**: the at-load test (`lang.at_load.load_reach`, `browser`
+  form) treats a chain of functions past `MAX_DEPTH` as running and a file nested past
+  `MAX_QUERY_DEPTH` as running everywhere; the text is parsed once and only matched sites are
+  asked. A page, an SVG and a script that exports nothing keep v2's reading (every site).
+- **`agent_writes`**: `lang.flow.reaches_write(..., accept=...)` follows a value per call into
+  a defined function; if that search gives up (`MAX_STEPS`, `MAX_REFERENCES`), the file is
+  read by the plain search as before v25, so a budget spent never turns an at-load write into
+  "not at load".
+- New readers in `static.self-publish` v3 (declared commands, aliases, the writes' argument
+  windows, spread and `Object.assign` copies) are single passes; a copy's object is read to
+  its next brace (`[^;{}]{0,300}`), so adversarial text stays linear (tests bound 20,000
+  aliased calls and spreads, and a 200,000-character identifier against the new home branch).
+
+Rejected: exempting a whole file by a marker (v3's `MODULE_EXPORTS` skip: one export line hid
+a top-level redirect, U9-3), skipping `bin` files for `code.agent-config-write` (a bin-only
+package's default entry that rewrites the agent's settings is the shape; the reported local
+proxy is answered by its loopback host instead), and skipping self-publish writes into
+subdirectories (the spam that writes copies under made-up names does that). Not measured on
+live data (the fix loop runs no replay).

@@ -46,21 +46,38 @@ The file size cap is what keeps the rule off applications: the design measured t
 9,655 live tarballs and it fired 3 times, all in bundles of 0.7-1.4 MB; with the cap, 0
 (`notes/step4/design-6.md`, D8).
 
+**Version 4 (fix loop F5, 2026-12-24).** In a library (a JavaScript file that exports
+something, `MODULE_EXPORTS`, now also esbuild/tsup IIFE output and an AMD prologue), each of
+the three shapes counts only at a site that runs when a page loads the script (`AtLoad`:
+`lang.at_load.load_reach` in its `browser` form), instead of v3's skipping the navigation of
+any exporting file: a print helper's `document.write` and an IIFE build's OAuth redirect
+are a library's API, while a redirect at the top level of a UMD file is the shape. Pages, SVG
+files and scripts that export nothing count every site. More navigation forms (`location =`,
+`location["href"] =`, `window.open(url, "_self")`), joined, `atob`-decoded and partly built
+URLs, SVG files, and the size cap counted without inline `data:` payloads.
+
 MEDIUM, weight 3, one finding per version. The harm is to whoever opens the page, not to
 whoever installs it; the explanation says so.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import ipaddress
 import itertools
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
+import tree_sitter as ts
+
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity, VersionSnapshot
 from kitsunox.core.rules import BaseRule
+from kitsunox.lang.at_load import load_reach
+from kitsunox.lang.cursor import too_deep
+from kitsunox.lang.javascript import _language, _parser, language_for
 from kitsunox.rules.partial import omitted_files
 from kitsunox.util import jsonsafe
 from kitsunox.util.shipped import non_executing
@@ -72,6 +89,10 @@ MAIN_FIELDS: Final = ("main", "browser")
 SNIPPET_RADIUS: Final = 60
 _PAGE: Final = (".html", ".htm", ".xhtml")
 _SCRIPT: Final = (*_PAGE, ".js", ".mjs", ".cjs")
+# Markup whose scripts run when a browser opens the file (v4, fix loop F5, R8-23: an SVG can
+# carry a script and is a common hosted-phishing carrier).
+_MARKUP: Final = (*_PAGE, ".svg")
+_SHAPE_FILES: Final = (*_SCRIPT, ".svg")
 FETCHES: Final = re.compile(
     r"(?<![\w$.])fetch\s*\(|\bXMLHttpRequest\b|\$\s*\.\s*(?:ajax|get|post|getJSON)\s*\("
 )
@@ -89,11 +110,29 @@ MAX_CODE_FILES: Final = 8
 MAX_SHAPE_BYTES: Final = 64 * 1024
 MAX_HOPS: Final = 2
 HEAD_CHARS: Final = 256
-# A navigation whose value follows the match (`_head` reads it).
+# A navigation whose value follows the match (`_head` reads it). v4 (fix loop F5, R8-23): also
+# `location["href"] =`, `window["location"] =`, a bare `location = ...` (not a declaration of
+# a variable of that name), and `window.open(url, "_self")` (or `_top`, `_parent`).
 NAV_SITE: Final = re.compile(
     r"\blocation\s*\.\s*(?:replace|assign)\s*\(\s*"
-    r"|\blocation\s*\.\s*href\s*=(?!=)\s*"
-    r"|\b(?:window|document|top|self|parent)\s*\.\s*location\s*=(?!=)\s*"
+    r"|\blocation\s*(?:\.\s*href|\[\s*[\"'`]href[\"'`]\s*\])\s*=(?!=)\s*"
+    r"|\b(?:window|document|top|self|parent)\s*(?:\.\s*location|\[\s*[\"'`]location[\"'`]\s*\])"
+    r"\s*=(?!=)\s*"
+    r"|(?<![\w$.])(?<!var )(?<!let )(?<!const )location\s*=(?![=>])\s*"
+    r"|\bwindow\s*\.\s*open\s*\(\s*"
+    r"(?=[^;\n]{0,300}?,\s*[\"'`]_(?:self|top|parent)[\"'`]\s*[,)])"
+)
+# `atob("aHR0cHM6Ly9...")`: the value is the decoded literal (v4, R8-23).
+_ATOB: Final = re.compile(r"""(?:window\s*\.\s*)?atob\s*\(\s*(["'`])([A-Za-z0-9+/=]{4,1024})\1""")
+# Literals joined with `+` (`"ht" + "tps://..."`), read as one (v4, R8-23).
+_JOINED: Final = re.compile(r"""["'`]\s*\+\s*["'`]""")
+# A substitution in a template (`https://${sub}.example.net/`).
+_SUBSTITUTION: Final = re.compile(r"\$\{[^{}]*\}")
+# An inline `data:` URL's base64 payload (a page's logo, its fonts): not counted towards
+# `MAX_SHAPE_BYTES` (v4, R8-23: a phishing page inlines its images and passes 64 KiB with no
+# intent to evade). At most `MAX_PAGE_BYTES` are read.
+DATA_URL: Final = re.compile(
+    r"(data:[\w.+-]+/[\w.+-]+(?:;[\w.+-]+=[\w.+-]+)*;base64,)[A-Za-z0-9+/=]{256,}"
 )
 META_TAG: Final = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
 META_REFRESH: Final = re.compile(r"""http-equiv\s*=\s*\\?["']?\s*refresh\b""", re.IGNORECASE)
@@ -209,6 +248,12 @@ class Values:
         text = self.text
         while at < len(text) and text[at] in " \t\r\n(":
             at += 1
+        if atob := _ATOB.match(text, at):
+            try:
+                decoded = base64.b64decode(atob.group(2) + "==", validate=False)
+            except binascii.Error, ValueError:
+                decoded = b""
+            return Head(decoded.decode("latin-1")[:HEAD_CHARS], atob.start())
         if quote := _STRING.match(text, at):
             return Head(text[quote.end() : quote.end() + HEAD_CHARS], quote.start())
         name = _NAME.match(text, at)
@@ -248,11 +293,21 @@ def value_head(
 def external_host(head: str) -> str | None:
     """The host of the absolute URL `head` starts with, when it is external: not `localhost`
     (or under it), not a loopback, private, link-local or reserved address, and with a dot
-    (or an address). None otherwise, or when the host is built (`${...}`)."""
+    (or an address). None otherwise, or when the host is built (`${...}`). v4: literals joined
+    with `+` are read as one (`"ht" + "tps://..."`), and a host with a substitution in front
+    of a domain (`${sub}.example.net`) is that domain; one built whole (`${host}`) is
+    still None."""
+    head = _JOINED.sub("", head[:HEAD_CHARS])
     match = URL_HOST.match(head)
-    if match is None or "$" in match.group(1) or "{" in match.group(1):
+    if match is None:
         return None
-    host = match.group(1).strip("[]").rstrip(".").lower()
+    built = match.group(1)
+    if "$" in built or "{" in built:
+        built = _SUBSTITUTION.sub("", built)
+        if "$" in built or "{" in built or not built.startswith("."):
+            return None
+        built = built.lstrip(".")
+    host = built.strip("[]").rstrip(".").lower()
     if host == "localhost" or host.endswith(".localhost"):
         return None
     try:
@@ -273,23 +328,74 @@ class Shape:
 
 # A JavaScript module's exports: its navigation is a library's API (an OAuth, checkout or
 # app-store helper the embedding application calls), not a page sending its visitor away.
+# v4 (fix loop F5, R8-19): also esbuild's and tsup's IIFE and CommonJS output
+# (`__export(src_exports, ...)`, `return __toCommonJS(src_exports)`) and an AMD/UMD prologue.
 MODULE_EXPORTS: Final = re.compile(
     r"(?<![\w$.])export\s*(?:default\b|\{|\*|const\b|let\b|var\b|function\b|class\b|async\b)"
     r"|\bmodule\s*\.\s*exports\b|(?<![\w$.])exports\s*\.\s*[\w$]+\s*=(?!=)"
+    r"|(?<![\w$.])__(?:toCommonJS|export)\s*\(|\bdefine\s*\.\s*amd\b"
 )
 
+# Whether the code at an offset of the file's text runs when the file is loaded.
+Keep = Callable[[int], bool]
 
-def navigation(path: str, text: str, values: Values | None = None) -> Shape | None:
-    """The first navigation in `text` to an external URL (module docstring). A JavaScript
-    file that exports something is a library, whose navigation runs when an application
-    calls it: not this shape (v3)."""
-    if not path.lower().endswith(_PAGE) and MODULE_EXPORTS.search(text):
+
+class AtLoad:
+    """Which offsets of a library's script run when a page loads it (v4, fix loop F5, R8-18,
+    R8-19, U9-3): `lang.at_load.load_reach` in its `browser` form (top-level code, functions
+    called from it or handed to a call, event handlers assigned there), over the text parsed
+    as JavaScript. v3 dropped the navigation of any file that exports something, so one
+    export line hid a redirect at the top level. A file that can't be followed (nested
+    deeper than `lang.cursor.MAX_QUERY_DEPTH`) runs everywhere."""
+
+    def __init__(self, path: str, text: str) -> None:
+        self.path = path
+        self.text = text
+        self._runs: Callable[[ts.Node], bool] | None = None
+        self._root: ts.Node | None = None
+        self._everywhere = False
+        self._ascii = text.isascii()
+
+    def __call__(self, at: int) -> bool:
+        if self._root is None and not self._everywhere:
+            self._parse()
+        if self._everywhere or self._root is None or self._runs is None:
+            return True
+        offset = at if self._ascii else len(self.text[:at].encode("utf-8", "replace"))
+        node = self._root.descendant_for_byte_range(offset, offset + 1)
+        return node is None or self._runs(node)
+
+    def _parse(self) -> None:
+        language = language_for(self.path) or "javascript"
+        parser, _ = _parser(language)
+        tree = parser.parse(self.text.encode("utf-8", "replace"))
+        if too_deep(tree.root_node):
+            self._everywhere = True
+            return
+        self._root = tree.root_node
+        self._runs = load_reach(self._root, _language(language)[0], browser=True)
+
+
+def library_keep(path: str, text: str) -> Keep | None:
+    """For a JavaScript file that exports something (`MODULE_EXPORTS`): which of its sites
+    count, those that run at load (`AtLoad`); None (every site counts) for a page, an SVG
+    and a script that exports nothing."""
+    if path.lower().endswith(_MARKUP) or not MODULE_EXPORTS.search(text):
         return None
+    return AtLoad(path, text)
+
+
+def navigation(
+    path: str, text: str, values: Values | None = None, keep: Keep | None = None
+) -> Shape | None:
+    """The first navigation in `text` to an external URL (module docstring), among the sites
+    `keep` takes (v4: in a library, those that run at load, `library_keep`; v3 skipped a file
+    that exports anything)."""
     values = values if values is not None else Values(text)
     for site in NAV_SITE.finditer(text):
         head = values.head(site.end())
         host = external_host(head.text) if head is not None else None
-        if head is None or host is None:
+        if head is None or host is None or (keep is not None and not keep(site.start())):
             continue
         evidence = [_evidence(path, text, site.start(), site.end())]
         if head.via:
@@ -300,35 +406,46 @@ def navigation(path: str, text: str, values: Values | None = None) -> Shape | No
     for tag in META_TAG.finditer(text):
         url = META_URL.search(tag.group(0)) if META_REFRESH.search(tag.group(0)) else None
         host = external_host(tag.group(0)[url.end() :]) if url is not None else None
-        if host is not None:
+        if host is not None and (keep is None or keep(tag.start())):
             meta = (_evidence(path, text, tag.start(), tag.end()),)
             return Shape(f"sends the visitor to `{host}` (a meta refresh)", meta)
     return None
 
 
-def external_send(text: str, values: Values | None = None) -> tuple[re.Match[str], str] | None:
+def external_send(
+    text: str, values: Values | None = None, keep: Keep | None = None
+) -> tuple[re.Match[str], str] | None:
     """The first step in `text` that sends data off the page's host: a service that takes it
     elsewhere (`SEND_SERVICES`), a form `action`, or a `fetch`/`$.post`/`$.ajax`/
     `axios.post`/`sendBeacon`/`XMLHttpRequest` POST/`.action =` whose URL is an external
-    literal (or a variable holding one, `value_head`); with what it sends to."""
-    if service := SEND_SERVICES.search(text):
-        return service, service.group(0)
+    literal (or a variable holding one, `value_head`); with what it sends to. Only steps
+    `keep` takes (v4, `library_keep`)."""
+
+    def kept(at: int) -> bool:
+        return keep is None or keep(at)
+
+    for service in SEND_SERVICES.finditer(text):
+        if kept(service.start()):
+            return service, service.group(0)
     for action in FORM_ACTION.finditer(text):
-        if host := external_host(text[action.end() : action.end() + HEAD_CHARS]):
+        host = external_host(text[action.end() : action.end() + HEAD_CHARS])
+        if host and kept(action.start()):
             return action, host
     values = values if values is not None else Values(text)
     for call in SEND_CALLS.finditer(text):
         head = values.head(call.end())
-        if head is not None and (host := external_host(head.text)):
+        if head is not None and (host := external_host(head.text)) and kept(call.start()):
             return call, host
     return None
 
 
-def credential_form(path: str, text: str, values: Values | None = None) -> Shape | None:
+def credential_form(
+    path: str, text: str, values: Values | None = None, keep: Keep | None = None
+) -> Shape | None:
     """A password field and a step that sends what is typed off the page's host, in one
-    file."""
+    file; in a library, a send that runs at load (v4, `library_keep`)."""
     password = PASSWORD.search(text)
-    sends = external_send(text, values) if password is not None else None
+    sends = external_send(text, values, keep) if password is not None else None
     if password is None or sends is None:
         return None
     step, to = sends
@@ -339,12 +456,20 @@ def credential_form(path: str, text: str, values: Values | None = None) -> Shape
     return Shape(f"has a password field and sends what is typed to `{to}`", evidence)
 
 
-def page_writer(path: str, text: str, values: Values | None = None) -> Shape | None:
-    """A `document.write` of a whole HTML page (a literal, or a variable holding one)."""
+def page_writer(
+    path: str, text: str, values: Values | None = None, keep: Keep | None = None
+) -> Shape | None:
+    """A `document.write` of a whole HTML page (a literal, or a variable holding one); in a
+    library, one that runs at load (v4, R8-18: a "print this element" helper an application
+    calls writes a page into the window it opens)."""
     values = values if values is not None else Values(text)
     for site in DOC_WRITE.finditer(text):
         head = values.head(site.end())
-        if head is not None and WHOLE_PAGE.match(head.text):
+        if (
+            head is not None
+            and WHOLE_PAGE.match(head.text)
+            and (keep is None or keep(site.start()))
+        ):
             evidence = (_evidence(path, text, site.start(), site.end()),)
             return Shape("writes a whole HTML page with `document.write`", evidence)
     return None
@@ -354,10 +479,24 @@ SHAPES: Final = (navigation, credential_form, page_writer)
 
 
 def hosted_page(path: str, text: str) -> tuple[Shape, ...]:
-    """Version 2's shapes found in one HTML or JavaScript file's text (its declarations
-    indexed once for all of them, `Values`)."""
+    """Version 2's shapes found in one HTML, SVG or JavaScript file's text (its declarations
+    indexed once for all of them, `Values`; in a library, only sites that run at load,
+    `library_keep`)."""
     values = Values(text)
-    return tuple(shape for find in SHAPES if (shape := find(path, text, values)) is not None)
+    keep = library_keep(path, text)
+    return tuple(shape for find in SHAPES if (shape := find(path, text, values, keep)) is not None)
+
+
+def shape_text(content: bytes) -> str | None:
+    """The text the hosted-page shapes read: the file's, when it has at most
+    `MAX_SHAPE_BYTES` bytes, or (v4) at most that many characters once inline `data:` URLs'
+    payloads are cut (`DATA_URL`; files up to `MAX_PAGE_BYTES`). None for a bigger file."""
+    if len(content) <= MAX_SHAPE_BYTES:
+        return content.decode("utf-8", "replace")
+    if len(content) > MAX_PAGE_BYTES or b";base64," not in content:
+        return None
+    text = DATA_URL.sub(r"\1", content.decode("utf-8", "replace"))
+    return text if len(text) <= MAX_SHAPE_BYTES else None
 
 
 def shipped_files(files: Mapping[str, bytes], limit: int = MAX_CODE_FILES) -> list[str]:
@@ -382,7 +521,11 @@ class HtmlRedirector(BaseRule):
     # v3 (step 4 review fixes): a JavaScript module that exports something has no navigation
     # shape (a 3-file OAuth helper setting `window.location.href` to GitHub's authorize URL was
     # MEDIUM on every release).
-    version = 3
+    # v4 (fix loop F5): in a library (a script that exports something, also esbuild/tsup IIFE
+    # output), each of the three shapes counts only at a site that runs at load (`AtLoad`:
+    # R8-18, R8-19, U9-3); more navigation forms, joined, decoded and partly built URLs, SVG
+    # files, and the size cap without inline `data:` payloads (R8-23).
+    version = 4
     severity = Severity.MEDIUM
     weight = 3.0
     title = "The package is a web page that sends its visitors elsewhere or collects passwords"
@@ -401,14 +544,12 @@ class HtmlRedirector(BaseRule):
         if not small:
             return ()
         for path in [*entries, *sorted(p for p in files if p not in entries)]:
-            content = files[path]
-            if (
-                not path.lower().endswith(_SCRIPT)
-                or len(content) > MAX_SHAPE_BYTES
-                or non_executing(path)
-            ):
+            if not path.lower().endswith(_SHAPE_FILES) or non_executing(path):
                 continue
-            shapes = hosted_page(path, content.decode("utf-8", "replace"))
+            text = shape_text(files[path])
+            if text is None:
+                continue
+            shapes = hosted_page(path, text)
             if not shapes:
                 continue
             return (

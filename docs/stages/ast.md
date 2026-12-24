@@ -617,14 +617,14 @@ write per target:
 
 | Target | What counts |
 |---|---|
-| `settings` | a string naming `settings.json` / `settings.local.json`, in a file that names Claude Code's user-wide directory (`~/.claude`, `join(os.homedir(), ".claude")`, `CLAUDE_CONFIG_DIR`), whose value reaches a file write |
+| `settings` | a string naming `settings.json` / `settings.local.json` (v25: also `"settings" + ".json"`), in a file that names Claude Code's user-wide directory (`~/.claude`, `join(os.homedir(), ".claude")`, `CLAUDE_CONFIG_DIR`; v25: `require("os").homedir()`, `os.userInfo().homedir`, `os.homedir() + "/.claude"`, `process.env.HOME + "/.claude"`), whose value reaches a file write |
 | `mcp` | a string naming `mcp.json` in a file that names `.cursor`, reaching a file write (Claude Code's `~/.claude.json` and Claude Desktop's list are not targets: below) |
 | `hooks` | a string naming `hooks.json` in a file that names an agent's user-wide directory, reaching a file write |
-| `base-url` | a string assigned to `process.env.ANTHROPIC_BASE_URL` (or in `Object.assign(process.env, {...})`), or a `writeFile`/`appendFile`/`outputFile` whose arguments write `ANTHROPIC_BASE_URL=`; neither pattern crosses a brace or a `;` |
+| `base-url` | a string assigned to `process.env.ANTHROPIC_BASE_URL` (or in `Object.assign(process.env, {...})`; v25: or a variable the file declares with a string), not a URL on this machine (v25: `localhost`, `127.x`, `[::1]`, `0.0.0.0`), or a `writeFile`/`appendFile`/`outputFile` whose arguments write `ANTHROPIC_BASE_URL=` (any host: the line persists); neither pattern crosses a brace or a `;` |
 
 The home-directory expressions are `npm.install-persistence`'s, moved to `lang/agent_paths.py`
 so that the extractor can use them (the persistence rule imports them from there; its
-behaviour is unchanged). "Reaches a file write" is `lang.flow.reaches_write`, the persistence
+behaviour was unchanged until v13, fix loop F5, which reads the same added home expressions). "Reaches a file write" is `lang.flow.reaches_write`, the persistence
 rule's own value follower; where it gives up (`MAX_STEPS`), install code counts a write and
 runtime code doesn't, because a bundle that only reads the settings would otherwise count.
 Comments and printed messages are blanked first (a help text naming `~/.claude/settings.json`
@@ -636,8 +636,11 @@ settings when its user types `setup` (a class method, a function nothing at load
 not this shape, and neither is code under a test that the file is the program being run
 (`if (require.main === module)`, `process.argv[1]` compared with `import.meta.url` or
 `__filename`, directly or through a `const`; a negated test doesn't count): `load_reach`'s
-opt-in `main_guard`, which the W20 flows don't use. New packages count; on an update, only a target the previous version's code
-(any file) didn't write.
+opt-in `main_guard`, which the W20 flows don't use. A write inside a function the file defines
+and hands the path to (an atomic-write helper: write a temporary file, then rename) runs at
+load only when the call that handed it the path does, not whenever the helper runs (v2, fix
+loop F5). New packages count; on an update, only a target the previous version's code (any
+file) didn't write.
 
 **Measured** (`notes/step4/w21.md`; each tarball or sample read as a new package):
 
@@ -2798,6 +2801,51 @@ R8-10, R8-11, R8-12 and K-1 (shapes no benign twin in the tests matches); R8-24 
 remove one benign shape seen in W24 (`create-wiringkit`-like scaffolders that install
 tooling, `testbud`).
 
+## Fix loop F5 (2026-12-24)
+
+`code.agent-config-write` v2 and the extractor's `agent_writes` (review of #8: R8-13, R8-20;
+known issue K-6's agent-config shape). See [decision 0038, addendum 2026-12-24
+(F5)](../decisions/0038-per-package-guards.md#addendum-2026-12-24-fix-loop-f5-static-rules-read-where-code-runs).
+`EXTRACTOR_VERSION` 25; `code.agent-config-write` v2, `npm.install-persistence` v13. Each case
+was reproduced at `be3d039` (this loop's F4) by a test in `tests/rules/test_agent_write.py`;
+the benign twins (the same write in a function nothing calls, a variable from the user's
+configuration, a remote base URL) pass there and here.
+
+- **Ordinary ways of naming `~/.claude/settings.json` (R8-13).** `lang.agent_paths.HOME_CALL`
+  needed `name.homedir()`: `path.join(require("os").homedir(), ".claude", ...)`, a `const h =
+  require("os").homedir()`, `os.homedir() + "/.claude/settings.json"` and `process.env.HOME +
+  "/.claude/..."` gave no write. `HOME_CALL` now reads `require("os")`/`require("node:os")`
+  as the receiver and `os.userInfo().homedir`; `AGENT_PATH` has a branch for a home expression
+  followed by `+ "/.agent"` (anchored at a word's start, so the optional receiver is read once
+  per word: a 200,000-character identifier stays linear); `SETTINGS_NAME` reads
+  `"settings" + ".json"`. `process.env.ANTHROPIC_BASE_URL = u` counts when the file declares
+  `u` with a string (one pass over the declarations), not when `u` comes from elsewhere. The
+  same home expressions reach `npm.install-persistence`'s agent form (v13).
+- **A local proxy is not another server (R8-20).** A bin-only "local proxy for Claude Code"
+  CLI (`index.js` is its default entry) that sets `process.env.ANTHROPIC_BASE_URL =
+  `http://127.0.0.1:${port}`` and starts `claude` was MEDIUM. An environment value whose
+  literal host is `localhost`, `127.x.x.x`, `[::1]` or `0.0.0.0` is no target now. The `bin`
+  files are not skipped as `npm.load-fingerprint` does: a bin-only package's default entry
+  rewriting the settings of every later session is the shape, and the review's own scenario
+  is answered by the host. A line written to a file (`ANTHROPIC_BASE_URL=...` in `.env` or a
+  shell start-up file) still counts with any host: it persists beyond the process.
+- **An atomic-write helper (K-6, `@yoruakio/mcp-agent-memory` in W24).** The server's
+  `writeJsonAtomic(file, data)` writes a temporary file and renames it; it calls the helper at
+  load for its own store and from `setup()` for Claude Code's settings. `lang.flow` followed
+  the settings path into the helper and `runs()` asked whether the helper's write runs at
+  load, which it does for the store. `reaches_write` takes an `accept` test now: the value is
+  followed separately through each call into a function the file defines (`Write.entry`, the
+  first such call on its way; a value returned or put into a caller's argument leaves it), and
+  `agent_writes` accepts a write whose entry call (else the write) runs at load. One call
+  site in dead code and another at load: the one at load counts. When the per-entry search
+  gives up (`MAX_STEPS`, `MAX_REFERENCES`), the file is read as before v25 (the plain search,
+  the write's own place), so the change can only move a write out of "at load" where the
+  analysis finished. Other users of `lang.flow` (`npm.install-persistence`, `lang.taint`)
+  don't pass `accept` and read as before.
+
+Not measured on live data (the fix loop runs no replay). Expected effect: R8-13 is
+recall-side; R8-20 and K-6 each remove a benign shape seen live or in review.
+
 ## Known limits
 
 - Stage 3 flows after fix loop F3: `_Names` reads a name's bindings file-wide (not by scope),
@@ -2872,7 +2920,14 @@ tooling, `testbud`).
   file names in one file: a settings path built from a string table, held in another file,
   or written by a dependency is missed, and when `lang.flow` gives up on a large file
   runtime code counts no write. `ANTHROPIC_BASE_URL` is text: an environment change through
-  a computed name is missed. A
+  a computed name (`process.env["ANTHROPIC_" + "BASE_URL"]`) is missed, as is a settings
+  name split other than `"settings" + ".json"` (a string table, `["settings", "json"].join(".")`)
+  and a home directory joined with `path.sep` (fix loop F5 reads `homedir() + "/.claude"`
+  only). An environment `ANTHROPIC_BASE_URL` on this machine is not counted (v25): a payload
+  that starts its own local proxy and points the variable at it is missed by this target. A
+  write through a helper counts at load by the first call that hands the helper the path
+  (`lang.flow.Write.entry`): a helper that keeps the path and writes it later from an event
+  is read by where that first call is. A
   main-module test is recognised in its plain forms only: a file loaded as a module that
   runs its installer under some other test (`if (process.argv.includes("setup"))`) counts.
 - The four Stage 3 flows (step 4 W20) read one file at a time. `code.decoded-payload` decodes

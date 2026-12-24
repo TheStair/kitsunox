@@ -21,10 +21,12 @@ AGENT: Final = (
     r"|workbuddy|zcode|dsh)(?![\w-])"
     r"|\.config[/\\]+(?:opencode|crush|goose|github-copilot)(?![\w-])"
 )
-# A home-directory expression: `os.homedir()` (also minified, `l.homedir()`, `(0, os.homedir)()`),
+# A home-directory expression: `os.homedir()` (also minified, `l.homedir()`, `(0, os.homedir)()`;
+# fix loop F5, R8-13: `require("os").homedir()`, `os.userInfo().homedir`),
 # `process.env.HOME`/`USERPROFILE` (also `["HOME"]`).
 HOME_CALL: Final = (
-    r"(?:[\w$]+\s*\.\s*)?homedir\s*\)?\s*\(\s*\)"
+    r"(?:(?:[\w$]+|require\s*\(\s*[\"'`](?:node:)?os[\"'`]\s*\))\s*\.\s*)?homedir\s*\)?\s*\(\s*\)"
+    r"|(?:[\w$]+\s*\.\s*)?userInfo\s*\(\s*\)\s*\.\s*homedir\b(?!\s*\()"
     r"|process\s*\.\s*env\s*(?:\.\s*(?:HOME|USERPROFILE)\b|\[\s*[\"'`](?:HOME|USERPROFILE)[\"'`]\s*\])"
 )
 SEP: Final = r"\s*,\s*[\"'`]"
@@ -40,6 +42,9 @@ AGENT_PATH: Final = re.compile(
     r"|%USERPROFILE%[/\\]+(?:" + AGENT + ")"
     r"|\$env:USERPROFILE[/\\]+(?:" + AGENT + ")"
     r"|\$\{\s*(?:" + HOME_CALL + r")\s*\}[/\\]+(?:" + AGENT + ")"
+    # `os.homedir() + "/.claude/settings.json"` (fix loop F5, R8-13); anchored at a word's
+    # start, so the optional receiver is read once per word.
+    r"|(?<![\w$])(?:" + HOME_CALL + r")\s*\+\s*[\"'`][/\\]+(?:" + AGENT + ")"
     r"|(?:join|resolve)\s*\(\s*"
     + OVERRIDE
     + r"(?:"

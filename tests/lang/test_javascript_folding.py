@@ -19,7 +19,7 @@ def caps(source: str, language: str = "javascript") -> set[tuple[Capability, str
 
 
 def test_extractor_version() -> None:
-    assert EXTRACTOR_VERSION == 24  # fix loop F4: sinks past their names, scoped commands
+    assert EXTRACTOR_VERSION == 25  # fix loop F5: agent-config home forms, writes by entry
 
 
 # Each probe of `scratch-step4/bypass-ideas/scripts/bypass2.py` (section 4) and the plain code

@@ -2,6 +2,65 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: fix loop F5: agent configuration, self-publish, hosted pages
+
+**Stage(s):** Stage 3 (the extractor's `agent_writes`, `lang.flow`; `code.agent-config-write`,
+`npm.install-persistence`), Stage 2 (`static.self-publish`, `static.html-redirector`).
+**Context:** the review of #8 (R8-13, R8-17, R8-18, R8-19, R8-20, R8-22, R8-23), ultrareview
+#9 (U9-3) and known issue K-6 (`code.agent-config-write` on an atomic-write helper) listed
+ordinary `~/.claude` writes the rule missed, three benign shapes of three W18-W21 rules (a
+minified release helper, a print helper and an IIFE build of an OAuth helper, a local Claude
+proxy), one export line hiding a redirect, and cheap evasions. Each was reproduced at
+`be3d039` by a test in `test_agent_write.py`, `test_self_publish.py`,
+`test_hosted_page.py`, `test_install_persistence.py` or `test_linear_rules.py`: 30 tests of
+those files fail there (27 cases, 3 version pins).
+
+### Decisions
+- **Home expressions (R8-13):** `HOME_CALL` reads `require("os")` as a receiver and
+  `os.userInfo().homedir`; `AGENT_PATH` reads `homedir() + "/.claude"` and
+  `process.env.HOME + ...` (anchored at a word start so the optional receiver stays linear);
+  `"settings" + ".json"`; a base URL from a variable the file declares with a string.
+- **Loopback base URL (R8-20):** an environment `ANTHROPIC_BASE_URL` on this machine is no
+  target; a file write keeps every host. Chosen over skipping `bin` files: a bin-only
+  package's default entry that rewrites the settings is the shape.
+- **Writes through helpers (K-6):** `lang.flow.reaches_write` takes `accept`; the value is
+  followed per entry call into a defined function, and the write is at load when that call
+  is. If the per-entry search gives up, the plain search (as before) decides.
+- **Self-publish tie (R8-17):** `JSON.stringify(X` must feed a file write (its arguments, or
+  a name the write is given). The per-platform publisher and the scaffolder still fire, by
+  choice (by text they are the subdirectory-writing spam); the explanation no longer says
+  "the package it sits in".
+- **Self-publish forms (R8-22):** declared commands, subscripted and renamed runners,
+  `{...pkg, name}` and `Object.assign` copies.
+- **Hosted pages by where code runs (R8-18, R8-19, U9-3):** in a script that exports
+  (now also `__export(`/`__toCommonJS(`/`define.amd`), each shape's site must run at load
+  (`lang.at_load.load_reach`'s new `browser` form: event handlers assigned at load run, a
+  chain past `MAX_DEPTH` counts as running). Pages, SVGs and non-exporting scripts as before.
+- **Hosted-page forms (R8-23):** bare `location =`, subscripts, `window.open(u, "_self")`,
+  joined literals, `atob`, a substitution in front of a fixed domain, SVG files, and the cap
+  without inline `data:` payloads.
+
+### Challenges
+- **The F2 oracle tests for `_renamed`** compared the linear reading with 2359a3a's per-target
+  search. The tie changes the semantics, so the oracle now carries the tie too (naive, per
+  target and per write), and the generated-input test gained `writeFileSync(`, `s = ` and `+`
+  tokens.
+- **A name reached through two entries:** `lang.flow` deduplicated nodes by position, so a
+  helper's parameter reached first from dead code would hide the same parameter reached from
+  load code. The seen and bound keys carry the entry when `accept` is given (and only then:
+  other users read exactly as before).
+- **The live samples were not reread** (`@yoruakio/mcp-agent-memory`, `@oyun/clone-guard`,
+  `@pigman18/magpie-marvis` are under the data directory, which this loop doesn't read): the
+  fixtures model the described shapes.
+
+### Open questions / next steps
+- Not measured on live data or DataDog. The self-publish tie is the one change that could lose
+  a W18 catch: the next `eval run --subset tune` should recount W18's 23 tuning-half catches
+  (decision 0032 addendum), with W19 and W21a.
+- Known limits: computed `ANTHROPIC_` keys, other split names, `path.sep` joins; a redirect a
+  library runs only from an HTML handler in another file; helper-serialised manifests and
+  `.call`/`.bind` runners for self-publish.
+
 ## 2026-12-24: fix loop F4: download-exec, decoded payloads, shipped programs, install forms
 
 **Stage(s):** Stage 3 (the extractor's `decoded_payloads`, `program_uses`, `run_commands`;

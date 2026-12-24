@@ -189,10 +189,15 @@ class InstallPersistence(BaseRule):
     v12 (2026-12-24, fix loop F1): "unchanged" is `funnel.install_fingerprint` v5 (linear
     `util.volatile` masking; a named data file over `MAX_MASKED_BYTES` is hashed as it is),
     and another file's talk lines are blanked without the blank lines before them, so lines
-    are kept as `code_text` says (`_SCRIPT_TALK` was quadratic on a run of blank lines)."""
+    are kept as `code_text` says (`_SCRIPT_TALK` was quadratic on a run of blank lines).
+
+    v13 (2026-12-24, fix loop F5, R8-13): the agent form's home expressions
+    (`lang.agent_paths.HOME_CALL`) include `require("os").homedir()` and
+    `os.userInfo().homedir`, and an agent directory added to one with `+`
+    (`os.homedir() + "/.claude/skills"`, `process.env.HOME + "/.codex"`) is an agent path."""
 
     id = "npm.install-persistence"
-    version = 12
+    version = 13
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) changes the user's machine beyond the project"

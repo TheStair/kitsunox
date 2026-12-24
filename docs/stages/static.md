@@ -276,7 +276,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 | `static.dynamic-code` | `eval(`, `new Function(`, `vm.runIn*` (excluding the common `Function("return this")` polyfill) | LOW (v2; was MEDIUM) |
 | `static.obfuscated` (v2) | many `_0x`-style identifiers (javascript-obfuscator output); LOW (weight 1) in Emscripten glue with fewer than 100 such names and no obfuscator string array (v2) | MEDIUM |
 | `static.npm-publish` | npm token use or `npm publish` from code (worm behaviour). Stage 3's `npm.publish-at-load` (MEDIUM) reports the command when it runs at load or install | LOW (v2; was MEDIUM) |
-| `static.self-publish` (v2, step 4 W18, `rules/self_publish.py`; v2, step 4 review: a renamed package needs a value that is not fixed or the old name, on an object written back, below) | in one JavaScript or TypeScript file: a command runner (`exec`, `execSync`, `spawn`, `spawnSync`, `execFile(Sync)`, `execa`, `execaSync`, `execaCommand(Sync)`) whose first argument publishes (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`, as a command string or a program with `publish` first in its argument array), a `package.json` write (`writeFile*`, `writeJson*`, `outputFile*`, `outputJson*` and the string), and a package's `.name =` set, or `.version =` set with a random value (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`) and a timer or endless loop; whether anything loads the file or not. One match per file; [below](#self-publishing-code-staticself-publish-step-4-w18-2026-12-19) | MEDIUM (weight 3) |
+| `static.self-publish` (v2, step 4 W18, `rules/self_publish.py`; v2, step 4 review: a renamed package needs a value that is not fixed or the old name, on an object written back; v3, fix loop F5: the write-back must feed a file write, copies with a new name, commands in variables and aliased runners count, below) | in one JavaScript or TypeScript file: a command runner (`exec`, `execSync`, `spawn`, `spawnSync`, `execFile(Sync)`, `execa`, `execaSync`, `execaCommand(Sync)`) whose first argument publishes (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`, as a command string or a program with `publish` first in its argument array), a `package.json` write (`writeFile*`, `writeJson*`, `outputFile*`, `outputJson*` and the string), and a package's `.name =` set, or `.version =` set with a random value (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`) and a timer or endless loop; whether anything loads the file or not. One match per file; [below](#self-publishing-code-staticself-publish-step-4-w18-2026-12-19) | MEDIUM (weight 3) |
 | `static.process-exec` | `child_process` | LOW |
 | `static.nul-in-source` (step 4 W3) | a NUL byte in a source or script file's first 8 KB (the file is read anyway, NUL bytes as spaces); kept only for a source file; [below](#binary-or-text-and-nul-bytes-staticnul-in-source-step-4-w3-2026-12-18) | LOW (weight 1, in `GENERIC_LOW`) |
 | `static.network` | `http`, `https`, `net`, `dns`, `dgram` modules | LOW |
@@ -624,7 +624,7 @@ These rules see a version's registry metadata and its whole extracted tarball (t
 | `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment; v3, step 4 review: through a local name or a method called at load; v4, ultrareview of #7: any call into a network module, DNS queries, `dns/promises`; v5, its re-review: a call of what a call handed a network function returns, `promisify(dns.resolveTxt)(h)`; v6, fix loop F2: bound values read without copies, [below](#fix-loop-f2-2026-12-24); v7, fix loop F3: a file nested past the query depth counts as calling, and a name is read as every value it holds, [below](#fix-loop-f3-2026-12-24); below) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
 | `static.channel-follow-on-connect` (2026-11-11, ecosystem-agnostic, `rules/channels.py`) | a WhatsApp library (Baileys fork) that passes a **hardcoded** `\d{15,22}@newsletter` id (a literal, or a variable bound to one in the same file: a constant, an environment default, an array iterated with `for ... of`/`forEach`) as the first argument of `newsletterFollow(...)`, `followNewsletter(...)` or a query call given `.FOLLOW`, inside a `connection.update` listener, a `setTimeout`/`setInterval` or `ev.process` (within 1,200 characters before the call), not behind an `if (... follow ... === true)` opt-in; comments and messages blanked, tests/examples/docs skipped. Every file of every version, so a follow-on that ships the follow unchanged is flagged; [below](#whatsapp-follows-in-unchanged-files-staticchannel-follow-on-connect-2026-11-11) | MEDIUM (weight 3), "unwanted" |
 | `static.host-ip-identity` (2026-11-13, ecosystem-agnostic, `rules/host_ip.py`) | a JSON file (not a lockfile, `tsconfig`, or under tests, examples, docs or `node_modules/`) that sets a host-like key (`host`, `hostname`, `server`, `ip`, `address`, `addr`, `endpoint`, `domain`) to a **bare** public IPv4 address (an optional port, no scheme; not a public resolver or an example address), and one JavaScript/TypeScript file of the package that both builds a URL from a scheme held in a variable (`${scheme}://`, `scheme + "://"`) and reads who runs it (`USER`/`LOGNAME`/`USERNAME`, `os.userInfo()`, `os.hostname()`), comments and messages blanked. Every file of every version; [below](#a-bare-ip-built-into-an-identity-url-statichost-ip-identity-2026-11-13) | MEDIUM (weight 3) |
-| `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`; v2 step 4 W19; v3, step 4 review: a script that exports something is a library, not a hosted page, below) | the registry used as web hosting. **v1** (kept as it was): the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`). **v2**: the package has at most 8 files besides `package.json` that aren't documentation, tests or examples (`util.shipped.non_executing`), and one HTML/JavaScript file of at most 64 KiB among them navigates to an external URL (a literal, or a variable whose declaration holds one, at most 2 declarations away, or a meta refresh), holds a password field and a send step, or `document.write`s a whole page; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
+| `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`; v2 step 4 W19; v3, step 4 review: a script that exports something is a library, not a hosted page; v4, fix loop F5: in a library only what runs at load counts, more navigation forms, SVG, `data:` payloads not counted towards the cap, below) | the registry used as web hosting. **v1** (kept as it was): the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`). **v2**: the package has at most 8 files besides `package.json` that aren't documentation, tests or examples (`util.shipped.non_executing`), and one HTML/JavaScript file of at most 64 KiB among them navigates to an external URL (a literal, or a variable whose declaration holds one, at most 2 declarations away, or a meta refresh), holds a password field and a send step, or `document.write`s a whole page; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
 | `static.silent-native-load` (v2, 2026-11-13, npm, `ecosystems/npm/rules/native_load.py`; v2, step 4 W5: escapes decoded) | a file that loading or installing the package runs (`load_sources`, `install_sources`) requires a shipped `.node` addon by a relative path, as a statement of its own (its exports unused), inside a `try` whose `catch` is empty (comments only; tree-sitter, so nesting and `if`/`else` inside the `try` are fine), and the package has no `binding.gyp`, no `prebuilds/`, no `gypfile` or `binary` field and no prebuilt-binary loader dependency (`node-gyp-build`, `prebuild-install`, `node-pre-gyp`, `bindings`, ...); [below](#a-bundled-addon-loaded-silently-staticsilent-native-load-2026-11-13) | MEDIUM (weight 3) |
 
 On 1,069 live versions (run `20261028T004851Z-npm`), declared and real size matched exactly
@@ -1182,6 +1182,16 @@ file, all three of the conjunction the design measured (`scratch-step4/design/r1
    value (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`) and runs
    on a timer or in an endless loop (`setInterval`, `setTimeout`, `while (true)`, `for (;;)`).
 
+v3 (fix loop F5): the runner may be subscripted (`cp["execSync"](`) or called through a name
+given one (`const run = require("child_process").execSync`, `const { execSync: run } = ...`),
+and its first argument may be a name the file declares with a publish command (`const cmd =
+"npm publish"; execSync(cmd)`). A renamed object counts only when it is written back to a
+file: its `JSON.stringify(X` is in a file write's arguments (to the first `;`, at most 300
+characters) or held in a name the write is given, or `X` is in a `writeJson`-style call;
+a copy written back with a computed `name` key counts the same way (`{...pkg, name}`,
+`Object.assign(pkg, {name: n})`, `Object.assign({}, pkg, {name})`). The explanation says the
+code publishes a package it rewrote, not "the package it sits in".
+
 Release scripts publish too, but they publish the version they are given (argv, CI) once. The
 one live file the design found with the first two parts and a version write
 (`@ohos-ports/ali-dedicated`'s `script/publish.cjs`) has neither a name write nor a random
@@ -1402,6 +1412,45 @@ package with more than 8 files besides its documentation, is not read as a hoste
 phishing page inside a real application is not this rule's shape); a password form whose
 send step is in another file isn't put together; `document.write` of an escaped page
 (`unescape('%3C...')`) isn't decoded; a service-worker proxy (`opiumbest`) is not this shape.
+
+#### Version 4 (fix loop F5, 2026-12-24)
+
+**A library counts at load.** v3 dropped the navigation of any JavaScript file that exports
+something (`MODULE_EXPORTS`), and only the navigation: a "print this element" helper that
+`document.write`s a page into the window it opens was still MEDIUM (R8-18), esbuild's and
+tsup's IIFE builds (`__export(src_exports, ...)`, `return __toCommonJS(src_exports)`) were
+not read as exporting (R8-19: a cjs+esm+iife OAuth helper fired on its `index.global.js`),
+and one UMD export line hid a redirect at the top level of the same file (U9-3). v4 reads a
+library (a script that exports, now also with `__export(`/`__toCommonJS(` or an AMD
+`define.amd` prologue) by where each site is: a navigation, a whole-page write or a password
+form's send step counts only if it runs when the page loads the script (`hosted_page.AtLoad`:
+`lang.at_load.load_reach` over the text parsed as JavaScript, in its `browser` form: top-level
+code, functions called from it or handed to a call such as `setTimeout` or
+`addEventListener`, and functions assigned to an event handler there, `window.onload = ...`).
+A chain of functions past `lang.at_load.MAX_DEPTH`, or a file nested past
+`lang.cursor.MAX_QUERY_DEPTH`, counts as running (decision 0038). A page (`.html`, `.htm`,
+`.xhtml`), an SVG and a script that exports nothing are read as before: every site counts.
+
+**More forms (R8-23).** Navigations: a bare `location = ...` (not a declaration of a variable
+of that name), `location["href"] =`, `window["location"] =`, and `window.open(url, "_self")`
+(or `_top`, `_parent`; not `_blank`). URLs: literals joined with `+` (`"ht" + "tps://..."`) are
+read as one, `atob("<base64>")` is decoded, and a host with a substitution in front of a fixed
+domain (`https://${campaign}.example.net/`) is that domain; a host built whole (`${host}`)
+still isn't one. SVG files are read (a browser runs an SVG's script). The 64 KiB cap counts
+the file without the payloads of inline `data:...;base64,` URLs (256 characters and longer),
+for files up to 2 MiB: a phishing page inlines its logos and passes 64 KiB with no intent to
+evade, while a bundle is still code past the cap.
+
+Not measured (the fix loop runs no replay). Expected effect: R8-18 and R8-19 remove the two
+library shapes the review reproduced (the live `@oyun/clone-guard` page writer may be one; not
+re-measured); U9-3 and R8-23 can only add fires, on small packages of at most 8 files.
+
+**Limits (v4):** a navigation in a library that runs from a handler the page's HTML names
+(`<body onload="go()">` in another file) is not at load, so an exporting script whose redirect
+only runs from there is missed; a non-exporting script still counts everywhere. A function
+kept in an object and called by a method, or called from another file, is not followed (as
+`lang.at_load` reads everywhere). URLs decoded by anything but a literal `atob`, joined from
+more than literals, or with a whole-host substitution are not read.
 
 ### Code handed `require` after decoding (`static.decoded-function`, 2026-11-13)
 
@@ -2252,6 +2301,42 @@ changed in the same fix loop ([ast.md](ast.md#fix-loop-f3-2026-12-24)).
 Tests: `tests/lang/test_network_sinks.py` (U9-1, U9-2), `tests/ecosystems/npm/test_canary.py`
 (a beacon in a file too deep to read fires).
 
+## Fix loop F5 (2026-12-24)
+
+`static.self-publish` v3 and `static.html-redirector` v4 (review of #8: R8-17, R8-18, R8-19,
+R8-22, R8-23; ultrareview #9: U9-3); the agent-configuration flows changed in the same loop
+([ast.md](ast.md#fix-loop-f5-2026-12-24)). See [decision 0038, addendum 2026-12-24
+(F5)](../decisions/0038-per-package-guards.md#addendum-2026-12-24-fix-loop-f5-static-rules-read-where-code-runs).
+Each case was reproduced at `be3d039` (this loop's F4) by a test in
+`tests/rules/test_self_publish.py` or `tests/ecosystems/npm/test_hosted_page.py`; the benign
+twins pass there and here.
+
+- **The written-back object must feed a write (R8-17).** v2's `_renamed` needed `X.name =
+  <computed>` and a `JSON.stringify(X` anywhere in the file: in a minified release helper,
+  `function a(e,t){e.name=t}` and `function b(e){return JSON.stringify(e,null,2)}` share the
+  name `e`, and a script that publishes the version it is given was MEDIUM. v3 ties the
+  stringify to a file write (above). `self_publish.written_back` still reads the file once:
+  the writes' argument windows are merged and searched by bisection, the names given values
+  (`x = `) and the names writes are given are each one pass. The per-platform publisher and
+  the scaffolder with a `publish` subcommand still fire (known limits): skipping writes into
+  subdirectories would skip the spam that writes its copies there, and requiring the rename
+  and the publish in one function would skip a spammer that splits them; the explanation no
+  longer claims the republished package is the file's own.
+- **Commands, runners and copies (R8-22).** Above. Each reader is one pass over the text:
+  the declared commands on the first runner call, aliases once, and calls of an alias by a
+  set lookup; a spread or `Object.assign` copy's object is read to its next brace.
+- **Hosted pages (R8-18, R8-19, U9-3, R8-23).** [Version 4](#version-4-fix-loop-f5-2026-12-24):
+  a library's sites count only where they run at load, IIFE and AMD builds are libraries, more
+  navigation forms, joined, decoded and partly built URLs, SVG pages, and the size cap without
+  inline `data:` payloads. The at-load test parses a library's script once (it is at most 64
+  KiB) and is asked only of sites that matched; nested functions past `MAX_DEPTH` count as
+  running.
+
+Not measured on live data (the fix loop runs no replay). Expected effect: R8-17, R8-18 and
+R8-19 each remove a benign shape the review reproduced (`@pigman18/magpie-marvis` and
+`@oyun/clone-guard` were live fires near these kinds; whether v3 and v4 drop them is not
+measured); R8-22, U9-3 and R8-23 are recall-side.
+
 ## Known limits
 
 - `dist.unpackedSize` is declared by the publisher, so an attacker can understate growth to
@@ -2283,13 +2368,22 @@ Tests: `tests/lang/test_network_sinks.py` (U9-1, U9-2), `tests/ecosystems/npm/te
   cmaps, Kotlin build caches, signatures), none of them with a finding.
 - `static.self-publish` reads one file with regular expressions: a publisher split over two
   files (the runner in one, the `package.json` rewrite in another), a command built from
-  pieces (`"npm " + "publish"`, a variable), a registry `PUT` or `libnpmpublish`, or a name
-  set by `Object.assign` is not seen. A release script that republishes the package under a
-  fixed second name fires (live: `@glittering0717/*`' legacy alias, step 4 W18).
+  pieces (`"npm " + "publish"`, a template filled at run time), a runner reached through
+  `.call`/`.bind` or an object property, a registry `PUT` or `libnpmpublish`, or a manifest
+  serialised by a helper (`fs.writeFileSync(f, toJson(pkg))`) is not seen (v3 reads a command
+  in a declared variable, a subscripted or renamed runner, `{...pkg, name}` and
+  `Object.assign`). A release script that republishes the package under a fixed second name
+  fires (live: `@glittering0717/*`' legacy alias, step 4 W18), and so do a per-platform
+  publisher (`pkg.name = `@tool/cli-${os}-${cpu}``, each written to `npm/<platform>/`) and a
+  scaffolder whose `init` names the new project while a `publish` subcommand runs `npm
+  publish` (R8-17 (b) and (c), kept: by text they are the spam that writes copies under
+  made-up names; development slices showed none).
 - `static.invisible-unicode` (step 4 W21b) counts variation selectors only, in JavaScript and
   TypeScript files: a payload in other invisible code points (tags U+E0000-U+E007F,
   zero-width spaces and joiners, Hangul fillers), in runs shorter than 16, in a `.json` or
   `.md` file the code reads, or decoded by code in another file is not seen.
+- `static.html-redirector` v4 reads a library's sites by `lang.at_load`'s reach (above):
+  a redirect an exporting script runs only from a handler its HTML names is missed.
 - File rules see one file: an opt-in set in another file (`lexzymods-baileys`) or a start-up
   file named in one file and written in another (`@atedone` 0.0.13 on) isn't put together.
 - Regular expressions don't understand code: a URL in a comment and one in a `fetch` look the

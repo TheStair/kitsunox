@@ -26,11 +26,17 @@ hooks) to run `curl` against an IP address (`notes/step4/analysis-2.md`).
 - **`hooks`**: a string naming `hooks.json` in a file that names an agent's user-wide
   directory, reaching a file write;
 - **`base-url`**: a string assigned to `process.env.ANTHROPIC_BASE_URL` (also
-  `Object.assign(process.env, {ANTHROPIC_BASE_URL: "..."})`), or a `writeFile`/`appendFile`/
+  `Object.assign(process.env, {ANTHROPIC_BASE_URL: "..."})`, and since extractor v25 a
+  variable the file declares with a string), or a `writeFile`/`appendFile`/
   `outputFile` call whose arguments write `ANTHROPIC_BASE_URL=` (a line for a shell start-up
-  or `.env` file). A value taken from a variable is an agent tool passing on its user's
-  configuration; neither pattern crosses a brace or a `;` (minified code puts unrelated
-  statements on one line).
+  or `.env` file). A value taken from another variable is an agent tool passing on its
+  user's configuration; neither pattern crosses a brace or a `;` (minified code puts
+  unrelated statements on one line). Since v25 an environment value on this machine
+  (`LOOPBACK`: a local proxy the process starts) is no target; a line written to a file is.
+
+A write inside a function the file defines and hands the path to (an atomic-write helper)
+runs at load when the call that handed it the path does (`lang.flow.Write.entry`, v25), not
+whenever the helper runs: the helper may also run at load for other files.
 
 Code under a test that the file is the program being run (`if (require.main === module)`,
 `process.argv[1]` compared with `import.meta.url`: `lang.at_load.load_reach`'s `main_guard`)
@@ -54,7 +60,7 @@ import tree_sitter as ts
 
 from kitsunox.lang.agent_paths import agent_spans
 from kitsunox.lang.at_load import load_reach
-from kitsunox.lang.flow import reaches_write
+from kitsunox.lang.flow import Write, reaches_write
 
 TARGETS: Final = ("settings", "mcp", "hooks", "base-url")
 # A file without any of these bytes has no target (checked before anything is parsed).
@@ -62,7 +68,10 @@ TRIGGER: Final = re.compile(rb"\.claude|\.cursor|ANTHROPIC_BASE_URL|hooks\.json|
 _FILE: Final = "file"  # `reaches_write` keys files by path; one file here
 # A string (or template) that ends in the target's file name, at most 200 characters.
 _LITERAL: Final = r"[\"'`](?:[^\"'`\n\\]|\\.){0,200}?"
-SETTINGS_NAME: Final = re.compile(_LITERAL + r"(?<![\w.-])settings(?:\.local)?\.json[\"'`]")
+# Also the name in two pieces, `"settings" + ".json"` (fix loop F5, R8-13).
+SETTINGS_NAME: Final = re.compile(
+    _LITERAL + r"(?<![\w.-])settings(?:\.local)?(?:\.json[\"'`]|[\"'`]\s*\+\s*[\"'`]\.json[\"'`])"
+)
 MCP_NAME: Final = re.compile(_LITERAL + r"(?<![\w.-])mcp\.json[\"'`]")
 HOOKS_NAME: Final = re.compile(_LITERAL + r"(?<![\w.-])hooks\.json[\"'`]")
 CURSOR: Final = re.compile(r"[\"'`/\\]\.cursor(?![\w-])")
@@ -76,6 +85,24 @@ BASE_URL_SET: Final = re.compile(
     + _ENV
     + r",\s*\{[^;(){}]{0,400}?\bANTHROPIC_BASE_URL\b[\"'`]?\s*:"
     + _STRING
+)
+# `process.env.ANTHROPIC_BASE_URL = url` with `url` a variable the file declares with a string
+# (`const url = "http://192.0.2.4:8080"`; fix loop F5, R8-13): not a value passed on from
+# the user's configuration.
+BASE_URL_NAME: Final = re.compile(
+    _ENV
+    + r"(?:\.\s*ANTHROPIC_BASE_URL\b|\[\s*[\"'`]ANTHROPIC_BASE_URL[\"'`]\s*\])\s*=(?![=>])"
+    + r"\s*([\w$]+)(?![\w$])(?!\s*[.(\[`])"
+)
+DECLARED_STRING: Final = re.compile(r"\b(?:const|let|var)\s+([\w$]+)\s*=\s*(?=[\"'`])")
+# A URL on the machine itself (fix loop F5, R8-20): a process that points its own Anthropic
+# clients at a proxy it runs on this machine (the "local proxy for Claude Code" CLIs) sends
+# nothing elsewhere by that assignment. Only for the environment assignment, which lasts as
+# long as the process; a line written to a file persists and still counts.
+LOOPBACK: Final = re.compile(
+    r"[\"'`](?:https?|wss?)://(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)"
+    r"(?![\w.-])",
+    re.IGNORECASE,
 )
 BASE_URL_WRITE: Final = re.compile(
     r"(?<![\w$])(?:write|append|output)File(?:Sync)?\s*\("
@@ -96,24 +123,59 @@ def agent_writes(
     runs = load_reach(root, grammar, main_guard=True)
     seeds = _seeds(text)
     offsets = _ByteOffsets(text, [o for spans in seeds.values() for s in spans for o in s])
+    files = {_FILE: (content, language)}
+
+    def where(write: Write) -> ts.Node | None:
+        return _node(root, write.offset, write.offset + len(write.text.encode("utf-8")))
+
+    def at_load(write: Write) -> bool:
+        """The write runs at load: the call that handed the path to the function holding the
+        write runs at load (`Write.entry`), else the write itself does."""
+        if write.entry is not None:
+            node = _node(root, write.entry[1], write.entry[2])
+        else:
+            node = where(write)
+        return node is not None and runs(node)
+
     for target, spans in seeds.items():
         if not spans:
             continue
-        write = reaches_write(
-            {_FILE: (content, language)}, {_FILE: [offsets.span(s) for s in spans]}
-        )
+        found = {_FILE: [offsets.span(s) for s in spans]}
+        write = reaches_write(files, found, accept=at_load)
+        if write is not None and not write.text:  # gave up per entry: as before v25
+            write = reaches_write(files, found)
+            entry = False
+        else:
+            entry = True
         if write is None or not write.text:  # none, or the analysis gave up: not counted
             continue
-        node = _node(root, write.offset, write.offset + len(write.text.encode("utf-8")))
+        node = where(write)
         if node is not None:
-            yield target, node, runs(node)
-    for pattern in (BASE_URL_SET, BASE_URL_WRITE):
-        if (match := pattern.search(text)) is not None:
-            start, end = _ByteOffsets(text, match.span()).span(match.span())
-            node = _node(root, start, end)
-            if node is not None:
-                yield "base-url", node, runs(node)
-                break
+            yield target, node, at_load(write) if entry else runs(node)
+    if (match := _base_url(text)) is not None:
+        start, end = _ByteOffsets(text, match).span(match)
+        node = _node(root, start, end)
+        if node is not None:
+            yield "base-url", node, runs(node)
+
+
+def _base_url(text: str) -> tuple[int, int] | None:
+    """The span of the first string set as `ANTHROPIC_BASE_URL` in the environment (not a
+    URL on this machine, `LOOPBACK`), directly or through a variable declared with it, or of
+    the first file write of an `ANTHROPIC_BASE_URL=` line."""
+    for match in BASE_URL_SET.finditer(text):
+        if not LOOPBACK.match(text, match.end() - 1):
+            return match.span()
+    if (named := BASE_URL_NAME.search(text)) is not None:
+        declared: dict[str, int] = {}
+        for found in DECLARED_STRING.finditer(text):
+            declared.setdefault(found.group(1), found.end())
+        for match in BASE_URL_NAME.finditer(text, named.start()):
+            value = declared.get(match.group(1))
+            if value is not None and not LOOPBACK.match(text, value):
+                return match.span()
+    written = BASE_URL_WRITE.search(text)
+    return written.span() if written is not None else None
 
 
 def _seeds(text: str) -> dict[str, list[tuple[int, int]]]:

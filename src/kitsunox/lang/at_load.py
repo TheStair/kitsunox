@@ -163,6 +163,24 @@ def _site(function: ts.Node) -> bool:
     return False
 
 
+_HANDLER: Final = re.compile(r"on[a-z]+")
+
+
+def _handler(function: ts.Node) -> ts.Node | None:
+    """The assignment that makes the function an event handler (`window.onload = () => ...`,
+    `xhr.onreadystatechange = function () {...}`), or None."""
+    node = _outer(function)
+    parent = node.parent
+    if parent is None or parent.type != "assignment_expression":
+        return None
+    left = parent.child_by_field_name("left")
+    if not _same(node, parent.child_by_field_name("right")) or left is None:
+        return None
+    if left.type != "member_expression":
+        return None
+    return parent if _HANDLER.fullmatch(_text(left.child_by_field_name("property"))) else None
+
+
 def _name(function: ts.Node) -> str | None:
     """The name code calls the function by: `function f`, `const f = ...`, `f = ...`."""
     if function.type in _DECLARATIONS:
@@ -202,8 +220,10 @@ class _Reach:
         *,
         main_guard: bool = False,
         methods: ts.Query | None = None,
+        browser: bool = False,
     ) -> None:
         self.root = root
+        self.browser = browser
         self.calls_query = calls_query
         self.memo: dict[tuple[int, int, str], bool] = {}
         self.callers: dict[str, list[ts.Node]] | None = None
@@ -255,15 +275,19 @@ class _Reach:
         key = _key(function)
         if key in self.memo:
             return self.memo[key]
-        if depth >= MAX_DEPTH or (function.type == "method_definition" and self.methods is None):
+        if depth >= MAX_DEPTH:
+            return self.browser
+        if function.type == "method_definition" and self.methods is None:
             return False
         self.memo[key] = False  # a cycle (recursion) doesn't make itself run
+        handler = _handler(function) if self.browser else None
         result = (
             (
                 function.type != "method_definition"
                 and _site(function)
                 and self.runs(function, depth + 1)
             )
+            or (handler is not None and self.runs(handler, depth + 1))
             or any(self.runs(call, depth + 1) for call in self._calls_of(_name(function)))
             or any(self.runs(call, depth + 1) for call in self._method_calls_of(function))
         )
@@ -354,13 +378,17 @@ def commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Nod
 
 
 def load_reach(
-    root: ts.Node, language: ts.Language, *, main_guard: bool = False
+    root: ts.Node, language: ts.Language, *, main_guard: bool = False, browser: bool = False
 ) -> Callable[[ts.Node], bool]:
     """A test of whether a node of the file parsed as `root` runs at load (module docstring),
     memoised over the file's functions: for the step 4 W20 flows, which ask it of a few
     calls each. `main_guard`: code that only runs when the file is the program being run
-    doesn't count (`_Reach`; step 4 W21a, opt-in)."""
-    return _Reach(root, _queries(language)[1], main_guard=main_guard).runs
+    doesn't count (`_Reach`; step 4 W21a, opt-in). `browser` (fix loop F5, for
+    `static.html-redirector`): a page's script, where a function assigned to an event
+    handler (`window.onload = ...`, `el.onclick = ...`) runs when the assignment does, and a
+    chain of functions past `MAX_DEPTH` counts as running (what can't be followed is not
+    "doesn't run" for a rule that exempts code that doesn't)."""
+    return _Reach(root, _queries(language)[1], main_guard=main_guard, browser=browser).runs
 
 
 MAX_RUN_TEXTS: Final = 8  # texts one runner call's command may have (`run_commands`)

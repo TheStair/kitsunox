@@ -125,14 +125,31 @@ def test_many_name_assignments_are_linear() -> None:
     many = _GATES + "".join(f"o{i}.name=t;\n" for i in range(5000))
     assert timed(lambda: SelfPublish().evaluate_text(many), 2.0) == ()
     # the last one is written back: still found
-    found = timed(lambda: SelfPublish().evaluate_text(many + "x(JSON.stringify(o4999))"), 2.0)
+    written = many + "fs.writeFileSync(p, JSON.stringify(o4999))"
+    found = timed(lambda: SelfPublish().evaluate_text(written), 2.0)
     assert len(found) == 1
 
 
 def _old_renamed(text: str) -> re.Match[str] | None:
-    """`self_publish._renamed` at 2359a3a (the oracle)."""
+    """`self_publish._renamed` at 2359a3a (the oracle), with v3's tie (fix loop F5, R8-17):
+    a `JSON.stringify(X` counts when it starts in a file write's arguments (from the call's
+    `(` to its first `;` within 300 characters) or is assigned to a name such an argument
+    holds. Searched naively, once per target and per write."""
     from kitsunox.rules.self_publish import _FIXED, _NAME_SET
 
+    windows = []
+    for call in re.finditer(r"(?<![\w$])(?:write|output)(?:File|Json|JSON)(?:Sync)?\s*\(", text):
+        stop = text.find(";", call.end(), call.end() + 300)
+        windows.append((call.end() - 1, stop if stop >= 0 else call.end() + 300))
+
+    def inside(at: int) -> bool:
+        return any(start <= at < end for start, end in windows)
+
+    fed = {
+        m.group(1)
+        for m in re.finditer(r"[,(]\s*([A-Za-z_$][\w$]*)\s*(?=[,)+])", text)
+        if inside(m.start())
+    }
     for found in _NAME_SET.finditer(text):
         target, value = found.group("target"), found.group("value")
         if target == "this" or _FIXED.fullmatch(value):
@@ -140,12 +157,16 @@ def _old_renamed(text: str) -> re.Match[str] | None:
         own = re.escape(target)
         if re.search(rf"""(?<![\w$.]){own}(?:\.name\b|\[\s*["'`]name)""", value):
             continue
-        written = re.search(
-            rf"""JSON\.stringify\s*\(\s*{own}\b(?!\s*\.)"""
-            rf"""|(?:write|output)J(?:son|SON)(?:Sync)?\s*\([^;]{{0,200}}?[,(]\s*{own}\s*[,)]""",
+        for written in re.finditer(rf"""JSON\.stringify\s*\(\s*{own}\b(?!\s*\.)""", text):
+            before = re.search(
+                r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=(?![=>])\s*$", text[: written.start()]
+            )
+            if inside(written.start()) or (before is not None and before.group(1) in fed):
+                return found
+        if re.search(
+            rf"""(?:write|output)J(?:son|SON)(?:Sync)?\s*\([^;]{{0,200}}?[,(]\s*{own}\s*[,)]""",
             text,
-        )
-        if written is not None:
+        ):
             return found
     return None
 
@@ -154,7 +175,7 @@ _TOKENS = st.sampled_from(
     [
         *("p", "p$", "$p", "pk", "p.q", "q", ".", ".name", "[ 'name']", " = ", "=", "t", "'x'"),
         *("`y`", "JSON.stringify(", "writeJsonSync(", "outputJSON(", "(", ")", ",", ";", " "),
-        *("\n", "x", "p.name", "this"),
+        *("\n", "x", "p.name", "this", "writeFileSync(", "s = ", "s", "+"),
     ]
 )
 
@@ -168,13 +189,20 @@ def test_renamed_matches_the_old_reading(tokens: list[str]) -> None:
 
 
 def test_written_back_targets() -> None:
+    w = "fs.writeFileSync(f, "
     for text, renamed in [
-        ("p.name = n; JSON.stringify(p)", True),
-        ("p.name = n; JSON.stringify(p.data)", False),
-        ("p.name = n; JSON.stringify(p .x)", False),
-        ("p.name = n; JSON.stringify(p$x)", True),  # `\b` holds between `p` and `$`
-        ("p$.name = n; JSON.stringify(p$)", False),  # ...and not between `$` and `)`
-        ("a.b.name = n; JSON.stringify(a.b, null, 2)", True),
+        (f"p.name = n; {w}JSON.stringify(p))", True),
+        (f"p.name = n; {w}JSON.stringify(p.data))", False),
+        (f"p.name = n; {w}JSON.stringify(p .x))", False),
+        (f"p.name = n; {w}JSON.stringify(p$x))", True),  # `\b` holds between `p` and `$`
+        (f"p$.name = n; {w}JSON.stringify(p$))", False),  # ...and not between `$` and `)`
+        (f"a.b.name = n; {w}JSON.stringify(a.b, null, 2))", True),
+        # v3 (R8-17): the stringify feeds a write, directly or through a name
+        ("p.name = n; JSON.stringify(p)", False),
+        ("p.name = n; const s = JSON.stringify(p); fs.writeFileSync(f, s + '\\n')", True),
+        ("p.name = n; const s = JSON.stringify(p); fs.writeFileSync(f, t)", False),
+        (f"p.name = n; {w}" + "x" * 280 + ", JSON.stringify(p))", True),
+        (f"p.name = n; {w}" + "x" * 300 + ", JSON.stringify(p))", False),
         ("p.name = n; fs.writeJsonSync(file, p, {spaces: 2})", True),
         ("p.name = n; fs.writeJsonSync(p)", False),  # the call's own `(` isn't counted
         ("p.name = n; fs.writeJsonSync((p))", True),

@@ -247,7 +247,7 @@ def test_v8_an_agent_installer_that_adds_a_zshrc_write_fires() -> None:
     (finding,) = RULE.evaluate_code(change)
     assert (finding.rule_id, finding.rule_version, finding.severity, finding.weight) == (
         "npm.install-persistence",
-        12,
+        13,
         Severity.MEDIUM,
         3.0,
     )
@@ -293,7 +293,7 @@ def test_v9_the_same_installer_copying_a_changed_template_fires() -> None:
     change = updated(before, after)
     assert change.install_unchanged is False
     (finding,) = RULE.evaluate_code(change)
-    assert finding.rule_version == 12 and "user-wide configuration" in finding.explanation
+    assert finding.rule_version == 13 and "user-wide configuration" in finding.explanation
 
 
 def test_v8_a_new_package_or_no_base_reads_in_full() -> None:
@@ -496,6 +496,23 @@ def test_the_hook_command_line_changing_git_globally() -> None:
 def test_the_rule_names_the_git_change() -> None:
     code = b'spawnSync("git", ["config", "--global", "core.hooksPath", dir])\n'
     (finding,) = RULE.evaluate_code(hooked({"setup.js": code}))
-    assert finding.rule_version == 12
+    assert finding.rule_version == 13
     assert "global git configuration" in finding.explanation
     assert finding.evidence[0].path == "setup.js"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        b'fs.cpSync(src, path.join(require("os").homedir(), ".claude", "skills"))\n',
+        b'fs.cpSync(src, os.homedir() + "/.codex/skills")\n',
+        b'fs.writeFileSync(process.env.HOME + "/.cursor/mcp.json", t)\n',
+        b"const h = require('node:os').homedir();\nfs.cpSync(src, path.join(h, '.agents'))\n",
+    ],
+)
+def test_v13_more_home_expressions(code: bytes) -> None:
+    """Fix loop F5 (R8-13): the home expressions `lang.agent_paths` shares with
+    `code.agent-config-write`."""
+    assert forms(code) == ["agent"]
+    # a read of the same place is still no write (v5)
+    assert forms(b'fs.existsSync(require("os").homedir() + "/.claude/skills")\n') == []
