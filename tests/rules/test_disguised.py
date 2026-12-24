@@ -366,7 +366,7 @@ def test_a_program_under_any_name_but_a_program_s_is_high(path: str) -> None:
     ((severity, found, why),) = run({path: ELF, "index.js": QUIET_JS})
     assert severity is Severity.HIGH and found == path
     assert "ELF executable" in why
-    assert DisguisedFile.version == 5
+    assert DisguisedFile.version == 6
 
 
 def test_a_program_s_explanation_names_its_extension() -> None:

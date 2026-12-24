@@ -8,26 +8,35 @@ directories) to where the format really ends, so what follows the end, or a stru
 breaks before it, can be looked at:
 
 - PNG chunks to `IEND`; GIF blocks to the `0x3B` trailer; JPEG segments to `EOI`;
-- WOFF and WOFF2 by their header's total length; sfnt (TrueType, OpenType, collections) by the
-  furthest table (`max(offset + length)`, padded to 4 bytes);
+- WOFF and WOFF2 by their tables (WOFF's table directory; WOFF2's directory, then its
+  compressed data), metadata and private data, which the header's total length must cover
+  (fix loop F6: until then by that length alone, which an attacker can stretch over a
+  script); sfnt (TrueType, OpenType, collections) by the furthest table
+  (`max(offset + length)`, padded to 4 bytes);
 - RIFF (WebP, WAV, AVI) by its size field; ICO by its directory; BMP by its file size;
 - ZIP by its end-of-central-directory record and comment; gzip by its members; PDF by its last
-  `%%EOF`; WebAssembly by its sections (in the order the specification allows, a code
-  section's bodies filling it exactly).
+  `%%EOF` that closes PDF (`pdf_ends`: each part after the first must start like an
+  incremental update; fix loop F6); WebAssembly by its sections (in the order the
+  specification allows, a code section's bodies filling it exactly).
 
 Everything is read from the bytes: nothing is decompressed except gzip, whose end is only known
-once a member's deflate stream ends (at most `GZIP_BUDGET` bytes of output). A file over
-`MAX_WALK_BYTES` isn't walked. The walks never raise on hostile input: a length past the end, a
-bad tag or a truncated block is a broken structure.
+once a member's deflate stream ends (at most `GZIP_BUDGET` bytes of output), and a PNG's
+compressed text (at most `TEXT_BUDGET`). A file over `MAX_WALK_BYTES` isn't walked. The walks
+never raise on hostile input: a length past the end, a bad tag or a truncated block is a
+broken structure.
+
+`stored_text` reads the text a PNG's chunks and a GIF's extensions store (fix loop F6).
 
 `program_format` tells a native program by its header: ELF; Mach-O (a fat binary's
 architecture count limited, so a Java `.class` file, which shares the magic `0xCAFEBABE`, isn't
-one); PE only with `PE\\0\\0` at the offset its DOS header names (`e_lfanew`), so `MZ` text
-or a DOS-only stub isn't one.
+one, nor is a fat static library whose slices are all `ar` archives or object files); PE only
+with `PE\\0\\0` at the offset its DOS header names (`e_lfanew`), so `MZ` text or a DOS-only
+stub isn't one.
 """
 
 from __future__ import annotations
 
+import contextlib
 import re
 import struct
 import zlib
@@ -202,9 +211,95 @@ def _woff(minimum: int) -> Callable[[bytes], int]:
         length = _u32be(data, 8)
         if length < minimum or length > len(data):
             raise _Broken(f"header length {length} for {len(data)} bytes")
-        return length
+        extent = _woff_extent(data) if minimum == 44 else _woff2_extent(data)
+        if extent > length:
+            raise _Broken(f"header length {length} short of its tables ({extent})")
+        # Fix loop F6 (R6-10): the header's length is the attacker's to write. A font ends
+        # where its tables, metadata and private data do (padded to 4 bytes); what the
+        # length claims past them is trailing.
+        return min(length, (extent + 3) & ~3)
 
     return walk
+
+
+def _block_end(data: bytes, offset_at: int) -> int:
+    """The end of the block whose offset and length are the u32 pair at `offset_at` (0
+    when the length is 0: no block)."""
+    offset, length = _u32be(data, offset_at), _u32be(data, offset_at + 4)
+    return offset + length if length else 0
+
+
+def _woff_extent(data: bytes) -> int:
+    """Where a WOFF font's structure ends: its table directory, each table's compressed data
+    (`offset + compLength`), the metadata and the private data block."""
+    tables = _u16be(data, 12)
+    directory = 44 + 20 * tables
+    if directory > len(data):
+        raise _Broken("bad table directory")
+    end = max(directory, _block_end(data, 24), _block_end(data, 36))
+    for record in range(44, directory, 20):
+        end = max(end, _u32be(data, record + 4) + _u32be(data, record + 8))
+    return end
+
+
+def _uint_base128(data: bytes, at: int) -> int:
+    """Past a WOFF2 `UIntBase128` (at most 5 bytes, no leading zero byte)."""
+    for count in range(5):
+        if at >= len(data):
+            raise _Broken("truncated table directory")
+        byte = data[at]
+        at += 1
+        if count == 0 and byte == 0x80:
+            raise _Broken("bad table directory")
+        if not byte & 0x80:
+            return at
+    raise _Broken("bad table directory")
+
+
+def _uint_255(data: bytes, at: int) -> tuple[int, int]:
+    """A WOFF2 `255UInt16` at `at`, and the offset after it."""
+    if at >= len(data):
+        raise _Broken("truncated collection directory")
+    code = data[at]
+    if code == 253:
+        return _u16be(data, at + 1), at + 3
+    if code in (254, 255):
+        if at + 1 >= len(data):
+            raise _Broken("truncated collection directory")
+        return data[at + 1] + (506 if code == 254 else 253), at + 2
+    return code, at + 1
+
+
+_WOFF2_GLYF_LOCA: Final = frozenset({10, 11})
+
+
+def _woff2_extent(data: bytes) -> int:
+    """Where a WOFF2 font's structure ends: its table directory (and a collection's
+    directory), then `totalCompressedSize` bytes of compressed data, padded to 4; and its
+    metadata and private data blocks."""
+    tables, at = _u16be(data, 12), 48
+    for _ in range(tables):
+        if at >= len(data):
+            raise _Broken("truncated table directory")
+        flags = data[at]
+        at += 1 + (4 if flags & 0x3F == 0x3F else 0)  # an arbitrary tag follows index 63
+        at = _uint_base128(data, at)  # origLength
+        version = flags >> 6
+        transformed = version == 0 if flags & 0x3F in _WOFF2_GLYF_LOCA else version != 0
+        if transformed:
+            at = _uint_base128(data, at)  # transformLength
+    if data[4:8] == b"ttcf":
+        at += 4  # the collection's version
+        fonts, at = _uint_255(data, at)
+        for _ in range(fonts):
+            count, at = _uint_255(data, at)
+            at += 4  # the font's flavor
+            for _ in range(count):
+                _, at = _uint_255(data, at)
+    if at > len(data):
+        raise _Broken("truncated table directory")
+    compressed = (at + _u32be(data, 20) + 3) & ~3
+    return max(compressed, _block_end(data, 28), _block_end(data, 40))
 
 
 def _sfnt_font(data: bytes, offset: int) -> int:
@@ -342,15 +437,37 @@ def _gzip(data: bytes) -> int | None:
     return at
 
 
+# What an incremental update (or a linearized file's second part) starts with after a
+# `%%EOF`: an object, a cross-reference table or trailer, or a comment.
+_PDF_UPDATE: Final = re.compile(rb"[\s\x00]*+(?:\d+\s+\d+\s+obj\b|xref\b|trailer\b|startxref\b|%)")
+
+
+def pdf_ends(data: bytes) -> list[int]:
+    """The ends of a PDF's parts, in order: each `%%EOF` (and its line end) that closes the
+    file or an incremental update. Fix loop F6 (R6-10): until then the PDF ended at its last
+    `%%EOF`, so a script followed by `//%%EOF` was inside it. Now a `%%EOF` counts only when
+    what came before it, from the previous one, starts like an update; `static.format-mismatch`
+    also reads each update for a script."""
+    ends: list[int] = []
+    at = 0
+    while (found := data.find(b"%%EOF", at)) >= 0:
+        if ends and not _PDF_UPDATE.match(data, ends[-1]):
+            break
+        end = found + 5
+        for eol in (b"\r\n", b"\n", b"\r"):
+            if data.startswith(eol, end):
+                end += len(eol)
+                break
+        ends.append(end)
+        at = end
+    return ends
+
+
 def _pdf(data: bytes) -> int:
-    end = data.rfind(b"%%EOF")
-    if end < 0:
+    ends = pdf_ends(data)
+    if not ends:
         raise _Broken("no %%EOF")
-    end += 5
-    for eol in (b"\r\n", b"\n", b"\r"):
-        if data.startswith(eol, end):
-            return end + len(eol)
-    return end
+    return ends[-1]
 
 
 def _ico(data: bytes) -> int:
@@ -377,6 +494,97 @@ def _bmp(data: bytes) -> int:
     if size < 26 or size > len(data):
         raise _Broken("file size past the end")
     return size
+
+
+# Text a PNG or GIF stores in its structure (`stored_text`): at most this many bytes of a
+# PNG's compressed text chunks are inflated (the rest of a larger one is not read).
+TEXT_BUDGET: Final = 4 * 1024 * 1024
+# GIF extensions that hold text or application data: plain text, comment, application.
+_GIF_TEXT_LABELS: Final = frozenset({0x01, 0xFE, 0xFF})
+
+
+@dataclass
+class StoredText:
+    """The text a PNG or GIF stores in its structure (`stored_text`): `pieces`, (offset,
+    bytes) each; `unread`, the offset of a compressed chunk that was not inflated whole
+    (`TEXT_BUDGET` ran out), or None."""
+
+    pieces: list[tuple[int, bytes]]
+    unread: int | None = None
+
+
+def _inflate(data: bytes, budget: int) -> tuple[bytes, bool]:
+    """`data` inflated (zlib), at most `budget` bytes, and whether that was all of it. A
+    broken stream holds nothing to read (a loader can't inflate it either)."""
+    if budget <= 0:
+        return b"", not data
+    stream = zlib.decompressobj()
+    try:
+        out = stream.decompress(data, budget)
+    except zlib.error:
+        return b"", True
+    return out, stream.eof or (not stream.unconsumed_tail and len(out) < budget)
+
+
+def _png_texts(data: bytes, found: StoredText) -> None:
+    at, budget = len(_PNG_SIGNATURE), TEXT_BUDGET
+    while at + 8 <= len(data):
+        length = _u32be(data, at)
+        kind = data[at + 4 : at + 8]
+        if kind == b"IEND":
+            return
+        body = data[at + 8 : at + 8 + length]
+        _keyword, nul, rest = body.partition(b"\x00")
+        compressed = kind == b"zTXt" or (kind == b"iTXt" and rest[:1] not in (b"", b"\x00"))
+        if kind == b"iTXt":
+            rest = rest[2:].split(b"\x00", 2)[-1]  # past the flags, language and keyword
+        elif kind == b"zTXt":
+            rest = rest[1:]  # past the compression method
+        if nul and kind in (b"tEXt", b"zTXt", b"iTXt"):
+            if compressed:
+                rest, whole = _inflate(rest, budget)
+                budget -= len(rest)
+                if not whole and found.unread is None:
+                    found.unread = at + 8
+            if rest:
+                found.pieces.append((at + 8, rest))
+        at += 12 + length
+
+
+def _gif_texts(data: bytes, found: StoredText) -> None:
+    flags = data[10]
+    at = 13 + (3 << ((flags & 7) + 1) if flags & 0x80 else 0)
+    while at < len(data):
+        block = data[at]
+        if block == 0x21:  # an extension: label, then sub-blocks
+            label, start = data[at + 1], at + 2
+            pieces, at = [], start
+            while at < len(data) and data[at]:
+                pieces.append(data[at + 1 : at + 1 + data[at]])
+                at += 1 + data[at]
+            at += 1
+            if label in _GIF_TEXT_LABELS:
+                found.pieces.append((start, b"".join(pieces)))
+        elif block == 0x2C:  # an image: past its descriptor, colour table and data
+            local = data[at + 9]
+            at = _sub_blocks(data, at + 10 + (3 << ((local & 7) + 1) if local & 0x80 else 0) + 1)
+        else:
+            return
+
+
+def stored_text(content: bytes, fmt: str) -> StoredText:
+    """The text a PNG's or a GIF's structure stores (fix loop F6, R6-10): a PNG's `tEXt`,
+    `zTXt` and `iTXt` chunks (inflated, at most `TEXT_BUDGET` bytes in all), a GIF's plain
+    text, comment and application extensions (their sub-blocks joined: no printable run of
+    one is longer than 255 bytes). Nothing for any other format; for a broken structure, what
+    it held up to the break."""
+    found = StoredText(pieces=[])
+    reader = {"png": _png_texts, "gif": _gif_texts}.get(fmt)
+    if reader is None or len(content) > MAX_WALK_BYTES:
+        return found
+    with contextlib.suppress(_Broken, struct.error, IndexError, ValueError):
+        reader(content, found)
+    return found
 
 
 WALKS: Final[Mapping[str, Callable[[bytes], int | None]]] = {
@@ -424,6 +632,12 @@ def walk(content: bytes, fmt: str | None = None) -> Walk | None:
 # core dump (`ET_CORE`). Mach-O's: an object file, a core dump and a dSYM's debug companion.
 _ELF_NOT_RUN: Final = frozenset({1, 4})
 _MACHO_NOT_RUN: Final = frozenset({1, 4, 0xA})
+_MACHO_MAGIC: Final = (
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+)
 
 
 def program_format(content: bytes, *, head: bool = False) -> str | None:
@@ -450,13 +664,38 @@ def program_format(content: bytes, *, head: bool = False) -> str | None:
         return "macho"
     if content[:4] == b"\xca\xfe\xba\xbe":
         arches = int.from_bytes(content[4:8], "big")
-        return "macho" if 0 < arches <= MAX_FAT_ARCHES else None
+        if not 0 < arches <= MAX_FAT_ARCHES or _fat_not_run(content, arches):
+            return None
+        return "macho"
     if content[:2] == b"MZ" and len(content) >= 0x40:
         offset = int.from_bytes(content[0x3C:0x40], "little")
         if offset + 4 > len(content):
             return "pe" if head else None
         return "pe" if content[offset : offset + 4] == b"PE\x00\x00" else None
     return None
+
+
+_AR_MAGIC: Final = b"!<arch>\n"
+
+
+def _fat_not_run(content: bytes, arches: int) -> bool:
+    """Whether every slice of a fat Mach-O is one nothing runs (fix loop F6, K-6): a static
+    library (an `ar` archive, `!<arch>`; a fat `.a` was HIGH as a disguised program) or a
+    Mach-O object, core or dSYM file. A slice whose bytes aren't all in `content` (a partial
+    read's head) or that is anything else counts as runnable."""
+    for index in range(arches):
+        offset = int.from_bytes(content[16 + 20 * index : 20 + 20 * index], "big")
+        if offset < 8 + 20 * arches or offset + 16 > len(content):
+            return False
+        piece = content[offset : offset + 16]
+        if piece.startswith(_AR_MAGIC):
+            continue
+        if piece[:4] not in _MACHO_MAGIC:
+            return False
+        endian: Literal["little", "big"] = "big" if piece[0] == 0xFE else "little"
+        if int.from_bytes(piece[12:16], endian) not in _MACHO_NOT_RUN:
+            return False
+    return True
 
 
 ProgramRole = Literal["program", "library", "windows", "macos"]

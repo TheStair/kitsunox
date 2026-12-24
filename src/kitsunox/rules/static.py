@@ -1682,6 +1682,8 @@ class NulInSource:
     severity: ClassVar[Severity] = Severity.LOW
     weight: ClassVar[float] = 1.0
     title: ClassVar[str] = "NUL byte in a source file"
+    # Stage 2 gives it the text with its NUL bytes (`stages.static.analyse`).
+    reads_nul: ClassVar[bool] = True
     # The head, in characters: at least the first 8 KB (`util.binary.SNIFF_BYTES`) of bytes.
     head_chars: ClassVar[int] = 8192
 

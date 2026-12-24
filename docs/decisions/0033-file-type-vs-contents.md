@@ -159,3 +159,25 @@ read counts as possibly a program. Platform words in the path still exempt (`bin
 is a build for a machine whatever its bytes); that limit is unchanged. `static.disguised-file`
 is not changed here (its `.exe`/`.node` claims read the format, not the ELF type); not
 measured on live data.
+
+## Addendum 2026-12-24: Fix loop F6 (structure is checked against itself, names by their words)
+
+Review of #6 R6-7, R6-10, R6-11, R6-12, R6-20 and W24's false positives (K-6). This decision's
+rule, that a name or a header field is a claim the bytes must bear out, was not applied to
+the walkers' own end markers: a WOFF's header length and a PDF's last `%%EOF` are written by
+whoever wrote the file, so an attacker could move a format's end past an appended script.
+`static.format-mismatch` v4 ends a font where its tables do and a PDF where its last part
+that is PDF does, reads the text a PNG's chunks (inflated) and a GIF's extensions (joined)
+store, reads a binary-looking tail by its printable runs, no longer drops a ZIP polyglot to
+LOW for an image's name, and counts an SVG's event handlers and `javascript:` links as
+scripts. What can't be read within a budget (a PNG's compressed text past 4 MiB) is reported
+as unread, MEDIUM, not taken as clean.
+
+The other way, two names were read as claims they don't make: a word after a program's last
+dot that is a version or a platform (`python3.12`, `query-engine-...-3.0.x`, `run.x86_64`) is
+part of its name, not an extension, and `.a` names a static library; a fat Mach-O whose slices
+are all static libraries or objects is not a program (`static.disguised-file` v6,
+`code.shipped-exe-run` v5). Any other extension on a program is still HIGH. A run of NUL bytes
+is not visual padding (`static.padded-code` v3): a tar archive read as text was MEDIUM.
+Details and limits: [static.md, fix loop F6](../stages/static.md#fix-loop-f6-2026-12-24). Not
+measured on live data.

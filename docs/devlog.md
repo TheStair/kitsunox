@@ -2,6 +2,53 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: fix loop F6: file types, formats and disguised files
+
+**Stage(s):** Stage 2 (`static.format-mismatch`, `static.disguised-file`, `static.padded-code`,
+`util.formats`), Stage 3 (`code.shipped-exe-run`, which shares `program_format`).
+**Context:** the review of #6 (R6-7, R6-10, R6-11, R6-12, R6-20) found that a polyglot could
+lower or lose its finding by its name, by the format's own end markers (a WOFF header length,
+a PDF's last `%%EOF`), by binary padding or by an SVG event handler; W24 (K-6) found three
+benign HIGH/MEDIUM shapes: an ELF named by its platform (`molnos-run.x86_64`), a fat Mach-O
+static library (`.a`), and a Joplin `.jpl` tar read as padded code. Each case was reproduced at
+`add3405` by `tests/rules/test_formats_disguises.py` (36 of its 46 tests fail there).
+
+### Decisions
+- **Only a script disguise is left to `disguised-file` (R6-7):** an archive under an image's
+  name is still walked, so `x.png` = ZIP + script is HIGH (format-mismatch) and LOW
+  (disguised-file), as `x.zip` is HIGH.
+- **Ends from structure, not from claims (R6-10):** fonts end at their tables (WOFF2: the
+  directory and `totalCompressedSize`), checked on the one real WOFF2 here; PDFs end at the
+  last `%%EOF` reached through parts that start like updates, and each update is read for a
+  script. Chosen over "the first `%%EOF`" alone, which would make every incremental update
+  trailing data.
+- **Stored text is read as text (R6-10):** PNG `tEXt`/`zTXt`/`iTXt` (inflated, 4 MiB budget)
+  and GIF extensions (sub-blocks joined). Past the budget: `stored-unread`, MEDIUM, by the
+  rule that what can't be read isn't clean. Printable runs past the 32-run cap are joined
+  and read, here and in binary tails (R6-11), so decoys can't push a script out.
+- **SVG handlers (R6-12):** `on...=` attributes and `javascript:` links, with the existing
+  severities (LOW for a quiet interactive `.svg`).
+- **Program names (R6-20, K-6):** a version or platform word after the last dot is part of
+  the name (`program_suffix`), `.a` is native, a fat file of `ar`/object slices is no program.
+  Chosen over "any unknown extension is a name": an ELF under `.xyz` or `.dat` is still HIGH.
+- **NUL bytes are no padding (K-6):** `padded-code` reads the NUL-bearing text (`reads_nul`)
+  and needs 100 real spaces or tabs; interleaved tabs still count.
+
+### Challenges
+- **Test fixtures that were not fonts:** the W7 `FONT` fixture claimed 2,048 bytes with an
+  empty directory; with ends from structure, its noise became trailing data and a trailing
+  ELF test failed. The fixture is now a coherent WOFF2 (one `head` table, 1,998 compressed
+  bytes).
+- **The old run-cap test asserted the evasion** (`test_embedded_runs_are_read_up_to_a_limit`:
+  a script after 32 decoy runs was `[]`); it now asserts the script is found.
+
+### Open questions / next steps
+- Not measured on live data, DataDog or a replay. The PDF update reading and the joined runs
+  are the changes that could add noise (a PDF form's `/JS` in an update; two script markers
+  across many printable runs of binary data); the next held-out slice read should count
+  `static.format-mismatch` MEDIUM+ again (W24: 2).
+- Known limits: names like `ld.lld`; compressed PNG text past 4 MiB is flagged, not read.
+
 ## 2026-12-24: fix loop F5: agent configuration, self-publish, hosted pages
 
 **Stage(s):** Stage 3 (the extractor's `agent_writes`, `lang.flow`; `code.agent-config-write`,

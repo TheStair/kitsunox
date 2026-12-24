@@ -667,7 +667,8 @@ no longer runs at load. The change only turns calls from "at load" to "not at lo
 replay and the DataDog results stand; the hit was judged again with the final code.
 #### `code.shipped-exe-run` (W21c, extractor v18)
 
-(v4, fix loop F4: `./x` and `process.cwd()` name the package's files, aliased and subscripted
+(v5, fix loop F6: a fat Mach-O of static libraries or object files is no program,
+[static.md](static.md#fix-loop-f6-2026-12-24). v4, fix loop F4: `./x` and `process.cwd()` name the package's files, aliased and subscripted
 runners, every command of a command line, a name's claim believed only when the header agrees,
 [below](#fix-loop-f4-2026-12-24). v3, fix loop F2: uses are matched to programs through an
 index, at most `MAX_PAIRS` pairs a version, [below](#fix-loop-f2-2026-12-24).)

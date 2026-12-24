@@ -749,9 +749,11 @@ def analyse(
     content: bytes, rules: Sequence[FileRule] = RULES, *, source: bool = False
 ) -> tuple[FileMatch, ...]:
     """The file rules' matches of `content`, read as UTF-8 with its NUL bytes as spaces
-    (`util.binary.without_nul`); `static.nul-in-source` reads the text with them. Nothing for
-    a binary file (`util.binary.looks_binary`) unless `source`: a source or script file is
-    always read (step 4 W3; until then one NUL byte in the first 8 KB skipped any file).
+    (`util.binary.without_nul`); a rule whose `reads_nul` is true (`static.nul-in-source`,
+    and `static.padded-code` since v3: a NUL byte is no whitespace) reads the text with them.
+    Nothing for a binary file (`util.binary.looks_binary`) unless `source`: a source or script
+    file is always read (step 4 W3; until then one NUL byte in the first 8 KB skipped any
+    file).
 
     A file over `MAX_FILE_BYTES` (step 4 W6; until then skipped) is read in two excerpts, its
     first and its last `OversizedSource.excerpt_bytes`, each matched on its own (a match's
@@ -785,7 +787,7 @@ def _matches(content: bytes, rules: Sequence[FileRule]) -> tuple[FileMatch, ...]
     out: list[FileMatch] = []
     for rule in rules:
         try:
-            out.extend(rule.evaluate_text(raw if isinstance(rule, NulInSource) else text))
+            out.extend(rule.evaluate_text(raw if getattr(rule, "reads_nul", False) else text))
         except PASS_THROUGH:
             raise
         except Exception as exc:  # one file's content must not fail the stage

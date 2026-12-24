@@ -45,10 +45,18 @@ class PaddedCode:
     On agent F's scans (every 100/200 run in the verdicted live versions and the `vm-day1`
     samples it read) it adds no match.
 
+    v3 (fix loop F6, 2026-12-24, K-6): the rule reads the text with its NUL bytes
+    (`reads_nul`), and a NUL byte is no padding: a run needs `MIN_RUN` spaces or tabs, NUL
+    bytes among them aside. Stage 2 reads a file's NUL bytes as spaces for the other rules, so
+    a tar archive's header (a Joplin plugin's `.jpl`, which reads as text: its NUL-filled
+    fields, then the next file's code) was a padded line. A NUL byte takes no room on screen
+    (a terminal draws nothing, an editor a mark), so it hides nothing off to the right.
+
     MEDIUM (weight 3), one finding per file: the first such line."""
 
     id: ClassVar[str] = "static.padded-code"
-    version: ClassVar[int] = 2
+    version: ClassVar[int] = 3
+    reads_nul: ClassVar[bool] = True
     severity: ClassVar[Severity] = Severity.MEDIUM
     weight: ClassVar[float] = 3.0
     title: ClassVar[str] = "Code hidden behind a long run of whitespace"
@@ -57,7 +65,8 @@ class PaddedCode:
     SHOWN: ClassVar[int] = 160
     WINDOW: ClassVar[int] = 1_000
     # A run starts where the whitespace does (the lookbehind), so a long run is matched once.
-    _RUN: ClassVar[re.Pattern[str]] = re.compile(r"(?<![ \t])[ \t]{100,}(?=\S)")
+    # v3: NUL bytes may sit in a run (the text has them) but don't count towards `MIN_RUN`.
+    _RUN: ClassVar[re.Pattern[str]] = re.compile(r"(?<![ \t\x00])[ \t\x00]{100,}(?=[^\s\x00])")
     _NOT_CODE: ClassVar[re.Pattern[str]] = re.compile(r"(?://|/\*|\*|#|<!--|\||<)")
     # v2: shell code has neither `(` nor `=`: a tail that chains a command (`; curl -s x | sh`,
     # `&& ./x`) or pipes into a shell or `iex` is code too.
@@ -74,8 +83,11 @@ class PaddedCode:
                 line_end = text.find("\n", match.end())
                 line_end = len(text) if line_end == -1 else line_end
                 code_end = line_end
-                while code_end > line_start and text[code_end - 1] in " \t\r":
+                while code_end > line_start and text[code_end - 1] in " \t\r\x00":
                     code_end -= 1
+            run = match.group(0).replace("\x00", "")
+            if len(run) < self.MIN_RUN:
+                continue  # NUL bytes, not padding (v3)
             length = code_end - match.end()
             if length < self.MIN_CODE:
                 continue
@@ -86,13 +98,12 @@ class PaddedCode:
             if not self._code(lead, tail):
                 continue
             if match.start() == line_start and (
-                len(match.group(0)) - _previous_indent(text, line_start) < self.MIN_RUN
+                len(run) - _previous_indent(text, line_start) < self.MIN_RUN
             ):
                 continue  # deep indentation that grew step by step: generated nested code
-            run = match.group(0)
             tabs = run.count("\t")
             kind = "tabs" if tabs == len(run) else "spaces" if not tabs else "spaces and tabs"
-            shown = collapse_runs(lead[-40:] + run + tail[: self.SHOWN])
+            shown = collapse_runs((lead[-40:] + run + tail[: self.SHOWN]).replace("\x00", " "))
             return [
                 FileMatch(
                     rule_id=self.id,
@@ -132,7 +143,7 @@ def _previous_indent(text: str, line_start: int) -> int:
         if end <= 0:
             return 0
         start = text.rfind("\n", 0, end) + 1
-        line = text[start:end]
+        line = text[start:end].replace("\x00", "")
         body = line.lstrip(" \t")
         if body.strip():
             return len(line) - len(body)

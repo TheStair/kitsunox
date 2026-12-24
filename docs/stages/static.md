@@ -281,7 +281,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 | `static.nul-in-source` (step 4 W3) | a NUL byte in a source or script file's first 8 KB (the file is read anyway, NUL bytes as spaces); kept only for a source file; [below](#binary-or-text-and-nul-bytes-staticnul-in-source-step-4-w3-2026-12-18) | LOW (weight 1, in `GENERIC_LOW`) |
 | `static.network` | `http`, `https`, `net`, `dns`, `dgram` modules | LOW |
 | `static.shell-startup` (2026-11-08) | writes to shell start-up files (`~/.bashrc`, `~/.zshrc`, `~/.profile`, fish's `config.fish`, the PowerShell profile). Forms: `hook` (an install hook in `package.json` appends to one), `inject` (code that writes files holds a line sourcing a file under `$HOME`, or a prompt that runs a command: `setopt prompt_subst`, `PROMPT="$(...)"`), `shell` (a shell command elsewhere appends to one), `code` (a start-up file's name, a file write within 1,000 characters and a home-directory reference). v2 (2026-11-13): `inject` is never demoted as "not new" (`ALWAYS_NEW_FORMS`) and is carried to unchanged follow-ons; [below](#shell-start-up-files-staticshell-startup-2026-11-08) | MEDIUM (weight 3) for `hook` and `inject`; LOW for `shell` and `code` |
-| `static.padded-code` (v2, 2026-11-10, `rules/padding.py`) | code pushed off screen: on one line, a run of 100+ spaces or tabs, then 200+ characters of code (not a comment, table cell or markup, not inside a string, with code punctuation, or shell code: a chained command or a pipe into a shell, v2); a run that is the line's indentation counts only when it is 100+ deeper than the line before's. One finding per file; [below](#code-hidden-behind-whitespace-staticpadded-code-2026-11-10) | MEDIUM (weight 3) |
+| `static.padded-code` (v3, fix loop F6: NUL bytes are no padding, [below](#fix-loop-f6-2026-12-24); v2, 2026-11-10, `rules/padding.py`) | code pushed off screen: on one line, a run of 100+ spaces or tabs (NUL bytes among them not counted, v3), then 200+ characters of code (not a comment, table cell or markup, not inside a string, with code punctuation, or shell code: a chained command or a pipe into a shell, v2); a run that is the line's indentation counts only when it is 100+ deeper than the line before's. One finding per file; [below](#code-hidden-behind-whitespace-staticpadded-code-2026-11-10) | MEDIUM (weight 3) |
 | `static.channel-follow` (2026-11-08) | a WhatsApp library (Baileys fork) following channels with the user's account: a FOLLOW query or `newsletterFollow(...)` call outside the library's own follow method, in a file that also names channels (`...@newsletter`, `0029V...` invite codes, also in base64 or char codes), fetches them, or calls it an auto-follow/auto-join; not behind an `if (... === true)` opt-in. Never demoted as "not new" | MEDIUM (weight 3), "unwanted" |
 | `static.channel-tagging` (2026-11-09) | a WhatsApp library (Baileys fork) tagging the user's messages with a channel: a fixed `...@newsletter` JID written as `newsletterJid` in a file that builds the forwarded-newsletter context (`forwardedNewsletterMessageInfo`). Never demoted as "not new"; [below](#whatsapp-channel-tagging-staticchannel-tagging-2026-11-09) | MEDIUM (weight 3), "unwanted" |
 
@@ -619,8 +619,8 @@ These rules see a version's registry metadata and its whole extracted tarball (t
 | `npm.artifact.install-target-missing` (2026-11-11) | every install hook is `node <file>` (optionally `\|\| true` / `\|\| exit 0`) and the tarball has no such file: not the path, nor the path with a suffix, nor a directory of that name, compared without case (Node finds `x` as `x.js`; macOS and Windows ignore case). Only on the whole package: the tarball's hooks are the registry's, no `binding.gyp` (npm adds `node-gyp rebuild`), nothing skipped (links, unsafe paths), no tar anomaly or duplicate, and the files add up to the declared unpacked size (a sample set's zip with files missing does not); no backslash in the line (Windows runs `node lib\\index.js`); and not a broken attack (no JavaScript at all, a declared `main` missing too, or a JavaScript file named like an install script at the root or beside the target: the next release fixes the hook). Round 6, [Q1](../proposals/precision-round6-Q.md). An explanation for Stage 4 (`correlate.EXPLAINED`): `npm.install-hook` becomes LOW | INFO |
 | `npm.artifact.install-stub` (2026-11-12) | a dependency-confusion placeholder: every install hook in the tarball is exactly `node <file>` (no `\|\| true`, option or chain), each file is JavaScript (`.js`, `.cjs`, `.mjs`; Node's `<path>.js` tried) whose whole text is one `throw` of a constant (`throw new Error("...")`, `throw Error(...)`, `throw "..."`; string literals and `${}`-free templates joined with `+`; comments, a `#!` line and `"use strict"` allowed; any other identifier, call or statement is not a stub), and the package ships nothing else but `package.json` and text (README, licence, changelog, notice, `.md`, `.txt`). Only on the whole package (as above). `npm install` stops at the hook with that error and there is no other code to load. JetBrains' `kotlinconf@999.9.9` and nine more (2026-11-12: `preinstall: node fail.js`, "This is stub package to mitigate risks of Dependency Confusion attacks", a hook the metadata doesn't show). Round 9, [S1](../proposals/precision-round9-S.md). An explanation for Stage 4: `npm.artifact.hidden-install-script`, `npm.install-hook` and `npm.version.suspicious` become LOW | INFO |
 
-| `static.disguised-file` (2026-11-11; v5, fix loop F1: linear script markers, JSON past the parser's depth, [below](#fix-loop-f1-2026-12-24); v3 step 4 W7, ecosystem-agnostic, `rules/disguised.py`; v4, step 4 review: object files and core dumps are no programs, `.pyd`, `.out`, `.debug` and `.bundle` are programs' names, below) | a native program (ELF, PE with its `PE\0\0` header, Mach-O; not a Java `.class`) under **any** name that isn't a program's (`.node`, `.so(.N)`, `.dylib`, `.dll`, `.exe`, `.elf`, `.bare`, `.wasm`, no extension, or any non-format, non-source name in a platform package); and, under a name that claims a binary format (font, image, audio/video, `.wasm`, native module or program, archive, PDF, `.bin`/`.dat`), a script (JavaScript, shell, PowerShell, Python, batch; also base64-encoded) or an archive under a font/image/media name. Since v3 a magic number clears text only when the format walks to an end. Every file of every version, so a follow-on that still ships the file is flagged; [below](#files-disguised-as-a-binary-format-staticdisguised-file-2026-11-11) | HIGH for a script that uses process execution, the network, credentials or dynamic code, and for a program; MEDIUM for a script a code file names; LOW otherwise and for an archive; INFO for a launcher script under a program name (`.exe`, `.dll`, `.so`, `.dylib`) |
-| `static.format-mismatch` (v3, step 4 W7; v3, fix loop F1: linear script markers, [below](#fix-loop-f1-2026-12-24); ecosystem-agnostic, `rules/format_mismatch.py`; decision 0033; v2, step 4 review: an SVG's namespace URLs are no network use, below) | a real PNG, GIF, JPEG, RIFF, WOFF/WOFF2, sfnt font, ICO, BMP, ZIP, gzip, PDF or WebAssembly file (walked to its real end, `util/formats.py`) with a script, a program or an archive after its end, a broken structure whose bytes are a script, or a script embedded in an image or font; and an SVG document with a `<script>`. Every file of every version, cached by content hash; [below](#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18) | HIGH 5 for a trailing or broken-structure script with capabilities, a trailing program, and an SVG script under a non-markup name; MEDIUM 3 for such a script without capabilities, a trailing archive, a script embedded in an image or font, and an SVG script with capabilities under a markup name; LOW 1 for an SVG script without; INFO for other trailing bytes |
+| `static.disguised-file` (2026-11-11; v6, fix loop F6: a version or platform after a program's last dot and `.a` are programs' names, a fat static library is no program, [below](#fix-loop-f6-2026-12-24); v5, fix loop F1: linear script markers, JSON past the parser's depth, [below](#fix-loop-f1-2026-12-24); v3 step 4 W7, ecosystem-agnostic, `rules/disguised.py`; v4, step 4 review: object files and core dumps are no programs, `.pyd`, `.out`, `.debug` and `.bundle` are programs' names, below) | a native program (ELF, PE with its `PE\0\0` header, Mach-O; not a Java `.class`) under **any** name that isn't a program's (`.node`, `.so(.N)`, `.dylib`, `.dll`, `.exe`, `.elf`, `.bare`, `.wasm`, no extension, or any non-format, non-source name in a platform package); and, under a name that claims a binary format (font, image, audio/video, `.wasm`, native module or program, archive, PDF, `.bin`/`.dat`), a script (JavaScript, shell, PowerShell, Python, batch; also base64-encoded) or an archive under a font/image/media name. Since v3 a magic number clears text only when the format walks to an end. Every file of every version, so a follow-on that still ships the file is flagged; [below](#files-disguised-as-a-binary-format-staticdisguised-file-2026-11-11) | HIGH for a script that uses process execution, the network, credentials or dynamic code, and for a program; MEDIUM for a script a code file names; LOW otherwise and for an archive; INFO for a launcher script under a program name (`.exe`, `.dll`, `.so`, `.dylib`) |
+| `static.format-mismatch` (v4, fix loop F6: archives under image names inspected, fonts end at their tables, PDF parts must be PDF, PNG/GIF stored text, binary tails, SVG event handlers, [below](#fix-loop-f6-2026-12-24); v3, fix loop F1: linear script markers, [below](#fix-loop-f1-2026-12-24); ecosystem-agnostic, `rules/format_mismatch.py`; decision 0033; v2, step 4 review: an SVG's namespace URLs are no network use, below) | a real PNG, GIF, JPEG, RIFF, WOFF/WOFF2, sfnt font, ICO, BMP, ZIP, gzip, PDF or WebAssembly file (walked to its real end, `util/formats.py`) with a script, a program or an archive after its end, a broken structure whose bytes are a script, or a script embedded in an image or font; and an SVG document with a `<script>`. Every file of every version, cached by content hash; [below](#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18) | HIGH 5 for a trailing or broken-structure script with capabilities, a trailing program, and an SVG script under a non-markup name; MEDIUM 3 for such a script without capabilities, a trailing archive, a script embedded in an image or font, and an SVG script with capabilities under a markup name; LOW 1 for an SVG script without; INFO for other trailing bytes |
 | `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment; v3, step 4 review: through a local name or a method called at load; v4, ultrareview of #7: any call into a network module, DNS queries, `dns/promises`; v5, its re-review: a call of what a call handed a network function returns, `promisify(dns.resolveTxt)(h)`; v6, fix loop F2: bound values read without copies, [below](#fix-loop-f2-2026-12-24); v7, fix loop F3: a file nested past the query depth counts as calling, and a name is read as every value it holds, [below](#fix-loop-f3-2026-12-24); below) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
 | `static.channel-follow-on-connect` (2026-11-11, ecosystem-agnostic, `rules/channels.py`) | a WhatsApp library (Baileys fork) that passes a **hardcoded** `\d{15,22}@newsletter` id (a literal, or a variable bound to one in the same file: a constant, an environment default, an array iterated with `for ... of`/`forEach`) as the first argument of `newsletterFollow(...)`, `followNewsletter(...)` or a query call given `.FOLLOW`, inside a `connection.update` listener, a `setTimeout`/`setInterval` or `ev.process` (within 1,200 characters before the call), not behind an `if (... follow ... === true)` opt-in; comments and messages blanked, tests/examples/docs skipped. Every file of every version, so a follow-on that ships the follow unchanged is flagged; [below](#whatsapp-follows-in-unchanged-files-staticchannel-follow-on-connect-2026-11-11) | MEDIUM (weight 3), "unwanted" |
 | `static.host-ip-identity` (2026-11-13, ecosystem-agnostic, `rules/host_ip.py`) | a JSON file (not a lockfile, `tsconfig`, or under tests, examples, docs or `node_modules/`) that sets a host-like key (`host`, `hostname`, `server`, `ip`, `address`, `addr`, `endpoint`, `domain`) to a **bare** public IPv4 address (an optional port, no scheme; not a public resolver or an example address), and one JavaScript/TypeScript file of the package that both builds a URL from a scheme held in a variable (`${scheme}://`, `scheme + "://"`) and reads who runs it (`USER`/`LOGNAME`/`USERNAME`, `os.userInfo()`, `os.hostname()`), comments and messages blanked. Every file of every version; [below](#a-bare-ip-built-into-an-identity-url-statichost-ip-identity-2026-11-13) | MEDIUM (weight 3) |
@@ -1034,32 +1034,34 @@ first bytes are a known format to where the format really ends (`util/formats.py
 | PNG | chunk lengths to `IEND` (chunk types must be four letters) |
 | GIF | header, colour tables, extension and image blocks (sub-block chains) to the `0x3B` trailer |
 | JPEG | segment lengths, then entropy data (`bytes.find` for the next marker that isn't `0xFF00` or a restart) to `EOI` |
-| WOFF, WOFF2 | the header's total length |
+| WOFF, WOFF2 | the end of its tables (WOFF's directory; WOFF2's directory, then its compressed data), metadata and private data, padded to 4; the header's total length must cover them, and what it claims past them is trailing (v4) |
 | sfnt (TrueType, OpenType, collections) | the furthest table, `max(offset + length)`, padded to 4 bytes |
 | RIFF (WebP, WAV, AVI) | its size field (an odd size may lack the pad byte) |
 | ICO, BMP | the image directory; the file size field (a weak magic that isn't such a file is not walked) |
 | ZIP | end of central directory plus its comment |
 | gzip | each member's deflate stream (at most 64 MiB inflated, else not judged) |
-| PDF | the last `%%EOF` and its line end |
+| PDF | the last `%%EOF` (and its line end) reached through parts that each start like an incremental update (an object, `xref`, `trailer`, `startxref` or a `%` comment; v4) |
 | WebAssembly | sections in the specification's order, a custom section's name UTF-8, a code section's bodies filling it; the module ends at the first section that doesn't hold together (it never "breaks") |
 
 Which files: every file of every version (an artifact rule, like `disguised-file`) whose first
 bytes are one of these formats and that claims a binary format by its name or reads as binary
 (`looks_binary`): a text file under a text name that starts with `GIF8` or `true` is text.
 Files over 16 MiB aren't walked; a partial read's omitted files have only their heads, so they
-aren't either. A file `disguised-file` reports is left to it. Results are cached by content
-SHA-256 (16,384 entries per process).
+aren't either. A file `disguised-file` reports as a script is left to it (since v4 an archive
+it reports under an image's or a font's name, LOW there, is still inspected here). Results are
+cached by content SHA-256 (16,384 entries per process).
 
 | Shape | Severity |
 |---|---|
-| a script after the end that uses process execution, the network, credentials or dynamic code (`disguised-file`'s patterns); a program after the end; a broken structure whose bytes after the magic number, or whose printable run of 64+ characters that ends the file, are such a script | HIGH 5 |
-| the same script without those capabilities; an archive after the end; a script embedded in an image or a font (a printable run of 256+ characters that reads as one, the first 32 runs) | MEDIUM 3 |
-| an SVG document (its root element, after any XML declaration, comments and doctype, is `<svg>`) with a `<script>` under a name that isn't markup's (`logo.png`, `a.js`, no extension) | HIGH 5 |
+| a script after the end that uses process execution, the network, credentials or dynamic code (`disguised-file`'s patterns; a tail that reads as binary is read by its printable runs of 64+, v4); a script in place of a PDF's incremental update (v4); a program after the end; a broken structure whose bytes after the magic number, or whose printable run of 64+ characters that ends the file, are such a script | HIGH 5 |
+| the same script without those capabilities; an archive after the end; a script embedded in an image or a font (a printable run of 256+ characters that reads as one: the first 32 runs one by one, the rest joined, v4; the text of a PNG's `tEXt`, `zTXt` and `iTXt` chunks, inflated, and of a GIF's comment, plain-text and application extensions, sub-blocks joined, v4); a PNG whose compressed text inflates past 4 MiB (`stored-unread`, v4: not read whole, so not clean) | MEDIUM 3 |
+| an SVG document (its root element, after any XML declaration, comments and doctype, is `<svg>`) that runs a script (a `<script>`; since v4 an event-handler attribute, `onload=`, `onerror=`, `onclick=`..., or a `javascript:` link, judged by its value) under a name that isn't markup's (`logo.png`, `a.js`, no extension) | HIGH 5 |
 | the same under a markup name (`.svg`, `.html`, `.htm`, `.xhtml`, `.xml`, `.vue`, `.svelte`, `.astro`, `.ejs`, `.hbs`, `.njk`) | MEDIUM 3 with capabilities, LOW 1 without |
 | any other bytes after the end (NUL bytes and whitespace aside) | INFO |
 
-Script text inside WebAssembly (wasm-bindgen's glue is in every Rust module), PDFs and
-archives is not looked for; a script after their end is. The brief had "HIGH under any
+Script text inside WebAssembly (wasm-bindgen's glue is in every Rust module), a PDF's first
+part and archives is not looked for; a script after their end is, and (v4) one in place of a
+PDF's incremental update. The brief had "HIGH under any
 non-SVG name" for SVG scripts; an SVG saved as `.html` or `.xml` is a page, so markup names
 get the `.svg` severities.
 
@@ -2336,6 +2338,62 @@ Not measured on live data (the fix loop runs no replay). Expected effect: R8-17,
 R8-19 each remove a benign shape the review reproduced (`@pigman18/magpie-marvis` and
 `@oyun/clone-guard` were live fires near these kinds; whether v3 and v4 drop them is not
 measured); R8-22, U9-3 and R8-23 are recall-side.
+
+## Fix loop F6 (2026-12-24)
+
+File types, formats and disguised files: the review of #6 (R6-7, R6-10, R6-11, R6-12, R6-20)
+and three false-positive shapes W24 found (K-6). Tests: `tests/rules/test_formats_disguises.py`
+(each case failed before the fix, at `add3405`).
+[Decision 0033, addendum 2026-12-24 (F6)](../decisions/0033-file-type-vs-contents.md).
+
+- **`static.format-mismatch` v4.**
+  - *Archives under image names (R6-7).* `check` left every file `disguised-file` reports to
+    it, archives too: a ZIP with a capable script after its end was HIGH as `x.zip` and LOW
+    (an archive under an image's name) as `x.png`. Only a script disguise is left now; an
+    archive is still inspected, so both rules report it.
+  - *Walkers that trusted the attacker (R6-10).* A WOFF or WOFF2 ends where its tables,
+    metadata and private data end (WOFF2: its table directory, a collection's directory,
+    then `totalCompressedSize` bytes), not at the header's length, which an attacker can
+    stretch over an appended script; a length short of the tables is a broken structure. A
+    PDF ends at a `%%EOF` only when every part after the first starts like an incremental
+    update (`util.formats.pdf_ends`), so `PDF + script + //%%EOF` has the script trailing,
+    and each update between two `%%EOF`s is read for a script (one dressed as an update with
+    a `%` comment line is HIGH too). A PNG's `tEXt`, `zTXt` and `iTXt` chunks (inflated, at
+    most 4 MiB in all; past that `stored-unread`, MEDIUM) and a GIF's comment, plain-text and
+    application extensions (sub-blocks joined: no run of one was longer than 255 bytes, so
+    `EMBEDDED_MIN` 256 never read them) are read as text (`util.formats.stored_text`).
+    Printable runs past the first 32 are read joined, not dropped, and so are PDF updates
+    and stored texts past the first 32 (bounded work: 200,000 `%%EOF`s or 100,000 GIF
+    comments read in well under a second, and decoys can't push a script out). An SVG
+    handler value whose quote never closes runs to the end of the file once. Checked on the one real
+    WOFF2 on this machine: its tables end at its header's length (18,096 bytes).
+  - *Binary padding before a trailing script (R6-11).* A tail whose first 8 KB read as
+    binary was `trailing-data` INFO whatever followed; it is now read by its printable runs
+    of 64+ characters (the first 32 one by one, the rest joined), like `_broken`.
+  - *SVG event handlers (R6-12).* An `on...=` attribute or an `href`/`xlink:href` to
+    `javascript:`, after whitespace, a quote or `/` (`data-onload=` and `button=` are none),
+    runs a script as a `<script>` does, judged by its value with JavaScript's forms. An
+    interactive `.svg` with `onclick='toggle(evt)'` is LOW 1; with `fetch(` or a URL, MEDIUM.
+- **`static.disguised-file` v6 (R6-20, K-6).** A program's own name may end in a version or a
+  platform after its last dot (`program_suffix`: each `-`-separated part a number, `x` or a
+  platform word): Prisma's `query-engine-debian-openssl-3.0.x`, `bin/python3.12`,
+  `molnos-run.x86_64` (W24's replay), `esbuild.linux-x64` are no longer HIGH. `.a` is a native
+  name, and a fat Mach-O whose slices are all `ar` archives or Mach-O object, core or dSYM
+  files is no program (`util.formats.program_format`; `@bipopush/react-native`'s fat `.a`,
+  W24's held-out slice). A slice past the bytes read (a partial read's head) or one that is
+  anything else counts as a program, as before. An ELF named `.js`, `.txt`, `.dat` or any
+  other extension is still HIGH. `code.shipped-exe-run` v5 reads the same test.
+- **`static.padded-code` v3 (K-6).** Stage 2 gives the rule the text with its NUL bytes
+  (`reads_nul`, as `static.nul-in-source`), and a run needs 100 spaces or tabs not counting
+  NUL bytes. A Joplin plugin (`.jpl`, a tar archive that reads as text) was MEDIUM: the
+  header's NUL-filled fields, read as spaces, then the next file's code. A NUL byte takes no
+  room on screen, so it pushes nothing out of sight; tabs interleaved with NUL bytes still
+  count.
+- **Limits.** A PNG's compressed text past 4 MiB is reported as unread, not read. A
+  real incremental PDF update whose objects hold JavaScript (a form's `/JS` action) would
+  read as a script in place of an update; none was seen. `ld.lld` and other program names
+  whose last dot is followed by a word that is neither a version nor a platform are still
+  read as an extension (rare; not measured). Not measured on live data or a replay.
 
 ## Known limits
 

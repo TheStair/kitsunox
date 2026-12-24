@@ -273,10 +273,12 @@ class ShippedExeRun(BaseRule):
     runner reached through an alias or a subscript counts (`lang.programs`), each command of a
     shell command line is read for the program it starts (`chmod +x x && ./x` runs `x`), and
     a library's or Windows program's name exempts a program only when its header agrees
-    (`candidates`)."""
+    (`candidates`). v5 (fix loop F6, K-6): a fat Mach-O whose slices are all static libraries
+    or object files is no program (`util.formats.program_format`), so copying a fat `.a`
+    doesn't count."""
 
     id = "code.shipped-exe-run"
-    version = 4
+    version = 5
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Runs or copies a native program it ships"

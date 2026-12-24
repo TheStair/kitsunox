@@ -14,8 +14,9 @@ on a follow-on release that still ships the file.
 
 - **A native program** (ELF, PE with its `PE\\0\\0` header, Mach-O; `util.formats.program_format`)
   under any name that isn't a program's (`native_name`: `.node`, `.so(.N)`, `.dylib`, `.dll`,
-  `.exe`, `.elf`, `.bare`, `.wasm`, no extension, or any name but a binary format's or a
-  source file's in a platform package): HIGH. Until v3 only names claiming a binary format were
+  `.exe`, `.elf`, `.bare`, `.wasm`, `.a`, no extension, a version or platform after the last
+  dot (`python3.12`, `rg.x86_64`; v6), or any name but a binary format's or a source file's in
+  a platform package): HIGH. Until v3 only names claiming a binary format were
   checked, so an ELF named `.js` or `.txt` passed (step 4 W7).
 - **A name that claims a binary format** (fonts, images, audio, video, WebAssembly, native
   modules, archives, PDF, generic `.bin`/`.dat`; `CLAIMS`) is classified by its bytes:
@@ -96,8 +97,29 @@ CLAIMS: Final[Mapping[str, str]] = {
 # programs the development slices had under other names; `.wasm` is the brief's. Review fix:
 # `.pyd` (a Python extension module, a DLL), `.out` (`a.out`, a compiler's default output),
 # `.debug` (split debug information, an ELF) and `.bundle` (a macOS loadable bundle).
+# Fix loop F6 (K-6): `.a`, a static library (an `ar` archive; a fat Mach-O one too, whose head
+# alone a partial read can't tell from a program).
 NATIVE_NAMES: Final = frozenset(
-    {"node", "so", "dylib", "dll", "exe", "elf", "bare", "wasm", "pyd", "out", "debug", "bundle"}
+    {
+        *("node", "so", "dylib", "dll", "exe", "elf", "bare", "wasm", "pyd", "out", "debug"),
+        *("bundle", "a"),
+    }
+)
+# Words a program's own name ends with after its last dot (fix loop F6, R6-20 and K-6): a
+# version (`python3.12`, Prisma's `query-engine-debian-openssl-3.0.x`) or a platform or
+# target (`molnos-run.x86_64`, `esbuild.linux-x64`, `rg.aarch64-unknown-linux-musl`). Each
+# `-`-separated part is a number, `x` or one of `PLATFORM_WORDS`.
+PLATFORM_WORDS: Final = frozenset(
+    {
+        *("linux", "darwin", "macos", "osx", "mac", "win32", "win64", "windows", "win"),
+        *("freebsd", "openbsd", "netbsd", "sunos", "solaris", "aix", "android", "ios"),
+        *("x86_64", "x86", "x64", "amd64", "arm64", "aarch64", "arm", "armhf", "armel"),
+        *("armv6", "armv6l", "armv7", "armv7l", "armv8", "i386", "i486", "i586", "i686"),
+        *("ia32", "ppc", "ppc64", "ppc64le", "s390x", "riscv64", "mips", "mipsel", "mips64"),
+        *("mips64el", "loong64", "loongarch64", "universal", "universal2"),
+        *("unknown", "pc", "apple", "none", "gnu", "musl", "glibc", "msvc", "eabi", "eabihf"),
+        *("gnueabihf", "musleabihf", "static"),
+    }
 )
 _SHARED_LIBRARY: Final = re.compile(r"\.so(?:\.\d+)+$", re.IGNORECASE)
 # Programs and libraries an npm package ships for one platform. A script under such a name is
@@ -377,12 +399,24 @@ def native_name(path: str, *, platform: bool = False) -> bool:
     """Whether `path` is a name a native program or library goes by: a native extension
     (`NATIVE_NAMES`, `.so.N`), no extension (a program's own name, `bin/esbuild`,
     `vendor/ripgrep/linux-x64/rg`; step 4 W7: 82 such programs outside `bin/` in 49 of the
-    11,677 development-slice tarballs), or, in a `platform` package (one built for some
+    11,677 development-slice tarballs), an extension that is a version or a platform
+    (`program_suffix`, v6), or, in a `platform` package (one built for some
     platforms only), any name that doesn't claim a binary format or a source file."""
     ext = extension(path)
     if ext is None or ext in NATIVE_NAMES or _SHARED_LIBRARY.search(path):
         return True
+    if program_suffix(ext):
+        return True
     return platform and ext not in CLAIMS and not source_file(path)
+
+
+def program_suffix(ext: str) -> bool:
+    """Whether an extension is part of a program's own name (`PLATFORM_WORDS`): a version
+    (`3.12`, `3.0.x`) or a platform (`x86_64`, `linux-x64`), not a file type."""
+    return all(
+        (part.isascii() and part.isdigit()) or part == "x" or part in PLATFORM_WORDS
+        for part in ext.split("-")
+    )
 
 
 def _program(found: str, content: bytes) -> Disguise:
@@ -504,10 +538,18 @@ class DisguisedFile(BaseRule):
     v5 (fix loop F1, 2026-12-24): the script markers are linear (`SCRIPT_MARKERS`: line-start
     markers indent with `[ \\t]*`, `import ... from` reads at most 64 words), and a file of
     JSON nested past what Python's parser follows (`[` x 100,000 under a claimed binary name
-    raised `RecursionError`, K-5) is read as JSON by `util.jsonsafe`."""
+    raised `RecursionError`, K-5) is read as JSON by `util.jsonsafe`.
+
+    v6 (fix loop F6, 2026-12-24, R6-20 and K-6): a program's own name may end in a version or a
+    platform (`program_suffix`: `python3.12`, Prisma's `query-engine-debian-openssl-3.0.x`,
+    `molnos-run.x86_64`, `esbuild.linux-x64`), and `.a` (a static library) is a native name;
+    a fat Mach-O whose slices are all static libraries or object files is no program
+    (`util.formats.program_format`; `@bipopush/react-native`'s fat `.a` was HIGH). An archive
+    under an image's or a font's name is still LOW here; what follows its end is
+    `static.format-mismatch`'s since its v4."""
 
     id = "static.disguised-file"
-    version = 5
+    version = 6
     severity = Severity.HIGH
     weight = 5.0
     title = "File disguised as another type"
