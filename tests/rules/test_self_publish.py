@@ -420,3 +420,15 @@ def test_v3_forms_stay_linear() -> None:
     start = time.perf_counter()
     assert ids(text) == []
     assert time.perf_counter() - start < 5.0
+
+
+# Review round 3 of the fix loop (round3-21): a minifier's arrow or function-expression
+# helper holds a function, not a stringify of the written package.
+def test_a_helper_bound_to_a_name_feeds_no_write() -> None:
+    helper = "function b(e){return JSON.stringify(e,null,2)}"
+    for form in (
+        "const b=e=>JSON.stringify(e,null,2);",
+        "var b=function(e){return JSON.stringify(e,null,2)};",
+        "const b=async(e)=>JSON.stringify(e,null,2);",
+    ):
+        assert ids(MINIFIED_RELEASE.replace(helper, form)) == []

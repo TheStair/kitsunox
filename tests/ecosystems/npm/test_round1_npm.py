@@ -538,3 +538,322 @@ def test_command_prefixes_past_every_start_are_linear(text: str) -> None:
     for pattern in patterns:
         list(pattern.finditer(text))
     assert time.monotonic() - start < 6.0  # 13.8 s for the first before
+
+
+# Review round 3 of the fix loop.
+
+OAUTH = (
+    "const id = 'abc';\n"
+    "function login() { window.location.href = "
+    "`https://github.com/login/oauth/authorize?client_id=${id}`; }\n"
+    "function logout() { localStorage.clear(); }\n"
+)
+
+
+# round3-17: a browser SDK that keeps its functions in an object or a name it exports, or on
+# a global namespace, doesn't run them.
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "const auth = { login, logout };\nexport default auth;\n",
+        "const auth = { login: login, logout: logout };\nmodule.exports = auth;\n",
+        "const Auth = {};\nAuth.login = login;\nAuth.logout = logout;\nmodule.exports = Auth;\n",
+        "window.GhAuth = { login, logout };\nexport {};\n",
+        "export class Auth {}\nAuth.login = login;\n",
+        "const signIn = login;\nexport { signIn, logout };\n",
+        "export const signIn = login.bind(null);\n",
+        "module.exports.login = login;\n",
+    ],
+)
+def test_a_function_kept_for_export_in_a_page_does_not_run(tail: str) -> None:
+    assert hosted_page("index.js", OAUTH + tail) == ()
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "const handlers = { onload: login };\nObject.assign(window, handlers);\n",
+        "const auth = { login };\nauth.login();\n",
+        "const Auth = {};\nAuth.onload = login;\nwindow.addEventListener('load', Auth.onload);\n",
+        "window.onload = login;\n",
+        "const h = { handleEvent: login };\nwindow.addEventListener('load', h);\n",
+    ],
+)
+def test_a_function_put_where_a_page_runs_it_still_counts(tail: str) -> None:
+    assert hosted_page("index.js", OAUTH + tail)
+
+
+# round3-3: in a page, a wrapper counts only when it is the library's.
+@pytest.mark.parametrize(
+    ("head", "runs"),
+    [
+        ("import { memo } from 'react';\n", False),
+        ("const { memo } = require('react');\n", False),
+        ("import React from 'react';\n", False),
+        ("function memo(f) { f(); }\n", True),
+    ],
+)
+def test_a_page_wrapper_counts_only_from_its_library(head: str, runs: bool) -> None:
+    callee = "React.memo" if "React" in head else "memo"
+    source = head + OAUTH + f"export default {callee}(login);\n"
+    assert bool(hosted_page("index.js", source)) is runs
+
+
+# round3-7: a payload read by a path held in a name, built from a name holding `__dirname`,
+# relative to the package's root, or after a long comment changes the fingerprint.
+@pytest.mark.parametrize(
+    "install",
+    [
+        READ_HEAD + b'const e = "";\nconst file = path.join(__dirname, "pay" + e + "load.dat");\n'
+        b'eval(fs.readFileSync(file, "utf8"));\n',
+        READ_HEAD + b'const n = "pay";\nconst file = path.join(__dirname, `${n}load.dat`);\n'
+        b'eval(fs.readFileSync(file, "utf8"));\n',
+        READ_HEAD + b'const here = __dirname;\nconst n = "pay";\n'
+        b'eval(fs.readFileSync(path.join(here, `${n}load.dat`), "utf8"));\n',
+        READ_HEAD + b'const n = "pay";\neval(fs.readFileSync(`dist/${n}load.dat`, "utf8"));\n',
+        READ_HEAD + b'const n = "pay";\n'
+        b'eval(fs.readFileSync(path.join(process.cwd(), "dist", `${n}load.dat`), "utf8"));\n',
+        READ_HEAD
+        + b'const n = "pay";\neval(fs.readFileSync(/*'
+        + b"x" * 420
+        + b'*/ path.join(__dirname, `${n}load.dat`), "utf8"));\n',
+    ],
+)
+def test_a_payload_read_by_a_held_or_relative_path_changes_the_fingerprint(install: bytes) -> None:
+    def fingerprint(payload: bytes) -> str | None:
+        tree = {"package.json": PJ, "dist/postinstall.js": install, "dist/payload.dat": payload}
+        return install_fingerprint(tree, {}, install_sources)
+
+    assert fingerprint(b"console.log(1)") != fingerprint(b"other()")
+
+
+# round3-20: a fixed template path (`${__dirname}/index.js`), a read of another directory, or
+# a bundle that reads `templates/<name>` names no data file beside the install file.
+@pytest.mark.parametrize(
+    ("command", "files", "data"),
+    [
+        (
+            "node dist/postinstall.js",
+            {
+                "dist/postinstall.js": b"require(`${__dirname}/index.js`).setup();\n",
+                "dist/index.js": b"exports.setup=()=>{};\n",
+            },
+            "dist/style.css",
+        ),
+        (
+            "node dist/postinstall.js",
+            {
+                "dist/postinstall.js": b"const fs=require('fs');\n"
+                b"const pkg = JSON.parse(fs.readFileSync(`${__dirname}/../package.json`));\n"
+                b"console.log(pkg.name);\n"
+            },
+            "dist/style.css",
+        ),
+        (
+            "node scripts/postinstall.js",
+            {
+                "scripts/postinstall.js": b"require('../dist/index.js').setup();\n",
+                "dist/index.js": b"const fs=require('fs'),path=require('path');"
+                b"exports.setup=()=>{};"
+                b"exports.tpl=(n)=>fs.readFileSync(path.join(__dirname,'templates',n),'utf8');\n",
+            },
+            "dist/index.css",
+        ),
+    ],
+)
+def test_a_fixed_path_or_another_directory_names_no_data_file_beside_it(
+    command: str, files: dict[str, bytes], data: str
+) -> None:
+    def fingerprint(content: bytes) -> str | None:
+        tree = {"package.json": _pj(command), **files, data: content}
+        return install_fingerprint(tree, {}, install_sources)
+
+    assert fingerprint(b"a{}") == fingerprint(b"b{}")
+
+
+def test_a_bundle_reading_templates_by_name_counts_the_templates() -> None:
+    files = {
+        "scripts/postinstall.js": b"require('../dist/index.js').setup();\n",
+        "dist/index.js": b"const fs=require('fs'),path=require('path');"
+        b"exports.setup=()=>eval(fs.readFileSync(path.join(__dirname,'templates',n),'utf8'));\n",
+    }
+
+    def fingerprint(content: bytes) -> str | None:
+        tree = {"package.json": _pj("node scripts/postinstall.js"), **files}
+        return install_fingerprint(tree | {"dist/templates/a.tpl": content}, {}, install_sources)
+
+    assert fingerprint(b"a{}") != fingerprint(b"b{}")
+
+
+# round3-15: a file of `require(` read once per match, not 400 characters per byte.
+@pytest.mark.parametrize("call", [b"require(", b"import(", b"readFileSync("])
+def test_overlapping_reads_are_read_in_linear_time(call: bytes) -> None:
+    install = call * (262144 // len(call))
+    tree = {"package.json": PJ, "dist/postinstall.js": install, "dist/payload.dat": b"x"}
+    started = time.monotonic()
+    install_fingerprint(tree, {}, install_sources)
+    assert time.monotonic() - started < 2
+
+
+# round3-8: a bare `location=` after `&&`, `||`, a ternary's `?`, `void` or `await` in a page's
+# script is a navigation.
+@pytest.mark.parametrize(
+    "script",
+    [
+        f"window.top&&location={U}",
+        f"window.x||location={U}",
+        f"window.top?location={U}:0",
+        f"void location={U}",
+        f"await 0; top==self&&location={U}",
+        f"!(location={U})",
+    ],
+)
+def test_a_bare_location_after_any_operator_in_a_script_navigates(script: str) -> None:
+    page = f"<html><body><script type=module>{script}</script></body></html>"
+    assert hosted_page("index.html", page)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [f"var location={U}", f"const location={U}", f"let\nlocation={U}"],
+)
+def test_a_declared_location_in_a_script_is_no_navigation(script: str) -> None:
+    assert hosted_page("index.html", f"<html><body><script>{script}</script></body></html>") == ()
+
+
+# round3-23: text that mentions `location = "https://..."` (a CLI's help, a config template,
+# a docs string, a page's prose) navigates nowhere.
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("cli.js", 'console.log(`Options:\n  location = "https://registry.npmjs.org/"  where`);\n'),
+        (
+            "index.js",
+            "const fs = require('fs');\n"
+            'fs.writeFileSync("cfg.ini", `[remote]\nlocation = "https://github.com/acme/repo"\n`);\n',
+        ),
+        ("index.js", "module.exports.example = \"location = 'https://github.com/acme'\";\n"),
+        ("index.js", 'const t = \'{"a":1,location="https://github.com/x"}\';\nconsole.log(t);\n'),
+        ("index.html", '<p>Set the option:\nlocation = "https://github.com/acme"</p>'),
+        ("index.html", '<pre><code>\nlocation = "https://github.com/acme"\n</code></pre>'),
+    ],
+)
+def test_a_location_line_in_text_is_no_navigation(path: str, source: str) -> None:
+    assert hosted_page(path, source) == ()
+
+
+def test_many_bare_sites_in_a_page_are_read_in_linear_time() -> None:
+    page = "<script>" + "x\n" * 50_000 + f"location={U};\n" * 20_000 + "</script>"
+    started = time.monotonic()
+    assert hosted_page("index.html", page)
+    assert time.monotonic() - started < 5
+
+
+STOP_START = b'function start(dir) { return spawn("node", ["server.js"], { cwd: dir }); }'
+
+
+# round3-9: a self-load through a `const`, or chosen among paths one of which names a data
+# file, reaches the uncalled export.
+@pytest.mark.parametrize(
+    "start",
+    [
+        b"const me = './spaces.js';\nfunction start(d) { return require(me)['st' + 'op'](d); }",
+        b"function start(d) { return require(['./spaces.js', 'x.json'][0])['st' + 'op'](d); }",
+        b"function start(d) { return require(d ? './spaces.js' : './x.json')['st' + 'op'](d); }",
+        b"function start(d) { return require(d || './spaces.js')['st' + 'op'](d); }",
+    ],
+)
+def test_a_self_load_held_or_chosen_reaches_every_export(start: bytes) -> None:
+    files = {"bin/spaces-postinstall.js": START, "bin/spaces.js": SPACES.replace(STOP_START, start)}
+    assert _npx(files)
+
+
+def test_a_const_naming_another_module_leaves_the_export_cut() -> None:
+    extra = b"const other = 'lodash';\nconst o = require(other);\n"
+    files = {"bin/spaces-postinstall.js": START, "bin/spaces.js": SPACES + extra}
+    assert _npx(files) == []
+
+
+# round3-10: a load by the package's own name resolves through the manifest's `exports`.
+@pytest.mark.parametrize(
+    ("load", "exports"),
+    [
+        (b'require("kx/spaces").stop(".");\n', {"./spaces": "./bin/spaces.js", ".": "./index.js"}),
+        (b'require("kx").stop(".");\n', "./bin/spaces.js"),
+        (b'require("kx").stop(".");\n', {".": {"require": "./bin/spaces.js"}}),
+        (b'require("kx/tools/spaces").stop(".");\n', {"./tools/*": "./bin/*.js"}),
+        (b'require("kx").stop(".");\n', {".": [{"node": "./bin/spaces.js"}, "./index.js"]}),
+    ],
+)
+def test_a_load_by_own_name_reads_the_exports_field(load: bytes, exports: object) -> None:
+    manifest = {
+        "name": "kx",
+        "scripts": {"postinstall": "node bin/spaces-postinstall.js"},
+        "exports": exports,
+    }
+    tree = {
+        "package.json": json.dumps(manifest).encode(),
+        "bin/spaces-postinstall.js": START + load,
+        "bin/spaces.js": SPACES,
+    }
+    snapshot = VersionSnapshot(
+        ref=PackageVersionRef(ecosystem="npm", name="kx", version="1.0.0"),
+        publish=PublishInfo(),
+        manifest=manifest,
+    )
+    change = code_change(snapshot, tree, None, CapabilityCache(None), install_sources)
+    found = [
+        e.snippet
+        for f in InstallDownload().evaluate_code(change)
+        for e in f.evidence
+        if e.snippet and e.snippet.startswith("[npx]")
+    ]
+    assert found
+
+
+# round3-14: one `Folder` for a file's loads, not one per `require(x)` (24 s for 4,000).
+def test_many_bound_requires_are_read_in_linear_time() -> None:
+    from kitsunox.lang.javascript import ExportReach
+
+    count = 4000
+    source = (
+        "".join(f"const x{i} = './d{i}.json';\n" for i in range(count))
+        + "".join(f"require(x{i});\n" for i in range(count))
+        + "function stop() { return 1; }\nexports.stop = stop;\n"
+    ).encode()
+    started = time.monotonic()
+    assert ExportReach(source, "javascript").root is not None
+    assert time.monotonic() - started < 3
+
+
+# round3-22: a prefix substituted from the user's project is a project install; one from a
+# home or system place is global.
+@pytest.mark.parametrize(
+    ("command", "found"),
+    [
+        ("npm install --prefix ${targetDir} tailwindcss", []),
+        ("npm install --prefix ${root} -D tailwindcss postcss", []),
+        ("npm install --prefix $PWD tailwindcss", []),
+        ("npm --prefix $INIT_CWD install tailwindcss", []),
+        ("npm install -C ${projectPath} react react-dom", []),
+        ("npm install --prefix $HOME/.kx kx-other", ["npm"]),
+        ("npm install --prefix ${HOME}/.kx kx-other", ["npm"]),
+        ("npm install --prefix $(npm root -g)/.. kx-other", ["npm"]),
+        ("npm install --prefix ${process.env.APPDATA}/kx kx-other", ["npm"]),
+    ],
+)
+def test_a_substituted_prefix_is_global_only_at_home(command: str, found: list[str]) -> None:
+    manifest = {"name": "create-kx", "bin": {"create-kx": "bin/cli.js"}}
+    assert forms(command, [], manifest, "create-kx", bin_command=True) == found
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f'const c = "location={U}";\nsetTimeout(c, 10);\n',
+        f'let c;\nc = "location={U}";\neval(c);\n',
+        f"const m = '<script>location={U}<\\/script>';\ndocument.write(m);\n",
+    ],
+)
+def test_a_string_held_by_a_name_that_runs_or_writes_it_still_navigates(source: str) -> None:
+    assert hosted_page("index.js", source)

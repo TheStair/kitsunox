@@ -2531,8 +2531,55 @@ there and here. See [decision 0038, addendum 2026-12-24 (round 2)](../decisions/
   nowhere (twins).
 - **Not measured** on live data or a replay. Both can only add findings.
 
+## Review round 3 of the fix loop (2026-12-24)
+
+This section has the Stage 2 items of the third review, which covered round 2's own changes.
+The Stage 3 items (including `static.html-redirector`'s page reach, round3-3 and round3-17)
+are in [ast.md](ast.md#review-round-3-of-the-fix-loop-2026-12-24). Tests are in
+`tests/rules/test_round1_rules.py`, `tests/rules/test_self_publish.py` and
+`tests/ecosystems/npm/test_round1_npm.py` (the `round3-N` comments). Each reproduction fails
+at `30fb234` (round 2), and the twins pass both there and here. See
+[decision 0038, addendum 2026-12-24 (round 3)](../decisions/0038-per-package-guards.md).
+
+- **`static.self-publish` v6.**
+  - Statements (round3-5): v5 ended a stringify's statement at the nearest `{` and read a
+    regular expression's `;` or `) {` as code. A stringify returned from an inline function
+    in the written name's value (`(() => { return JSON.stringify(p); })()`, `[0].map(() => {
+    return ... }).join("")`) and one after `.replace(/;/g, "")` were cut. `_statements` now
+    keeps a stack of frames (parentheses, blocks, objects) and a regular expression is one
+    lexeme; a `return` statement is followed out to the statement that holds its function,
+    up to `MAX_RETURNS` (4) functions and `MAX_NESTING` (512) open brackets (deeper ones are
+    counted only).
+  - Cost (round3-13): the lexeme pattern read an unterminated string again from each escaped
+    quote (quadratic: 100,000 took minutes). It is possessive now: a string ends at its
+    line's end, a template or comment at the file's; 100,000 escaped quotes take well under
+    3 s.
+  - Noise (round3-21): a minifier's helper bound to a name (`const b=e=>JSON.stringify(e)`,
+    `var b=function(e){...}`) fed every write given `b`. A declarator of a function value is
+    no longer a name the stringify feeds.
+- **`static.html-redirector` v7, bare `location=`.**
+  - Recall (round3-8): v6 required a statement end before `location=`, so `top==self&&
+    location=...`, `x||location=`, `c?location=...:0`, `void location=` and `await` hid a
+    redirect. In code a page runs, a bare `location=` now counts after anything but a
+    member's `.`, a name or a declaration (`_code_site`).
+  - Noise (round3-23): v6 read a `location=` at a line's start in any text a page held: a
+    help text, a config template, a docs string or prose. It now counts only in a `<script>`
+    body, an event attribute, a `javascript:` URL, or a JavaScript string that is code (given
+    to `setTimeout`, `eval`, `Function`, directly or through the name a declarator or an
+    assignment gives it) or markup (written into a page, or holding a `<script>` or an
+    `on*=` handler). Script bodies are indexed once per file (`_Markup`).
+  - Cost: each site looks back at most `MAX_TAG_LOOKBACK` (4,096) characters for its tag,
+    and a string's use is read once.
+- **Not measured** on live data or a replay. round3-5 and -8 can only add findings; round3-21
+  and -23 only remove them.
+
 ## Known limits
 
+- Review round 3 (2026-12-24): `static.self-publish` follows a `return` out of at most four
+  functions and reads a stringify handed through a helper's parameter (`write(n, d)`) only
+  by the name the call gives it. `static.html-redirector` reads a JavaScript string as code
+  or markup only by the call or property it is given to (directly or through one name), so
+  a string handed through an object or a function's parameter navigates nowhere.
 - Review round 1 (2026-12-24): `static.html-redirector`'s bare `location = ...` in a page's
   markup is read by the character before it, so a class field after `;` or `}` in an inline
   script still counts. `static.self-publish` v4 ties a stringify to a write only through a

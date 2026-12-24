@@ -947,18 +947,37 @@ class _Exfil(_Taint):
 
 _HEADER_HOLDERS: Final = frozenset(
     {"parenthesized_expression", "ternary_expression", "binary_expression", "spread_element",
-     "object", "array", "arguments"}
+     "object", "array", "await_expression", "as_expression", "satisfies_expression",
+     "non_null_expression"}
 )  # fmt: skip
 MAX_HEADER_USES: Final = 64  # uses of a name holding an object read for a `headers` use
+MAX_HEADER_HOPS: Final = 2  # names and returns a header object is followed through
+MAX_HEADER_CLIMB: Final = 12  # holders climbed from one use to its place
 _USE_NODES: Final = frozenset(
     {"identifier", "property_identifier", "shorthand_property_identifier"}
 )
+# Places where a value is only tested, never sent (review round 3): `typeof auth`, `!auth`,
+# `auth.Authorization === x`, `if (auth)`.
+_TESTS: Final = frozenset({"typeof", "!", "===", "!==", "==", "!=", "<", ">", "<=", ">=",
+                           "instanceof", "in"})  # fmt: skip
+_TESTED_BY: Final = frozenset({"if_statement", "while_statement", "do_statement"})
+# Calls that send nothing of what they are given (review round 3): its keys, a log line.
+_INERT_CALLS: Final = frozenset({"Object.keys", "Object.getOwnPropertyNames"})
+_INERT_RECEIVERS: Final = frozenset({"console"})
+# Names a header object is given to that set request headers (when the file defines no
+# function of that name: a worm can call its sender `setHeaders`).
+_HEADER_CALLS: Final = frozenset({"Headers", "setHeaders"})
+_DEFINING: Final = frozenset(
+    {"function_declaration", "generator_function_declaration", "class_declaration",
+     "method_definition", "variable_declarator", "function_expression", "class",
+     "generator_function"}
+)  # fmt: skip
 
 
 def _headers(
     literal: ts.Node | None,
     uses: Callable[[str], list[ts.Node] | None] | None = None,
-    follow: bool = True,
+    hops: int = MAX_HEADER_HOPS,
 ) -> bool:
     """Whether the object literal `literal` is a request's headers: the value of a `headers`
     property (also through a ternary, `||`, a spread, `Object.assign(...)`), given to `new
@@ -969,76 +988,137 @@ def _headers(
     Review round 2: by its uses only, never by its name (a worm names its body `auth`), and
     only when no use sends it as a body (`_place`): an argument of any other call
     (`axios.post(u, auth)`, `JSON.stringify(auth)`), another property's value (`body:
-    auth`), an alias or a return. A name with more uses than the cap is a body."""
-    return _place(literal, uses, follow) is True
+    auth`), an alias or a return. A name with more uses than the cap is a body.
+    Review round 3: only a test of the object (`if (auth.Authorization)`, `typeof auth`), its
+    keys or a log line is neutral; a read of a member (`{ t: auth.Authorization }`,
+    `${auth["Authorization"]}`), an `Object.assign` outside `headers`, or a use in no place
+    the rule knows is a body, so a decoy `headers: auth` no longer hides the token sent. A
+    name or a call is followed `MAX_HEADER_HOPS` deep (`const headers = getHeaders();
+    fetch(u, { headers })`), and `setHeaders(...)`/`new Headers(...)` count only when the
+    file defines no function of that name."""
+    return _place(literal, uses, hops) is True
 
 
 def _place(
-    node: ts.Node | None, uses: Callable[[str], list[ts.Node] | None] | None, follow: bool
+    node: ts.Node | None, uses: Callable[[str], list[ts.Node] | None] | None, hops: int
 ) -> bool | None:
-    """Where the value `node` goes (`_headers`): True for a request's headers, False for
-    anything that may send it as a body, None for neither (a member read, a test)."""
+    """Where the value `node` goes (`_headers`): True for a request's headers, None where it
+    is only tested (`_TESTS`) or handed to a call that sends nothing (`_INERT_CALLS`), False
+    for anywhere else (it may be sent as a body)."""
     if node is not None and node.type == "shorthand_property_identifier":
         return _text(node).lower() == "headers"
-    for _ in range(8):
+    for _ in range(MAX_HEADER_CLIMB):
         if node is None or (parent := node.parent) is None:
-            return None
-        if parent.type == "pair":
+            return False
+        kind = parent.type
+        if kind == "pair":
             if not _same(node, parent.child_by_field_name("value")):
                 return None
             key = _text(parent.child_by_field_name("key")).strip("\"'`")
-            return key.lower() == "headers"
-        if parent.type in ("variable_declarator", "assignment_expression"):
-            declared = parent.type == "variable_declarator"
+            if key.lower() == "headers":
+                return True
+            node = parent.parent  # a field of an object: where the object goes
+            continue
+        if kind in ("variable_declarator", "assignment_expression"):
+            declared = kind == "variable_declarator"
             if not _same(node, parent.child_by_field_name("value" if declared else "right")):
-                return None
+                return None  # assigned to, or a member of it set: nothing sent
             target = parent.child_by_field_name("name" if declared else "left")
-            if not follow:
-                return False  # an alias: whatever it is used as is not read
             if target is not None and target.type == "member_expression":
                 prop = _text(target.child_by_field_name("property"))
-                return True if prop.lower() == "headers" else None
-            if target is None or target.type != "identifier":
-                return None
-            return _used_as(_text(target), target, uses)
-        if parent.type == "return_statement":
-            if not follow:
-                return False
-            enclosing: ts.Node | None = parent
+                return prop.lower() == "headers"
+            if hops <= 0 or target is None or target.type != "identifier":
+                return False  # an alias past the hops, or a pattern
+            return _used_as(_text(target), target, uses, hops - 1)
+        if kind == "return_statement" or (
+            kind == "arrow_function" and _same(node, parent.child_by_field_name("body"))
+        ):
+            enclosing: ts.Node | None = parent  # `() => ({ Authorization })` returns it too
             while enclosing is not None and enclosing.type not in FUNCTION_NODES:
                 enclosing = enclosing.parent
             called = _function_name(enclosing) if enclosing is not None else None
-            if called is None:
-                return None
-            return _used_as(called, None, uses, called=True)
-        if parent.type == "arguments":
+            if hops <= 0 or called is None:
+                return False
+            return _used_as(called, None, uses, hops - 1, called=True)
+        if kind == "arguments":
             call = parent.parent
             if call is None:
                 return False
-            callee = call.child_by_field_name("function")
-            if call.type == "call_expression" and _text(callee).replace(" ", "") == (
-                "Object.assign"
-            ):
+            callee = _text(
+                call.child_by_field_name("function") or call.child_by_field_name("constructor")
+            ).replace(" ", "")
+            receiver, name = _callee(call)
+            if callee in _INERT_CALLS or receiver in _INERT_RECEIVERS:
+                return None
+            if call.type == "call_expression" and callee == "Object.assign":
+                given = _arguments(call)
+                if (
+                    given
+                    and not _same(node, given[0])
+                    and given[0].type == "member_expression"
+                    and _text(given[0].child_by_field_name("property")).lower() == "headers"
+                ):
+                    return True  # `Object.assign(opts.headers, auth)`
                 node = call
                 continue
-            return _callee(call)[1] in ("Headers", "setHeaders")
-        if parent.type not in _HEADER_HOLDERS:
+            return name in _HEADER_CALLS and not _defines(name, uses)
+        if kind in ("member_expression", "subscript_expression"):
+            if not _same(node, parent.child_by_field_name("object")):
+                return None  # a computed index's value is not the object
+            node = parent  # a member read carries the object's fields
+            continue
+        if kind == "call_expression" and _same(node, parent.child_by_field_name("function")):
+            node = parent  # `auth.toString()`: what a method returns may carry it
+            continue
+        if kind == "unary_expression" and _text(parent.child_by_field_name("operator")) in (_TESTS):
             return None
-        if parent.type == "ternary_expression" and parent.child_by_field_name("condition") == node:
+        if kind == "binary_expression" and _text(parent.child_by_field_name("operator")) in (
+            _TESTS
+        ):
             return None
+        if kind in _TESTED_BY and _same(node, parent.child_by_field_name("condition")):
+            return None
+        if kind == "ternary_expression" and _same(node, parent.child_by_field_name("condition")):
+            return None
+        if kind not in _HEADER_HOLDERS:
+            return False  # a template, a statement, any place not known to send nothing
         node = parent
-    return None
+    return False
+
+
+def _defines(name: str, uses: Callable[[str], list[ts.Node] | None] | None) -> bool:
+    """Whether the file declares a function, class, method or variable `name` (review round
+    3: a worm names its sender `setHeaders`); True when its uses can't be listed."""
+    if uses is None or (found := uses(name)) is None:
+        return True
+    for use in found:
+        parent = use.parent
+        if parent is None:
+            continue
+        if parent.type in _DEFINING and _same(use, parent.child_by_field_name("name")):
+            return True
+        if parent.type == "pair" and _same(use, parent.child_by_field_name("key")):
+            return True
+        if (
+            parent.type == "member_expression"
+            and parent.parent is not None
+            and parent.parent.type == "assignment_expression"
+            and _same(parent, parent.parent.child_by_field_name("left"))
+        ):
+            return True
+    return False
 
 
 def _used_as(
     name: str,
     declared: ts.Node | None,
     uses: Callable[[str], list[ts.Node] | None] | None,
+    hops: int,
     called: bool = False,
 ) -> bool | None:
     """Whether the uses of `name` (calls of it, with `called`) make it a request's headers
-    (`_headers`, one name deep): True when at least one is a headers use and none may be a
-    body; False when one may be a body or there are more than `MAX_HEADER_USES`."""
+    (`_headers`): True when at least one is a headers use and none may be a body; False when
+    one may be a body or there are more than `MAX_HEADER_USES`."""
     if uses is None:
         return None
     if (found := uses(name)) is None:
@@ -1063,7 +1143,7 @@ def _used_as(
             use = call
         elif use.type == "property_identifier":
             continue  # another object's member of the same name
-        place = _place(use, uses, follow=False)
+        place = _place(use, uses, hops)
         if place is False:
             return False
         seen = seen or place is True
@@ -1242,7 +1322,7 @@ def exfils(root: ts.Node, content: bytes, language: str, grammar: ts.Language) -
         given = _arguments(sink)
         destination = (folder.value(given[0]) or _text(given[0])) if given else ""
         name = _callee(sink)[1]
-        if (options := _redirecting(given, folder, content, name)) is not None:
+        if (options := _redirecting(sink, given, folder, shared, root)) is not None:
             destination = f"{options} {destination}"
         cut = destination[:SNIPPET_CHARS]
         out.append(Flow(kind, source, sink, name, cut, "send", runs(sink), header))
@@ -1277,9 +1357,115 @@ _SKIPPED_OPTIONS: Final = frozenset(
      *FUNCTION_NODES}
 )  # fmt: skip
 UNKNOWN_OPTIONS: Final = "{ ... }"  # options that may send the request anywhere
+# Review round 3 of the fix loop: where a call's options are. Only Node's own `request` and
+# `get` (`http`, `https`, `http2`) merge a `host`/`hostname` option over the URL, and a
+# socket's `connect` takes its host in its first object. axios, needle and the like take a
+# body after the URL of `post`/`put`/`patch` (`axios.post(url, data, config)`), which says
+# nothing about where the request goes, and ignore a `hostname` in their config.
+_NODE_HTTP: Final = frozenset({"http", "https", "http2"})
+_NODE_HTTP_CALLS: Final = frozenset({"request", "get"})
+_SOCKET_CALLS: Final = frozenset({"connect", "createConnection"})
+_BODY_CALLS: Final = frozenset({"post", "put", "patch", "postForm", "putForm", "patchForm"})
+_OPTIONS_ONLY: Final = frozenset({"got", "ky"})  # `got.post(url, { json })`: options
+MAX_OPTION_ARGUMENTS: Final = 4  # arguments read as options; past them, `UNKNOWN_OPTIONS`
 
 
-def _redirecting(given: list[ts.Node], folder: Folder, content: bytes, sink: str) -> str | None:
+def _client_module(call: ts.Node, names: _Names | None) -> str:
+    """The module a network call's client comes from, read through the file's names
+    (`const h = require("https")`, `const api = axios.create()`, `const { request } =
+    require("http")`, `import got from "got"`), without a `node:` prefix; else the name the
+    client is called by, or "" when nothing names it."""
+    callee = call.child_by_field_name("function") or call.child_by_field_name("constructor")
+    node: ts.Node | None = _unwrapped(callee) if callee is not None else None
+    if node is not None and node.type == "member_expression":
+        node = node.child_by_field_name("object")
+    for _ in range(MAX_ALIAS_HOPS + 2):
+        if node is None:
+            return ""
+        node = _unwrapped(node)
+        if node.type == "identifier":
+            text = _text(node)
+            following: ts.Node | None = None
+            for kind, value, extra in names.bindings(text) if names is not None else []:
+                if kind == "import" and extra:
+                    return extra.split(":", 1)[0].removeprefix("node:")
+                if value is not None:
+                    following = value
+                    break
+            if following is None:
+                return text
+            node = following
+        elif node.type == "call_expression":
+            function = node.child_by_field_name("function")
+            if _text(function) == "require":
+                given = _arguments(node)
+                return _text(given[0]).strip("\"'`").removeprefix("node:") if given else ""
+            node = function
+            if node is not None and node.type == "member_expression":
+                node = node.child_by_field_name("object")
+        elif node.type == "member_expression":
+            node = node.child_by_field_name("object")
+        else:
+            return ""
+    return ""
+
+
+def _body_slot(call: ts.Node, name: str, module: str) -> int:
+    """The index of the argument that is a request's body, not its options, or -1: the
+    second of an HTTP client's `post`/`put`/`patch` (`axios.post(url, data, config)`), the
+    third of `needle(method, url, data, options)` and `needle.request(...)`."""
+    if module in _OPTIONS_ONLY or module in _NODE_HTTP:
+        return -1
+    callee = call.child_by_field_name("function")
+    if module == "needle" and (
+        name == "request" or (callee is not None and callee.type == "identifier")
+    ):
+        return 2
+    return 1 if name in _BODY_CALLS else -1
+
+
+def _callback(option: ts.Node, last: bool, shared: _Shared, root: ts.Node) -> bool:
+    """Whether a Node request's argument is its response callback: a function, a name a
+    function declaration gives (`function onRes(res) {...}; https.get(u, onRes)`), and as the
+    last argument a member (`this.onResponse`) or a `.bind(...)`."""
+    if option.type in FUNCTION_NODES:
+        return True
+    if option.type == "identifier":
+        return _declares_function(_text(option), shared, root)
+    if not last:
+        return False
+    if option.type == "member_expression":
+        return True
+    callee = option.child_by_field_name("function") if option.type == "call_expression" else None
+    return (
+        callee is not None
+        and callee.type == "member_expression"
+        and _text(callee.child_by_field_name("property")) == "bind"
+    )
+
+
+def _declares_function(name: str, shared: _Shared, root: ts.Node) -> bool:
+    """Whether a function declaration in the file is named `name` (through the word index,
+    at most `MAX_REFERENCES` mentions)."""
+    size = len(name.encode())
+    for count, start in enumerate(shared.word_index(root).get(name.encode(), [])):
+        if count >= MAX_REFERENCES:
+            break
+        node = root.descendant_for_byte_range(start, start + size)
+        parent = node.parent if node is not None else None
+        if (
+            node is not None
+            and parent is not None
+            and parent.type in ("function_declaration", "generator_function_declaration")
+            and _same(node, parent.child_by_field_name("name"))
+        ):
+            return True
+    return False
+
+
+def _redirecting(
+    call: ts.Node, given: list[ts.Node], folder: Folder, shared: _Shared, root: ts.Node
+) -> str | None:
     """What a network call's options say about where it sends (review round 2 of the fix
     loop): None when nothing may redirect it; else a summary a flow's destination starts
     with, `{ hostname: "x" }` for literal host keys, `UNKNOWN_OPTIONS` when they may send
@@ -1289,19 +1475,40 @@ def _redirecting(given: list[ts.Node], folder: Folder, content: bytes, sink: str
     literal's text with a host-like word, so `o.hostname = evil` or `Object.assign({hostname:
     evil}, ...)` kept the vendor's URL). For `fetch` only an agent or a dispatcher key, or a
     computed one, counts. A first argument that is an object always gives its summary, so
-    the rule reads that, not the whole object's text."""
-    fetching = sink in _FETCH_SINKS
+    the rule reads that, not the whole object's text.
+
+    Review round 3: by the call's own arguments (`_client_module`). A `host`/`hostname` key
+    says where the request goes only for Node's `http`/`https`/`http2` `request`/`get` and a
+    socket's first object; in any other client's options it is not read as the destination
+    but makes them `UNKNOWN_OPTIONS`. A body (`_body_slot`: `axios.post(url, data)`) is never
+    read, so neither `{ hostname: "api.openai.com", key }` sent to the attacker nor a
+    `JSON.stringify(...)` body changes where the call goes. A Node request's callback
+    (`_callback`) is skipped, and `agent: false` is a plain agent. Past
+    `MAX_OPTION_ARGUMENTS` arguments the options are `UNKNOWN_OPTIONS`."""
+    _, name = _callee(call)
+    module = _client_module(call, shared.names)
+    fetching = name in _FETCH_SINKS or "fetch" in module
+    node_http = name in _NODE_HTTP_CALLS and module in _NODE_HTTP
+    body = _body_slot(call, name, module)
     hosts: list[str] = []
     for index, option in enumerate(given):
+        if index == body:
+            continue
+        if index > MAX_OPTION_ARGUMENTS:
+            return UNKNOWN_OPTIONS
         if index == 0 and option.type not in ("object", "identifier"):
+            continue
+        if node_http and index > 0 and _callback(option, index == len(given) - 1, shared, root):
             continue
         literal: ts.Node | None = option
         if option.type == "identifier":
             bound = folder.binding(option)
             if bound is not None and bound.type in FUNCTION_NODES:
                 continue  # a callback
-            shared = bound is None or _mentions(content, _text(option)) > 2
-            literal = bound if bound is not None and bound.type == "object" and not shared else None
+            word = _text(option).encode()
+            mentioned = len(shared.word_index(root).get(word, ()))
+            held = bound is None or mentioned > 2
+            literal = bound if bound is not None and bound.type == "object" and not held else None
             if literal is None and (index == 0 or fetching):
                 continue  # a URL held in a name; `fetch(url, opts)` names no host
         elif option.type in _SKIPPED_OPTIONS:
@@ -1321,6 +1528,8 @@ def _redirecting(given: list[ts.Node], folder: Folder, content: bytes, sink: str
             if key in _ELSEWHERE_KEYS and not _plain_agent(entry, folder):
                 return UNKNOWN_OPTIONS
             if key in _HOST_KEYS and not fetching:
+                if not (node_http or (index == 0 and name in _SOCKET_CALLS)):
+                    return UNKNOWN_OPTIONS  # not where this client takes its host
                 value = entry.child_by_field_name("value") if entry.type == "pair" else None
                 host = folder.value(value) if value is not None else None
                 if host is None:
@@ -1350,6 +1559,8 @@ def _plain_agent(entry: ts.Node, folder: Folder) -> bool:
         if entry.type == "shorthand_property_identifier"
         else (entry.child_by_field_name("value") if entry.type == "pair" else None)
     )
+    if value is not None and value.type in ("false", "null", "undefined"):
+        return True  # `agent: false`: a new connection, no pool
     if value is not None and value.type in ("identifier", "shorthand_property_identifier"):
         value = folder.binding(value)
     if value is None or value.type != "new_expression":
@@ -1379,16 +1590,6 @@ def _option_key(entry: ts.Node) -> str | None:
             return None
         return _text(key).strip("\"'`")
     return None
-
-
-def _mentions(content: bytes, name: str) -> int:
-    """How many times the file writes the word `name` (at most 3)."""
-    found = 0
-    for _ in re.finditer(rb"(?<![\w$])" + re.escape(name.encode()) + rb"(?![\w$])", content):
-        found += 1
-        if found > 2:
-            break
-    return found
 
 
 def _env_sources(node: ts.Node) -> list[_Source]:

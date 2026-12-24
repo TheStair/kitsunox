@@ -2,6 +2,63 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: review round 3 of the fix loop: round 2's regressions and costs
+
+**Stage(s):** Stage 2 (`static.self-publish` v6, `static.html-redirector` v7), Stage 3
+(`EXTRACTOR_VERSION` 29, `code.load-exfil` v5, `code.download-exec` v5,
+`code.agent-config-write` v5, `npm.install-download` v19, `npm.canary-callback` v10), gate 2
+and the install rules (`FINGERPRINT_VERSION` 10, `GATES_VERSION` 12).
+**Context:** a review of round 2 (`30fb234`) confirmed 24 defects:
+- Recall round 2 cut:
+  - a decoy header use beside a body;
+  - a body or a config naming the host;
+  - callbacks given to names like wrappers (`net.connect`, `lazy`, `freeze`);
+  - non-ASCII white space beside a name;
+  - self-publish statements through inline functions and regular expressions;
+  - a loopback port holding a host;
+  - fingerprint paths held in names or relative;
+  - bare `location=` after operators;
+  - self-loads through a `const` or a choice;
+  - own-name loads through `exports`;
+  - the `MAX_MENTIONS` cap (plausible).
+- Noise it added: bodies and callbacks of vendor clients, a page's exported holders, member
+  reads named like methods, fingerprint fixed paths, arrow helpers in self-publish, project
+  `--prefix` substitutions, `location=` lines in text, header aliases and logs.
+- Costs it added: `_Mentions` and `taint._mentions` per name, self-publish lexemes, a
+  `Folder` per require, overlapping fingerprint reads.
+
+Each is reproduced at `30fb234` by the `round3-N` tests in `tests/lang/test_round1_lang.py`,
+`tests/rules/test_round1_rules.py`, `tests/rules/test_self_publish.py` and
+`tests/ecosystems/npm/test_round1_npm.py`.
+
+### Decisions
+- **An unknown place is a body (round3-1).** Round 2 said "header" unless a use was known to
+  be a body; now every use must be known to be a header or to send nothing.
+- **Read a call's options by its own arguments (round3-2, round3-16):** the body slot is
+  never options, and a host key only redirects Node's `request`/`get` and sockets.
+- **Wrappers only in a page and from their library (round3-3).** Rejected: a longer name
+  list, which is what an attacker names a function after.
+- **Fingerprint v10 names the directory a built path's fixed head reaches (round3-7,
+  round3-20)**, read through names and templates.
+- **Read a value by what it holds:** a loopback port (round3-6), a `--prefix` substitution
+  (round3-22), a chosen load path (round3-9), a JavaScript string by its use (round3-23).
+
+### Challenges
+- Making strings count only by their use (round3-23) first lost `const c = "location=...";
+  setTimeout(c)`; a string's use is now followed through the name a declarator or an
+  assignment gives it.
+- `exports` maps have conditions, arrays and `*` patterns; every target counts, and what
+  can't be read counts every export.
+
+### Open questions / next steps
+- Known limits:
+  - `_WRAPPER_MODULES` is a fixed list (an app's own re-export reads as running).
+  - A header object handed to a local helper reads as a body.
+  - Fingerprint v10 misses paths from a parameter, `process.argv` or the environment.
+  - Self-publish follows a `return` out of at most four functions.
+- Nothing here was measured on live data. A replay should check the volume of round3-1,
+  -2 and -7 (more findings and inputs) against round3-16, -17, -20 and -23 (fewer).
+
 ## 2026-12-24: review round 2 of the fix loop: round 1's regressions and costs
 
 **Stage(s):** Stage 2 (`static.self-publish` v5, `static.html-redirector` v6), Stage 3

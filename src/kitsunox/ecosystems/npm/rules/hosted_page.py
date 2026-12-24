@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import bisect
 import ipaddress
 import itertools
 import re
@@ -376,32 +377,108 @@ class AtLoad:
         self._runs = load_reach(self._root, _language(language)[0], browser=True)
 
 
-# What may come before a bare `location = ...` that assigns the page's location, in a page's
-# markup (v5): the start, a statement's end, a block's brace, a condition's parenthesis or a
-# `<script>` tag's end. Since v6 (review round 2 of the fix loop) also a new line (ASI, a line
-# after a comment), a comma or a colon, `else` and `do`, and an event attribute's value
-# (`<body onload="location=...">`) or a `javascript:` URL.
-_STATEMENT_END: Final = frozenset(";{})>,(:")
-_STATEMENT_WORD: Final = re.compile(r"(?<![\w$])(?:else|do)$")
-_HANDLER_VALUE: Final = re.compile(r"(?i)(?:\bon[a-z]+\s*=\s*[\"'`]?|javascript:)$")
+# What may come before a bare `location = ...` that assigns the page's location, in code a
+# page runs (v7, review round 3 of the fix loop): anything but a member's `.`, a name (other
+# than a keyword that may come before an expression), `var`/`let`/`const` or a string's quote,
+# so `top==self&&location=...`, `x||location=...`, `c?location=...:0` and `void location=...`
+# count. v5-v6 listed what could come before it (`;{})>,(:`, a new line, `else`, `do`) and
+# missed those. Markup outside a `<script>`, an event attribute or a `javascript:` URL is text
+# (`_Markup`): a page's prose or a `<pre>` example navigates nowhere.
+_KEYWORDS_BEFORE: Final = frozenset(
+    {"else", "do", "void", "typeof", "await", "return", "yield", "case", "throw", "delete",
+     "in", "of", "instanceof"}
+)  # fmt: skip
+_DECLARING: Final = frozenset({"var", "let", "const"})
+_TRAILING_WORD: Final = re.compile(r"[\w$]+$")
+_HANDLER_ATTRIBUTE: Final = re.compile(r"(?i)(?:\bon[a-z]+\s*=\s*([\"']?)|javascript:)")
+# A JavaScript string that holds markup (`_BareAssignments`): a script, an event attribute or
+# a `javascript:` URL before the site.
+_MARKUP_HINT: Final = re.compile(r"(?i)<script|\bon[a-z]+\s*=|javascript:")
+_CODE_CALLS: Final = frozenset({"setTimeout", "setInterval", "eval", "Function", "execScript"})
+_MARKUP_CALLS: Final = frozenset(
+    {"write", "writeln", "insertAdjacentHTML", "parseFromString", "createContextualFragment"}
+)
+_MARKUP_PROPERTIES: Final = frozenset({"innerHTML", "outerHTML", "srcdoc"})
+MAX_TAG_LOOKBACK: Final = 4096  # characters read back for the tag a site is in
+_SCRIPT_OPEN: Final = re.compile(r"(?i)<script\b[^>]*+>")
+_SCRIPT_CLOSE: Final = re.compile(r"(?i)</script")
 
 
-def _statement_start(text: str, at: int, floor: int = 0) -> bool:
-    """Whether `at` may start a statement in a page's markup, or in code held in a string
-    (`floor`: where the string's text starts), by what comes before it (`_STATEMENT_END`)."""
+def _code_site(text: str, at: int, floor: int = 0) -> bool:
+    """Whether a bare `location` at `at`, in code starting at `floor` (a script's body, an
+    event attribute's value, a string given to `setTimeout`), may be the global's assignment
+    by what comes before it (`_KEYWORDS_BEFORE`)."""
     start = max(floor, at - 4096)
-    before = text[start:at].rstrip(" \t")
-    while before.endswith("*/") and (opened := before.rfind("/*")) >= 0:
-        before = before[:opened].rstrip(" \t")  # a block comment before it
+    before = text[start:at]
+    newline = False
+    while True:
+        trimmed = before.rstrip()
+        newline = newline or "\n" in before[len(trimmed) :] or "\r" in before[len(trimmed) :]
+        before = trimmed
+        if before.endswith("*/") and (opened := before.rfind("/*")) >= 0:
+            before = before[:opened]  # a block comment before it
+            continue
+        line = before.rfind("\n")
+        comment = before.find("//", line + 1)
+        if comment >= 0 and newline:
+            before = before[:comment]  # a line comment on the line before
+            continue
+        break
     if not before:
         return start == floor
-    return (
-        before[-1] in _STATEMENT_END
-        or before[-1] in "\n\r"
-        or before.endswith("=>")
-        or _STATEMENT_WORD.search(before) is not None
-        or _HANDLER_VALUE.search(before) is not None
-    )
+    last = before[-1]
+    if last == ".":
+        return False
+    word = _TRAILING_WORD.search(before)
+    if word is not None:
+        if word.group() in _DECLARING:
+            return False
+        return word.group() in _KEYWORDS_BEFORE or newline
+    return last not in "\"'`" or newline
+
+
+class _Markup:
+    """Where markup from `floor` to `end` runs code (`_BareAssignments`, v7): its `<script>`
+    elements' bodies, found once, and where it first holds a script, an event attribute or a
+    `javascript:` URL (`_MARKUP_HINT`)."""
+
+    def __init__(self, text: str, floor: int = 0, end: int | None = None) -> None:
+        self.text = text
+        self.floor = floor
+        stop = len(text) if end is None else end
+        self.bodies: list[int] = []
+        self.ends: list[int] = []
+        at = floor
+        while (opened := _SCRIPT_OPEN.search(text, at, stop)) is not None:
+            closed = _SCRIPT_CLOSE.search(text, opened.end(), stop)
+            self.bodies.append(opened.end())
+            self.ends.append(closed.start() if closed is not None else stop)
+            if closed is None:
+                break
+            at = closed.end()
+        hint = _MARKUP_HINT.search(text, floor, stop)
+        self.hint = hint.start() if hint is not None else stop
+
+    def __call__(self, at: int) -> bool:
+        """Whether a bare `location` at `at` is code a page runs: in a `<script>` element,
+        an event attribute's value (`<body onload="location=...">`) or a `javascript:` URL,
+        and may assign the global there (`_code_site`)."""
+        index = bisect.bisect_right(self.bodies, at) - 1
+        if index >= 0 and at < self.ends[index]:
+            return _code_site(self.text, at, self.bodies[index])
+        base = max(self.floor, at - MAX_TAG_LOOKBACK)
+        region = self.text[base:at]
+        tag = region.rfind("<")
+        if tag < 0 or tag < region.rfind(">"):
+            return False  # text between tags
+        handlers = list(_HANDLER_ATTRIBUTE.finditer(region, tag))
+        if not handlers:
+            return False
+        handler = handlers[-1]
+        quote = handler.group(1)
+        if quote and quote in region[handler.end() :]:
+            return False  # the attribute's value closed before the site
+        return _code_site(self.text, at, base + handler.end())
 
 
 class _BareAssignments:
@@ -413,7 +490,11 @@ class _BareAssignments:
     comes before it (`_statement_start`). A file too deep to parse counts every such site.
     v6 (review round 2): in a string of a JavaScript file (markup written with
     `document.write` or `innerHTML`, code given to `setTimeout`), by the markup rule from the
-    string's start."""
+    string's start. v7 (review round 3): a string only when it is code (`setTimeout`'s,
+    `eval`'s, `Function`'s), or markup (written with `document.write`, assigned to
+    `innerHTML`, or holding a `<script>`, an event attribute or a `javascript:` URL before
+    the site), by the code or the markup rule; a help text or a config template that starts
+    a line with `location = "https://..."` navigates nowhere."""
 
     def __init__(self, path: str, text: str) -> None:
         self.text = text
@@ -422,6 +503,9 @@ class _BareAssignments:
         self.ascii = text.isascii()
         self.language = language_for(path)
         self._bytes: bytes | None = None
+        self._markup: _Markup | None = None
+        self._strings: dict[int, _Markup] = {}  # by where a string's text starts
+        self._uses: dict[int, str | None] = {}  # by where a string starts
         if self.language is not None:
             parser, _ = _parser(self.language)
             tree = parser.parse(text.encode("utf-8", "replace"))
@@ -434,7 +518,9 @@ class _BareAssignments:
         if self.everywhere:
             return True
         if self.root is None:
-            return _statement_start(self.text, at)
+            if self._markup is None:
+                self._markup = _Markup(self.text)
+            return self._markup(at)
         offset = at if self.ascii else len(self.text[:at].encode("utf-8", "replace"))
         node = self.root.descendant_for_byte_range(offset, offset + len("location"))
         string = node
@@ -448,7 +534,25 @@ class _BareAssignments:
                 if self._bytes is None:
                     self._bytes = self.text.encode("utf-8", "replace")
                 floor = at - len(self._bytes[begin:offset].decode("utf-8", "replace"))
-            return _statement_start(self.text, at, max(0, floor))
+            floor = max(0, floor)
+            key = string.start_byte
+            if key not in self._uses:
+                self._uses[key] = _string_use(string, self.text)
+            use = self._uses[key]
+            if use == "code":
+                return _code_site(self.text, at, floor)
+            markup = self._strings.get(floor)
+            if markup is None:
+                ending = max(offset, string.end_byte - 1)
+                if self.ascii:
+                    stop = at + (ending - offset)
+                else:
+                    held = (self._bytes or b"")[offset:ending]
+                    stop = at + len(held.decode("utf-8", "replace"))
+                markup = self._strings[floor] = _Markup(self.text, floor, stop)
+            if use == "markup" or markup.hint < at:
+                return markup(at)
+            return False
         if node is None or node.type != "identifier":
             return False
         parent = node.parent
@@ -459,6 +563,64 @@ class _BareAssignments:
             node.start_byte,
             node.end_byte,
         )
+
+
+def _string_use(string: ts.Node, text: str = "") -> str | None:
+    """What a JavaScript string is used as (`_BareAssignments`): `code` given to a call that
+    runs it, `markup` written into a page, through `+`, parentheses and templates, and
+    through the name a declarator gives it (`const c = "location=..."; setTimeout(c)`, read
+    in `text`); else None."""
+    node = string
+    for _ in range(16):
+        parent = node.parent
+        if parent is None:
+            return None
+        if parent.type in ("binary_expression", "parenthesized_expression", "template_substitution",
+                           "template_string"):  # fmt: skip
+            node = parent
+            continue
+        if parent.type == "arguments":
+            call = parent.parent
+            callee = None
+            if call is not None:
+                callee = call.child_by_field_name("function") or call.child_by_field_name(
+                    "constructor"
+                )
+            name = (callee.text or b"").decode("utf-8", "replace") if callee is not None else ""
+            last = name.rsplit(".", 1)[-1].strip()
+            if last in _CODE_CALLS:
+                return "code"
+            return "markup" if last in _MARKUP_CALLS else None
+        if parent.type == "assignment_expression":
+            left = parent.child_by_field_name("left")
+            prop = left.child_by_field_name("property") if left is not None else None
+            if prop is not None and (prop.text or b"").decode() in _MARKUP_PROPERTIES:
+                return "markup"
+            if left is not None and left.type == "identifier" and text:
+                return _name_use((left.text or b"").decode("utf-8", "replace"), text)
+            return None
+        if parent.type == "variable_declarator" and text:
+            bound = parent.child_by_field_name("name")
+            if bound is not None and bound.type == "identifier":
+                return _name_use((bound.text or b"").decode("utf-8", "replace"), text)
+        return None
+    return None
+
+
+def _name_use(name: str, text: str) -> str | None:
+    """What a name holding a string is given to in the file (`_string_use`): a call that runs
+    code, or a page's markup."""
+    word = re.escape(name)
+    if re.search(rf"(?<![\w$.])(?:{'|'.join(sorted(_CODE_CALLS))})\s*\(\s*{word}(?![\w$])", text):
+        return "code"
+    markup = "|".join(sorted(_MARKUP_CALLS))
+    if re.search(
+        rf"\.(?:{markup})\s*\((?:[^()]{{0,200}},)?\s*{word}(?![\w$])"
+        rf"|\.(?:{'|'.join(sorted(_MARKUP_PROPERTIES))})\s*\+?=\s*{word}(?![\w$])",
+        text,
+    ):
+        return "markup"
+    return None
 
 
 def library_keep(path: str, text: str) -> Keep | None:
@@ -625,7 +787,16 @@ class HtmlRedirector(BaseRule):
     # memo(View)`, an imported HOC's exported result; `lang.at_load._Reach`); a bare
     # `location=` in markup also after a new line, a comment, a comma, `else` or an event
     # attribute's quote, and in markup or code held in a JavaScript string.
-    version = 6
+    # v7 (review round 3 of the fix loop): a bare `location=` in code a page runs counts
+    # after anything but a member's `.`, a name or a declaration (`top==self&&location=`,
+    # `x||`, `c?`, `void`, `await`), and only in a `<script>`, an event attribute, a
+    # `javascript:` URL, or a JavaScript string that is code (`setTimeout`'s) or markup
+    # (written into a page, or holding a script or a handler): a help text, a config
+    # template, a docs string or a page's prose that starts a line with `location = "..."`
+    # navigates nowhere. In a page script a function kept in an object or a name that is only
+    # exported (`const auth = { login }; export default auth`, `window.GhAuth = {...}`)
+    # doesn't run, and a wrapper counts only from its library (`lang.at_load`).
+    version = 7
     severity = Severity.MEDIUM
     weight = 3.0
     title = "The package is a web page that sends its visitors elsewhere or collects passwords"

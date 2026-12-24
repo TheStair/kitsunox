@@ -160,10 +160,21 @@ REMOTE_SPEC: Final = re.compile(
 # with `g` (`-gf`) and `--prefix`/`-C` with an absolute or home path; v4, review round 2 of
 # the fix loop: the same configured through npm's environment, `npm_config_global=true`,
 # `NPM_CONFIG_PREFIX=/abs`, `npm_config_location=global`, and a prefix from any substitution,
-# `--prefix ${os.homedir()}/.kx`, `$HOME`).
+# `--prefix ${os.homedir()}/.kx`, `$HOME`). v5 (review round 3): a substitution only when it
+# names a home or system place (`$HOME`, `${os.homedir()}`, `${process.env.APPDATA}`,
+# `$(npm root -g)`); `--prefix ${targetDir}` or `$PWD` is the user's project, where a
+# scaffolder installs its tooling.
+_HOME_PLACE: Final = (
+    r"\$(?:HOME\b|\{\s*(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_\w+)\s*\}"
+    r"|\{\s*(?:os\s*\.\s*)?homedir\s*\(\s*\)\s*\}"
+    r"|\{\s*process\s*\.\s*env\s*\.\s*(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA"
+    r"|XDG_\w+|npm_config_prefix|NPM_CONFIG_PREFIX)\s*\}"
+    r"|\(\s*npm\s+(?:root|prefix|config\s+get\s+prefix)\s+-g\s*\)"
+    r"|\{\s*(?:homedir|home|HOME_DIR|homeDir)\s*\})"
+)
 GLOBAL_FLAG: Final = re.compile(
     r"(?:^|\s)(?:(?:-[a-zA-Z]*g[a-zA-Z]*|--global(?:=(?!false\b|0\b)\S*)?|--location[= ]global)"
-    r"(?=\s|$)|(?:--prefix|-C)(?:=|\s+)(?:/|~|\$|%\w+%|[A-Za-z]:[\\/])"
+    r"(?=\s|$)|(?:--prefix|-C)(?:=|\s+)[\"']?(?:/|~|" + _HOME_PLACE + r"|%\w+%|[A-Za-z]:[\\/])"
     r"|(?i:npm_config_(?:global=(?![\"']?(?:false|0)\b)\S|prefix=\S|location=[\"']?global\b)))"
 )
 
@@ -249,10 +260,17 @@ class DownloadExec(BaseRule):
     method) is followed through the method calls of that property, so its parameter gets
     their arguments; a member of another object named like the wrapper (`argv.run`) no longer
     hands it on; a `bin` command's global install also through npm's environment
-    (`npm_config_global=true`, `NPM_CONFIG_PREFIX=/abs`) or a substituted prefix."""
+    (`npm_config_global=true`, `NPM_CONFIG_PREFIX=/abs`) or a substituted prefix.
+
+    v5 (review round 3 of the fix loop, extractor v29): a substituted prefix is global only
+    when it names a home or system place (`$HOME`, `${os.homedir()}`, `$(npm root -g)`):
+    `npm install --prefix ${targetDir} tailwindcss` installs into the user's project; a
+    member read of a method's name on another object (`if (argv.run)`, `stats.run += 1`)
+    no longer hands on a member-assigned function, a class field or method, or an object's
+    method (`lang.at_load._Scopes`)."""
 
     id = "code.download-exec"
-    version = 4
+    version = 5
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Runtime code downloads something and runs it"

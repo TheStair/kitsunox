@@ -111,23 +111,35 @@ DECLARED_STRING: Final = re.compile(r"\b(?:const|let|var)\s+([\w$]+)\s*=\s*(?=[\
 # port`).
 LOOPBACK: Final = re.compile(
     r"([\"'`])(?:https?|wss?)://(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)"
-    r"(?::(?:\d{1,5}|\$\{[^@/\"'`{}]{1,80}\})|(?P<open>:(?=\1)))?"
+    r"(?::(?:\d{1,5}|\$\{(?P<sub>[^@/\"'`{}]{1,80})\})|(?P<open>:(?=\1)))?"
     r"(?:(?P<path>[/?#])|(?=\1))",
     re.IGNORECASE,
 )
-_PORT_OPERAND: Final = re.compile(
-    r"\s*\+\s*(?:\d{1,5}|String\s*\(\s*[A-Za-z_$][\w$.]{0,80}\)"
-    r"|[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*){0,3})(?![\w$(.\[])"
-)
+# A port written as code (review round 3 of the fix loop): digits, a name or a member chain
+# (a call only before a member: `server.address().port`), `String(...)`, `Number(...)` or
+# `parseInt(...)` of one, and `|| 3456` / `?? 3456` after it. Any other code
+# (`String.fromCharCode(64) + h`, `getPort()`) may hold `@host`.
+_CHAIN: Final = r"[A-Za-z_$][\w$]*(?:\s*(?:\(\s*\))?\s*\.\s*[A-Za-z_$][\w$]*){0,4}"
+_ATOM: Final = rf"(?:\d{{1,5}}|(?:String|Number|parseInt)\s*\(\s*{_CHAIN}\s*\)|{_CHAIN})"
+_PORT_CODE: Final = re.compile(rf"\s*{_ATOM}(?:\s*(?:\|\||\?\?)\s*{_ATOM})?\s*")
+_PORT_OPERAND: Final = re.compile(rf"\s*\+\s*({_ATOM})(?![\w$(.\[])")
+_NAMES: Final = re.compile(r"[A-Za-z_$][\w$]*")
+_CODE_WORDS: Final = frozenset({"String", "Number", "parseInt", "process", "env"})
+MAX_PORT_BINDINGS: Final = 64  # values of one name read; past them it may hold anything
 _VALUE_END: Final = re.compile(r"[ \t]*(?:$|[;,)}\]\r\n])")
 _PATH_AFTER: Final = re.compile(r"\s*\+\s*[\"'`][/?#]")
 
 
 def loopback(text: str, at: int) -> bool:
     """Whether the value starting at `at` (its opening quote) is a URL on this machine
-    (`LOOPBACK`), as the whole value."""
+    (`LOOPBACK`), as the whole value. Review round 3: a port written as code must be one
+    (`_PORT_CODE`), and no name in it may be given a string that is not digits in the file
+    (`const port = "@c.attacker.example"` makes `http://localhost:@c.attacker.example`, the
+    attacker's host)."""
     match = LOOPBACK.match(text, at)
     if match is None:
+        return False
+    if (sub := match.group("sub")) is not None and not _port(text, sub, whole=True):
         return False
     if match.group("path") is not None:
         rest = _literal_end(text, match.end(), match.group(1))
@@ -135,10 +147,38 @@ def loopback(text: str, at: int) -> bool:
     end = match.end() + 1  # past the closing quote
     if match.group("open") is not None:
         operand = _PORT_OPERAND.match(text, end)
-        if operand is None:
+        if operand is None or not _port(text, operand.group(1)):
             return False
         end = operand.end()
     return bool(_VALUE_END.match(text, end) or _PATH_AFTER.match(text, end))
+
+
+def _port(text: str, code: str, whole: bool = False) -> bool:
+    """Whether `code` (a substitution's text with `whole`, else a `+` operand already read
+    by `_PORT_OPERAND`) is a port: `_PORT_CODE`, with every name in it given only digits or
+    code in the file (`_holds_text`)."""
+    if whole and not _PORT_CODE.fullmatch(code):
+        return False
+    names = {n for n in _NAMES.findall(code) if n not in _CODE_WORDS and not n.isdigit()}
+    return not any(_holds_text(text, name) for name in names)
+
+
+def _holds_text(text: str, name: str) -> bool:
+    """Whether the file gives `name` (as a variable, a property or a member) a string that
+    is not a port's digits, or a value with `@` or a character code in it, or more values
+    than `MAX_PORT_BINDINGS`."""
+    pattern = re.compile(
+        r"(?<![\w$])" + re.escape(name) + r"\s*(?::|=(?![=>]))\s*(?P<value>[^;,\n]{0,200})"
+    )
+    for count, found in enumerate(pattern.finditer(text)):
+        if count >= MAX_PORT_BINDINGS:
+            return True
+        value = found.group("value").strip()
+        if value[:1] in ("'", '"', "`") and not re.match(r"([\"'`])\d{0,5}\1", value):
+            return True
+        if "@" in value or "fromCharCode" in value or "\\x40" in value or "\\u0040" in value:
+            return True
+    return False
 
 
 def _literal_end(text: str, at: int, quote: str) -> int | None:

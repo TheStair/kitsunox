@@ -266,3 +266,31 @@ Tests bound time loosely (seconds) and memory with `tracemalloc`, against the re
 Not measured on live data (the fix loop runs no replay). Details:
 [stages/ast.md](../stages/ast.md#review-round-2-of-the-fix-loop-2026-12-24),
 [stages/static.md](../stages/static.md#review-round-2-of-the-fix-loop-2026-12-24).
+
+## Addendum (2026-12-24, review round 3 of the fix loop): round 2's caps, costs and names
+
+A review of round 2's fixes found this decision's failures once more:
+
+- **Costs.** `_Mentions` resolved every mention per call (quadratic in functions of one
+  name), `taint._mentions` searched the file per option name, `ExportReach` built a `Folder`
+  per `require(x)` (24 s for 4,000), `funnel._built_reads` re-read overlapping matches, and
+  `self-publish`'s lexemes backtracked over an unterminated string (minutes for 100,000
+  quotes). Each is linear now: memoised nodes, the shared word index, one `Folder` per file,
+  in-order scanning, possessive lexemes.
+- **A cap that read as "run".** Past `MAX_MENTIONS` a name read as handed to the root, so
+  every function of a common name in a large bundle ran (noise). Mentions are now read lazily
+  until enough sites are found; only the search caps still read conservatively.
+- **Names decided again.** Round 2 decided headers by places, but a place it didn't know read
+  as "no body", and `setHeaders` counted by name. Every use must now be known to send
+  nothing or to be a header; an unknown place is a body. Wrapping calls (`connect`, `lazy`,
+  `freeze`) counted by name anywhere; they count now only in a page and from their library.
+  A loopback port, a `--prefix` substitution and a `location=` line in text are now read by
+  what they hold or where they run, not their shape.
+- **Too deep or too large reads conservatively:** more than four option arguments, two alias
+  hops for a header, 512 open brackets for a stringify's statement, 64 port bindings and 64
+  `exports` targets all read the way that keeps recall.
+
+Tests bound time loosely (seconds) against the review's inputs. Not measured on live data
+(the fix loop runs no replay). Details:
+[stages/ast.md](../stages/ast.md#review-round-3-of-the-fix-loop-2026-12-24),
+[stages/static.md](../stages/static.md#review-round-3-of-the-fix-loop-2026-12-24).

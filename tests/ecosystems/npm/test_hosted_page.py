@@ -120,9 +120,9 @@ def test_html_entries() -> None:
 
 
 def test_version_2() -> None:
-    assert HtmlRedirector.version == 6
+    assert HtmlRedirector.version == 7
     (finding,) = HtmlRedirector().evaluate_artifact(SNAP, FILES)
-    assert finding.rule_version == 6
+    assert finding.rule_version == 7
     assert "unwanted" not in finding.explanation.lower()
 
 

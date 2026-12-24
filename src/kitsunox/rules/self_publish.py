@@ -217,14 +217,29 @@ _FEED_WINDOW: Final = 300
 _FED_NAME: Final = re.compile(
     r"[,(]\s*(?P<name>[A-Za-z_$][\w$]*)(?:\s*\.\s*[A-Za-z_$][\w$]*){0,4}\s*(?=[,)+(])"
 )
-# Where statements end, outside strings, templates and comments (v5, `_statements`): a `;`, or
-# a block's `{` (after `)`, `=>`, `else`, `try`, `do`, `finally`, a brace or a statement's end).
+# The file's brackets and `;`, outside strings, templates, comments and regular expressions
+# (v5, `_statements`). v6 (review round 3 of the fix loop): a literal that never closes ends
+# at its line's end (a template, a comment: the text's end), read once (possessive: an
+# unterminated `"\"\"\"...` was read again from each escaped quote, quadratic), and a regular
+# expression after an operator or an opening bracket (`.replace(/;/g, "")`) is one lexeme.
 _LEXEME: Final = re.compile(
-    r"\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`|//[^\n]*|/\*.*?(?:\*/|\Z)"
-    r"|(?P<end>;)|(?P<block>(?:\)|=>|\belse|\btry|\bdo|\bfinally|[{};])\s*\{)",
+    r"\"(?:[^\"\\\n]|\\.)*+(?:\"|(?=\n)|\Z)|'(?:[^'\\\n]|\\.)*+(?:'|(?=\n)|\Z)"
+    r"|`(?:[^`\\]|\\.)*+(?:`|\Z)|//[^\n]*+|/\*.*?(?:\*/|\Z)"
+    r"|(?<=[(,=:\[!&|?{};+\-*%~^<>])\s*+/(?![/*])"
+    r"(?:[^/\\\n\[]|\\.|\[(?:[^\]\\\n]|\\.)*+(?:\]|(?=\n)|\Z))*+(?:/|(?=\n)|\Z)"
+    r"|(?P<mark>[;(){}\[\]])",
     re.S,
 )
+# What before a `{` makes it a block or a function's body, not an object (`_opens_block`).
+_BLOCK_WORD: Final = re.compile(r"(?<![\w$.])(?:else|try|do|finally)$")
+_RETURN: Final = re.compile(r"\s*return\b")
+# A name given a function, not what one returns (v6: `const b = e => JSON.stringify(e)`).
+_FUNCTION_VALUE: Final = re.compile(
+    r"(?:async\s*)?(?:function\b|\([^()]{0,200}\)\s*=>|[A-Za-z_$][\w$]*\s*=>)"
+)
 MAX_STATEMENT: Final = 4096  # characters read back from a stringify to its statement's start
+MAX_NESTING: Final = 512  # brackets kept open by `_statements`; deeper ones are counted only
+MAX_RETURNS: Final = 4  # functions a stringify's value is followed out of (`_held_by_fed`)
 # What one `JSON.stringify(X` adds to the targets (review round 1: a path `a$a$...` has a
 # word boundary at every character, and each prefix was kept: 770 MB for a 40 KB file): the
 # boundaries within its first `MAX_TARGET_CHARS` characters, at most `MAX_TARGET_ENDS`, and
@@ -330,15 +345,20 @@ def written_back(text: str) -> Written:
     fed_names = {
         m.group("name") for m in _FED_NAME.finditer(text) if _inside(windows, starts, m.start())
     }
-    names = {m.end(): m.group("name") for m in _ASSIGNED.finditer(text)}
+    names = {
+        m.end(): m.group("name")
+        for m in _ASSIGNED.finditer(text)
+        if not _FUNCTION_VALUE.match(text, m.end())
+    }
     ends = sorted(names)
-    statements: list[int] | None = None
+    statements: _Statements | None = None
     fed: set[int] = set()
-    for call in _STRINGIFY.finditer(text):
+    calls = list(_STRINGIFY.finditer(text))
+    for call in calls:
         if not _inside(windows, starts, call.start()):
             if statements is None:
-                statements = _statements(text)
-            if not _held_by_fed(call.start(), names, ends, fed_names, statements):
+                statements = _statements(text, calls[-1].start() + 1)
+            if not _held_by_fed(text, call.start(), names, ends, fed_names, statements):
                 continue
         fed.add(call.end())
         chain = _TARGET.match(text, call.end())
@@ -380,32 +400,112 @@ def written_back(text: str) -> Written:
     return Written(frozenset(out), frozenset(fed), names, everything)
 
 
-def _statements(text: str) -> list[int]:
-    """Where the file's statements start (`_LEXEME`), in order."""
-    out = [0]
-    for match in _LEXEME.finditer(text):
-        if match.group("end") is not None or match.group("block") is not None:
-            out.append(match.end())
-    return out
+# Where statements start (`_statements`), in order, and for each the statement enclosing the
+# function body it is in and where that body opens (-1, -1 at the top or in a declaration's
+# block): `const data = (() => { return JSON.stringify(pkg); })()` returns its value to
+# `data`.
+_Statements = tuple[list[int], list[tuple[int, int]]]
+
+
+def _opens_block(text: str, at: int) -> bool:
+    """Whether the `{` at `at` opens a block or a function's body: after `)`, `=>`, `else`,
+    `try`, `do`, `finally`, a brace, a `;` or nothing (not an object literal)."""
+    before = text[:at].rstrip()
+    if not before or before[-1] in "){};":
+        return True
+    return before.endswith("=>") or bool(_BLOCK_WORD.search(before[-9:]))
+
+
+class _Frame:
+    """An open bracket of `_statements`: statements (`s`: the file, a block, a function's
+    body), a bracket (`p`) or an object (`o`); the statement frame it is in (`owner`), and for
+    a body where it opened and the start of the statement it opened in."""
+
+    __slots__ = ("enclosing", "kind", "opened", "owner", "start")
+
+    def __init__(
+        self, kind: str, start: int, owner: _Frame | None, opened: int = -1, enclosing: int = -1
+    ) -> None:
+        self.kind = kind
+        self.start = start
+        self.owner: _Frame = owner if owner is not None else self
+        self.opened = opened
+        self.enclosing = enclosing
+
+
+def _statements(text: str, until: int) -> _Statements:
+    """Where the statements of `text` (up to `until`) start, outside strings, comments and
+    regular expressions (`_LEXEME`): after a `;` or at a block's or a function body's `{`,
+    and after a body's `}`, but only where statements are, not inside brackets or an object
+    (v6: `const data = [0].map(() => { ... })` or `(function () { ... })()` is one statement
+    of the file around statements of its function). At most `MAX_NESTING` brackets are kept."""
+    starts, outer = [0], [(-1, -1)]
+    stack = [_Frame("s", 0, None)]
+    hidden = 0
+
+    def begin(frame: _Frame, at: int) -> None:
+        frame.start = at
+        starts.append(at)
+        outer.append((frame.enclosing, frame.opened))
+
+    for match in _LEXEME.finditer(text, 0, until):
+        mark = match.group("mark")
+        if mark is None:
+            continue
+        frame = stack[-1]
+        if mark == ";":
+            if frame.kind == "s":
+                begin(frame, match.end())
+        elif mark in "([{":
+            if len(stack) >= MAX_NESTING:
+                hidden += 1
+            elif mark == "{" and _opens_block(text, match.start()):
+                body = _Frame("s", 0, None, match.start(), frame.owner.start)
+                stack.append(body)
+                begin(body, match.end())
+            else:
+                stack.append(_Frame("p" if mark != "{" else "o", 0, frame.owner))
+        elif hidden:
+            hidden -= 1
+        elif len(stack) > 1:
+            closed = stack.pop()
+            if mark == "}" and closed.kind == "s" and stack[-1].kind == "s":
+                begin(stack[-1], match.end())
+    return starts, outer
 
 
 def _held_by_fed(
+    text: str,
     at: int,
     names: dict[int, str],
     ends: list[int],
     fed_names: set[str],
-    statements: list[int],
+    statements: _Statements,
 ) -> bool:
     """The `JSON.stringify(` at `at` is in a statement that gives a value to a name a write
     is given (`fed_names`): any `name =` (or `name +=`) from the statement's start
     (`_statements`, at most `MAX_STATEMENT` characters back) to it. v4 (review round 1) read
     only the nearest `name =` before it, within 300 characters and with no `;` in the raw
     text between (review round 2: `+=`, a `;` in a string, padding, a nested assignment or a
-    default parameter cut the tie)."""
-    begin = max(statements[bisect.bisect_right(statements, at) - 1], at - MAX_STATEMENT)
-    first = bisect.bisect_left(ends, begin)
-    last = bisect.bisect_right(ends, at)
-    return any(names[end] in fed_names for end in ends[first:last])
+    default parameter cut the tie). v6 (review round 3): a stringify a function's `return`
+    gives back is also in the statement around that function, up to where its body opens
+    (`const data = (function () { return JSON.stringify(pkg); })()`, `[0].map(() => {
+    return ... })`), `MAX_RETURNS` functions out; a name given a function (`const b = e =>
+    JSON.stringify(e)`) holds no stringify (`_FUNCTION_VALUE`)."""
+    starts, outer = statements
+    index = bisect.bisect_right(starts, at) - 1
+    begin, stop = starts[index], at
+    for _ in range(MAX_RETURNS):
+        first = bisect.bisect_left(ends, max(begin, stop - MAX_STATEMENT))
+        last = bisect.bisect_right(ends, stop)
+        if any(names[end] in fed_names for end in ends[first:last]):
+            return True
+        enclosing, opened = outer[index]
+        if enclosing < 0 or not _RETURN.match(text, begin):
+            return False
+        index = bisect.bisect_right(starts, enclosing) - 1
+        begin, stop = starts[index], opened
+    return False
 
 
 class SelfPublish:
@@ -428,7 +528,12 @@ class SelfPublish:
     # v5 (review round 2 of the fix loop): the stringify's whole statement ties it (any
     # `name =` or `name +=` there to a name the write is given, by statements outside strings
     # and comments), and a name handed to the write as a call (`parts.join("")`) is given.
-    version: ClassVar[int] = 5
+    # v6 (review round 3 of the fix loop): statements are read by brackets (a function body
+    # inside an expression is not a statement of the file, a `return` gives its value to the
+    # statement around the function), regular expressions are skipped, an unterminated
+    # literal is read once (no quadratic lexing), and a name given a function (`const b = e
+    # => JSON.stringify(e)`, a minifier's helper) holds no stringify.
+    version: ClassVar[int] = 6
     severity: ClassVar[Severity] = Severity.MEDIUM
     weight: ClassVar[float] = 3.0
     title: ClassVar[str] = "Renames or re-versions its own package and publishes it"

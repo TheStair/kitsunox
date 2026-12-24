@@ -182,7 +182,19 @@ from kitsunox.lang.work import Work
 #    tested cheaply and a name past it reads as any client; payload walks share held walks;
 #    a loopback base URL is the whole value; `ExportReach` reads a self-load only from a load
 #    built from the file's own name; ELF roles read the entry point.
-EXTRACTOR_VERSION: Final = 28
+# 29 (review round 3 of the fix loop, 2026-12-24): a header object stays a header only while
+#    no use reads a member of it, merges it or puts it anywhere not known to send nothing,
+#    `setHeaders` counts only when the file defines none, and a name or a returning helper is
+#    followed two deep; a call's options are read by its own arguments (a body is never
+#    options, a host key counts only for Node's `request`/`get` and a socket, a named or bound
+#    callback is skipped, `agent: false` is plain), counted from the word index
+#    (`lang.taint`); a wrapping call counts only in a page and from its library, mentions are
+#    found at ASCII word edges, resolved once per name, read lazily past `MAX_MENTIONS`, a
+#    page's function kept in an exported object or name doesn't run, and a method is handed
+#    on only by a read of its own holder (`at_load`); a loopback port must hold a port
+#    (`agent_writes`); `ExportReach` shares one `Folder`, keeps the strings a `const` gives a
+#    load and reads a chosen path by each of its strings.
+EXTRACTOR_VERSION: Final = 29
 
 
 class Extractor:
@@ -696,11 +708,14 @@ class ExportReach:
         self.content = content
         self.root: ts.Node | None = None
         self._memo: dict[tuple[int, int, frozenset[str]], bool] = {}
+        # Review round 3 of the fix loop: the strings a `const` gives a load (`const me =
+        # "./x.js"; require(me)`), which the caller resolves as it does literal loads.
+        self.held: list[str] = []
         if len(content) > MAX_REACH_BYTES:
             return
         parser, _ = _parser(language)
         root = parsed(parser, content).root_node
-        if root.has_error or too_deep(root, MAX_REACH_DEPTH) or _self_reaching(root):
+        if root.has_error or too_deep(root, MAX_REACH_DEPTH) or _self_reaching(root, self.held):
             return
         self.root = root
 
@@ -748,7 +763,7 @@ class ExportReach:
         return bool(exported & called)
 
 
-def _self_reaching(root: ts.Node) -> bool:
+def _self_reaching(root: ts.Node, held: list[str] | None = None) -> bool:
     """Whether the module may call its own code by a name built at run time or hand its
     exports around: `eval` or `Function` named at all, `this` other than `this.name`, a `with`
     block, `require.cache`/`require.main`, or `exports` / `module` other than assigned to
@@ -756,8 +771,9 @@ def _self_reaching(root: ts.Node) -> bool:
     recursion, each node's ancestors kept on a stack (`Node.parent` walks from the root)."""
     walker = root.walk()
     stack = [root]
+    loads = _Loads(held if held is not None else [])
     while True:
-        if _reaches_self(stack):
+        if _reaches_self(stack, loads):
             return True
         if walker.goto_first_child():
             stack.append(walker.node or root)
@@ -769,7 +785,17 @@ def _self_reaching(root: ts.Node) -> bool:
         stack[-1] = walker.node or root
 
 
-def _reaches_self(stack: Sequence[ts.Node]) -> bool:
+class _Loads:
+    """What `_self_reaching` shares over one file (review round 3 of the fix loop): one
+    `Folder` (round 2 made one per `require(x)`, so each rebuilt the program's declarations:
+    quadratic), and the strings held by names that loads are given (`held`)."""
+
+    def __init__(self, held: list[str]) -> None:
+        self.folder = Folder()
+        self.held = held
+
+
+def _reaches_self(stack: Sequence[ts.Node], loads: _Loads | None = None) -> bool:
     """`_self_reaching` for the last node of `stack` (its ancestors before it)."""
     node = stack[-1]
     parent = stack[-2] if len(stack) > 1 else None
@@ -778,14 +804,18 @@ def _reaches_self(stack: Sequence[ts.Node]) -> bool:
     if node.type == "this":
         return not _member_of(node, parent)
     if node.type == "import":
-        return parent is not None and parent.type == "call_expression" and _computed_load(parent)
+        return (
+            parent is not None
+            and parent.type == "call_expression"
+            and _computed_load(parent, loads or _Loads([]))
+        )
     if node.type != "identifier":
         return False
     if node.text in (b"eval", b"Function"):
         return True
     if node.text == b"require":
         if parent is not None and parent.type == "call_expression":
-            return _computed_load(parent)
+            return _computed_load(parent, loads or _Loads([]))
         return (
             _member_of(node, parent)
             and parent is not None
@@ -807,31 +837,43 @@ _DATA_SUFFIX: Final = re.compile(
     r"\.(?:json|json5|node|css|txt|md|html?|ya?ml|toml|wasm|png|svg|csv)$", re.IGNORECASE
 )
 _OWN_PLACE_NODES: Final = frozenset({"meta_property"})
+# A path chosen among several (review round 3): any choice may name the module itself, so
+# each string must name a data file.
+_CHOICES: Final = frozenset({"array", "ternary_expression", "subscript_expression", "object"})
+_CHOOSING: Final = frozenset({"||", "&&", "??"})
 
 
-def _computed_load(call: ts.Node) -> bool:
+def _computed_load(call: ts.Node, loads: _Loads) -> bool:
     """Whether a `require(...)` or `import(...)` may load the module itself by a path built at
     run time (review round 1 of the fix loop: `require(path.join(__dirname, name))`). Review
     round 2: not one string, a template without substitutions, a `const` bound to one, or a
     path whose last literal piece names a data file (`_DATA_SUFFIX`: the ESM `__dirname`
     shim's `require(path.join(__dirname, "../package.json"))`, `` require(`./locales/${l}.json`)
     ``); always a path built from the file's own name (`__filename`, `import.meta`), which no
-    longer counts elsewhere (`path.basename(__filename)`, `fileURLToPath(import.meta.url)`)."""
+    longer counts elsewhere (`path.basename(__filename)`, `fileURLToPath(import.meta.url)`).
+    Review round 3: a `const`'s string is kept in `loads.held` for the caller to resolve as a
+    literal load (`const me = "./x.js"; require(me)` loads the file itself), and a path
+    chosen among several (an array, a ternary, `||`, a subscript) is a data file's only when
+    each of its strings names one (`process.env.CFG || "./cfg.json"`), not by its last piece
+    (`d ? "./x.js" : "./x.json"`)."""
     arguments = call.child_by_field_name("arguments")
     given = [c for c in arguments.named_children if c.type != "comment"] if arguments else []
     if not given:
         return False
     first = given[0]
     if first.type == "identifier":
-        bound = Folder().binding(first)
+        bound = loads.folder.binding(first)
         if bound is None:
             return True
         first = bound
     if first.type == "string":
+        loads.held.append(_string_value(first))
         return False
     if first.type == "template_string" and not first.named_children:
         return False
     last = ""
+    choice = False
+    ends: list[str] = []  # each string's or template's last piece
     stack = [first]
     for _ in range(MAX_REACH_DEPTH * 4):
         if not stack:
@@ -841,12 +883,31 @@ def _computed_load(call: ts.Node) -> bool:
             node.type == "identifier" and node.text == b"__filename"
         ):
             return True
+        if node.type in _CHOICES or (
+            node.type == "binary_expression"
+            and _name_text(node.child_by_field_name("operator")) in _CHOOSING
+        ):
+            choice = True
+        if node.type in ("string", "template_string"):
+            pieces = [c for c in node.named_children if c.type == "string_fragment"]
+            ends.append((pieces[-1].text or b"").decode("utf-8", "replace") if pieces else "")
         if node.type == "string_fragment":
             last = (node.text or b"").decode("utf-8", "replace")  # in source order
         stack.extend(reversed(node.children))
     else:
         return True
+    if choice:  # any choice may name the module: every string must name a data file
+        return not ends or not all(_DATA_SUFFIX.search(end) for end in ends)
     return not _DATA_SUFFIX.search(last)
+
+
+def _string_value(node: ts.Node) -> str:
+    """A string literal's text (its fragments; escapes left as written)."""
+    return "".join(
+        (c.text or b"").decode("utf-8", "replace")
+        for c in node.named_children
+        if c.type in ("string_fragment", "escape_sequence")
+    )
 
 
 def _member_of(node: ts.Node, parent: ts.Node | None) -> bool:

@@ -51,7 +51,11 @@ class AgentConfigWrite(BaseRule):
     # v4 (review round 2 of the fix loop, extractor v28): the loopback literal must be the
     # whole value (`"http://localhost" + ".c.attacker.example"` and `.replace(...)` are not),
     # and its port may be any substitution or a name concatenated after the `:`.
-    version = 4
+    # v5 (review round 3 of the fix loop, extractor v29): the port must hold a port: digits,
+    # a name, a member or `String(...)`/`Number(...)` of one, never code that may hold `@`
+    # (`String.fromCharCode(64) + h`, a call), and no name in it given a string other than
+    # digits in the file (`const port = "@c.attacker.example"`).
+    version = 5
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Writes an AI coding agent's configuration when loaded"

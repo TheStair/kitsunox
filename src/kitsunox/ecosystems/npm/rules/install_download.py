@@ -625,25 +625,109 @@ def _once[T](test: Callable[[], T]) -> Callable[[], T]:
     return once
 
 
+MAX_EXPORT_TARGETS: Final = 64  # targets read from a manifest's `exports` for one subpath
+
+
 class _Own:
     """The package's own name and main file (review round 2 of the fix loop): during its own
     install `require("kx/bin/x.js")` loads the package's `bin/x.js` (`node_modules/kx`), and
-    `require("kx")` its `main`."""
+    `require("kx")` its `main`. Review round 3: through the manifest's `exports` first, as
+    Node resolves a load by the package's own name (`"./spaces": "./bin/spaces.js"`, a
+    string, conditions, `./*` patterns): every condition's target counts."""
 
     def __init__(self, manifest: Mapping[str, object], name: str) -> None:
         main = manifest.get("main")
         self.name = name
         self.main = main if isinstance(main, str) and main else "index.js"
+        self.exports = manifest.get("exports")
 
-    def resolve(self, importer: str, specifier: str, files: Mapping[str, bytes]) -> str | None:
-        """The package file a load's specifier names: relative (`install.resolve`) or by the
-        package's own name."""
+    def targets(
+        self, importer: str, specifier: str, files: Mapping[str, bytes]
+    ) -> frozenset[str] | None:
+        """The package files a load's specifier may name (`resolve` for a relative one), or
+        None when the manifest's `exports` can't be read for it."""
         if specifier.startswith("."):
-            return resolve(importer, specifier, files)
+            found = resolve(importer, specifier, files)
+            return frozenset({found}) if found is not None else frozenset()
         if not self.name or not (specifier == self.name or specifier.startswith(self.name + "/")):
+            return frozenset()
+        rest = specifier[len(self.name) :].lstrip("/")
+        out: set[str] = set()
+        if self.exports is not None:
+            mapped = _export_targets(self.exports, "./" + rest if rest else ".")
+            if mapped is None:
+                return None
+            out |= {f for t in mapped if (f := resolve("package.json", t, files)) is not None}
+        direct = resolve("package.json", "./" + (rest or self.main), files)
+        return frozenset(out | ({direct} if direct is not None else set()))
+
+    def loads(self, importer: str, specifier: str, files: Mapping[str, bytes], path: str) -> bool:
+        """Whether the specifier may load `path` (any file when `exports` can't be read)."""
+        found = self.targets(importer, specifier, files)
+        return found is None or path in found
+
+
+def _export_targets(exports: object, subpath: str) -> list[str] | None:
+    """The targets a manifest's `exports` gives a subpath (`.`, `./spaces`): a string; a map
+    of subpaths (with one `*` pattern each); conditions, all of them; arrays, all of them.
+    None when it can't be read (another type, too many targets)."""
+    if (
+        isinstance(exports, dict)
+        and exports
+        and all(isinstance(k, str) and k.startswith(".") for k in exports)
+    ):
+        chosen: list[object] = []
+        for key, value in exports.items():
+            if key == subpath:
+                chosen.append(value)
+            elif key.count("*") == 1:
+                head, tail = key.split("*")
+                fits = len(subpath) >= len(head) + len(tail)
+                if fits and subpath.startswith(head) and subpath.endswith(tail):
+                    middle = subpath[len(head) : len(subpath) - len(tail)]
+                    chosen.append(_substituted(value, middle))
+        found: list[str] = []
+        for value in chosen:
+            leaves = _leaves(value)
+            if leaves is None:
+                return None
+            found += leaves
+        return found
+    if subpath != ".":
+        return [] if isinstance(exports, (str, dict, list)) else None
+    return _leaves(exports)
+
+
+def _substituted(value: object, middle: str) -> object:
+    if isinstance(value, str):
+        return value.replace("*", middle)
+    if isinstance(value, list):
+        return [_substituted(v, middle) for v in value[:MAX_EXPORT_TARGETS]]
+    if isinstance(value, dict):
+        return {k: _substituted(v, middle) for k, v in list(value.items())[:MAX_EXPORT_TARGETS]}
+    return value
+
+
+def _leaves(value: object) -> list[str] | None:
+    """Every string target in a conditions object or array (`null` names none), at most
+    `MAX_EXPORT_TARGETS`; None for anything else or more."""
+    out: list[str] = []
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if current is None:
+            continue
+        if isinstance(current, str):
+            out.append(current)
+        elif isinstance(current, list):
+            stack.extend(current)
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        else:
             return None
-        rest = specifier[len(self.name) :].lstrip("/") or self.main
-        return resolve("package.json", "./" + rest, files)
+        if len(out) + len(stack) > MAX_EXPORT_TARGETS:
+            return None
+    return out
 
 
 def _called(
@@ -686,9 +770,12 @@ def _reach(
     if len(text.encode("utf-8")) != len(data):
         return None
     owner = own or _Own({}, "")
-    if any(owner.resolve(path, s, install_files) == path for s in load_specifiers(data, language)):
+    if any(owner.loads(path, s, install_files, path) for s in load_specifiers(data, language)):
         return None
-    return ExportReach(data, language)
+    found = ExportReach(data, language)
+    if any(owner.loads(path, s, install_files, path) for s in found.held):
+        return None  # review round 3: `const me = "./x.js"; require(me)`
+    return found
 
 
 def called_into(path: str, install_files: Mapping[str, bytes], texts: Mapping[str, str]) -> bool:
@@ -719,11 +806,13 @@ def called_exports(
         language = "javascript" if virtual_path(importer) else language_for(importer)
         if importer == path or language is None:
             continue
-        specifiers = [
-            s
-            for s in load_specifiers(data, language)
-            if owner.resolve(importer, s, install_files) == path
-        ]
+        specifiers = []
+        for specifier in load_specifiers(data, language):
+            targets = owner.targets(importer, specifier, install_files)
+            if targets is None:
+                return None  # review round 3: `exports` that can't be read
+            if path in targets:
+                specifiers.append(specifier)
         text = texts.get(importer) or data.decode("utf-8", "replace")
         for specifier in specifiers:
             found = _called_names(text, specifier)
@@ -1401,10 +1490,18 @@ class InstallDownload(BaseRule):
     reads `__filename`, `import.meta` or a built path of a data file (`../package.json`,
     `` `./locales/${l}.json` ``) as a self-load, only a load built from the file's own name;
     and the install fingerprint is v9 (data files beside an install file that reads a path
-    built at run time there, `funnel._built_reads`)."""
+    built at run time there, `funnel._built_reads`).
+
+    v19 (review round 3 of the fix loop, extractor v29): a load by the package's own name
+    resolves through the manifest's `exports` (a string, a subpath map, conditions, `./*`
+    patterns; every condition's target), so `require("kx/spaces").stop()` with `"./spaces":
+    "./bin/spaces.js"` calls `stop`, and `exports` that can't be read count every export;
+    `ExportReach` reads a self-load through a `const` (`const me = "./spaces.js";
+    require(me)`) and a path chosen among several (`d ? "./x.js" : "./x.json"`) by each of
+    its strings; and the install fingerprint is v10 (`funnel._built_reads`)."""
 
     id = "npm.install-download"
-    version = 18
+    version = 19
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"

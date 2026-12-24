@@ -165,8 +165,9 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # `static.unanalysed` finding (`core.guard`); 8 (fix loop F7, 2026-12-24): `install_fingerprint`
 # v6; 9 (fix loop F8, 2026-12-24): `install_fingerprint` v7; 10 (review round 1 of the fix
 # loop, 2026-12-24): `install_fingerprint` v8; 11 (review round 2 of the fix loop,
-# 2026-12-24): `install_fingerprint` v9.
-GATES_VERSION: Final = 11
+# 2026-12-24): `install_fingerprint` v9; 12 (review round 3 of the fix loop, 2026-12-24):
+# `install_fingerprint` v10.
+GATES_VERSION: Final = 12
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -370,7 +371,13 @@ InstallSources = Callable[[Tree], Mapping[str, bytes]]
 # `[...].join("")`, `"pay".concat(...)`, `"pay" + e + ...`), or a listing of the install file's
 # own directory in a file that reads such a path; a listing alone (`readdirSync(bin)` then
 # `chmod`, a bundle's helper, `require("glob")`) no longer counts every data file beside it.
-FINGERPRINT_VERSION: Final = 9
+# 10 (review round 3 of the fix loop, 2026-12-24): a built read's path held in a name the file
+# declares is read through it, the fixed head after its place names the directory whose data
+# files count (`path.join(__dirname, "templates", n)`: `templates/`), a template's
+# `${__dirname}` is fixed, a file read with no place in its path counts the install file's
+# directory when the file names its place anywhere, a relative one the package root's; reads
+# and listings are read one after another, comments left out (`_built_reads`).
+FINGERPRINT_VERSION: Final = 10
 # package.json fields left out of the fingerprint although install code may read them: ones
 # nearly every release changes and that can't name a download source (the version a download
 # URL is built from is the release's own; dependencies are registry packages, other rules'),
@@ -431,8 +438,8 @@ _PIECE: Final = re.compile(r""""([^"\n]*+)"|'([^'\n]*+)'""")
 # A read or a load of a file by its path (v9, `_built_reads`), and a listing of a directory: the
 # first argument is read up to its end.
 _READS: Final = re.compile(
-    r"(?<![\w$])(?:readFile(?:Sync)?|createReadStream|read[Jj](?:son|SON)(?:Sync)?|copyFile(?:Sync)?"
-    r"|cpSync|require|import)\s*\("
+    r"(?<![\w$])(?:(?P<load>require|import)|readFile(?:Sync)?|createReadStream"
+    r"|read[Jj](?:son|SON)(?:Sync)?|copyFile(?:Sync)?|cpSync)\s*\("
 )
 _LISTS: Final = re.compile(
     r"(?<![\w$])(?:readdir|opendir|glob|globSync|readdirSync|opendirSync)\s*\("
@@ -444,24 +451,53 @@ _FIXED_PIECE: Final = re.compile(
     r"""(?:url|dirname|filename)|process\s*\.\s*cwd|(?:path\s*\.\s*)?(?:join|resolve|dirname)"""
     r"""|fileURLToPath|new\s+URL)\b|[\s(),+]"""
 )
-_OWN_PLACE: Final = re.compile(r"\b(?:__dirname|__filename|import\s*\.\s*meta)\b")
+# The file's own place (`__dirname`, `import.meta`) or npm's working directory, the package's
+# root (`process.cwd()`), as a path starts from it (v10).
+_PLACE: Final = re.compile(
+    r"\b(?:(?P<own>__dirname|__filename|import\s*\.\s*meta(?:\s*\.\s*(?:url|dirname|filename))?)"
+    r"|(?P<root>process\s*\.\s*cwd\s*\(\s*\)))"
+)
+# A substitution of the file's own place in a template is a fixed piece (v10, review round 3:
+# `${__dirname}/index.js` is no path built at run time).
+_PLACE_SUBSTITUTION: Final = re.compile(
+    r"\$\{\s*(?:__dirname|__filename|import\s*\.\s*meta\s*\.\s*(?:url|dirname|filename)"
+    r"|process\s*\.\s*cwd\s*\(\s*\))\s*\}"
+)
 _OWN_DIRECTORY: Final = re.compile(
     r"""\s*(?:__dirname|["'`]\.?/?["'`]|process\s*\.\s*cwd\s*\(\s*\))\s*[,)]"""
 )
+# A path's fixed head, after its place (`_head`): literals, `,` (a join's `/`) and `+`.
+_HEAD_TOKEN: Final = re.compile(
+    r""""([^"\n]*+)"|'([^'\n]*+)'|`([^`$]*+)(\$\{|`)|(,)|([+\s]+)|(\))"""
+)
+_NAME: Final = re.compile(r"[A-Za-z_$][\w$]*")
 MAX_ARGUMENT_CHARS: Final = 400
+MAX_NAME_HOPS: Final = 2  # names a read's path is followed through to its value (`_value_of`)
 
 
-def _first_argument(text: str, at: int) -> str:
+def _first_argument(text: str, at: int) -> tuple[str, int]:
     """The text of a call's first argument, from just after its `(` (at most
-    `MAX_ARGUMENT_CHARS`): up to the comma or parenthesis that ends it, outside strings."""
-    depth, index, quote = 0, at, ""
-    end = min(len(text), at + MAX_ARGUMENT_CHARS)
-    while index < end:
+    `MAX_ARGUMENT_CHARS` outside comments), and where it ends: up to the comma or
+    parenthesis that ends it, outside strings. Comments are left out (v10: a 400-character
+    comment hid the path after it)."""
+    depth, index, quote, kept = 0, at, "", 0
+    out: list[str] = []
+    while index < len(text) and kept < MAX_ARGUMENT_CHARS:
         char = text[index]
+        if not quote and text.startswith("/*", index):
+            close = text.find("*/", index + 2)
+            index = len(text) if close < 0 else close + 2
+            continue
+        if not quote and text.startswith("//", index):
+            close = text.find("\n", index)
+            index = len(text) if close < 0 else close
+            continue
         if quote:
             if char == "\\":
-                index += 1
-            elif char == quote:
+                out.append(text[index : index + 2])
+                index, kept = index + 2, kept + 2
+                continue
+            if char == quote:
                 quote = ""
         elif char in "\"'`":
             quote = char
@@ -473,33 +509,118 @@ def _first_argument(text: str, at: int) -> str:
             depth -= 1
         elif char == "," and depth == 0:
             break
-        index += 1
-    return text[at:index]
+        out.append(char)
+        index, kept = index + 1, kept + 1
+    return "".join(out), index
 
 
-def _built_reads(code: str) -> bool:
-    """Whether install code reads or loads a file beside it by a path built at run time (v9):
-    a read's first argument names its own place (`__dirname`, `import.meta`) and holds
-    anything but literals without substitutions and the calls that join them, or the code
-    lists its own directory (`readdirSync(__dirname)`, `"."`) or one a name holds
-    (`readdirSync(dir)`), and reads any built path. A listing of a fixed other directory
-    (`path.join(__dirname, "..", "bin")`) doesn't count."""
-    built = own = False
-    for call in _READS.finditer(code):
-        argument = _first_argument(code, call.end())
+def _value_of(code: str, argument: str) -> str:
+    """A read's path, with a name the file declares followed to its value (v10: `const file =
+    path.join(__dirname, n); readFileSync(file)`), `MAX_NAME_HOPS` deep."""
+    for _ in range(MAX_NAME_HOPS):
+        name = argument.strip()
+        if not _NAME.fullmatch(name):
+            break
+        found = re.search(
+            r"(?<![\w$.])(?:const|let|var)\s+" + re.escape(name) + r"\s*=(?![=>])", code
+        )
+        if found is None:
+            break
+        argument, _ = _first_argument(code, found.end())
+    return argument
+
+
+def _head(argument: str, at: int) -> str:
+    """The directory a path's fixed head names after its place at `at` (`_PLACE`'s end):
+    `path.join(__dirname, "templates", n)` gives `templates`, `` `${__dirname}/../x/${n}` ``
+    `../x`, `__dirname + "/" + n` or `path.join(__dirname, n)` nothing."""
+    head = ""
+    if argument[at:].startswith("}"):
+        at += 1  # a template's `${__dirname}`
+    while (token := _HEAD_TOKEN.match(argument, at)) is not None:
+        double, single, template, opened, comma, _, closing = token.groups()
+        if closing is not None:
+            break
+        if comma is not None:
+            head += "/"
+        elif template is not None:
+            head += template
+            if opened == "${":
+                break
+        elif double is not None or single is not None:
+            head += double if double is not None else (single or "")
+        at = token.end()
+    return head.rsplit("/", 1)[0].strip("/") if "/" in head else ""
+
+
+def _built_reads(code: str) -> set[tuple[str, str]]:
+    """The directories install code reads or loads files in by a path built at run time
+    (v9), as (`own` for the install file's directory or `root` for the package's, a path
+    from there): a read's first argument holds anything but literals and the calls that join
+    them. v9 counted only a path whose own text names its place (`__dirname`, `import.meta`).
+    v10 (review round 3 of the fix loop): a path held in a name the file declares is read
+    through it (`_value_of`); its fixed head after its place names the directory
+    (`path.join(__dirname, "templates", n)`: `templates`, not every file beside it); a
+    template's `${__dirname}` is fixed; a file read with no place in its path is in the
+    install file's directory when the file names its place anywhere (`const here =
+    __dirname`), and a relative one in the package's root, where npm runs install scripts
+    (`` readFileSync(`dist/${n}.dat`) ``). A listing of its own directory (`readdirSync(
+    __dirname)`, `"."`) or of one a name holds in a file that reads any built path counts its
+    own directory. Matches are read one after another (a match inside another's argument,
+    `require(require(...`, is skipped: about 50 steps per byte before)."""
+    out: set[tuple[str, str]] = set()
+    named = _PLACE.search(code) is not None
+    built = False
+    at = 0
+    while (call := _READS.search(code, at)) is not None:
+        raw, at = _first_argument(code, call.end())
+        argument = _PLACE_SUBSTITUTION.sub("", raw)
         if not _FIXED_PIECE.sub("", argument):
             continue
+        value = _value_of(code, argument)
+        place = _PLACE.search(value)
+        if place is not None:
+            built = True
+            fixed = _PLACE_SUBSTITUTION.sub("", value)
+            if not _FIXED_PIECE.sub("", fixed):
+                continue  # a name holding a fixed path
+            out.add(("root" if place.group("root") else "own", _head(value, place.end())))
+            continue
         built = True
-        if _OWN_PLACE.search(argument):
-            own = True
+        loads = call.group("load") is not None
+        literal = re.match(r"""\s*[`"']([^`"'$\n]*)""", value)
+        if literal is not None and not literal.group(1).startswith("/"):
+            head = literal.group(1)
+            where = head.rsplit("/", 1)[0] if "/" in head else ""
+            out.add(("own" if loads else "root", where))
+        elif named and not loads:
+            out.add(("own", ""))
+    if not built:
+        return out
+    at = 0
+    while (listing := _LISTS.search(code, at)) is not None:
+        argument, at = _first_argument(code, listing.end())
+        if _OWN_DIRECTORY.match(code, listing.end()) or _FIXED_PIECE.sub("", argument).strip():
+            out.add(("own", ""))
             break
-    if own:
-        return True
-    return built and any(
-        _OWN_DIRECTORY.match(code, m.end())
-        or _FIXED_PIECE.sub("", _first_argument(code, m.end())).strip()
-        for m in _LISTS.finditer(code)
-    )
+    return out
+
+
+def _directory(install: str, base: str, relative: str) -> str | None:
+    """The package path of a directory `_built_reads` gives for the install file `install`,
+    or None outside the package."""
+    start = (install.rsplit("/", 1)[0] if "/" in install else "") if base == "own" else ""
+    parts: list[str] = [p for p in start.split("/") if p]
+    for part in relative.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(part)
+    return "/".join(parts)
 
 
 def install_inputs(
@@ -546,9 +667,10 @@ def _inputs(
             spelled = "".join(a or b for a, b in _PIECE.findall(pieces.group(0)))
             names.update(_path_names(spelled))
     listing = {
-        path.rsplit("/", 1)[0] if "/" in path else ""
+        directory
         for path, chunk in zip(found, code, strict=True)
-        if _built_reads(chunk)
+        for base, relative in _built_reads(chunk)
+        if (directory := _directory(path, base, relative)) is not None
     }
     programs = {n.lower() for n in names if n.lower().endswith(_PROGRAM_SUFFIXES)}
     texts = code + commands

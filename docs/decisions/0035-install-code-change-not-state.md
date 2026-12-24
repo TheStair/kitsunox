@@ -515,3 +515,41 @@ Not measured on live data (the fix loop runs no replay). Fingerprint v9 can name
 than v8 for listing-only install code (round2-20, intended) and more for built reads
 (round2-7). round2-18 and round2-21 only remove findings, and the rest only add. Details:
 [stages/ast.md](../stages/ast.md#review-round-2-of-the-fix-loop-2026-12-24).
+
+## Addendum 2026-12-24: Review round 3 of the fix loop (fingerprint v10, `npm.install-download` v19, `code.download-exec` v5)
+
+A review of round 2 found more of the same in its install-code changes:
+
+- **Fingerprint v10 (round3-7, round3-15, round3-20).** v9 read only a path written in the
+  read's own call, so a path held in a name (`const p = path.join(__dirname, "pay.dat")`), a
+  relative literal (`"./pay.dat"`, read from the package root where a hook runs) and
+  `` `${__dirname}/pay.dat` `` were still "unchanged". It also named every data file beside
+  the install file for any built read, a fixed `path.join(__dirname, "..", "package.json")`
+  included, and re-read overlapping matches.
+
+  Options considered:
+  - Every data file in the package for any read. Rejected: U9-6's volume.
+  - Reading a path's value through names and templates, and naming only the directory its
+    fixed head reaches.
+
+  **Decision:** the second. A built read names the data files of the directory its path's
+  fixed head reaches (`templates/`, the root for `..`, the file's own for `__dirname`), a
+  name the file declares is read through (two deep), a relative literal is the package
+  root's, and a fully fixed path names its one file. Reads are scanned once, in order.
+  `GATES_VERSION` 12. Known limits: a path from a function's parameter, `process.argv` or the
+  environment.
+- **Self-loads and own-name loads (round3-9, round3-10).** A self-load through a `const`
+  (`const me = "./spaces.js"; require(me)`) or a path chosen among several, one of which
+  names a data file, now reaches every export; a chosen path is a data file's only when each
+  of its strings is. `_Own` resolves an own-name load through the manifest's `exports`
+  (strings, subpath maps, conditions, arrays, `*` patterns; every target), and `exports` it
+  can't read count every export.
+- **Scaffolders (round3-22).** A `bin` command's `--prefix` substitution is global only for a
+  home or system place (`$HOME`, `${os.homedir()}`, `$(npm root -g)`), not the user's
+  project (`${targetDir}`, `$PWD`).
+- **Methods (round3-19).** A member read of a method's name on another object (`if
+  (argv.run)`, `stats.run += 1`) no longer hands a stored wrapper on.
+
+Not measured on live data (the fix loop runs no replay). round3-7, -9 and -10 only add inputs
+or findings; round3-19, -20 and -22 only remove them. Details:
+[stages/ast.md](../stages/ast.md#review-round-3-of-the-fix-loop-2026-12-24).

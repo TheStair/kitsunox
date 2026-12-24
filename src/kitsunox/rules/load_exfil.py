@@ -206,10 +206,20 @@ class LoadExfil(BaseRule):
     (`host`), so options that are mutated, merged, built by a call, held in a `let` or keyed by
     a computed name are not the vendor's own, while a spread in a nested `headers` object, a
     spread in `fetch`'s options or a keep-alive agent no longer turns the cut off.
+
+    v5 (review round 3 of the fix loop, extractor v29): a header object is a header only
+    while no use may send it (a member read, `${auth.Authorization}`, an `Object.assign`
+    outside `headers`, a sender the file names `setHeaders`), so a decoy `headers: auth`
+    beside a body no longer cuts the flow; `const headers = getHeaders()`, an arrow helper,
+    its keys or a log line keep a header. Options are read by the call's own arguments: a
+    body (`axios.post(url, data)`) is never options and names no host, a `hostname` counts
+    only for Node's `request`/`get` and a socket, and a named or bound callback, a
+    `JSON.stringify` body or `agent: false` no longer turns the own-vendor cut off. Callbacks
+    of Node's `net.connect`/`tls.connect` and of a file's own `lazy`/`inject` run at load.
     """
 
     id = "code.load-exfil"
-    version = 4
+    version = 5
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Sends secrets to the network at load"

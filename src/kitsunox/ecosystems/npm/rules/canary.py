@@ -157,10 +157,15 @@ class CanaryCallback(BaseRule):
     tested by the client words found once in the file, not read (a 200 KB `d=d=...` chain took
     18 s), and a name past the cap of name values reads as any client; a function assigned to
     a member or a class field runs when a method call of that name does; where a function's
-    name is handed on is found per name (`lang.at_load._Mentions`)."""
+    name is handed on is found per name (`lang.at_load._Mentions`).
+
+    v10 (review round 3 of the fix loop, extractor v29): outside a page no call is read as
+    only wrapping the function it is given (Node's `net.connect(port, host, cb)` and
+    `tls.connect` run `cb`; a file's own `lazy`, `inject` or `q.freeze` may), and a name beside
+    non-ASCII white space (U+00A0, U+FEFF, U+2028) is still handed on (`lang.at_load`)."""
 
     id = "npm.canary-callback"
-    version = 9
+    version = 10
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Tiny package that calls a random-id callback host (a probe's canary)"

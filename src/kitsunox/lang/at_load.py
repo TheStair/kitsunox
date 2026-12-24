@@ -241,6 +241,12 @@ class _Reach:
         # method call of its name runs.
         self.methods = methods
         self.method_callers: dict[str, list[ts.Node]] | None = None
+        # Review round 3: what each name's mentions say, found once per name (round 2
+        # resolved every mention again for each function of that name: quadratic).
+        self._sites: dict[tuple[str, bool], list[tuple[ts.Node, ts.Node]] | None] = {}
+        self._wrapper_imports: dict[str, bool] = {}
+        self._declared_any: dict[str, bool | None] = {}
+        self._only_exported: dict[str, bool] = {}
 
     def runs(self, node: ts.Node, depth: int = 0) -> bool:
         if self.main_guard and self._under_main_test(node):
@@ -307,44 +313,68 @@ class _Reach:
         `_wrapping`), and in a page (`browser`, review round 2) every other mention of its
         name but a call, its declaration and an export (`send.bind(...)`, `const h = send`,
         `el["onsubmit"] = send`, `{ handleEvent: send }`); with `methods` also the calls
-        given its method's name as a member (`[c].map(o.go)`). A name written more than
-        `MAX_MENTIONS` times counts as handed to code that runs (the file's root)."""
+        given its method's name as a member (`[c].map(o.go)`). Mentions are read lazily, in
+        source order, until enough sites are found (review round 3), so a name written more
+        than `MAX_MENTIONS` times is read too; only past `_Mentions`' search caps
+        (`MAX_RAW_HITS`, `MAX_SEARCH_BYTES`) does it count as handed to code that runs (the
+        file's root)."""
         if not self.handed:
             return []
-        if self.mentions is None:
-            self.mentions = _Mentions(self.root)
         out: list[ts.Node] = []
         if (name := _name(function)) is not None:
-            found = self.mentions(name, _BOUND_NODES)
-            if found is None:
+            sites = self._named_sites(name, False)
+            if sites is None:
                 return [self.root]
-            for mention in found:
+            for mention, site in sites:
                 if _declares(mention, function):
                     continue
-                site = self._handing_site(mention)
-                if site is not None:
-                    out.append(site)
+                out.append(site)
                 if len(out) >= MAX_CALLERS:
                     break
         if self.methods is not None and (method := _method_name(function)) is not None:
-            members = self.mentions(method, frozenset({"property_identifier"}))
+            members = self._named_sites(method, True)
             if members is None:
                 return [self.root]
-            for mention in members:
-                member = mention.parent
-                holder = member.parent if member is not None else None
-                if member is None or member.type != "member_expression" or holder is None:
-                    continue
-                call = holder.parent if holder.type == "arguments" else None
-                if (
-                    call is not None
-                    and call.type in ("call_expression", "new_expression")
-                    and not self._wrapping(call)
-                ):
-                    out.append(call)
-                if len(out) >= 2 * MAX_CALLERS:
-                    break
+            out.extend(site for _, site in members[: 2 * MAX_CALLERS])
         return out
+
+    def _named_sites(self, name: str, member: bool) -> list[tuple[ts.Node, ts.Node]] | None:
+        """The handing sites of a name's mentions (`_handing_site`), or with `member` of its
+        member reads given to a call (`[c].map(o.go)`), as (mention, site), found once per
+        name and read lazily: at most `2 * MAX_CALLERS + 1` sites. None when the name's
+        mentions can't all be read (`_Mentions`' caps)."""
+        key = (name, member)
+        if key in self._sites:
+            return self._sites[key]
+        if self.mentions is None:
+            self.mentions = _Mentions(self.root)
+        kinds = frozenset({"property_identifier"}) if member else _BOUND_NODES
+        found = self.mentions.each(name, kinds)
+        out: list[tuple[ts.Node, ts.Node]] | None = None
+        if found is not None:
+            out = []
+            for mention in found:
+                site = self._member_site(mention) if member else self._handing_site(mention)
+                if site is not None:
+                    out.append((mention, site))
+                if len(out) > 2 * MAX_CALLERS:
+                    break
+        self._sites[key] = out
+        return out
+
+    def _member_site(self, mention: ts.Node) -> ts.Node | None:
+        member = mention.parent
+        holder = member.parent if member is not None else None
+        if member is None or member.type != "member_expression" or holder is None:
+            return None
+        call = holder.parent if holder.type == "arguments" else None
+        if (
+            call is not None
+            and call.type in ("call_expression", "new_expression")
+            and not self._wrapping(call)
+        ):
+            return call
+        return None
 
     def _handing_site(self, mention: ts.Node) -> ts.Node | None:
         """What must run for a mention of a function's name to run it (`_handed_to`)."""
@@ -360,7 +390,20 @@ class _Reach:
             return None
         holder = mention
         for _ in range(8):  # an element of a wrapping call's argument (`wrap({ on: go })`)
-            if (parent := holder.parent) is None or parent.type not in _HOLDERS:
+            if (parent := holder.parent) is None:
+                break
+            if parent.type == "member_expression" and _same(
+                holder, parent.child_by_field_name("object")
+            ):
+                bound = parent.parent  # `go.bind(x)`: what the bound function is given to
+                if (
+                    _text(parent.child_by_field_name("property")) != "bind"
+                    or bound is None
+                    or bound.type != "call_expression"
+                ):
+                    break
+                parent = bound
+            elif parent.type not in _HOLDERS:
                 break
             holder = parent
         call = parent.parent if parent is not None and parent.type == "arguments" else None
@@ -370,7 +413,76 @@ class _Reach:
             and self._wrapping(call)
         ):
             return None
+        if parent is not None and self._kept_for_export(holder, parent):
+            return None
         return mention
+
+    def _kept_for_export(self, holder: ts.Node, parent: ts.Node) -> bool:
+        """Whether a page script only keeps the function in a name or an object it exports
+        (review round 3): `const auth = { login }; export default auth`, `Auth.login =
+        login; module.exports = Auth`, `window.GhAuth = { login }`, `const signIn = login;
+        export { signIn }`, a class's static field. An event handler's property (`on*`,
+        `handleEvent`) or a name used any other way still hands it on."""
+        named: ts.Node | None = None
+        if parent.type == "variable_declarator" and _same(
+            holder, parent.child_by_field_name("value")
+        ):
+            named = parent.child_by_field_name("name")
+        elif parent.type in ("field_definition", "public_field_definition"):
+            body = parent.parent
+            owner = body.parent if body is not None else None
+            named = owner.child_by_field_name("name") if owner is not None else None
+        elif parent.type == "assignment_expression" and _same(
+            holder, parent.child_by_field_name("right")
+        ):
+            left = parent.child_by_field_name("left")
+            if left is not None and left.type == "member_expression":
+                prop = _text(left.child_by_field_name("property"))
+                if _HANDLER.fullmatch(prop) or prop == "handleEvent":
+                    return False
+                named = left.child_by_field_name("object")
+                while named is not None and named.type == "member_expression":
+                    named = named.child_by_field_name("object")
+                if named is not None and _text(named) in _EXPORT_HOLDERS:
+                    return True  # `module.exports.login = login`, `window.GhAuth = {...}`
+            else:
+                named = left
+        if named is None or named.type != "identifier":
+            return False
+        return self._exported_only(_text(named))
+
+    def _exported_only(self, name: str) -> bool:
+        """Whether each mention of `name` but its declarations and its members' assignments
+        is an export (`_kept_for_export`)."""
+        if name in self._only_exported:
+            return self._only_exported[name]
+        self._only_exported[name] = False  # a cycle hands nothing on
+        if self.mentions is None:
+            self.mentions = _Mentions(self.root)
+        found = self.mentions(name, _BOUND_NODES)
+        result = found is not None
+        for mention in found or []:
+            parent = mention.parent
+            if parent is None or _exported(mention) or _declares(mention, None):
+                continue
+            if parent.type in ("variable_declarator", "class_declaration", "class") and _same(
+                mention, parent.child_by_field_name("name")
+            ):
+                continue
+            member = parent if parent.type == "member_expression" else None
+            assigned = member.parent if member is not None else None
+            if (
+                member is not None
+                and _same(mention, member.child_by_field_name("object"))
+                and assigned is not None
+                and assigned.type == "assignment_expression"
+                and _same(member, assigned.child_by_field_name("left"))
+            ):
+                continue  # `Auth.login = login`
+            result = False
+            break
+        self._only_exported[name] = result
+        return result
 
     def _wrapping(self, call: ts.Node) -> bool:
         """Whether a call only wraps the functions it is given (review round 2): a known
@@ -383,14 +495,52 @@ class _Reach:
         if callee.type == "call_expression":
             callee = callee.child_by_field_name("function") or callee
         name = _text(callee).rsplit(".", 1)[-1].strip()
-        if name in _WRAPPERS:
+        if _text(callee).replace(" ", "") == "Object.freeze":
             return True
-        if not self.browser or not _exported(call) or callee.type != "identifier":
+        if not self.browser:
+            return False  # Node's `net.connect(port, host, cb)` runs `cb`
+        if name in _WRAPPERS and self._wrapper_import(callee):
+            return True
+        if not _exported(call) or callee.type != "identifier":
             return False
+        if name not in self._declared_any:
+            if self.mentions is None:
+                self.mentions = _Mentions(self.root)
+            found = self.mentions(name, _BOUND_NODES)
+            self._declared_any[name] = (
+                None if found is None else any(_declares(m, None) for m in found)
+            )
+        return self._declared_any[name] is False
+
+    def _wrapper_import(self, callee: ts.Node) -> bool:
+        """Whether a wrapper's callee (`memo`, `React.memo`, `connect`) comes from a library
+        that only wraps (`_WRAPPER_MODULES`: imported or required from it), or is a global
+        named for one (`React.memo` with no `React` declared in the file). Review round 3:
+        never by the name alone (a file's own `lazy(send)` or `inject(send)` runs `send`)."""
+        root = callee
+        while root.type == "member_expression":
+            inner = root.child_by_field_name("object")
+            if inner is None:
+                return False
+            root = inner
+        if root.type != "identifier":
+            return False
+        name = _text(root)
+        if name in self._wrapper_imports:
+            return self._wrapper_imports[name]
         if self.mentions is None:
             self.mentions = _Mentions(self.root)
-        found = self.mentions(name, _BOUND_NODES)
-        return found is not None and not any(_declares(m, None) for m in found)
+        kinds = frozenset({"identifier", "shorthand_property_identifier_pattern"})
+        found = self.mentions(name, kinds)
+        result = False
+        if found is not None:
+            declared = [m for m in found if _binds_name(m)]
+            if not declared:
+                result = root is not callee and name in _WRAPPER_GLOBALS
+            else:
+                result = all(_wrapper_module(m) for m in declared)
+        self._wrapper_imports[name] = result
+        return result
 
     def _method_calls_of(self, function: ts.Node) -> list[ts.Node]:
         """With `methods`: the method calls (`x.name(...)`) of the name a method or an object
@@ -435,15 +585,72 @@ MAX_RAW_HITS: Final = 8 * MAX_MENTIONS  # times its text is found, also inside o
 MAX_SEARCH_BYTES: Final = 8 << 30
 _HIT_COST: Final = 4096
 # Calls that only wrap the functions they are given (`_Reach._wrapping`): React's and
-# Preact's, MobX's, Redux's, Vue's, `Object.freeze`.
+# Preact's, MobX's, Redux's, Vue's, in a page and only from those libraries (review round 3);
+# `Object.freeze` anywhere.
 _WRAPPERS: Final = frozenset(
-    {"memo", "forwardRef", "freeze", "observer", "connect", "withRouter", "inject",
-     "defineComponent", "markRaw", "lazy"}
+    {"memo", "forwardRef", "observer", "connect", "withRouter", "inject", "defineComponent",
+     "markRaw", "lazy"}
 )  # fmt: skip
+_WRAPPER_MODULES: Final = re.compile(
+    r"(?:react|preact|preact/compat|react-dom|mobx-react|mobx-react-lite|react-redux"
+    r"|react-router|react-router-dom|vue|@vue/[\w-]+|@reduxjs/toolkit)"
+)
+_WRAPPER_GLOBALS: Final = frozenset({"React", "Vue", "preact", "Preact", "mobxReact"})
+# What may come before or after a name in JavaScript's text as part of a longer identifier
+# (`_Mentions`): ASCII only, since a non-ASCII byte may be JavaScript white space (U+00A0,
+# U+FEFF, U+2028); the node's exact span then rejects a longer identifier (review round 3).
+_EDGE: Final = rb"A-Za-z0-9_$"
+_EXPORT_HOLDERS: Final = frozenset({"module", "exports", "window", "self", "globalThis", "global"})
 
 
-def _word_byte(byte: int) -> bool:
-    return byte >= 0x80 or byte in b"$_" or chr(byte).isalnum()
+def _binds_name(mention: ts.Node) -> bool:
+    """Whether a mention is where its name is bound: an import, a declarator's or a
+    pattern's name, a function's or a class's name, a parameter."""
+    parent = mention.parent
+    if parent is None:
+        return False
+    if mention.type == "shorthand_property_identifier_pattern":
+        return True
+    if parent.type in ("import_clause", "namespace_import", "import_specifier"):
+        return True
+    if parent.type in ("formal_parameters", "pair_pattern", "object_pattern", "array_pattern"):
+        return True
+    if parent.type in (
+        "variable_declarator",
+        "function_declaration",
+        "generator_function_declaration",
+        "class_declaration",
+    ):
+        return _same(mention, parent.child_by_field_name("name"))
+    return False
+
+
+def _wrapper_module(mention: ts.Node) -> bool:
+    """Whether a name's binding (`_binds_name`) imports or requires it from a wrapping
+    library (`_WRAPPER_MODULES`): `import { memo } from "react"`, `import React from
+    "react"`, `const { connect } = require("react-redux")`."""
+    node: ts.Node | None = mention
+    for _ in range(6):
+        if node is None:
+            return False
+        if node.type == "import_statement":
+            source = node.child_by_field_name("source")
+            text = _text(source).strip("\"'`") if source is not None else ""
+            return bool(_WRAPPER_MODULES.fullmatch(text))
+        if node.type == "variable_declarator":
+            value = node.child_by_field_name("value")
+            while value is not None and value.type == "member_expression":
+                value = value.child_by_field_name("object")  # `require("react").memo`
+            if value is None or value.type != "call_expression":
+                return False
+            if _text(value.child_by_field_name("function")) != "require":
+                return False
+            arguments = value.child_by_field_name("arguments")
+            given = arguments.named_children if arguments is not None else []
+            text = _text(given[0]).strip("\"'`") if given else ""
+            return bool(_WRAPPER_MODULES.fullmatch(text))
+        node = node.parent
+    return False
 
 
 class _Mentions:
@@ -460,16 +667,40 @@ class _Mentions:
         self.root = root
         self._source: bytes | None = None
         self._hits: dict[str, list[int] | None] = {}
+        self._nodes: dict[tuple[str, frozenset[str]], list[ts.Node] | None] = {}
         self._searched = 0
 
     def __call__(self, name: str, kinds: frozenset[str]) -> list[ts.Node] | None:
+        """The mentions of `name` of the given kinds, at most `MAX_MENTIONS` (else None),
+        resolved once per name and kinds (review round 3: round 2 resolved them again on
+        every call, once per function of the name)."""
+        key = (name, kinds)
+        if key in self._nodes:
+            return self._nodes[key]
+        found = self.each(name, kinds)
+        out: list[ts.Node] | None = None
+        if found is not None:
+            out = []
+            for node in found:
+                if len(out) >= MAX_MENTIONS:
+                    out = None
+                    break
+                out.append(node)
+        self._nodes[key] = out
+        return out
+
+    def each(self, name: str, kinds: frozenset[str]) -> Iterator[ts.Node] | None:
+        """The mentions of `name` of the given kinds, read lazily (no `MAX_MENTIONS` cap: a
+        caller that stops at what it needs keeps nothing per mention); None past the search
+        caps."""
         if name not in self._hits:
             self._hits[name] = self._search(name)
         hits = self._hits[name]
         if hits is None:
             return None
-        size = len(name.encode())
-        out = []
+        return self._resolve(hits, len(name.encode()), kinds)
+
+    def _resolve(self, hits: list[int], size: int, kinds: frozenset[str]) -> Iterator[ts.Node]:
         for start in hits:
             node = self.root.descendant_for_byte_range(start, start + size)
             if (
@@ -477,8 +708,7 @@ class _Mentions:
                 and node.type in kinds
                 and (node.start_byte, node.end_byte) == (start, start + size)
             ):
-                out.append(node)
-        return out
+                yield node
 
     def _search(self, name: str) -> list[int] | None:
         if self._source is None:
@@ -487,17 +717,13 @@ class _Mentions:
         self._searched += len(source)
         if self._searched > MAX_SEARCH_BYTES or not raw:
             return None
+        word = re.compile(rb"(?<![" + _EDGE + rb"])" + re.escape(raw) + rb"(?![" + _EDGE + rb"])")
         found: list[int] = []
-        for count, match in enumerate(re.finditer(re.escape(raw), source)):
-            start, end = match.span()
+        for count, match in enumerate(word.finditer(source)):
             self._searched += _HIT_COST
-            if count >= MAX_RAW_HITS or len(found) >= MAX_MENTIONS:
+            if count >= MAX_RAW_HITS:
                 return None
-            if (start and _word_byte(source[start - 1])) or (
-                end < len(source) and _word_byte(source[end])
-            ):
-                continue
-            found.append(base + start)  # the root's text starts after leading whitespace
+            found.append(base + match.start())  # the root's text starts after leading space
         return found
 
 
@@ -789,6 +1015,8 @@ class _Scopes:
         self._handed: dict[tuple[int, int, str], bool] = {}
         self._grouped: dict[str, tuple[dict[object, list[int]], list[int]]] = {}
         self._mentions = _Mentions(root)
+        self._named: dict[str, bool] = {}  # review round 3: per name, not per function
+        self._stored: dict[str, frozenset[str]] = {}
 
     def same_variable(
         self, use: ts.Node, name: str, values: dict[str, list[ts.Node]], limit: int
@@ -852,21 +1080,113 @@ class _Scopes:
             parent.type in ("arguments", "call_expression", "member_expression")
         )
         if not handed and (name := _name(function)) is not None:
-            handed = self._named_handed_on(name, _BOUND_NODES)
+            handed = self._named_handed_on(name)
         if not handed and (method := _method_name(function)) is not None:
-            handed = self._named_handed_on(method, frozenset({"property_identifier"}))
+            handed = self._method_handed_on(function, method)
         self._handed[key] = handed
         return handed
 
-    def _named_handed_on(self, name: str, kinds: frozenset[str]) -> bool:
-        """Whether a mention of `name` as a binding's name (`_BOUND_NODES`) or a property's
-        hands it on (`_hands_on`). Review round 2 of the fix loop: a function's name only by
-        its identifiers, a method's only by its property names, so `argv.run` or `stats.run
-        += 1` does not hand on `function run(t)`; found per name (`_Mentions`)."""
-        mentions = self._mentions(name, kinds)
+    def _named_handed_on(self, name: str) -> bool:
+        """Whether a mention of `name` as a binding's name (`_BOUND_NODES`) hands it on
+        (`_hands_on`). Review round 2 of the fix loop: a function's name only by its
+        identifiers, so `argv.run` does not hand on `function run(t)`; found per name
+        (`_Mentions`), and since review round 3 decided once per name."""
+        if name not in self._named:
+            mentions = self._mentions(name, _BOUND_NODES)
+            self._named[name] = (
+                mentions is None
+                or len(mentions) > MAX_WRAPPER_MENTIONS
+                or any(_hands_on(m) for m in mentions)
+            )
+        return self._named[name]
+
+    def _method_handed_on(self, function: ts.Node, method: str) -> bool:
+        """Whether a member read of a method's name hands the method on (review round 3):
+        only a read of its own holder (`_holders`: `this`, the object or `exports` it is
+        assigned on, the object literal's name, the class or a `new` of it), never a test
+        or an update of it (`if (argv.run)`, `stats.run += 1`), so another object's member
+        of the same name does not make the wrapper keep every value of its parameter."""
+        mentions = self._mentions(method, frozenset({"property_identifier"}))
         if mentions is None or len(mentions) > MAX_WRAPPER_MENTIONS:
             return True
-        return any(_hands_on(m) for m in mentions)
+        holders = self._holders(function)
+        for mention in mentions:
+            member = mention.parent
+            if member is None or member.type != "member_expression" or _tested(member):
+                continue
+            target = member.child_by_field_name("object")
+            if holders is not None and target is not None and not _held_by(target, holders):
+                continue
+            if _hands_on(mention):
+                return True
+        return False
+
+    def _holders(self, function: ts.Node) -> frozenset[str] | None:
+        """The texts of what a method is a member of (`_method_handed_on`): `this`, and the
+        object it is assigned on (`exports.run = ...`: `exports`, `module.exports`), the name
+        of the object literal it is defined in, or its class's name and the names given a
+        `new` of it; None when that can't be told (any member read counts)."""
+        names = {"this"}
+        node = _outer(function)
+        parent = node.parent
+        owner: ts.Node | None = None
+        if function.type == "method_definition" or (
+            parent is not None and parent.type in ("field_definition", "public_field_definition")
+        ):
+            member = function if function.type == "method_definition" else parent
+            body = member.parent if member is not None else None
+            owner = body.parent if body is not None else None
+            if owner is not None and owner.type in ("class_declaration", "class"):
+                return self._class_holders(owner, names)
+        if parent is not None and parent.type == "pair":
+            owner = parent.parent
+        elif function.type == "method_definition":
+            owner = function.parent
+        if owner is not None and owner.type == "object":
+            holder = owner.parent
+            if holder is not None and holder.type == "variable_declarator":
+                bound = holder.child_by_field_name("name")
+                if bound is not None and bound.type == "identifier":
+                    return frozenset(names | {_text(bound)})
+            if holder is not None and holder.type == "assignment_expression":
+                left = holder.child_by_field_name("left")
+                text = _text(left).replace(" ", "")
+                return frozenset(names | {text, *(_EXPORTS if text in _EXPORTS else ())})
+            return None
+        if parent is not None and parent.type == "assignment_expression":
+            left = parent.child_by_field_name("left")
+            target = left.child_by_field_name("object") if left is not None else None
+            if target is None:
+                return None
+            text = _text(target).replace(" ", "")
+            if text.endswith(".prototype"):
+                return self._class_named(text.removesuffix(".prototype"), names)
+            return frozenset(names | {text, *(_EXPORTS if text in _EXPORTS else ())})
+        return None
+
+    def _class_holders(self, owner: ts.Node, names: set[str]) -> frozenset[str] | None:
+        named = owner.child_by_field_name("name")
+        if named is None:
+            holder = owner.parent
+            if holder is not None and holder.type == "variable_declarator":
+                named = holder.child_by_field_name("name")
+        if named is None or named.type not in ("identifier", "type_identifier"):
+            return None
+        return self._class_named(_text(named), names)
+
+    def _class_named(self, name: str, names: set[str]) -> frozenset[str] | None:
+        """`this`, the class `name` and each name a `new name(...)` is given to."""
+        out = names | {name, f"new{name}()"}
+        for mention in self._mentions(name, frozenset({"identifier"})) or []:
+            made = mention.parent
+            if made is None or made.type != "new_expression":
+                continue
+            declarator = made.parent
+            if declarator is not None and declarator.type == "variable_declarator":
+                bound = declarator.child_by_field_name("name")
+                if bound is not None and bound.type == "identifier":
+                    out.add(_text(bound))
+        return frozenset(out)
 
     def stored_as(self, function: ts.Node) -> set[str]:
         """The properties a function may be called through as a method (`run_commands`,
@@ -875,6 +1195,12 @@ class _Scopes:
         out = {n for n in (_method_name(function),) if n}
         if (name := _name(function)) is None:
             return out
+        if name not in self._stored:
+            self._stored[name] = frozenset(self._stored_names(name))
+        return out | self._stored[name]
+
+    def _stored_names(self, name: str) -> set[str]:
+        out: set[str] = set()
         for mention in (self._mentions(name, _BOUND_NODES) or [])[:MAX_WRAPPER_MENTIONS]:
             parent = mention.parent
             if mention.type == "shorthand_property_identifier":
@@ -919,6 +1245,51 @@ class _Scopes:
             stack.extend(node.named_children)
         self._declared[key] = frozenset(names)
         return self._declared[key]
+
+
+_EXPORTS: Final = frozenset({"exports", "module.exports"})
+_TEST_OPERATORS: Final = frozenset(
+    {"!", "typeof", "void", "===", "!==", "==", "!=", "<", ">", "<=", ">=", "instanceof", "in"}
+)
+_CONDITIONS: Final = frozenset(
+    {"if_statement", "while_statement", "do_statement", "for_statement", "ternary_expression"}
+)
+
+
+def _tested(member: ts.Node) -> bool:
+    """Whether a member read is only tested or updated (`if (argv.run)`, `!o.run`,
+    `typeof o.run`, `o.run === x`, `stats.run += 1`, `o.run++`), through parentheses and
+    `&&`/`||` (review round 3)."""
+    node = member
+    for _ in range(16):
+        parent = node.parent
+        if parent is None:
+            return False
+        kind = parent.type
+        if kind == "parenthesized_expression":
+            node = parent
+            continue
+        operator = _text(parent.child_by_field_name("operator"))
+        if kind == "binary_expression":
+            if operator in _TEST_OPERATORS:
+                return True
+            if operator not in ("&&", "||"):
+                return False
+            node = parent
+            continue
+        if kind == "unary_expression":
+            return operator in _TEST_OPERATORS
+        if kind in ("update_expression", "augmented_assignment_expression"):
+            return True
+        if kind in _CONDITIONS:
+            return _same(node, parent.child_by_field_name("condition"))
+        return False
+    return False
+
+
+def _held_by(target: ts.Node, holders: frozenset[str]) -> bool:
+    """Whether a member read's object is one of a method's holders (`_Scopes._holders`)."""
+    return "".join(_text(target).split()) in holders
 
 
 def _hands_on(mention: ts.Node, browser: bool = False) -> bool:
