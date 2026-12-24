@@ -157,10 +157,14 @@ REMOTE_SPEC: Final = re.compile(
     re.IGNORECASE,
 )
 # An install outside the user's project (v3 adds `--global=true`, a cluster of short flags
-# with `g` (`-gf`) and `--prefix`/`-C` with an absolute or home path).
+# with `g` (`-gf`) and `--prefix`/`-C` with an absolute or home path; v4, review round 2 of
+# the fix loop: the same configured through npm's environment, `npm_config_global=true`,
+# `NPM_CONFIG_PREFIX=/abs`, `npm_config_location=global`, and a prefix from any substitution,
+# `--prefix ${os.homedir()}/.kx`, `$HOME`).
 GLOBAL_FLAG: Final = re.compile(
     r"(?:^|\s)(?:(?:-[a-zA-Z]*g[a-zA-Z]*|--global(?:=(?!false\b|0\b)\S*)?|--location[= ]global)"
-    r"(?=\s|$)|(?:--prefix|-C)(?:=|\s+)(?:/|~|\$\{?HOME\b|%\w+%|[A-Za-z]:[\\/]))"
+    r"(?=\s|$)|(?:--prefix|-C)(?:=|\s+)(?:/|~|\$|%\w+%|[A-Za-z]:[\\/])"
+    r"|(?i:npm_config_(?:global=(?![\"']?(?:false|0)\b)\S|prefix=\S|location=[\"']?global\b)))"
 )
 
 
@@ -238,10 +242,17 @@ class DownloadExec(BaseRule):
     inline callback's parameter keeps the file's values of its name, and a parameter's
     default value is one of its values (`lang.at_load._Scopes`); a `bin` command's global
     install also by `--global=true`, `-gf` or `--prefix /abs`, and a `file:` or tarball
-    spec counts as from outside the registry."""
+    spec counts as from outside the registry.
+
+    v4 (review round 2 of the fix loop, extractor v28): a wrapper stored in an object or on a
+    member (`{ run }`, `exports.run = run`, `o.go = (c) => ...`, a class field, a prototype
+    method) is followed through the method calls of that property, so its parameter gets
+    their arguments; a member of another object named like the wrapper (`argv.run`) no longer
+    hands it on; a `bin` command's global install also through npm's environment
+    (`npm_config_global=true`, `NPM_CONFIG_PREFIX=/abs`) or a substituted prefix."""
 
     id = "code.download-exec"
-    version = 3
+    version = 4
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Runtime code downloads something and runs it"

@@ -749,13 +749,17 @@ def program_roles(content: bytes) -> frozenset[ProgramRole]:
 
 
 def _elf_interpreter(content: bytes, order: Literal["little", "big"], *, wide: bool) -> bool | None:
-    """Whether an ELF's program headers name an interpreter (`PT_INTERP`), or None when the
-    headers read can't tell. The ELF specification puts `PT_INTERP`, when there is one,
-    before any loadable segment (`PT_LOAD`), so when the headers are cut off (a partial read
-    keeps a 512-byte head, which holds 8 of a modern shared object's 9 to 12 headers; review
-    round 1 of the fix loop: v4 then believed no `.node` name of a partially read package)
-    those up to the first `PT_LOAD` tell. When all are there all are read, as Linux reads
-    them: a crafted file may put its `PT_INTERP` later."""
+    """Whether an ELF shared object runs as a program: its program headers name an
+    interpreter (`PT_INTERP`: a PIE), or (review round 2 of the fix loop) it names none but
+    has an entry point (a static PIE, which Linux runs; a shared library's entry is 0); None
+    when the headers read can't tell. The ELF specification puts `PT_INTERP`, when there is
+    one, before any loadable segment (`PT_LOAD`), so when the headers are cut off (a partial
+    read keeps a 512-byte head, which holds 8 of a modern shared object's 9 to 12 headers;
+    review round 1: v4 then believed no `.node` name of a partially read package) those up
+    to the first `PT_LOAD` tell, but only for a file with no entry point: Linux reads every
+    header, so a crafted program may put its `PT_INTERP` later (review round 2). When all
+    are there all are read."""
+    entry = int.from_bytes(content[24 : 32 if wide else 28], order)
     if wide:
         offset = int.from_bytes(content[32:40], order)
         size, count = int.from_bytes(content[54:56], order), int.from_bytes(content[56:58], order)
@@ -773,8 +777,9 @@ def _elf_interpreter(content: bytes, order: Literal["little", "big"], *, wide: b
         if kind == _PT_INTERP:
             return True
         if kind == _PT_LOAD and not whole:
-            return False  # cut off after it: only the order tells (Linux reads every header)
-    return False
+            # cut off after it: only the order tells, and only for a library's zero entry
+            return None if entry else False
+    return entry != 0
 
 
 def _macho_roles(content: bytes, offset: int) -> set[ProgramRole]:

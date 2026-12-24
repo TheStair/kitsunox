@@ -189,7 +189,7 @@ fetch("https://status.example.invalid/ping");
 
 
 def test_version_5() -> None:
-    assert CanaryCallback.version == 8  # F3: too deep counts, every binding; round 1: caps
+    assert CanaryCallback.version == 9  # F3: too deep, every binding; rounds 1-2: caps
 
 
 def test_a_beacon_in_a_file_too_deep_to_read_fires() -> None:

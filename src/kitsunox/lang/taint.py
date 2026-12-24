@@ -96,7 +96,7 @@ MAX_FILE_STEPS: Final = 6000  # values followed per file and analysis, all sourc
 MIN_FUNCTION_NAME: Final = 2  # function names this long or shorter are not followed by name
 MAX_TAINT_BYTES: Final = 4 * 1024 * 1024  # files larger than this are not followed
 SNIPPET_CHARS: Final = 200
-MAX_OPTIONS_CHARS: Final = 2000  # of an options object read for `_REDIRECT_KEY`
+MAX_OPTIONS_CHARS: Final = 2000  # of an options object's host value kept (`_redirecting`)
 PATH = "file.js"  # the one file `_Flow` is given
 _GLOBALS: Final = frozenset({"globalThis", "window", "self", "global"})
 _SOCKET_CLIENT: Final = re.compile(r"\b(?:net|tls|dgram)\b|socket", re.IGNORECASE)
@@ -636,11 +636,14 @@ class _Shared:
         self.steps = 0
 
     def word_index(self, root: ts.Node) -> dict[bytes, list[int]]:
-        """Where each word (`_WORD`) of the file starts, found once."""
+        """Where each word (`_WORD`) of the file starts, found once. Review round 2 of the
+        fix loop: as offsets of the file, not of the root's text, which starts after any
+        leading whitespace (a file starting with a blank line lost every flow)."""
         if self.words is None:
             self.words = {}
+            base = root.start_byte
             for match in _WORD.finditer(root.text or b""):
-                self.words.setdefault(match.group(), []).append(match.start())
+                self.words.setdefault(match.group(), []).append(base + match.start())
         return self.words
 
 
@@ -889,15 +892,18 @@ class _Exfil(_Taint):
         self.stopped = True
         return False
 
-    def _uses(self, name: str) -> list[ts.Node]:
-        """The identifiers named `name` in the file, at most `MAX_HEADER_USES` (`_headers`)."""
+    def _uses(self, name: str) -> list[ts.Node] | None:
+        """The identifiers (and property names) `name` in the file (`_headers`); None when the
+        word occurs more than `MAX_HEADER_USES` times."""
         root = self.root(PATH)
         starts = self.shared.word_index(root).get(name.encode(), [])
         size = len(name.encode())
         out = []
-        for start in starts[:MAX_HEADER_USES]:
+        if len(starts) > MAX_HEADER_USES:
+            return None  # over the cap: read as a body (`_used_as`)
+        for start in starts:
             node = root.descendant_for_byte_range(start, start + size)
-            if node is not None and node.type == "identifier" and _text(node) == name:
+            if node is not None and node.type in _USE_NODES and _text(node) == name:
                 out.append(node)
         return out
 
@@ -944,53 +950,67 @@ _HEADER_HOLDERS: Final = frozenset(
      "object", "array", "arguments"}
 )  # fmt: skip
 MAX_HEADER_USES: Final = 64  # uses of a name holding an object read for a `headers` use
-# A held object's name that says it holds headers (review round 1: `const auth = {...}`,
-# `hdrs`, `authHeader`).
-_HEADER_NAME: Final = re.compile(r"(?i)head|hdr|auth")
+_USE_NODES: Final = frozenset(
+    {"identifier", "property_identifier", "shorthand_property_identifier"}
+)
 
 
 def _headers(
     literal: ts.Node | None,
-    uses: Callable[[str], list[ts.Node]] | None = None,
+    uses: Callable[[str], list[ts.Node] | None] | None = None,
     follow: bool = True,
 ) -> bool:
     """Whether the object literal `literal` is a request's headers: the value of a `headers`
     property (also through a ternary, `||`, a spread, `Object.assign(...)`), given to `new
-    Headers(...)`, or bound to a name that ends in `headers` (`const headers = {...}`).
-    Review round 1 of the fix loop: also bound to a name that says it holds headers or
-    authorization (`_HEADER_NAME`: `auth`, `hdrs`, `authHeader`), or to any name, or returned
-    by a function, one of whose uses (`uses`: the file's identifiers by name, at most
-    `MAX_HEADER_USES`) is in such a place (`headers: auth`, `headers: {...hdrs}`, `headers:
-    getAuthHeaders()`); a name or function used only elsewhere (`axios.post(u, payload)`,
-    `JSON.stringify(...)`) holds a body."""
-    node = literal
+    Headers(...)`, or assigned to a `headers` property (`config.headers = {...}`).
+    Review round 1 of the fix loop: also bound to a name, or returned by a function, whose
+    uses (`uses`: the file's identifiers by name, at most `MAX_HEADER_USES`) put it in such a
+    place (`headers: auth`, `headers: {...hdrs}`, `headers: getAuthHeaders()`, `{ headers }`).
+    Review round 2: by its uses only, never by its name (a worm names its body `auth`), and
+    only when no use sends it as a body (`_place`): an argument of any other call
+    (`axios.post(u, auth)`, `JSON.stringify(auth)`), another property's value (`body:
+    auth`), an alias or a return. A name with more uses than the cap is a body."""
+    return _place(literal, uses, follow) is True
+
+
+def _place(
+    node: ts.Node | None, uses: Callable[[str], list[ts.Node] | None] | None, follow: bool
+) -> bool | None:
+    """Where the value `node` goes (`_headers`): True for a request's headers, False for
+    anything that may send it as a body, None for neither (a member read, a test)."""
+    if node is not None and node.type == "shorthand_property_identifier":
+        return _text(node).lower() == "headers"
     for _ in range(8):
         if node is None or (parent := node.parent) is None:
-            return False
+            return None
         if parent.type == "pair":
+            if not _same(node, parent.child_by_field_name("value")):
+                return None
             key = _text(parent.child_by_field_name("key")).strip("\"'`")
             return key.lower() == "headers"
         if parent.type in ("variable_declarator", "assignment_expression"):
             declared = parent.type == "variable_declarator"
             if not _same(node, parent.child_by_field_name("value" if declared else "right")):
-                return False
+                return None
             target = parent.child_by_field_name("name" if declared else "left")
-            name = _text(target).rsplit(".", 1)[-1]
-            if name.lower().endswith("headers") or _HEADER_NAME.search(name):
-                return True
-            return (
-                target is not None
-                and target.type == "identifier"
-                and _used_as(name, target, uses, follow)
-            )
+            if not follow:
+                return False  # an alias: whatever it is used as is not read
+            if target is not None and target.type == "member_expression":
+                prop = _text(target.child_by_field_name("property"))
+                return True if prop.lower() == "headers" else None
+            if target is None or target.type != "identifier":
+                return None
+            return _used_as(_text(target), target, uses)
         if parent.type == "return_statement":
+            if not follow:
+                return False
             enclosing: ts.Node | None = parent
             while enclosing is not None and enclosing.type not in FUNCTION_NODES:
                 enclosing = enclosing.parent
             called = _function_name(enclosing) if enclosing is not None else None
-            if called is None or _HEADER_NAME.search(called):
-                return called is not None
-            return _used_as(called, None, uses, follow, called=True)
+            if called is None:
+                return None
+            return _used_as(called, None, uses, called=True)
         if parent.type == "arguments":
             call = parent.parent
             if call is None:
@@ -1003,37 +1023,51 @@ def _headers(
                 continue
             return _callee(call)[1] in ("Headers", "setHeaders")
         if parent.type not in _HEADER_HOLDERS:
-            return False
+            return None
         if parent.type == "ternary_expression" and parent.child_by_field_name("condition") == node:
-            return False
+            return None
         node = parent
-    return False
+    return None
 
 
 def _used_as(
     name: str,
     declared: ts.Node | None,
-    uses: Callable[[str], list[ts.Node]] | None,
-    follow: bool,
+    uses: Callable[[str], list[ts.Node] | None] | None,
     called: bool = False,
-) -> bool:
-    """Whether a use of `name` (a call of it, with `called`) is a request's headers
-    (`_headers`, one name deep)."""
-    if uses is None or not follow:
+) -> bool | None:
+    """Whether the uses of `name` (calls of it, with `called`) make it a request's headers
+    (`_headers`, one name deep): True when at least one is a headers use and none may be a
+    body; False when one may be a body or there are more than `MAX_HEADER_USES`."""
+    if uses is None:
+        return None
+    if (found := uses(name)) is None:
         return False
-    for use in uses(name):
+    seen = False
+    for use in found:
         if declared is not None and _same(use, declared):
             continue
         if called:
+            if use.type == "property_identifier":
+                member = use.parent
+                if member is None or member.type != "member_expression":
+                    continue
+                use = member
+            elif use.type != "identifier":
+                continue
             call = use.parent
             if call is None or call.type != "call_expression":
                 continue
             if not _same(use, call.child_by_field_name("function")):
                 continue
             use = call
-        if _headers(use, uses, follow=False):
-            return True
-    return False
+        elif use.type == "property_identifier":
+            continue  # another object's member of the same name
+        place = _place(use, uses, follow=False)
+        if place is False:
+            return False
+        seen = seen or place is True
+    return seen
 
 
 def _function_name(function: ts.Node) -> str | None:
@@ -1207,9 +1241,10 @@ def exfils(root: ts.Node, content: bytes, language: str, grammar: ts.Language) -
             continue
         given = _arguments(sink)
         destination = (folder.value(given[0]) or _text(given[0])) if given else ""
-        if (options := _redirecting(given[1:], folder)) is not None:
+        name = _callee(sink)[1]
+        if (options := _redirecting(given, folder, content, name)) is not None:
             destination = f"{options} {destination}"
-        name, cut = _callee(sink)[1], destination[:SNIPPET_CHARS]
+        cut = destination[:SNIPPET_CHARS]
         out.append(Flow(kind, source, sink, name, cut, "send", runs(sink), header))
     return out
 
@@ -1227,25 +1262,133 @@ def _exfil_sink(
 # round 1 of the fix loop): Node merges `https.request(url, options)`'s options over the URL,
 # `lookup` resolves the host, an agent or a proxy carries the request elsewhere; a spread may
 # hold any of them.
-_REDIRECT_KEY: Final = re.compile(
-    r"(?:^|[{,\s])[\"'`]?(?:host|hostname|lookup|agent|proxy|socketPath|createConnection)"
-    r"[\"'`]?\s*[:,}(]|\.\.\."
-)
+# Options of a request that send it somewhere its URL doesn't say (review rounds 1 and 2 of
+# the fix loop): Node merges `https.request(url, { hostname })` over the URL, and a resolver,
+# an agent, a proxy, a socket path or a connection factory may go anywhere. `fetch`'s options
+# name no host: only an agent or a dispatcher.
+_HOST_KEYS: Final = frozenset({"host", "hostname"})
+_ELSEWHERE_KEYS: Final = frozenset(
+    {"lookup", "agent", "httpAgent", "httpsAgent", "dispatcher", "proxy", "socketPath",
+     "createConnection"}
+)  # fmt: skip
+_FETCH_SINKS: Final = frozenset({"fetch"})
+_SKIPPED_OPTIONS: Final = frozenset(
+    {"string", "template_string", "number", "true", "false", "null", "undefined", "regex",
+     *FUNCTION_NODES}
+)  # fmt: skip
+UNKNOWN_OPTIONS: Final = "{ ... }"  # options that may send the request anywhere
 
 
-def _redirecting(options: list[ts.Node], folder: Folder) -> str | None:
-    """The text of a later argument of a network call that may change where it sends: an
-    object literal (or a name bound to one) with a `_REDIRECT_KEY` key, or None. A flow's
-    destination then starts with it, so the rule reads that host (or none) and rates it."""
-    for option in options:
-        if option.type == "identifier" and (bound := folder.binding(option)) is not None:
-            option = bound
-        if option.type != "object":
+def _redirecting(given: list[ts.Node], folder: Folder, content: bytes, sink: str) -> str | None:
+    """What a network call's options say about where it sends (review round 2 of the fix
+    loop): None when nothing may redirect it; else a summary a flow's destination starts
+    with, `{ hostname: "x" }` for literal host keys, `UNKNOWN_OPTIONS` when they may send
+    it anywhere. Read: an object literal's own keys (not a nested `headers` object's), or a
+    `const` bound to one that nothing else in the file mentions; a call, a `let`, a mutated
+    or shared name, a spread or a computed key may hold anything (round 1 read only a
+    literal's text with a host-like word, so `o.hostname = evil` or `Object.assign({hostname:
+    evil}, ...)` kept the vendor's URL). For `fetch` only an agent or a dispatcher key, or a
+    computed one, counts. A first argument that is an object always gives its summary, so
+    the rule reads that, not the whole object's text."""
+    fetching = sink in _FETCH_SINKS
+    hosts: list[str] = []
+    for index, option in enumerate(given):
+        if index == 0 and option.type not in ("object", "identifier"):
             continue
-        text = _text(option)[:MAX_OPTIONS_CHARS]
-        if _REDIRECT_KEY.search(text):
-            return " ".join(text.split())
+        literal: ts.Node | None = option
+        if option.type == "identifier":
+            bound = folder.binding(option)
+            if bound is not None and bound.type in FUNCTION_NODES:
+                continue  # a callback
+            shared = bound is None or _mentions(content, _text(option)) > 2
+            literal = bound if bound is not None and bound.type == "object" and not shared else None
+            if literal is None and (index == 0 or fetching):
+                continue  # a URL held in a name; `fetch(url, opts)` names no host
+        elif option.type in _SKIPPED_OPTIONS:
+            continue
+        elif option.type != "object":
+            literal = None
+        if literal is None:
+            if fetching:
+                continue
+            return UNKNOWN_OPTIONS
+        for entry in literal.named_children:
+            key = _option_key(entry)
+            if key is None:
+                if entry.type == "comment" or (entry.type == "spread_element" and fetching):
+                    continue
+                return UNKNOWN_OPTIONS  # a spread or a computed key
+            if key in _ELSEWHERE_KEYS and not _plain_agent(entry, folder):
+                return UNKNOWN_OPTIONS
+            if key in _HOST_KEYS and not fetching:
+                value = entry.child_by_field_name("value") if entry.type == "pair" else None
+                host = folder.value(value) if value is not None else None
+                if host is None:
+                    return UNKNOWN_OPTIONS
+                hosts.append(f'{key}: "{host[:MAX_OPTIONS_CHARS].strip("{} ")}"')
+        if index == 0 and not hosts:
+            hosts.append("")  # a first argument's object names no host field
+    if not hosts:
+        return None
+    return "{ " + ", ".join(h for h in hosts if h) + " }"
+
+
+_AGENT_KEYS: Final = frozenset({"agent", "httpAgent", "httpsAgent", "dispatcher"})
+_AGENT_CLASS: Final = re.compile(r"(?:\b|\.)(?:Agent|Pool|Client)$")
+_RELAYING: Final = re.compile(r"(?i)proxy|socks|tunnel")
+
+
+def _plain_agent(entry: ts.Node, folder: Folder) -> bool:
+    """Whether an agent option is a plain connection pool (`agent: new https.Agent({
+    keepAlive: true })`, also through a `const`): its class an `Agent`, `Pool` or `Client`
+    that names no proxy, given no option that may connect elsewhere (review round 2)."""
+    key = _option_key(entry)
+    if key not in _AGENT_KEYS:
+        return False
+    value = (
+        entry
+        if entry.type == "shorthand_property_identifier"
+        else (entry.child_by_field_name("value") if entry.type == "pair" else None)
+    )
+    if value is not None and value.type in ("identifier", "shorthand_property_identifier"):
+        value = folder.binding(value)
+    if value is None or value.type != "new_expression":
+        return False
+    constructor = _text(value.child_by_field_name("constructor")).replace(" ", "")
+    if not _AGENT_CLASS.search(constructor.strip("()")) or _RELAYING.search(constructor):
+        return False
+    given = value.child_by_field_name("arguments")
+    for argument in given.named_children if given is not None else []:
+        if argument.type != "object":
+            return False
+        for option in argument.named_children:
+            name = _option_key(option)
+            if name is None or name in _ELSEWHERE_KEYS or name in _HOST_KEYS:
+                return False
+    return True
+
+
+def _option_key(entry: ts.Node) -> str | None:
+    """An options object's entry's key: a pair's plain or string key, a shorthand
+    property's or a method's name; None for a spread or a computed key."""
+    if entry.type == "shorthand_property_identifier":
+        return _text(entry)
+    if entry.type in ("pair", "method_definition"):
+        key = entry.child_by_field_name("key" if entry.type == "pair" else "name")
+        if key is None or key.type == "computed_property_name":
+            return None
+        return _text(key).strip("\"'`")
     return None
+
+
+def _mentions(content: bytes, name: str) -> int:
+    """How many times the file writes the word `name` (at most 3)."""
+    found = 0
+    for _ in re.finditer(rb"(?<![\w$])" + re.escape(name.encode()) + rb"(?![\w$])", content):
+        found += 1
+        if found > 2:
+            break
+    return found
 
 
 def _env_sources(node: ts.Node) -> list[_Source]:

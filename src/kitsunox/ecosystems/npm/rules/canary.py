@@ -151,10 +151,16 @@ class CanaryCallback(BaseRule):
     past its first eight (`d = 0` eight times, then `d = require("https")`), is read through
     names up to 64 deep (`a5 = a4`), and past either cap reads as any client; a function
     handed on by name (`setTimeout(beacon, 0)`, `.then(beacon)`) runs when the call it is
-    given runs, as an inline one did."""
+    given runs, as an inline one did.
+
+    v9 (review round 2 of the fix loop, extractor v28): a value past a name's first eight is
+    tested by the client words found once in the file, not read (a 200 KB `d=d=...` chain took
+    18 s), and a name past the cap of name values reads as any client; a function assigned to
+    a member or a class field runs when a method call of that name does; where a function's
+    name is handed on is found per name (`lang.at_load._Mentions`)."""
 
     id = "npm.canary-callback"
-    version = 8
+    version = 9
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Tiny package that calls a random-id callback host (a probe's canary)"

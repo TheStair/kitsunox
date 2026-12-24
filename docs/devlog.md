@@ -2,6 +2,68 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: review round 2 of the fix loop: round 1's regressions and costs
+
+**Stage(s):** Stage 2 (`static.self-publish` v5, `static.html-redirector` v6), Stage 3
+(`EXTRACTOR_VERSION` 28, `code.load-exfil` v4, `code.download-exec` v4,
+`code.agent-config-write` v4, `code.shipped-exe-run` v7, `npm.install-download` v18,
+`npm.canary-callback` v9), gate 2 and the install rules (`FINGERPRINT_VERSION` 9,
+`GATES_VERSION` 11).
+**Context:** a review of round 1 (`2ae2ce7`) confirmed 23 defects:
+- Recall round 1 cut:
+  - the header name test;
+  - wrappers stored in objects;
+  - options it couldn't read whole;
+  - page handlers handed on other than by name;
+  - loopback literals that weren't the whole value;
+  - built fingerprint names;
+  - own-name loads;
+  - binding and prefix caps;
+  - npm-environment global installs;
+  - a crafted ELF.
+- Noise it added: `ExportReach` self-loads, spreads and agents in options, fingerprint
+  listings, another object's member, wrapped exports.
+- Costs it added: binding readings, walk copies, query matches, prefix backtracking.
+
+Each is reproduced at `2ae2ce7` by the `round2-N` tests in `tests/lang/test_round1_lang.py`,
+`tests/rules/test_round1_rules.py` and `tests/ecosystems/npm/test_round1_npm.py`.
+
+### Decisions
+- **Decide by uses and places, not names:**
+  - Header objects (round2-1).
+  - Options objects (round2-4, round2-19: only their own keys, and for `fetch` only agents).
+  - Self-publish ties (round2-3: the whole statement).
+
+  A name or a nearby word is what an attacker controls.
+- **In a page, any mention of a function that runs reaches it (round2-5),** except as an
+  argument of a known wrapper or an exported HOC (round2-23). Rejected: listing each handing
+  form, which is round 1's approach and missed `bind`, aliases and subscripts.
+- **Fingerprint v9 keys on reads built at run time (round2-7, round2-20).** It no longer keys
+  on any listing (noise) or on joined literals only (misses).
+- **Past every new cap, read conservatively:**
+  - `_Mentions` reads the name as handed on.
+  - Bindings read the name as any client.
+  - A cut-off ELF head with an entry point is undecided.
+
+### Challenges
+- The first prefix rewrite let quoted values chain and `\s` cross lines, which went
+  quadratic. Values are now single items, and separators are spaces or tabs only.
+- `_Mentions` first had a 1 GiB budget, which made ordinary many-function files run
+  everything. It now has 8 GiB of search work plus a cost per hit. A crafted 60 K-function
+  file still exhausts it and falls back conservatively (known limit).
+- **Pre-existing bug found (since F3, `87f2267`):** `taint.word_index` and `at_load._Clients`
+  used `root.text` offsets as the file's. A file starting with blank lines lost every flow.
+
+### Open questions / next steps
+- Known limits:
+  - Fingerprint v9 misses a listed fixed other directory (`readdirSync(path.join(__dirname,
+    ".."))`).
+  - A CLI's `.action(run)` and an interceptor's named handler read as run at load.
+  - Past `_Mentions`' caps, every function runs.
+  - `_WRAPPERS` is a fixed list.
+- Nothing here was measured on live data. A replay should check the volume of round2-5 and
+  round2-7 (more inputs and findings) against round2-18 and round2-20 (fewer).
+
 ## 2026-12-24: review round 1 of the fix loop: the F-fixes' regressions and costs
 
 **Stage(s):** Stage 2 (`static.self-publish` v4, `static.html-redirector` v5,

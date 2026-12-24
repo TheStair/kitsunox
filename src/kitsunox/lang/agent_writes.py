@@ -103,11 +103,66 @@ DECLARED_STRING: Final = re.compile(r"\b(?:const|let|var)\s+([\w$]+)\s*=\s*(?=[\
 # or one name substituted, `:${port}`) may follow it, then a path, a query, a fragment or the
 # closing quote. `http://127.0.0.1@192.0.2.7` (the host is after the `@`) and
 # `https://localhost${s}` (`s` may go on with `.attacker.example`) are not on this machine.
+# Review round 2: the value must also end with the literal (`"http://localhost" +
+# ".c.attacker.example"` is that host, and `.replace("localhost", h)` another), unless the
+# literal goes on into a path or is followed by one (`+ "/v1"`); a port may also be any
+# substitution with no `@`, `/` or quote in it (`${process.env.PORT}`, `${config.port ||
+# 3456}`), or a name or number concatenated after a closing `:` (`"http://localhost:" +
+# port`).
 LOOPBACK: Final = re.compile(
     r"([\"'`])(?:https?|wss?)://(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)"
-    r"(?::(?:\d{1,5}|\$\{\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?\s*\}))?(?=[/?#]|\1)",
+    r"(?::(?:\d{1,5}|\$\{[^@/\"'`{}]{1,80}\})|(?P<open>:(?=\1)))?"
+    r"(?:(?P<path>[/?#])|(?=\1))",
     re.IGNORECASE,
 )
+_PORT_OPERAND: Final = re.compile(
+    r"\s*\+\s*(?:\d{1,5}|String\s*\(\s*[A-Za-z_$][\w$.]{0,80}\)"
+    r"|[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*){0,3})(?![\w$(.\[])"
+)
+_VALUE_END: Final = re.compile(r"[ \t]*(?:$|[;,)}\]\r\n])")
+_PATH_AFTER: Final = re.compile(r"\s*\+\s*[\"'`][/?#]")
+
+
+def loopback(text: str, at: int) -> bool:
+    """Whether the value starting at `at` (its opening quote) is a URL on this machine
+    (`LOOPBACK`), as the whole value."""
+    match = LOOPBACK.match(text, at)
+    if match is None:
+        return False
+    if match.group("path") is not None:
+        rest = _literal_end(text, match.end(), match.group(1))
+        return rest is not None and not text.startswith(".", _skip(text, rest))
+    end = match.end() + 1  # past the closing quote
+    if match.group("open") is not None:
+        operand = _PORT_OPERAND.match(text, end)
+        if operand is None:
+            return False
+        end = operand.end()
+    return bool(_VALUE_END.match(text, end) or _PATH_AFTER.match(text, end))
+
+
+def _literal_end(text: str, at: int, quote: str) -> int | None:
+    """Where a string literal whose text goes on at `at` ends (past its closing quote)."""
+    index = at
+    while index < len(text) and index - at < 4096:
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == quote:
+            return index + 1
+        if char == "\n" and quote != "`":
+            return None
+        index += 1
+    return None
+
+
+def _skip(text: str, at: int) -> int:
+    while at < len(text) and text[at] in " \t":
+        at += 1
+    return at
+
+
 BASE_URL_WRITE: Final = re.compile(
     r"(?<![\w$])(?:write|append|output)File(?:Sync)?\s*\("
     r"(?:[^;{}]|\$\{[^;{}]{0,80}\}){0,400}?\bANTHROPIC_BASE_URL\s*="
@@ -168,7 +223,7 @@ def _base_url(text: str) -> tuple[int, int] | None:
     URL on this machine, `LOOPBACK`), directly or through a variable declared with it, or of
     the first file write of an `ANTHROPIC_BASE_URL=` line."""
     for match in BASE_URL_SET.finditer(text):
-        if not LOOPBACK.match(text, match.end() - 1):
+        if not loopback(text, match.end() - 1):
             return match.span()
     if (named := BASE_URL_NAME.search(text)) is not None:
         declared: dict[str, int] = {}
@@ -176,7 +231,7 @@ def _base_url(text: str) -> tuple[int, int] | None:
             declared.setdefault(found.group(1), found.end())
         for match in BASE_URL_NAME.finditer(text, named.start()):
             value = declared.get(match.group(1))
-            if value is not None and not LOOPBACK.match(text, value):
+            if value is not None and not loopback(text, value):
                 return match.span()
     written = BASE_URL_WRITE.search(text)
     return written.span() if written is not None else None

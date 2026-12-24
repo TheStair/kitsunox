@@ -465,3 +465,53 @@ the blank lines after it (round1-11: quadratic, seconds per pattern on 32 KB). N
 live data (the fix loop runs no replay); all of these can only add inputs or findings, except
 the cost change, which changes no output on the tests. Details:
 [stages/ast.md](../stages/ast.md#review-round-1-of-the-fix-loop-2026-12-24).
+
+## Addendum 2026-12-24: Review round 2 of the fix loop (fingerprint v9, `npm.install-download` v18, `code.download-exec` v4)
+
+A review of round 1 found that its install-code changes cut too much in some places and too
+little in others:
+
+- **Fingerprint v9 (round2-7, round2-20).** v8 had two problems:
+  - It joined only literals, so a payload read by `` `pay${x}.dat` ``, `[...].join("")` or
+    `"pay" + e + "load.dat"` was still "unchanged".
+  - It named every data file beside any install file that mentioned `readdir` or `glob`.
+    That covered a `chmod` loop over `bin/`, a bundle's helper and `require("glob")`. Their
+    CSS and JSON change every release, which is U9-6's volume again.
+
+  Options considered:
+  - Every data file beside every install file. Rejected: v6's volume.
+  - Spelling out each way of building a name. Rejected: too many forms, and a missed one
+    hides the payload.
+  - Keying on a read whose path is built at run time from the install file's own place.
+
+  **Decision:** the third. A read or load (`readFileSync`, `createReadStream`, `require`,
+  `import`, `copyFile`) whose path is built from `__dirname`, `import.meta` or anything other
+  than literals names every data file beside the install file. So does a listing of its own
+  directory, or of one a name holds, in a file with a built read. A listing alone names
+  nothing. `GATES_VERSION` 11. Known limits: a read from a fixed other directory that is
+  listed (`readdirSync(path.join(__dirname, ".."))`), and a path from arguments or the
+  environment.
+- **Self-loading modules (round2-18).** Round 1 made every export reached whenever the module
+  mentioned `import.meta` or `__filename`, or loaded any non-literal. That reopened most of
+  K-3's cut for routine code: the ESM `__dirname` shim, `require("../package.json")` by
+  `path.join` and locale files. Now only these loads count as self-loads:
+  - A load built from the file's own name.
+  - A load from a name with no constant value.
+  - A built load with no data-file suffix.
+- **Own-name loads (round2-8).** During its own install, `require("<own name>/x.js")`
+  resolves to the package, so it is now a load of that file for `ExportReach` and for
+  `called_exports`.
+- **Scoped commands (round2-2, round2-21, `code.download-exec` v4).** A wrapper stored as a
+  property (`{ run }`, `exports.run = run`, a class field) is followed through that
+  property's method calls. Another object's member of the same name (`argv.run`) no longer
+  hands the wrapper on. A `bin` command's global install also counts through npm's
+  environment (`npm_config_global`, `npm_config_prefix`, `npm_config_location=global`) and a
+  substituted `--prefix` (round2-11).
+- **Command start (round2-9, round2-16).** Round 1's bounds cut a command after a long prefix
+  (a 1,025-character value, nine assignments, 17 flags). The bounds are gone, and the prefix
+  is linear because none of its parts runs over a command's start.
+
+Not measured on live data (the fix loop runs no replay). Fingerprint v9 can name fewer files
+than v8 for listing-only install code (round2-20, intended) and more for built reads
+(round2-7). round2-18 and round2-21 only remove findings, and the rest only add. Details:
+[stages/ast.md](../stages/ast.md#review-round-2-of-the-fix-loop-2026-12-24).

@@ -224,3 +224,45 @@ Tests bound time or memory loosely (seconds; `tracemalloc` for the walk memo) ag
 that took seconds to minutes, or GB, at `3790315`. Not measured on live data (the fix loop
 runs no replay). Details: [stages/ast.md](../stages/ast.md#review-round-1-of-the-fix-loop-2026-12-24),
 [stages/static.md](../stages/static.md#review-round-1-of-the-fix-loop-2026-12-24).
+
+## Addendum (2026-12-24, review round 2 of the fix loop): round 1's costs, caps and cuts
+
+A review of round 1's fixes found the same three failures this decision is about, now in
+round 1's own code:
+
+- **Costs that no budget charged.**
+  - `_Bindings.bind` read every binding past a name's eighth with `reading()` (4 KB decoded,
+    two regexes): a 200 KB `d=d=...` chain took 18.6 s. It now takes 0.43 s.
+  - Payload walks copied their held walks' offsets and literals (779 MB for 257 KB).
+  - `_Reach._handed_to` materialised a query match per call argument (+670 MB for 2 MB of
+    `f(a,a,...)`).
+  - The command start cost 13.8 s for six patterns on 1.2 MB of `(A=`.
+
+  Fixes: a cheap client test (`_Clients.within`), shared walk segments, a per-name mention
+  search (`at_load._Mentions`), and prefix parts that never run over a command's start.
+- **Caps that read as "clean".** These are now read the conservative way this decision asks
+  for:
+  - An identifier past 16 binding values was dropped without marking the name. The name now
+    reads as any client.
+  - Round 1's prefix bounds (1,024 characters, eight assignments) hid a command after them.
+    The bounds are removed.
+  - `_Mentions` is capped at 20,000 mentions per name and 8 GiB of search work per file.
+    Past either cap, the name reads as handed on, so its function runs.
+  - A cut-off ELF head with an entry point no longer reads as a library.
+  - Too many uses of a header-looking object read as a body.
+- **A name decides nothing.** These are now decided by what the code does:
+  - Round 1's header test said "header" by an object's name (`auth`). It now goes only by
+    the object's places.
+  - `load_exfil`'s options test read a later options object as the vendor's own unless it
+    held a host key. Now only options it reads whole can keep the cut.
+  - `self-publish`'s tie read only the nearest `name =`. It now reads the stringify's whole
+    statement.
+
+Found while fixing round2-15 (pre-existing since F3): word and client offsets were taken from
+`root.text`, which starts at the first token, so a file starting with blank lines lost its
+flows. Offsets now add `root.start_byte`.
+
+Tests bound time loosely (seconds) and memory with `tracemalloc`, against the review's inputs.
+Not measured on live data (the fix loop runs no replay). Details:
+[stages/ast.md](../stages/ast.md#review-round-2-of-the-fix-loop-2026-12-24),
+[stages/static.md](../stages/static.md#review-round-2-of-the-fix-loop-2026-12-24).

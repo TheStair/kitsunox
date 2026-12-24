@@ -378,8 +378,30 @@ class AtLoad:
 
 # What may come before a bare `location = ...` that assigns the page's location, in a page's
 # markup (v5): the start, a statement's end, a block's brace, a condition's parenthesis or a
-# `<script>` tag's end.
-_STATEMENT_END: Final = frozenset(";{})>")
+# `<script>` tag's end. Since v6 (review round 2 of the fix loop) also a new line (ASI, a line
+# after a comment), a comma or a colon, `else` and `do`, and an event attribute's value
+# (`<body onload="location=...">`) or a `javascript:` URL.
+_STATEMENT_END: Final = frozenset(";{})>,(:")
+_STATEMENT_WORD: Final = re.compile(r"(?<![\w$])(?:else|do)$")
+_HANDLER_VALUE: Final = re.compile(r"(?i)(?:\bon[a-z]+\s*=\s*[\"'`]?|javascript:)$")
+
+
+def _statement_start(text: str, at: int, floor: int = 0) -> bool:
+    """Whether `at` may start a statement in a page's markup, or in code held in a string
+    (`floor`: where the string's text starts), by what comes before it (`_STATEMENT_END`)."""
+    start = max(floor, at - 4096)
+    before = text[start:at].rstrip(" \t")
+    while before.endswith("*/") and (opened := before.rfind("/*")) >= 0:
+        before = before[:opened].rstrip(" \t")  # a block comment before it
+    if not before:
+        return start == floor
+    return (
+        before[-1] in _STATEMENT_END
+        or before[-1] in "\n\r"
+        or before.endswith("=>")
+        or _STATEMENT_WORD.search(before) is not None
+        or _HANDLER_VALUE.search(before) is not None
+    )
 
 
 class _BareAssignments:
@@ -387,9 +409,11 @@ class _BareAssignments:
     (`static.html-redirector` v5, review round 1 of the fix loop). In JavaScript or TypeScript,
     by the tree: an assignment expression whose left side is the name, not a class field, a
     default value of a parameter or a destructured name, or a later declarator of a `var`
-    list (`class Geo { location = "https://..." }` was MEDIUM). In a page's markup, by the
-    character before it (`_STATEMENT_END`, or none). A file too deep to parse counts every
-    such site."""
+    list (`class Geo { location = "https://..." }` was MEDIUM). In a page's markup, by what
+    comes before it (`_statement_start`). A file too deep to parse counts every such site.
+    v6 (review round 2): in a string of a JavaScript file (markup written with
+    `document.write` or `innerHTML`, code given to `setTimeout`), by the markup rule from the
+    string's start."""
 
     def __init__(self, path: str, text: str) -> None:
         self.text = text
@@ -397,6 +421,7 @@ class _BareAssignments:
         self.everywhere = False
         self.ascii = text.isascii()
         self.language = language_for(path)
+        self._bytes: bytes | None = None
         if self.language is not None:
             parser, _ = _parser(self.language)
             tree = parser.parse(text.encode("utf-8", "replace"))
@@ -409,10 +434,21 @@ class _BareAssignments:
         if self.everywhere:
             return True
         if self.root is None:
-            before = self.text[max(0, at - 4096) : at].rstrip()
-            return not before or before[-1] in _STATEMENT_END or before.endswith("=>")
+            return _statement_start(self.text, at)
         offset = at if self.ascii else len(self.text[:at].encode("utf-8", "replace"))
         node = self.root.descendant_for_byte_range(offset, offset + len("location"))
+        string = node
+        while string is not None and string.type in ("string_fragment", "escape_sequence"):
+            string = string.parent
+        if string is not None and string.type in ("string", "template_string"):
+            begin = string.start_byte + 1
+            if self.ascii:
+                floor = at - (offset - begin)
+            else:
+                if self._bytes is None:
+                    self._bytes = self.text.encode("utf-8", "replace")
+                floor = at - len(self._bytes[begin:offset].decode("utf-8", "replace"))
+            return _statement_start(self.text, at, max(0, floor))
         if node is None or node.type != "identifier":
             return False
         parent = node.parent
@@ -583,7 +619,13 @@ class HtmlRedirector(BaseRule):
     # "submit", send)`, `setTimeout(go)`, `window.onload = go`) runs when that does, as an
     # inline one did (`lang.at_load`); a bare `location = ...` counts only as an assignment
     # (not a class field, a default value or a later declarator; `_BareAssignments`).
-    version = 5
+    # v6 (review round 2 of the fix loop): in a library page script any mention of a
+    # function's name that runs reaches it (`send.bind(...)`, an alias, `el["onsubmit"] =
+    # send`, `{ handleEvent: send }`), but not one only wrapped for export (`export default
+    # memo(View)`, an imported HOC's exported result; `lang.at_load._Reach`); a bare
+    # `location=` in markup also after a new line, a comment, a comma, `else` or an event
+    # attribute's quote, and in markup or code held in a JavaScript string.
+    version = 6
     severity = Severity.MEDIUM
     weight = 3.0
     title = "The package is a web page that sends its visitors elsewhere or collects passwords"

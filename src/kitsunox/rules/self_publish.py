@@ -205,14 +205,26 @@ def _renamed(text: str) -> re.Match[str] | None:
 # data)`), and `X` handed to a `writeJson`-style call (after its opening parenthesis, within
 # `_WRITE_WINDOW` characters and no `;`).
 _STRINGIFY: Final = re.compile(r"JSON\.stringify\s*\(\s*")
-_ASSIGNED: Final = re.compile(r"(?<![\w$.])(?P<name>[A-Za-z_$][\w$]*)\s*=(?![=>])\s*")
+# Also a compound assignment (v5, review round 2 of the fix loop: `data += JSON.stringify(p)`).
+_ASSIGNED: Final = re.compile(
+    r"(?<![\w$.])(?P<name>[A-Za-z_$][\w$]*)\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?=(?![=>])\s*"
+)
 _WRITE_JSON: Final = re.compile(r"(?:write|output)J(?:son|SON)(?:Sync)?\s*\(")
 _WRITE_WINDOW: Final = 200
 _FEED_WINDOW: Final = 300
-# A name handed to a write, or a member of it (review round 1: `writeFileSync(p, out.body)`).
+# A name handed to a write, or a member of it (review round 1: `writeFileSync(p, out.body)`),
+# or a call of one (v5: `parts.join("")`).
 _FED_NAME: Final = re.compile(
-    r"[,(]\s*(?P<name>[A-Za-z_$][\w$]*)(?:\s*\.\s*[A-Za-z_$][\w$]*){0,4}\s*(?=[,)+])"
+    r"[,(]\s*(?P<name>[A-Za-z_$][\w$]*)(?:\s*\.\s*[A-Za-z_$][\w$]*){0,4}\s*(?=[,)+(])"
 )
+# Where statements end, outside strings, templates and comments (v5, `_statements`): a `;`, or
+# a block's `{` (after `)`, `=>`, `else`, `try`, `do`, `finally`, a brace or a statement's end).
+_LEXEME: Final = re.compile(
+    r"\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`|//[^\n]*|/\*.*?(?:\*/|\Z)"
+    r"|(?P<end>;)|(?P<block>(?:\)|=>|\belse|\btry|\bdo|\bfinally|[{};])\s*\{)",
+    re.S,
+)
+MAX_STATEMENT: Final = 4096  # characters read back from a stringify to its statement's start
 # What one `JSON.stringify(X` adds to the targets (review round 1: a path `a$a$...` has a
 # word boundary at every character, and each prefix was kept: 770 MB for a 40 KB file): the
 # boundaries within its first `MAX_TARGET_CHARS` characters, at most `MAX_TARGET_ENDS`, and
@@ -320,12 +332,14 @@ def written_back(text: str) -> Written:
     }
     names = {m.end(): m.group("name") for m in _ASSIGNED.finditer(text)}
     ends = sorted(names)
+    statements: list[int] | None = None
     fed: set[int] = set()
     for call in _STRINGIFY.finditer(text):
-        if not _inside(windows, starts, call.start()) and not _held_by_fed(
-            text, call.start(), names, ends, fed_names
-        ):
-            continue
+        if not _inside(windows, starts, call.start()):
+            if statements is None:
+                statements = _statements(text)
+            if not _held_by_fed(call.start(), names, ends, fed_names, statements):
+                continue
         fed.add(call.end())
         chain = _TARGET.match(text, call.end())
         if chain is None or everything:
@@ -366,17 +380,32 @@ def written_back(text: str) -> Written:
     return Written(frozenset(out), frozenset(fed), names, everything)
 
 
+def _statements(text: str) -> list[int]:
+    """Where the file's statements start (`_LEXEME`), in order."""
+    out = [0]
+    for match in _LEXEME.finditer(text):
+        if match.group("end") is not None or match.group("block") is not None:
+            out.append(match.end())
+    return out
+
+
 def _held_by_fed(
-    text: str, at: int, names: dict[int, str], ends: list[int], fed_names: set[str]
+    at: int,
+    names: dict[int, str],
+    ends: list[int],
+    fed_names: set[str],
+    statements: list[int],
 ) -> bool:
-    """The `JSON.stringify(` at `at` is in the value of the nearest assignment before it
-    (`name = ...`, no `;` between and at most `_FEED_WINDOW` characters) to a name a write is
-    given (`fed_names`)."""
-    index = bisect.bisect_right(ends, at) - 1
-    if index < 0:
-        return False
-    begin = ends[index]
-    return at - begin <= _FEED_WINDOW and ";" not in text[begin:at] and names[begin] in fed_names
+    """The `JSON.stringify(` at `at` is in a statement that gives a value to a name a write
+    is given (`fed_names`): any `name =` (or `name +=`) from the statement's start
+    (`_statements`, at most `MAX_STATEMENT` characters back) to it. v4 (review round 1) read
+    only the nearest `name =` before it, within 300 characters and with no `;` in the raw
+    text between (review round 2: `+=`, a `;` in a string, padding, a nested assignment or a
+    default parameter cut the tie)."""
+    begin = max(statements[bisect.bisect_right(statements, at) - 1], at - MAX_STATEMENT)
+    first = bisect.bisect_left(ends, begin)
+    last = bisect.bisect_right(ends, at)
+    return any(names[end] in fed_names for end in ends[first:last])
 
 
 class SelfPublish:
@@ -396,7 +425,10 @@ class SelfPublish:
     # v4 (review round 1 of the fix loop): a `JSON.stringify(` anywhere in the value of a name
     # handed to the write counts (`Buffer.from(...)`, a template, a `+`, an object whose
     # member is written); what one stringify's target adds is bounded (`MAX_TARGET_CHARS`).
-    version: ClassVar[int] = 4
+    # v5 (review round 2 of the fix loop): the stringify's whole statement ties it (any
+    # `name =` or `name +=` there to a name the write is given, by statements outside strings
+    # and comments), and a name handed to the write as a call (`parts.join("")`) is given.
+    version: ClassVar[int] = 5
     severity: ClassVar[Severity] = Severity.MEDIUM
     weight: ClassVar[float] = 3.0
     title: ClassVar[str] = "Renames or re-versions its own package and publishes it"

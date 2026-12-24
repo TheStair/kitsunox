@@ -102,25 +102,9 @@ _CALLS_QUERY: Final = """
 """
 
 
-# Where a function is handed on by name (review round 1 of the fix loop): an argument of a call
-# (`setTimeout(go, 10)`, `el.addEventListener("submit", send)`, `.then(go)`, `[c].map(o.go)`)
-# or, in a page, an event handler (`window.onload = go`).
-_HANDED_QUERY: Final = """
-(arguments (identifier) @name) @arguments
-(arguments (member_expression property: (property_identifier) @member)) @arguments
-(assignment_expression left: (member_expression property: (property_identifier) @handler)
-  right: (identifier) @name) @assignment
-"""
-
-
 @cache
 def _queries(language: ts.Language) -> tuple[ts.Query, ts.Query]:
     return ts.Query(language, _IDENTITY_QUERY), ts.Query(language, _CALLS_QUERY)
-
-
-@cache
-def _handed_query(language: ts.Language) -> ts.Query:
-    return ts.Query(language, _HANDED_QUERY)
 
 
 @cache
@@ -237,15 +221,15 @@ class _Reach:
         main_guard: bool = False,
         methods: ts.Query | None = None,
         browser: bool = False,
-        handed: ts.Query | None = None,
+        handed: bool = False,
     ) -> None:
         self.root = root
-        # `handed` (review round 1): a query of the places a function is handed on by name
-        # (`_HANDED_QUERY`); a function runs when a call it is given runs, as an inline one
-        # does (`_site`), and in a page when the assignment making it a handler runs.
+        # `handed` (review round 1): a function runs when a call it is given to by name runs,
+        # as an inline one does (`_site`), and in a page when any other mention of its name
+        # runs (`_handed_to`). Review round 2: the mentions are found by a search of the
+        # file's text per name (`_Mentions`), not a query of every argument of the file.
         self.handed = handed
-        self.handed_sites: dict[str, list[ts.Node]] | None = None
-        self.handed_members: dict[str, list[ts.Node]] | None = None
+        self.mentions: _Mentions | None = None
         self.browser = browser
         self.calls_query = calls_query
         self.memo: dict[tuple[int, int, str], bool] = {}
@@ -319,55 +303,109 @@ class _Reach:
         return result
 
     def _handed_to(self, function: ts.Node) -> list[ts.Node]:
-        """With `handed`: the calls the function's name is given to (and in a page the
-        assignments making it an event handler); with `methods` also the calls given its
-        method's name as a member (`[c].map(o.go)`)."""
-        if self.handed is None:
+        """With `handed`: the calls the function's name is given to (not a wrapping call,
+        `_wrapping`), and in a page (`browser`, review round 2) every other mention of its
+        name but a call, its declaration and an export (`send.bind(...)`, `const h = send`,
+        `el["onsubmit"] = send`, `{ handleEvent: send }`); with `methods` also the calls
+        given its method's name as a member (`[c].map(o.go)`). A name written more than
+        `MAX_MENTIONS` times counts as handed to code that runs (the file's root)."""
+        if not self.handed:
             return []
-        if self.handed_sites is None:
-            self.handed_sites, self.handed_members = {}, {}
-            for _, match in cursor(self.handed).matches(self.root):
-                if "assignment" in match:
-                    if not self.browser or not _HANDLER.fullmatch(_text(match["handler"][0])):
-                        continue
-                    site, names, held = match["assignment"][0], self.handed_sites, match["name"]
-                else:
-                    call = match["arguments"][0].parent
-                    if call is None or call.type not in ("call_expression", "new_expression"):
-                        continue
-                    site = call
-                    if "member" in match:
-                        names, held = self.handed_members, match["member"]
-                    else:
-                        names, held = self.handed_sites, match["name"]
-                listed = names.setdefault(_text(held[0]), [])
-                if len(listed) < MAX_CALLERS:
-                    listed.append(site)
-        out = list(self.handed_sites.get(_name(function) or "", []))
-        if self.methods is not None and self.handed_members is not None:
-            method = _method_name(function)
-            if method is not None:
-                out += self.handed_members.get(method, [])
+        if self.mentions is None:
+            self.mentions = _Mentions(self.root)
+        out: list[ts.Node] = []
+        if (name := _name(function)) is not None:
+            found = self.mentions(name, _BOUND_NODES)
+            if found is None:
+                return [self.root]
+            for mention in found:
+                if _declares(mention, function):
+                    continue
+                site = self._handing_site(mention)
+                if site is not None:
+                    out.append(site)
+                if len(out) >= MAX_CALLERS:
+                    break
+        if self.methods is not None and (method := _method_name(function)) is not None:
+            members = self.mentions(method, frozenset({"property_identifier"}))
+            if members is None:
+                return [self.root]
+            for mention in members:
+                member = mention.parent
+                holder = member.parent if member is not None else None
+                if member is None or member.type != "member_expression" or holder is None:
+                    continue
+                call = holder.parent if holder.type == "arguments" else None
+                if (
+                    call is not None
+                    and call.type in ("call_expression", "new_expression")
+                    and not self._wrapping(call)
+                ):
+                    out.append(call)
+                if len(out) >= 2 * MAX_CALLERS:
+                    break
         return out
+
+    def _handing_site(self, mention: ts.Node) -> ts.Node | None:
+        """What must run for a mention of a function's name to run it (`_handed_to`)."""
+        parent = mention.parent
+        if parent is None:
+            return None
+        if parent.type == "arguments":
+            call = parent.parent
+            if call is None or call.type not in ("call_expression", "new_expression"):
+                return None
+            return None if self._wrapping(call) else call
+        if not self.browser or not _hands_on(mention, browser=True) or _exported(mention):
+            return None
+        holder = mention
+        for _ in range(8):  # an element of a wrapping call's argument (`wrap({ on: go })`)
+            if (parent := holder.parent) is None or parent.type not in _HOLDERS:
+                break
+            holder = parent
+        call = parent.parent if parent is not None and parent.type == "arguments" else None
+        if (
+            call is not None
+            and call.type in ("call_expression", "new_expression")
+            and self._wrapping(call)
+        ):
+            return None
+        return mention
+
+    def _wrapping(self, call: ts.Node) -> bool:
+        """Whether a call only wraps the functions it is given (review round 2): a known
+        wrapper (`memo(View)`, `forwardRef`, `Object.freeze`, `connect(...)(View)`), or in a
+        page a call whose result is exported (`export default withAuth(View)`) of a function
+        this file doesn't declare."""
+        callee = call.child_by_field_name("function")
+        if callee is None:
+            return False
+        if callee.type == "call_expression":
+            callee = callee.child_by_field_name("function") or callee
+        name = _text(callee).rsplit(".", 1)[-1].strip()
+        if name in _WRAPPERS:
+            return True
+        if not self.browser or not _exported(call) or callee.type != "identifier":
+            return False
+        if self.mentions is None:
+            self.mentions = _Mentions(self.root)
+        found = self.mentions(name, _BOUND_NODES)
+        return found is not None and not any(_declares(m, None) for m in found)
 
     def _method_calls_of(self, function: ts.Node) -> list[ts.Node]:
         """With `methods`: the method calls (`x.name(...)`) of the name a method or an object
         property's function is called by (`{ name() {} }`, `{ name: () => {} }`, a class's
-        `name() {}`)."""
+        `name() {}`; review round 2: a class field's `name = () => {}`, `o.name = ...`)."""
         if self.methods is None:
             return []
-        name: ts.Node | None = None
-        if function.type == "method_definition":
-            name = function.child_by_field_name("name")
-        elif (parent := _outer(function).parent) is not None and parent.type == "pair":
-            name = parent.child_by_field_name("key")
-        if name is None or name.type != "property_identifier":
+        name = _method_name(function)
+        if name is None:
             return []
         if self.method_callers is None:
             self.method_callers = {}
             for _, match in cursor(self.methods).matches(self.root):
                 self.method_callers.setdefault(_text(match["name"][0]), []).append(match["call"][0])
-        return self.method_callers.get(_text(name), [])[:MAX_CALLERS]
+        return self.method_callers.get(name, [])[:MAX_CALLERS]
 
     def _calls_of(self, name: str | None) -> list[ts.Node]:
         if name is None:
@@ -387,6 +425,136 @@ def _same(a: ts.Node, b: ts.Node | None) -> bool:
     )
 
 
+# Where a name may be written as a binding's name or a use of it (`_Mentions`), and as a
+# property's (`o.go`, `{ go() {} }`).
+_BOUND_NODES: Final = frozenset({"identifier", "shorthand_property_identifier"})
+MAX_MENTIONS: Final = 20_000  # times one name is written, read for where it is handed on
+MAX_RAW_HITS: Final = 8 * MAX_MENTIONS  # times its text is found, also inside other words
+# Bytes of one file's text searched for names, in all, a hit counted as `_HIT_COST` bytes
+# (about the same time): a few seconds at most.
+MAX_SEARCH_BYTES: Final = 8 << 30
+_HIT_COST: Final = 4096
+# Calls that only wrap the functions they are given (`_Reach._wrapping`): React's and
+# Preact's, MobX's, Redux's, Vue's, `Object.freeze`.
+_WRAPPERS: Final = frozenset(
+    {"memo", "forwardRef", "freeze", "observer", "connect", "withRouter", "inject",
+     "defineComponent", "markRaw", "lazy"}
+)  # fmt: skip
+
+
+def _word_byte(byte: int) -> bool:
+    return byte >= 0x80 or byte in b"$_" or chr(byte).isalnum()
+
+
+class _Mentions:
+    """Where one name is written in a file (review round 2 of the fix loop): found by a search
+    of the file's text for the name, memoised per name, and resolved to the leaf nodes of the
+    given kinds when asked. Round 1's indexes (a query of every call argument, a walk of every
+    node) held a Python match or node per identifier of the file: about 335 bytes per source
+    byte, gigabytes for a crafted 16 MiB file. A name written more than `MAX_MENTIONS` times
+    (or found inside other words `MAX_RAW_HITS` times), and any name once the file's text has
+    been searched `MAX_SEARCH_BYTES` in all, gives None, which callers read conservatively
+    (as handed on and run)."""
+
+    def __init__(self, root: ts.Node) -> None:
+        self.root = root
+        self._source: bytes | None = None
+        self._hits: dict[str, list[int] | None] = {}
+        self._searched = 0
+
+    def __call__(self, name: str, kinds: frozenset[str]) -> list[ts.Node] | None:
+        if name not in self._hits:
+            self._hits[name] = self._search(name)
+        hits = self._hits[name]
+        if hits is None:
+            return None
+        size = len(name.encode())
+        out = []
+        for start in hits:
+            node = self.root.descendant_for_byte_range(start, start + size)
+            if (
+                node is not None
+                and node.type in kinds
+                and (node.start_byte, node.end_byte) == (start, start + size)
+            ):
+                out.append(node)
+        return out
+
+    def _search(self, name: str) -> list[int] | None:
+        if self._source is None:
+            self._source = self.root.text or b""
+        source, raw, base = self._source, name.encode(), self.root.start_byte
+        self._searched += len(source)
+        if self._searched > MAX_SEARCH_BYTES or not raw:
+            return None
+        found: list[int] = []
+        for count, match in enumerate(re.finditer(re.escape(raw), source)):
+            start, end = match.span()
+            self._searched += _HIT_COST
+            if count >= MAX_RAW_HITS or len(found) >= MAX_MENTIONS:
+                return None
+            if (start and _word_byte(source[start - 1])) or (
+                end < len(source) and _word_byte(source[end])
+            ):
+                continue
+            found.append(base + start)  # the root's text starts after leading whitespace
+        return found
+
+
+def _declares(mention: ts.Node, function: ts.Node | None) -> bool:
+    """Whether a mention is the name a function is declared or bound by (of `function`, or
+    with None of any function: `function f`, `const f = () => ...`)."""
+    parent = mention.parent
+    if parent is None:
+        return False
+    if parent.type in _DECLARATIONS or parent.type in _FUNCTIONS:
+        named = _same(mention, parent.child_by_field_name("name"))
+        return named and (function is None or _same(parent, function))
+    if parent.type == "variable_declarator" and _same(mention, parent.child_by_field_name("name")):
+        value = parent.child_by_field_name("value")
+        while value is not None and value.type == "parenthesized_expression":
+            value = value.named_children[0] if value.named_children else None
+        if function is not None:
+            return value is not None and _same(value, function)
+        return value is not None and value.type in _FUNCTIONS
+    if parent.type == "assignment_expression" and _same(
+        mention, parent.child_by_field_name("left")
+    ):
+        return function is None or _same(_outer(function), parent.child_by_field_name("right"))
+    return False
+
+
+_HOLDERS: Final = frozenset(
+    {"pair", "object", "array", "parenthesized_expression", "spread_element"}
+)
+_DECLARATION_LISTS: Final = frozenset({"lexical_declaration", "variable_declaration"})
+
+
+def _exported(node: ts.Node) -> bool:
+    """Whether `node` is exported (review round 2): in an `export` (`export default x`,
+    `export { x }`, `export const v = x`), or assigned to `module.exports` or `exports.*`,
+    also as an object's or array's element there."""
+    current = node
+    for _ in range(8):
+        parent = current.parent
+        if parent is None:
+            return False
+        if parent.type in ("export_statement", "export_specifier", "export_clause"):
+            return True
+        if parent.type == "assignment_expression":
+            left = parent.child_by_field_name("left")
+            return _same(current, parent.child_by_field_name("right")) and bool(
+                re.match(r"(?:module\s*\.\s*)?exports\b", _text(left))
+            )
+        if parent.type == "variable_declarator":
+            if not _same(current, parent.child_by_field_name("value")):
+                return False
+        elif parent.type not in _HOLDERS and parent.type not in _DECLARATION_LISTS:
+            return False
+        current = parent
+    return False
+
+
 def _top_level_consts(root: ts.Node) -> Iterator[ts.Node]:
     """The declarators of the file's top-level `const` declarations."""
     for statement in root.named_children:
@@ -403,7 +571,7 @@ def identity_reads(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, 
     matches = cursor(identity_query).matches(root)
     if not matches:
         return
-    reach = _Reach(root, calls_query, handed=_handed_query(language))
+    reach = _Reach(root, calls_query, handed=True)
     for _, match in sorted(matches, key=lambda m: m[1]["call"][0].start_byte):
         call = match["call"][0]
         if reach.runs(call):
@@ -418,7 +586,7 @@ def commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Nod
     matches = cursor(runner_query).matches(root)
     if not matches:
         return
-    reach = _Reach(root, _queries(language)[1], handed=_handed_query(language))
+    reach = _Reach(root, _queries(language)[1], handed=True)
     calls = {_key(m[1]["call"][0]): m[1]["call"][0] for m in matches}
     for call in list(calls.values()):  # one level of wrappers: `function run(cmd) {...}`
         function = _enclosing_function(call)
@@ -449,7 +617,7 @@ def load_reach(
         _queries(language)[1],
         main_guard=main_guard,
         browser=browser,
-        handed=_handed_query(language),
+        handed=True,
     ).runs
 
 
@@ -490,15 +658,29 @@ def _method_calls_query(language: ts.Language) -> ts.Query:
 
 def _method_name(function: ts.Node) -> str | None:
     """The property a method is called by: `run(cmd) {...}` in a class or an object, or
-    `run: function (cmd) {...}` / `run: (cmd) => ...`."""
+    `run: function (cmd) {...}` / `run: (cmd) => ...`. Review round 2 of the fix loop: also a
+    class field's `run = (cmd) => ...` and a function assigned to a member (`o.run = ...`,
+    `exports.run = ...`, `A.prototype.run = ...`, `this.run = ...`)."""
     if function.type == "method_definition":
         name = function.child_by_field_name("name")
         return _text(name) if name is not None and name.type == "property_identifier" else None
-    parent = _outer(function).parent
+    node = _outer(function)
+    parent = node.parent
+    key: ts.Node | None = None
     if parent is not None and parent.type == "pair":
         key = parent.child_by_field_name("key")
-        return _text(key) if key is not None and key.type == "property_identifier" else None
-    return None
+    elif parent is not None and parent.type in ("field_definition", "public_field_definition"):
+        if _same(node, parent.child_by_field_name("value")):
+            key = parent.child_by_field_name("property") or parent.child_by_field_name("name")
+    elif parent is not None and parent.type == "assignment_expression":
+        left = parent.child_by_field_name("left")
+        if (
+            _same(node, parent.child_by_field_name("right"))
+            and left is not None
+            and left.type == "member_expression"
+        ):
+            key = left.child_by_field_name("property")
+    return _text(key) if key is not None and key.type == "property_identifier" else None
 
 
 def run_commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Node, bool]]:
@@ -516,31 +698,35 @@ def run_commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts
     matches = cursor(runner_query).matches(root)
     if not matches:
         return
-    reach = _Reach(root, _queries(language)[1], handed=_handed_query(language))
+    reach = _Reach(root, _queries(language)[1], handed=True)
     calls = {_key(m[1]["call"][0]): m[1]["call"][0] for m in matches}
     methods: dict[str, list[ts.Node]] | None = None
+    scopes = _Scopes(root)
     for call in list(calls.values()):
         function = _enclosing_function(call)
         if function is not None and _passes_first_parameter(function, call):
             for wrapper in reach._calls_of(_name(function)):
                 calls.setdefault(_key(wrapper), wrapper)
             # A method's calls (`shell.run(cmd)`; fix loop F4): a parameter's values are
-            # what its callers give it, now that other scopes' values don't count.
-            if (method := _method_name(function)) is not None:
+            # what its callers give it, now that other scopes' values don't count. Review
+            # round 2: also of a property the function is stored as (`o = { run }`,
+            # `exports.run = run`, `this.run = run`) or assigned to (`o.go = (c) => ...`).
+            stored = scopes.stored_as(function)
+            if stored:
                 if methods is None:
                     methods = {}
                     for _, match in cursor(_method_calls_query(language)).matches(root):
                         listed = methods.setdefault(_text(match["name"][0]), [])
                         if len(listed) < MAX_CALLERS:
                             listed.append(match["call"][0])
-                for wrapper in methods.get(method, []):
-                    calls.setdefault(_key(wrapper), wrapper)
+                for method in sorted(stored):
+                    for wrapper in methods.get(method, []):
+                        calls.setdefault(_key(wrapper), wrapper)
     values: dict[str, list[ts.Node]] = {}
     for _, match in cursor(_assigned_query(language)).matches(root):
         listed = values.setdefault(_text(match["name"][0]), [])
         if len(listed) < MAX_SCOPED_VALUES:
             listed.append(match["value"][0])
-    scopes = _Scopes(root)
     for _, call in sorted(calls.items()):
         texts = dict.fromkeys(_command_texts(call, values, scopes))
         if texts:
@@ -602,7 +788,7 @@ class _Scopes:
         self._functions: dict[tuple[int, int, str], ts.Node] = {}
         self._handed: dict[tuple[int, int, str], bool] = {}
         self._grouped: dict[str, tuple[dict[object, list[int]], list[int]]] = {}
-        self._mentions: dict[str, list[ts.Node]] | None = None
+        self._mentions = _Mentions(root)
 
     def same_variable(
         self, use: ts.Node, name: str, values: dict[str, list[ts.Node]], limit: int
@@ -665,28 +851,48 @@ class _Scopes:
         handed = parent is not None and (
             parent.type in ("arguments", "call_expression", "member_expression")
         )
-        if not handed:
-            names = {n for n in (_name(function), _method_name(function)) if n}
-            handed = any(self._named_handed_on(n) for n in names)
+        if not handed and (name := _name(function)) is not None:
+            handed = self._named_handed_on(name, _BOUND_NODES)
+        if not handed and (method := _method_name(function)) is not None:
+            handed = self._named_handed_on(method, frozenset({"property_identifier"}))
         self._handed[key] = handed
         return handed
 
-    def _named_handed_on(self, name: str) -> bool:
-        if self._mentions is None:
-            self._mentions = {}
-            stack = [self.root]
-            while stack:
-                current = stack.pop()
-                if current.type in ("identifier", "property_identifier"):
-                    found = self._mentions.setdefault(_text(current), [])
-                    if len(found) <= MAX_WRAPPER_MENTIONS:
-                        found.append(current)
-                    continue
-                stack.extend(current.children)
-        mentions = self._mentions.get(name, [])
-        if len(mentions) > MAX_WRAPPER_MENTIONS:
+    def _named_handed_on(self, name: str, kinds: frozenset[str]) -> bool:
+        """Whether a mention of `name` as a binding's name (`_BOUND_NODES`) or a property's
+        hands it on (`_hands_on`). Review round 2 of the fix loop: a function's name only by
+        its identifiers, a method's only by its property names, so `argv.run` or `stats.run
+        += 1` does not hand on `function run(t)`; found per name (`_Mentions`)."""
+        mentions = self._mentions(name, kinds)
+        if mentions is None or len(mentions) > MAX_WRAPPER_MENTIONS:
             return True
         return any(_hands_on(m) for m in mentions)
+
+    def stored_as(self, function: ts.Node) -> set[str]:
+        """The properties a function may be called through as a method (`run_commands`,
+        review round 2): its method's name (`_method_name`), and for a named function each
+        property it is stored as (`{ run }`, `{ go: run }`, `exports.run = run`)."""
+        out = {n for n in (_method_name(function),) if n}
+        if (name := _name(function)) is None:
+            return out
+        for mention in (self._mentions(name, _BOUND_NODES) or [])[:MAX_WRAPPER_MENTIONS]:
+            parent = mention.parent
+            if mention.type == "shorthand_property_identifier":
+                out.add(name)
+            elif parent is not None and parent.type == "pair":
+                if _same(mention, parent.child_by_field_name("value")):
+                    key = parent.child_by_field_name("key")
+                    if key is not None and key.type == "property_identifier":
+                        out.add(_text(key))
+            elif parent is not None and parent.type == "assignment_expression":
+                left = parent.child_by_field_name("left")
+                if (
+                    _same(mention, parent.child_by_field_name("right"))
+                    and left is not None
+                    and left.type == "member_expression"
+                ):
+                    out.add(_text(left.child_by_field_name("property")))
+        return out
 
     def declared(self, function: ts.Node) -> frozenset[str]:
         """The names a function declares: its parameters, its own name for a function
@@ -715,12 +921,20 @@ class _Scopes:
         return self._declared[key]
 
 
-def _hands_on(mention: ts.Node) -> bool:
-    """Whether a mention of a wrapper's name may hand the wrapper on (`_Scopes.handed_on`)."""
+def _hands_on(mention: ts.Node, browser: bool = False) -> bool:
+    """Whether a mention of a wrapper's name may hand the wrapper on (`_Scopes.handed_on`):
+    not a call, its declaration, an object's property or an export (followed as a method,
+    `_Scopes.stored_as`). `browser` (`_Reach._handing_site`, review round 2): in a page an
+    object's property or a member assignment does hand it on (`{ handleEvent: go }`,
+    `Object.assign(window, { onload: go })`, `el.onsubmit = go`)."""
     parent = mention.parent
     if parent is None:
         return False
+    if mention.type == "shorthand_property_identifier":
+        return browser
     kind = parent.type
+    if browser and kind == "pair":
+        return _same(mention, parent.child_by_field_name("value"))
     if mention.type == "property_identifier":
         if kind != "member_expression" or not _same(
             mention, parent.child_by_field_name("property")
@@ -756,7 +970,7 @@ def _hands_on(mention: ts.Node) -> bool:
         left = parent.child_by_field_name("left")
         if _same(mention, left):
             return False
-        return left is None or left.type != "member_expression"
+        return browser or left is None or left.type != "member_expression"
     return True
 
 
@@ -1028,17 +1242,34 @@ class _Bindings(Mapping[str, str]):
         fix loop) each value that reads as a client or a network module, or is a name, up to
         `MAX_BINDINGS` names and `3 * MAX_BINDINGS` readings in all: eight `d = 0;` before
         `d = require("https")` hid the client. A client's value past those makes the name read
-        as any client (`_overflow`)."""
+        as any client (`_overflow`). Review round 2: past the first values a value is tested
+        cheaply (`_client`: the client words found once in the file's bytes, a module only in
+        a short text), not read (4 KB decoded and searched twice, again for each nested
+        value: a 200 KB chain `d=d=...=0` took 18 s), and a name past the cap of names makes
+        the name read as any client too, instead of being dropped."""
         values = self._nodes.setdefault(name, [])
         if len(values) < MAX_BINDINGS:
             values.append(value)
-        elif self.reading(value):
+        elif self._client(value):
             if len(values) < 4 * MAX_BINDINGS:
                 values.append(value)
             else:
                 self._overflow.add(name)
-        elif value.type == "identifier" and len(values) < 2 * MAX_BINDINGS:
-            values.append(value)
+        elif value.type == "identifier":
+            if len(values) < 2 * MAX_BINDINGS:
+                values.append(value)
+            else:
+                self._overflow.add(name)
+
+    def _client(self, value: ts.Node) -> bool:
+        """Whether a value may be a client or a network module (`bind`), without decoding a
+        long one."""
+        if value.end_byte - value.start_byte <= MAX_MODULE_TEXT and _NETWORK_MODULE.fullmatch(
+            _text(value).strip()
+        ):
+            return True
+        http, dns = self._clients.within(value.start_byte, value.end_byte)
+        return http or dns
 
     def __getitem__(self, name: str) -> str:
         return self.reading(self._nodes[name][0])
@@ -1129,10 +1360,10 @@ class _Clients:
 
     def within(self, start: int, end: int) -> tuple[bool, bool]:
         if self._found is None:
-            content = self._root.text or b""
+            content, base = self._root.text or b"", self._root.start_byte  # file offsets
             self._found = (
-                [m.span() for m in self._HTTP.finditer(content)],
-                [m.span() for m in self._DNS.finditer(content)],
+                [(base + m.start(), base + m.end()) for m in self._HTTP.finditer(content)],
+                [(base + m.start(), base + m.end()) for m in self._DNS.finditer(content)],
             )
         http, dns = self._found
         return _inside(http, start, end), _inside(dns, start, end)
@@ -1265,7 +1496,7 @@ def network_calls(root: ts.Node, language: ts.Language) -> Iterator[ts.Node]:
     network call. Since canary v5 (its re-review) also a call of what a call handed a network
     function returns (`_wraps`: `util.promisify(dns.resolveTxt)(h)`), directly or by name."""
     methods = _alias_queries(language)[1]
-    reach = _Reach(root, _queries(language)[1], methods=methods, handed=_handed_query(language))
+    reach = _Reach(root, _queries(language)[1], methods=methods, handed=True)
     local, values = _network_aliases(root, language)
     modules = _module_names(root, language, values)
     for _, match in sorted(

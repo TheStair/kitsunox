@@ -2490,6 +2490,47 @@ reproduction fails at `3790315` (F8), the twins pass there and here. [Decision 0
 - **Not measured** on live data or a replay. round1-2 and round1-5 can only add findings;
   round1-21 and round1-22 only remove; round1-13 and round1-17 change no output on the tests.
 
+## Review round 2 of the fix loop (2026-12-24)
+
+This section has the Stage 2 items of the second review, which covered round 1's own changes.
+The Stage 3 items (including `static.html-redirector`'s handlers and wrappers, round2-5 and
+round2-23) are in [ast.md](ast.md#review-round-2-of-the-fix-loop-2026-12-24). Tests are in
+`tests/rules/test_round1_rules.py` and `tests/ecosystems/npm/test_round1_npm.py` (the
+`round2-N` comments). Each reproduction fails at `2ae2ce7` (round 1), and the twins pass both
+there and here. See [decision 0038, addendum 2026-12-24 (round 2)](../decisions/0038-per-package-guards.md).
+
+- **`static.self-publish` v5 (round2-3).** v4's tie between a stringify and the write was
+  fragile. It counted a `JSON.stringify(` only in the nearest `name =` before it, with no `;`
+  anywhere in the raw text between, within 300 characters. These rewrites of the W18
+  republisher all cut it:
+  - `data += JSON.stringify(p)`.
+  - A `;` inside a string (`'/*;*/' + JSON.stringify(p)`).
+  - 310 spaces of padding.
+  - A nested assignment (`(s = 1, JSON.stringify(p))`).
+  - A default parameter.
+  - An array later joined (`fs.writeFileSync("package.json", parts.join(""))`).
+
+  The stringify's whole statement now ties it. That is any `name =` or compound `name +=` to
+  a name the write is given, from the statement's start to the stringify. Statements are
+  ended by a `;` or a block's `{` outside strings, templates and comments (`_statements`), at
+  most `MAX_STATEMENT` (4,096) characters back. A name handed to the write as a call
+  (`parts.join("")`) is given. A stringify in another statement (R8-17's minified helpers)
+  still feeds nothing.
+- **`static.html-redirector` v6, bare `location=` (round2-17).** v5's markup rule required a
+  statement's end right before the name. These forms all slipped past it:
+  - `location=` after a new line or a block comment.
+  - `location=` after a comma, after `else` or `do`.
+  - `location=` inside an event attribute's quote (`onerror="location=..."`) or after
+    `javascript:`.
+  - The same markup or code held in a JavaScript string or template (`innerHTML = '<img
+    onerror="location=...">'`, `setTimeout("location=...")`).
+
+  `_statement_start` now reads back over spaces, new lines and comments to one of these
+  ends. Inside a JavaScript string or template, the markup rule applies from the string's
+  start. A `location=` in a query string, an attribute's text or prose still navigates
+  nowhere (twins).
+- **Not measured** on live data or a replay. Both can only add findings.
+
 ## Known limits
 
 - Review round 1 (2026-12-24): `static.html-redirector`'s bare `location = ...` in a page's

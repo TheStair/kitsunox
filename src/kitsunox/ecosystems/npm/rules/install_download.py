@@ -108,7 +108,7 @@ from kitsunox.lang.javascript import (
     ExportReach,
     handed_to_runner,
     language_for,
-    local_paths,
+    load_specifiers,
     shown_or_kept,
 )
 from kitsunox.lang.shell import fetched_as_data, in_string, mask_script_messages
@@ -124,16 +124,25 @@ SNIPPET_RADIUS: Final = 70
 # `$(`; a sentence naming one ("Install it with: pip install x") doesn't start a command. What
 # may come before the tool (v15, fix loop F4, K-1): `sudo`, and environment assignments, bare
 # or through `env` / `cross-env` (`PLAYWRIGHT_DOWNLOAD_HOST=<url> npx playwright install`,
-# `npm_config_<x>_binary_host=<url> prebuild-install`, `CI=1 npx <package>`), at most 8.
+# `npm_config_<x>_binary_host=<url> prebuild-install`, `CI=1 npx <package>`).
 # Possessive and bounded (review round 1 of the fix loop): `(A=x` repeated without a space
-# backtracked over the rest of the text at every `(`, 1 s per pattern for 32 KB.
+# backtracked over the rest of the text at every `(`, 1 s per pattern for 32 KB. Review round 2:
+# unbounded again but linear, as no part of the prefix may run over a place a command starts
+# that a later match would read again: a value is one quoted string, one `$(...)` holding no
+# parenthesis, or a bare run that stops at a quote, `;`, `&`, `|`, `(` or a space, and the
+# prefix stays on its line. Past round 1's bounds (a value over 1,024 characters, 9
+# assignments, 17 flags) the command after them was not read at all, and a value ran 1,024
+# characters past each `(` of `(A=(A=...`. `env`'s `-u NAME` and `-C DIR` take their argument
+# (`env -u X npx y` was no command start).
+_VALUE_CHAR: Final = r"(?:[^\s\"'`;&|($]|\$(?!\())"
 _ASSIGNMENT: Final = (
-    r"[A-Za-z_][A-Za-z0-9_]{0,255}+="
-    r"(?:\"[^\"\n]{0,1024}+\"|'[^'\n]{0,1024}+'|[^\s\"'`;&|]{0,1024}+)\s++"
+    r"[A-Za-z_][A-Za-z0-9_]*+="
+    r"(?:\"[^\"\n]*+\"|'[^'\n]*+'|\$\([^()\n]*+\)|" + _VALUE_CHAR + r"*+)[ \t]++"
 )
-_FLAGS: Final = r"\s++(?:-\S{1,256}+\s++){0,16}+"
+_FLAG: Final = r"-[^\s\"'`;&|(]++"
+_FLAGS: Final = r"[ \t]++(?:(?:-[uC][ \t]++" + _VALUE_CHAR + r"++|" + _FLAG + r")[ \t]++)*+"
 _PREFIX: Final = (
-    r"(?:sudo" + _FLAGS + r"|(?:env|cross-env(?:-shell)?)" + _FLAGS + r"|" + _ASSIGNMENT + r"){0,8}"
+    r"(?:sudo" + _FLAGS + r"|(?:env|cross-env(?:-shell)?)" + _FLAGS + r"|" + _ASSIGNMENT + r")*+"
 )
 # A line's start takes only its own indentation (review round 1: `^\s*` ran over every blank
 # line after it from each line start, quadratic in a run of blank lines; the next line's
@@ -506,7 +515,7 @@ def downloads(
             network,
             at_load=at_load.get(path, ()) if at_load is not None and loaded_only else None,
             exe=lambda word: exe_runs(word, shipped, texts),
-            called=_called(path, install_files, texts),
+            called=_called(path, install_files, texts, _Own(manifest, name)),
         )
 
     urls = manifest.get("artifactDownloadUrls")  # cargo-dist's installer downloads these
@@ -616,14 +625,38 @@ def _once[T](test: Callable[[], T]) -> Callable[[], T]:
     return once
 
 
+class _Own:
+    """The package's own name and main file (review round 2 of the fix loop): during its own
+    install `require("kx/bin/x.js")` loads the package's `bin/x.js` (`node_modules/kx`), and
+    `require("kx")` its `main`."""
+
+    def __init__(self, manifest: Mapping[str, object], name: str) -> None:
+        main = manifest.get("main")
+        self.name = name
+        self.main = main if isinstance(main, str) and main else "index.js"
+
+    def resolve(self, importer: str, specifier: str, files: Mapping[str, bytes]) -> str | None:
+        """The package file a load's specifier names: relative (`install.resolve`) or by the
+        package's own name."""
+        if specifier.startswith("."):
+            return resolve(importer, specifier, files)
+        if not self.name or not (specifier == self.name or specifier.startswith(self.name + "/")):
+            return None
+        rest = specifier[len(self.name) :].lstrip("/") or self.main
+        return resolve("package.json", "./" + rest, files)
+
+
 def _called(
-    path: str, install_files: Mapping[str, bytes], texts: Mapping[str, str]
+    path: str,
+    install_files: Mapping[str, bytes],
+    texts: Mapping[str, str],
+    own: _Own | None = None,
 ) -> Callable[[int], bool]:
     """Whether install code may run the code at an offset of `texts[path]` by calling into
     the loaded file `path` (v12; v16, K-3: only the exports it calls, `called_exports`, and
     what they can reach, `lang.javascript.ExportReach`)."""
-    exports = _once(lambda: called_exports(path, install_files, texts))
-    reach = _once(lambda: _reach(path, install_files, texts))
+    exports = _once(lambda: called_exports(path, install_files, texts, own))
+    reach = _once(lambda: _reach(path, install_files, texts, own))
 
     def at(offset: int) -> bool:
         called = exports()
@@ -639,16 +672,21 @@ def _called(
 
 
 def _reach(
-    path: str, install_files: Mapping[str, bytes], texts: Mapping[str, str]
+    path: str,
+    install_files: Mapping[str, bytes],
+    texts: Mapping[str, str],
+    own: _Own | None = None,
 ) -> ExportReach | None:
     """`path`'s `ExportReach`, None when offsets in its text are not its bytes', or when it
-    loads itself (`import * as self from "./x.js"` reaches its exports by any name)."""
+    loads itself (`import * as self from "./x.js"` reaches its exports by any name; review
+    round 2: also by the package's own name, `require("kx/bin/x.js")`)."""
     data, text, language = install_files.get(path), texts.get(path), language_for(path)
     if data is None or text is None or language is None:
         return None
     if len(text.encode("utf-8")) != len(data):
         return None
-    if any(resolve(path, s, install_files) == path for s in local_paths(data, language)):
+    owner = own or _Own({}, "")
+    if any(owner.resolve(path, s, install_files) == path for s in load_specifiers(data, language)):
         return None
     return ExportReach(data, language)
 
@@ -660,7 +698,10 @@ def called_into(path: str, install_files: Mapping[str, bytes], texts: Mapping[st
 
 
 def called_exports(
-    path: str, install_files: Mapping[str, bytes], texts: Mapping[str, str]
+    path: str,
+    install_files: Mapping[str, bytes],
+    texts: Mapping[str, str],
+    own: _Own | None = None,
 ) -> frozenset[str] | None:
     """The exports of the loaded install file `path` that other install files may call (v16,
     K-3; v12 asked only whether they call any): `require("./x").start()`, `x.start()` on a
@@ -669,14 +710,19 @@ def called_exports(
     run time (`path.join`, a `+` of strings), a dynamic `import()`, a re-export, the module
     handed on (`module.exports = require(...)`, `f(require(...))`), indexed or iterated, a
     rest pattern, `default`. A file no JavaScript install file loads (one a script runs as a
-    program, `node lib/x.js`) is not called into; what runs then is its top level."""
+    program, `node lib/x.js`) is not called into; what runs then is its top level. Review
+    round 2 of the fix loop: a load by the package's own name (`own`: `require("kx/bin/x.js")`)
+    counts as a relative one does."""
+    owner = own or _Own({}, "")
     names: set[str] = set()
     for importer, data in sorted(install_files.items()):
         language = "javascript" if virtual_path(importer) else language_for(importer)
         if importer == path or language is None:
             continue
         specifiers = [
-            s for s in local_paths(data, language) if resolve(importer, s, install_files) == path
+            s
+            for s in load_specifiers(data, language)
+            if owner.resolve(importer, s, install_files) == path
         ]
         text = texts.get(importer) or data.decode("utf-8", "replace")
         for specifier in specifiers:
@@ -1344,10 +1390,21 @@ class InstallDownload(BaseRule):
     `import(import.meta.url)`, a `require`/`import` of a built path); the command start
     (`_START`, `_PREFIX`) is possessive and bounded, linear on `(A=x` repeated and on runs of
     blank lines, which took seconds per pattern; and the install fingerprint is v8 (data
-    files beside an install file that lists or builds its paths, `funnel._path_names`)."""
+    files beside an install file that lists or builds its paths, `funnel._path_names`).
+
+    v18 (review round 2 of the fix loop, extractor v28): the command start is unbounded again
+    but linear (no prefix part runs over a place a command starts), so a command after an
+    assignment over 1,024 characters, nine assignments or 17 flags is read, and `env -u X`
+    takes its argument; a load by the package's own name (`require("kx/bin/x.js")`, which
+    resolves to the package during its own install) is a load of its file, for the exports
+    install code calls and for a module that loads itself (`_Own`); `ExportReach` no longer
+    reads `__filename`, `import.meta` or a built path of a data file (`../package.json`,
+    `` `./locales/${l}.json` ``) as a self-load, only a load built from the file's own name;
+    and the install fingerprint is v9 (data files beside an install file that reads a path
+    built at run time there, `funnel._built_reads`)."""
 
     id = "npm.install-download"
-    version = 17
+    version = 18
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"

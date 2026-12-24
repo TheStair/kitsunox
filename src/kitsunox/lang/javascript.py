@@ -173,7 +173,16 @@ from kitsunox.lang.work import Work
 #    its authority at the host (`agent_writes.LOOPBACK`); the readers are linear on the
 #    review's crafted inputs (`_Names` memoised, payload walks hold counts, call-site
 #    arguments found once, `_RENAMED` anchored, `_Scopes` grouped).
-EXTRACTOR_VERSION: Final = 27
+# 28 (review round 2 of the fix loop, 2026-12-24): an authorization object is a header by its
+#    uses only, and the options' own keys are summarised in `destination` (`lang.taint`); the
+#    taint word index holds the file's offsets (a file starting with blank lines lost its
+#    flows); a wrapper stored in an object or on a member is followed by its method calls, a
+#    function's mentions are its identifiers, found per name (`at_load._Mentions`), and in a
+#    page any mention that runs reaches it, a wrapping call's not; bindings past the cap are
+#    tested cheaply and a name past it reads as any client; payload walks share held walks;
+#    a loopback base URL is the whole value; `ExportReach` reads a self-load only from a load
+#    built from the file's own name; ELF roles read the entry point.
+EXTRACTOR_VERSION: Final = 28
 
 
 class Extractor:
@@ -619,6 +628,13 @@ def local_paths(content: bytes, language: str) -> tuple[str, ...]:
     """The package files `content` names to load or run, relative to its own directory
     (`./lib/x.js`, `../y`), in source order, each once. Only constant paths count; a
     `path.join(__dirname, "lib", "x.js")` is `./lib/x.js`."""
+    return tuple(s for s in load_specifiers(content, language) if s.startswith("."))
+
+
+def load_specifiers(content: bytes, language: str) -> tuple[str, ...]:
+    """`local_paths` and the constant bare specifiers `content` loads (`"kx/bin/x.js"`,
+    `"lodash"`; review round 2 of the fix loop: a package loads its own files by its name
+    too, as `node_modules/kx` resolves during its own install)."""
     if len(content) > MAX_SOURCE_BYTES:
         return ()
     parser, _ = _parser(language)
@@ -630,8 +646,9 @@ def local_paths(content: bytes, language: str) -> tuple[str, ...]:
             rest = [fold_string(a) for a in (arguments.named_children[1:] if arguments else [])]
             if rest and all(r is not None for r in rest):
                 found.setdefault("./" + "/".join(r or "" for r in rest), None)
-        elif (value := fold_string(match["arg"][0])) is not None and value.startswith("."):
-            found.setdefault(value, None)
+        elif (value := fold_string(match["arg"][0])) is not None and value:
+            if not value.startswith("/"):
+                found.setdefault(value, None)
     return tuple(found)
 
 
@@ -756,16 +773,16 @@ def _reaches_self(stack: Sequence[ts.Node]) -> bool:
     """`_self_reaching` for the last node of `stack` (its ancestors before it)."""
     node = stack[-1]
     parent = stack[-2] if len(stack) > 1 else None
-    if node.type in ("with_statement", "meta_property"):
-        return True  # `import.meta`: `import(import.meta.url)` loads the module itself
+    if node.type == "with_statement":
+        return True
     if node.type == "this":
         return not _member_of(node, parent)
     if node.type == "import":
         return parent is not None and parent.type == "call_expression" and _computed_load(parent)
     if node.type != "identifier":
         return False
-    if node.text in (b"eval", b"Function", b"__filename"):
-        return True  # `require(__filename)['st' + 'op']()` (review round 1)
+    if node.text in (b"eval", b"Function"):
+        return True
     if node.text == b"require":
         if parent is not None and parent.type == "call_expression":
             return _computed_load(parent)
@@ -784,18 +801,52 @@ def _reaches_self(stack: Sequence[ts.Node]) -> bool:
     return False
 
 
+# A path that names a data file, not a module (review round 2: `require("./locales/" + l +
+# ".json")` loads no code of the module).
+_DATA_SUFFIX: Final = re.compile(
+    r"\.(?:json|json5|node|css|txt|md|html?|ya?ml|toml|wasm|png|svg|csv)$", re.IGNORECASE
+)
+_OWN_PLACE_NODES: Final = frozenset({"meta_property"})
+
+
 def _computed_load(call: ts.Node) -> bool:
-    """Whether a `require(...)` or `import(...)` loads a path built at run time (review round 1
-    of the fix loop): anything but one string, or a template without substitutions; it may be
-    the module itself (`require(path.join(__dirname, name))`)."""
+    """Whether a `require(...)` or `import(...)` may load the module itself by a path built at
+    run time (review round 1 of the fix loop: `require(path.join(__dirname, name))`). Review
+    round 2: not one string, a template without substitutions, a `const` bound to one, or a
+    path whose last literal piece names a data file (`_DATA_SUFFIX`: the ESM `__dirname`
+    shim's `require(path.join(__dirname, "../package.json"))`, `` require(`./locales/${l}.json`)
+    ``); always a path built from the file's own name (`__filename`, `import.meta`), which no
+    longer counts elsewhere (`path.basename(__filename)`, `fileURLToPath(import.meta.url)`)."""
     arguments = call.child_by_field_name("arguments")
     given = [c for c in arguments.named_children if c.type != "comment"] if arguments else []
     if not given:
         return False
     first = given[0]
+    if first.type == "identifier":
+        bound = Folder().binding(first)
+        if bound is None:
+            return True
+        first = bound
     if first.type == "string":
         return False
-    return not (first.type == "template_string" and not first.named_children)
+    if first.type == "template_string" and not first.named_children:
+        return False
+    last = ""
+    stack = [first]
+    for _ in range(MAX_REACH_DEPTH * 4):
+        if not stack:
+            break
+        node = stack.pop()
+        if node.type in _OWN_PLACE_NODES or (
+            node.type == "identifier" and node.text == b"__filename"
+        ):
+            return True
+        if node.type == "string_fragment":
+            last = (node.text or b"").decode("utf-8", "replace")  # in source order
+        stack.extend(reversed(node.children))
+    else:
+        return True
+    return not _DATA_SUFFIX.search(last)
 
 
 def _member_of(node: ts.Node, parent: ts.Node | None) -> bool:

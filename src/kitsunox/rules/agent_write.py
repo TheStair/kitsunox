@@ -48,7 +48,10 @@ class AgentConfigWrite(BaseRule):
     # v3 (review round 1 of the fix loop, extractor v27): a loopback base URL must end its
     # authority at the host (a port, then `/`, `?`, `#` or the quote): `http://127.0.0.1@
     # 192.0.2.7` and `` `https://localhost${s}` `` are another host.
-    version = 3
+    # v4 (review round 2 of the fix loop, extractor v28): the loopback literal must be the
+    # whole value (`"http://localhost" + ".c.attacker.example"` and `.replace(...)` are not),
+    # and its port may be any substitution or a name concatenated after the `:`.
+    version = 4
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Writes an AI coding agent's configuration when loaded"

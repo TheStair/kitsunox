@@ -273,7 +273,7 @@ class _Finder:
                         self.budget -= len(value)
                         yield text, ("fold",)
                     continue
-            for node in walk.encoded:
+            for node in walk.literals():
                 if self.budget <= 0:
                     break  # it is never refilled
                 literal = self._literals[node.id]
@@ -298,8 +298,11 @@ class _Finder:
         count = 0  # the nodes walked; only their number is kept (review round 1 of the fix
         # loop: each memoised walk held its up to 4,096 nodes, 1.1 KB per byte of a crafted file)
         decoder_at = MAX_NODES
-        at: list[int] = []  # the encoded literals' indexes in the walk
-        encoded: list[ts.Node] = []
+        # The encoded literals, as (index, node), and the walks of held values, as (offset,
+        # walk, nodes taken): review round 2, a held value's literals are not copied into
+        # each walk that reaches it (4,096 offsets and nodes per memoised walk, 3-4 KB of
+        # memory per byte of a crafted file).
+        parts: list[tuple[int, ts.Node | _Walk, int]] = []
         stack = [start]
         while stack and count < MAX_NODES:
             node = stack.pop()
@@ -318,23 +321,20 @@ class _Finder:
                     offset, taken = count, MAX_NODES - count
                     if decoder_at == MAX_NODES and held.decoder_at < taken:
                         decoder_at = offset + held.decoder_at
-                    kept = bisect.bisect_left(held.at, taken)
-                    at.extend(map(offset.__add__, held.at[:kept]))
-                    encoded.extend(held.encoded[:kept])
+                    if held.parts:
+                        parts.append((offset, held, taken))
                     count += min(taken, held.size)
                 continue
             if kind in ("string", "template_string"):
                 if self._encoded(node) is not None:
-                    at.append(count - 1)
-                    encoded.append(node)
+                    parts.append((count - 1, node, 1))
                 continue  # a literal is read whole; its fragments are not nodes to follow
             if decoder_at == MAX_NODES and self._decoder(node):
                 decoder_at = count - 1
             if self._joined(node) and self._encoded(node) is not None:
-                at.append(count - 1)
-                encoded.append(node)
+                parts.append((count - 1, node, 1))
             stack.extend(reversed(node.named_children))
-        return _Walk(count, decoder_at, tuple(at), tuple(encoded))
+        return _Walk(count, decoder_at, tuple(parts))
 
     def _joined(self, node: ts.Node) -> bool:
         """Whether `node` builds one string from pieces the fold reads whole (fix loop F4,
@@ -550,13 +550,23 @@ def _long_literal(node: ts.Node) -> bool:
 @dataclass(frozen=True)
 class _Walk:
     """An argument's (or a value's) walk as `_Finder._walk` reads it, in preorder: how many
-    nodes it has (`size`), the index of its first decoder call (`MAX_NODES` when none), its
-    string literals that read as encoded data, and their indexes."""
+    nodes it has (`size`), the index of its first decoder call (`MAX_NODES` when none), and
+    its string literals that read as encoded data (`parts`: each literal with its index, and
+    each held value's walk with its offset and the nodes of it taken; review round 2)."""
 
     size: int
     decoder_at: int
-    at: tuple[int, ...]
-    encoded: tuple[ts.Node, ...]
+    parts: tuple[tuple[int, ts.Node | _Walk, int], ...]
+
+    def literals(self, limit: int = MAX_NODES) -> Iterator[ts.Node]:
+        """The encoded literals among the walk's first `limit` nodes, in order."""
+        for offset, part, taken in self.parts:
+            if offset >= limit:
+                return
+            if isinstance(part, _Walk):
+                yield from part.literals(min(taken, limit - offset))
+            else:
+                yield part
 
 
 def _text(node: ts.Node | None) -> str:

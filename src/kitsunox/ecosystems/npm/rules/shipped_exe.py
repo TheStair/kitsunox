@@ -279,10 +279,13 @@ class ShippedExeRun(BaseRule):
     read's 512-byte head cuts off is a library when no `PT_INTERP` comes before its first
     `PT_LOAD` (`util.formats._elf_interpreter`; the specification's order), so a partially
     read package's `addon.node` is exempt by its name again; a fat Mach-O's first slice
-    (at 4 KiB or later) is still past the head (known limit)."""
+    (at 4 KiB or later) is still past the head (known limit). v7 (review round 2 of the fix
+    loop): that order is believed only with a shared library's zero entry point, as Linux
+    reads every header (a crafted `addon.node` with a late `PT_INTERP` was a library), and a
+    shared object with an entry point and no interpreter (a static PIE) is a program."""
 
     id = "code.shipped-exe-run"
-    version = 6
+    version = 7
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Runs or copies a native program it ships"

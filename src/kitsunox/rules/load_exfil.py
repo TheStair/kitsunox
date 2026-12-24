@@ -29,6 +29,7 @@ from typing import Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
+from kitsunox.lang.taint import UNKNOWN_OPTIONS
 from kitsunox.rules.static import ExfilEndpoint, HardcodedIp, SensitivePath, WebhookPlaceholder
 from kitsunox.stages.ast import CodeChange, PathExfil, Profile
 
@@ -102,31 +103,29 @@ _SECOND_LEVEL: Final = frozenset({"co", "com", "net", "org", "gov", "ac", "edu",
 _NO_URL_SINKS: Final = frozenset({"write", "end", "send"})  # told data, not where it goes
 
 
-# Options that send a request somewhere its host field doesn't say (v3, review round 1 of the
-# fix loop): a resolver, an agent or a proxy, a socket path, a connection factory, a spread.
-_ELSEWHERE: Final = re.compile(
-    r"(?:^|[{,\s])[\"'`]?(?:lookup|agent|proxy|socketPath|createConnection)[\"'`]?\s*[:,}(]"
-    r"|\.\.\."
-)
-
-
 def host(item: PathExfil) -> str | None:
     """The host a flow's network call is told, when its first argument names exactly one: a
     URL at its start (`"https://api.x.com/v1"`, a template starting so) or one `host`/
     `hostname` field (`https.request({ hostname: "api.x.com" })`); else None. Since v3 a
-    later options object that may redirect the call (`lang.taint._redirecting`: Node merges
-    `https.request(url, { hostname })` over the URL) starts the destination, so its host
-    field is the one read; an object with a resolver, agent, proxy, socket path, connection
-    factory or spread names no host."""
+    later options object that may redirect the call (Node merges `https.request(url, {
+    hostname })` over the URL) starts the destination, so its host field is the one read.
+    Since v4 (review round 2 of the fix loop) that start is `lang.taint._redirecting`'s
+    summary of the options' own keys, read alone: `{ ... }` (an agent, a resolver, a proxy,
+    a spread, a computed key, options built by a call, held in a `let` or a mutated name)
+    names no host, and a spread in a nested `headers` object, or in `fetch`'s options, no
+    longer counts."""
     if item.flow.sink in _NO_URL_SINKS:
         return None
     text = item.flow.destination
-    if text.lstrip().startswith("{") and _ELSEWHERE.search(text):
-        return None
+    if text.lstrip().startswith("{"):
+        head = text[: text.find("}") + 1]
+        if UNKNOWN_OPTIONS in head:
+            return None
+        fields = {m.group(1).lower().strip(".") for m in _FIELD_HOST.finditer(head)}
+        return fields.pop() if len(fields) == 1 else None
     if (match := _URL_HOST.match(text)) is not None:
         return match.group(1).lower().strip(".")
-    fields = {m.group(1).lower().strip(".") for m in _FIELD_HOST.finditer(text)}
-    return fields.pop() if len(fields) == 1 and text.lstrip().startswith("{") else None
+    return None
 
 
 def _registrable(host_name: str) -> str | None:
@@ -200,10 +199,17 @@ class LoadExfil(BaseRule):
     API, `lang.taint`) counts when Stage 2 rates the destination: `Authorization: "Bearer " +
     NPM_TOKEN` to a literal IP is HIGH. Since then a header object held in a name, spread,
     returned by a helper or built with `Object.assign` and handed to `headers` is a header.
+
+    v4 (review round 2 of the fix loop, extractor v28): an object with an authorization key is
+    a header only by its uses, never by its name, and not when one use may send it as a body
+    (`const auth = {...}; axios.post(u, auth)`); the options are read by their own keys
+    (`host`), so options that are mutated, merged, built by a call, held in a `let` or keyed by
+    a computed name are not the vendor's own, while a spread in a nested `headers` object, a
+    spread in `fetch`'s options or a keep-alive agent no longer turns the cut off.
     """
 
     id = "code.load-exfil"
-    version = 3
+    version = 4
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Sends secrets to the network at load"

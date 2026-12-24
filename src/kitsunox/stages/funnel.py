@@ -164,8 +164,9 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # `install_fingerprint` v5, and gate 2 passes a version whose files it couldn't read on its
 # `static.unanalysed` finding (`core.guard`); 8 (fix loop F7, 2026-12-24): `install_fingerprint`
 # v6; 9 (fix loop F8, 2026-12-24): `install_fingerprint` v7; 10 (review round 1 of the fix
-# loop, 2026-12-24): `install_fingerprint` v8.
-GATES_VERSION: Final = 10
+# loop, 2026-12-24): `install_fingerprint` v8; 11 (review round 2 of the fix loop,
+# 2026-12-24): `install_fingerprint` v9.
+GATES_VERSION: Final = 11
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -363,8 +364,13 @@ InstallSources = Callable[[Tree], Mapping[str, bytes]]
 # (review round 1 of the fix loop, 2026-12-24): an install file that lists a directory
 # (`readdirSync`, `opendir`, `glob`) names the data files beside it (`_LISTS`), and string
 # literals joined with `+` name the path they spell (`"pay" + "load.dat"`): a payload swapped
-# into a data file such code reads by a name built at run time read as unchanged.
-FINGERPRINT_VERSION: Final = 8
+# into a data file such code reads by a name built at run time read as unchanged. 9 (review
+# round 2 of the fix loop, 2026-12-24): what counts is a file read or loaded by a path built at
+# run time beside the install file (`_built_reads`: `path.join(__dirname, \`pay${x}.dat\`)`,
+# `[...].join("")`, `"pay".concat(...)`, `"pay" + e + ...`), or a listing of the install file's
+# own directory in a file that reads such a path; a listing alone (`readdirSync(bin)` then
+# `chmod`, a bundle's helper, `require("glob")`) no longer counts every data file beside it.
+FINGERPRINT_VERSION: Final = 9
 # package.json fields left out of the fingerprint although install code may read them: ones
 # nearly every release changes and that can't name a download source (the version a download
 # URL is built from is the release's own; dependencies are registry packages, other rules'),
@@ -422,9 +428,78 @@ _JOINED: Final = re.compile(
     r"""(?:"[^"\n]*+"|'[^'\n]*+')(?:\s*+\+\s*+(?:"[^"\n]*+"|'[^'\n]*+')){1,32}+"""
 )
 _PIECE: Final = re.compile(r""""([^"\n]*+)"|'([^'\n]*+)'""")
-# Code that lists a directory (v8): what it then reads is named at run time, so every data file
-# beside the install file counts (`readdirSync(__dirname)`, `fs.promises.opendir(dir)`, a glob).
-_LISTS: Final = re.compile(rb"\b(?:readdir|opendir|glob|globSync|readdirSync|opendirSync)\b")
+# A read or a load of a file by its path (v9, `_built_reads`), and a listing of a directory: the
+# first argument is read up to its end.
+_READS: Final = re.compile(
+    r"(?<![\w$])(?:readFile(?:Sync)?|createReadStream|read[Jj](?:son|SON)(?:Sync)?|copyFile(?:Sync)?"
+    r"|cpSync|require|import)\s*\("
+)
+_LISTS: Final = re.compile(
+    r"(?<![\w$])(?:readdir|opendir|glob|globSync|readdirSync|opendirSync)\s*\("
+)
+# What a fixed path is made of: literals without substitutions, the file's own place, and the
+# calls that join them (`path.join(__dirname, "a.dat")`).
+_FIXED_PIECE: Final = re.compile(
+    r""""[^"\n]*+"|'[^'\n]*+'|`[^`$]*+`|\b(?:__dirname|__filename|import\s*\.\s*meta\s*\.\s*"""
+    r"""(?:url|dirname|filename)|process\s*\.\s*cwd|(?:path\s*\.\s*)?(?:join|resolve|dirname)"""
+    r"""|fileURLToPath|new\s+URL)\b|[\s(),+]"""
+)
+_OWN_PLACE: Final = re.compile(r"\b(?:__dirname|__filename|import\s*\.\s*meta)\b")
+_OWN_DIRECTORY: Final = re.compile(
+    r"""\s*(?:__dirname|["'`]\.?/?["'`]|process\s*\.\s*cwd\s*\(\s*\))\s*[,)]"""
+)
+MAX_ARGUMENT_CHARS: Final = 400
+
+
+def _first_argument(text: str, at: int) -> str:
+    """The text of a call's first argument, from just after its `(` (at most
+    `MAX_ARGUMENT_CHARS`): up to the comma or parenthesis that ends it, outside strings."""
+    depth, index, quote = 0, at, ""
+    end = min(len(text), at + MAX_ARGUMENT_CHARS)
+    while index < end:
+        char = text[index]
+        if quote:
+            if char == "\\":
+                index += 1
+            elif char == quote:
+                quote = ""
+        elif char in "\"'`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif char == "," and depth == 0:
+            break
+        index += 1
+    return text[at:index]
+
+
+def _built_reads(code: str) -> bool:
+    """Whether install code reads or loads a file beside it by a path built at run time (v9):
+    a read's first argument names its own place (`__dirname`, `import.meta`) and holds
+    anything but literals without substitutions and the calls that join them, or the code
+    lists its own directory (`readdirSync(__dirname)`, `"."`) or one a name holds
+    (`readdirSync(dir)`), and reads any built path. A listing of a fixed other directory
+    (`path.join(__dirname, "..", "bin")`) doesn't count."""
+    built = own = False
+    for call in _READS.finditer(code):
+        argument = _first_argument(code, call.end())
+        if not _FIXED_PIECE.sub("", argument):
+            continue
+        built = True
+        if _OWN_PLACE.search(argument):
+            own = True
+            break
+    if own:
+        return True
+    return built and any(
+        _OWN_DIRECTORY.match(code, m.end())
+        or _FIXED_PIECE.sub("", _first_argument(code, m.end())).strip()
+        for m in _LISTS.finditer(code)
+    )
 
 
 def install_inputs(
@@ -443,7 +518,9 @@ def install_inputs(
     `templates/settings.json` the postinstall copies into the user's home. Since v3 also the
     fields `npm.install-download` reads whether or not the code names them (`_READ_FIELDS`),
     and a program's file whose name a command gives in another case (`CODEX.EXE` for
-    `codex.exe`). Known limit: a name built at run time is not seen."""
+    `codex.exe`). Since v8-v9 also every data file beside an install file that reads a file
+    there by a path built at run time (`_built_reads`). Known limit: a name built at run time
+    that does not start from the install file's own place (`__dirname`) is not seen."""
     fields, data, _ = _inputs(tree, found, text)
     return fields, data
 
@@ -470,8 +547,8 @@ def _inputs(
             names.update(_path_names(spelled))
     listing = {
         path.rsplit("/", 1)[0] if "/" in path else ""
-        for path, content in found.items()
-        if _LISTS.search(content)
+        for path, chunk in zip(found, code, strict=True)
+        if _built_reads(chunk)
     }
     programs = {n.lower() for n in names if n.lower().endswith(_PROGRAM_SUFFIXES)}
     texts = code + commands
@@ -550,8 +627,8 @@ def _named_data(
     of its directories or its base name, or (v7) consecutive parts of its path
     (`assets/tpl/a.txt` for `assets/tpl`), or (v3) a program's name in any case (`programs`,
     the `.exe`/`.msi` names, lower case), as `npm.install-download`'s `[exe]` finds it
-    (`exe_runs`), or (v8) a file in a directory an install file that lists directories sits
-    in (`listing`)."""
+    (`exe_runs`), or (v8) a file in the directory of an install file that reads a path built
+    at run time there (`listing`; v9, `_built_reads`)."""
     if path == "package.json" or path in found or language_for(path) is not None:
         return False
     if path.lower().endswith(GYP_SUFFIXES) or _NOT_INPUT.search(path):
