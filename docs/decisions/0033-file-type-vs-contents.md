@@ -128,3 +128,16 @@ end is. A file `static.disguised-file` reports is left to it, so one file is one
   leftovers were HIGH. `.pyd`, `.out`, `.debug` and `.bundle` are programs' names. The
   global-object lookup polyfill (`Function("return this")`) is no dynamic code here either.
   On the same tuning-half misses `llm-oracle@1.0.2` is still HIGH.
+
+## Addendum 2026-12-24: Fix loop F1 (linear script markers, `static.format-mismatch` v3)
+
+Review of #6, R6-3: `script_in`, `script_language` and `classify` run on attacker text (a
+format's tail, an embedded run, a decoded blob), and their markers backtracked quadratically:
+`^\s*` under MULTILINE ran across every blank line from each line start (a PNG's magic and
+50,000 newlines took 93 s), and the JavaScript `import ... from` marker re-scanned the rest
+of the run from every `import` (`import ` repeated: 10-21 s for 140-190 KB). Every line-start
+marker now indents with `[ \t]*`, and `import` reads at most 64 possessive words before
+`from`: both linear. A marker no longer matches across blank lines (an indent is spaces and
+tabs), which is what the markers meant. `static.format-mismatch` v3, `static.disguised-file`
+v5 (also: JSON nested past Python's parser reads as JSON through `util.jsonsafe`, K-5),
+`static.encoded-blob` v5. Tests: `tests/rules/test_linear_markers.py`.

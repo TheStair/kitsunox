@@ -359,3 +359,18 @@ multi-line string is still read (v12's behaviour); `objects.githubusercontent.co
 account in its path and is compared by host. Details:
 [stages/ast.md](../stages/ast.md#re-review-of-the-fixes-2026-12-23),
 [stages/static.md](../stages/static.md#callback-canaries-npmcanary-callback-2026-11-13).
+
+## Addendum 2026-12-24: Fix loop F1 (install fingerprint v5: linear masking)
+
+Ultrareview #9, U9-7: `util.volatile.VOLATILE` backtracked quadratically on a long
+prerelease-like or hash-like run (`1.2.3-` + a million letters + `_.1`, `a-a-a-...` with no
+`.js`): a worker for hours on one named data file or one install script line. The patch,
+prerelease and build are now possessive and bounded (a prerelease or build is masked up to
+256 characters, the rest left as it is; a bundler content hash at most 64), and so are the
+look-arounds. A named data file over `MAX_MASKED_BYTES` (1 MiB) is hashed as it is, unmasked:
+masking it cost more than it saved, and reading a big data file as changed only keeps the
+install code "changed" (more analysis, never less). `FINGERPRINT_VERSION` 5,
+`GATES_VERSION` 7, `npm.install-script-changed` v10, `npm.install-download` v14,
+`npm.install-persistence` v12 (its talk-line mask `^\s*` was quadratic too, and blanked the
+newlines before a talk line). Every input `VOLATILE` masked before is masked the same way
+below the bounds (`tests/rules/test_linear_markers.py`).

@@ -24,12 +24,13 @@ version stays reported); the measurements are in `docs/stages/ast.md`.
 
 from __future__ import annotations
 
-import json
 import posixpath
 import re
 import shlex
 from collections.abc import Iterator, Mapping
 from typing import Final
+
+from kitsunox.util import jsonsafe
 
 # The directories AI coding agents read their configuration from. Install code that names one
 # is treated as writing agent configuration. Names only (proposal round 2, S3), never the
@@ -169,7 +170,7 @@ def hook_commands(files: Mapping[str, bytes], install_code: Mapping[str, bytes])
         text = content.decode("utf-8", "replace")
         if path.lower().endswith(".json"):
             try:
-                commands.extend(_json_commands(json.loads(text)))
+                commands.extend(_json_commands(jsonsafe.loads(text)))
             except ValueError, RecursionError:
                 commands.extend(_code_commands(text))
         elif path.lower().endswith(CONFIG_SUFFIXES):
@@ -288,7 +289,7 @@ _SCRIPT_CONCERN: Final = re.compile(
     r"\b(?:curl|wget|nc|ncat|netcat|socat|ssh|scp|sftp|rsync|ftp|tftp|telnet|"
     r"Invoke-WebRequest|Invoke-RestMethod|iwr|irm|printenv|eval|exec)\b"
     r"|/dev/(?:tcp|udp)/|https?://|\|\s*(?:ba|z)?sh\b|base64\s+-{1,2}d|"
-    r"\bsource\s+<\(|^\s*env\s*$|\benv\s*[|>]|\bexport\s+-p\b|"
+    r"\bsource\s+<\(|^[ \t]*env\s*$|\benv\s*[|>]|\bexport\s+-p\b|"
     r"\b(?:urllib|requests|httpx|socket|subprocess|http\.client)\b|os\.(?:system|popen)|"
     r"os\.environ(?!\s*(?:\[|\.get\b))",
     re.MULTILINE,

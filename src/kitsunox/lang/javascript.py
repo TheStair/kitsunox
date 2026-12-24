@@ -23,6 +23,7 @@ hash like Stage 2's.
 
 from __future__ import annotations
 
+import bisect
 import re
 import threading
 from collections.abc import Callable, Iterable, Iterator
@@ -36,12 +37,13 @@ import tree_sitter_typescript as tsts
 
 from kitsunox.core.models import Record
 from kitsunox.lang.at_load import commands, identity_reads, network_calls, run_commands
-from kitsunox.lang.cursor import cursor, parsed, too_deep
+from kitsunox.lang.cursor import MAX_QUERY_DEPTH, cursor, parsed, too_deep
 from kitsunox.lang.fold import (
     BROWSER_GLOBALS,
     CANONICAL_NAMES,
     FUNCTION_NODES,
     MAX_FOLD_DEPTH,
+    MAX_FOLD_WORK,
     NODE_GLOBALS,
     Fold,
     Folder,
@@ -111,7 +113,14 @@ from kitsunox.lang.payloads import payloads
 #    counted one in any nested block for the whole function, so a dead `if (0) { let F; }`
 #    hid every call of an outer Function-constructor variable `F` in it. A `var` and a
 #    parameter still shadow function-wide.
-EXTRACTOR_VERSION: Final = 20
+# 21 (fix loop F1, 2026-12-24): no exception from a file's content escapes (a decimal literal
+#    over 4,300 digits, a 3,000-term `+` a runner is given, a nested `+`, `(`, `&&` or call
+#    thousands deep): each reader is linear or depth-bounded, and a file the extractor still
+#    can't read whole says why (`FileCapabilities.unread`: an error, a tree too deep, the
+#    fold budget `MAX_FOLD_WORK` spent), which Stage 3 reports (`code.unanalysed`); const
+#    aliases are found in one pass, a split's pieces by binary search, `String.fromCharCode`
+#    reads numbers as JavaScript does (legacy octal `0143`, rounding past 2**53).
+EXTRACTOR_VERSION: Final = 21
 
 
 class Extractor:
@@ -136,6 +145,8 @@ MAX_LOCAL_LOADS: Final = 256  # relative specifiers kept per file (distinct, in 
 MAX_PAYLOAD_CHARS: Final = 4096  # of each decoded payload's text kept
 MAX_RUN_COMMANDS: Final = 64  # command texts kept per file (distinct, in source order)
 MAX_PROGRAM_USES: Final = 64  # calls running or copying a named path kept per file
+TOO_DEEP_UNREAD: Final = f"nested deeper than {MAX_QUERY_DEPTH:,} levels"
+FOLD_BUDGET_UNREAD: Final = "its folded strings are over the fold budget"
 
 
 class Capability(StrEnum):
@@ -285,6 +296,12 @@ class FileCapabilities(Record):
     language: str
     parse_errors: bool
     uses: tuple[Use, ...]
+    # Why the file was not read whole ("" when it was; extractor v21): the analysis raised
+    # (`stages.ast.CapabilityCache`, the error's type and message), the tree nests deeper than
+    # `MAX_QUERY_DEPTH`, or the folds spent their budget (`lang.fold.MAX_FOLD_WORK`). Such a
+    # file also has `parse_errors`. A file over `MAX_SOURCE_BYTES` is not read either and has
+    # only `parse_errors`: Stage 2's `static.oversized-source` reports it.
+    unread: str = ""
     # Each package once, at its most direct load: at module load, else deferred, else guarded.
     packages: tuple[PackageLoad, ...] = ()
     # Calls reading the machine's identity (`os.hostname()`, `os.userInfo()`,
@@ -573,11 +590,13 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
     parser, query = _parser(language)
     tree = parser.parse(content)
     if too_deep(tree.root_node):
-        return FileCapabilities(language=language, parse_errors=True, uses=())
+        return FileCapabilities(
+            language=language, parse_errors=True, uses=(), unread=TOO_DEEP_UNREAD
+        )
     uses: dict[Capability, list[Use]] = {}
     kept: dict[tuple[Capability, str], int] = {}
     loads: list[tuple[str, ts.Node]] = []
-    folder = Folder()
+    folder = Folder(budget=max(MAX_FOLD_WORK, 2 * len(content)))
     declarators: list[dict[str, list[ts.Node]]] = []
     folds: list[dict[str, list[ts.Node]]] = []
     found = list(_uses(query, tree.root_node, content, loads, folder, declarators, folds))
@@ -595,14 +614,17 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
                 )
             )
     ordered = tuple(u for capability in Capability for u in uses.get(capability, ()))
+    folded = _folded_strings(folds, content, folder)
+    unread = FOLD_BUDGET_UNREAD if folder.exhausted else ""
     return FileCapabilities(
         language=language,
-        parse_errors=tree.root_node.has_error,
+        parse_errors=tree.root_node.has_error or bool(unread),
         uses=ordered,
+        unread=unread,
         packages=_packages(content, loads),
         identity_at_load=_identity_at_load(tree.root_node, language, content),
         commands_at_load=_commands_at_load(tree.root_node, language, content),
-        folded_strings=_folded_strings(folds, content, folder),
+        folded_strings=folded,
         local_loads=_local_loads(loads, content),
         decoded_payloads=_decoded_payloads(tree.root_node, content, language, nested=nested),
         run_commands=_run_commands(tree.root_node, language, content),
@@ -1459,23 +1481,73 @@ def _aliases(
                 grew = True
         if not grew:
             break
+    scoped: list[tuple[ts.Node, ts.Node, ts.Node, str]] = []
     for start in sorted(aliases):
         name, value, declaration, what = aliases[start]
         scope = declaration.parent
         if scope is not None and scope.type == "export_statement":
             scope = scope.parent
-        if scope is None or not _IDENTIFIER.fullmatch(_text(name)):
-            continue
-        word = re.compile(rb"(?<![\w$])" + re.escape(name.text or b"") + rb"(?![\w$])")
-        for count, found in enumerate(word.finditer(content, scope.start_byte, scope.end_byte)):
-            if count >= MAX_REFERENCES:
+        if scope is not None and _IDENTIFIER.fullmatch(_text(name)):
+            scoped.append((name, value, scope, what))
+    references = _references({_text(n): s for n, _, s, _ in scoped}, scoped, content)
+    for name, value, scope, what in scoped:
+        refs = references.get(_text(name), [])
+        first = bisect.bisect_left(refs, scope.start_byte, key=lambda r: r.start_byte)
+        for count, ref in enumerate(refs[first:]):
+            if count >= MAX_REFERENCES or ref.start_byte >= scope.end_byte:
                 break
-            ref = scope.descendant_for_byte_range(found.start(), found.end())
-            if ref is None or ref.type != "identifier" or ref.start_byte == name.start_byte:
+            if ref.start_byte == name.start_byte:
                 continue
             bound = folder.binding(ref)
             if bound is not None and bound.start_byte == value.start_byte:
                 out.extend(_reached_uses(ref, what, folder, loads, 1))
+    return out
+
+
+MAX_ALIAS_SCANS: Final = 32  # distinct alias names searched for by text; more: one tree walk
+
+
+def _references(
+    names: dict[str, ts.Node],
+    scoped: list[tuple[ts.Node, ts.Node, ts.Node, str]],
+    content: bytes,
+) -> dict[str, list[ts.Node]]:
+    """The identifiers named as one of the aliases, by name, in source order, within the span
+    of their scopes. Each name's text is searched for once however many aliases have it; with
+    more than `MAX_ALIAS_SCANS` names the tree is walked once instead (review of #6, R6-5: one
+    search of the whole file per `const pN = process` was aliases x file size: 8,000 aliases,
+    167 KB, took 9.8 s)."""
+    out: dict[str, list[ts.Node]] = {}
+    if not scoped:
+        return out
+    low = min(scope.start_byte for _, _, scope, _ in scoped)
+    high = max(scope.end_byte for _, _, scope, _ in scoped)
+    if len(names) <= MAX_ALIAS_SCANS:
+        for text, scope in names.items():
+            word = re.compile(rb"(?<![\w$])" + re.escape(text.encode()) + rb"(?![\w$])")
+            root = scope
+            while root.parent is not None:
+                root = root.parent
+            found = out.setdefault(text, [])
+            for match in word.finditer(content, low, high):
+                ref = root.descendant_for_byte_range(match.start(), match.end())
+                if ref is not None and ref.type == "identifier" and _text(ref) == text:
+                    found.append(ref)
+        return out
+    root = scoped[0][2]
+    while root.parent is not None:
+        root = root.parent
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.end_byte <= low or node.start_byte >= high:
+            continue
+        if node.type == "identifier":
+            text = _text(node)
+            if text in names:
+                out.setdefault(text, []).append(node)
+            continue
+        stack.extend(reversed(node.children))
     return out
 
 
@@ -2083,21 +2155,24 @@ def passes_argument(content: bytes, language: str, name: str, index: int) -> boo
 
 
 def _conjuncts(condition: ts.Node | None) -> set[str]:
-    """The plain names a condition requires: `(p)`, `(p && q)`."""
-    while condition is not None and condition.type == "parenthesized_expression":
-        condition = condition.named_children[0] if condition.named_children else None
-    if condition is None:
-        return set()
-    if condition.type == "identifier":
-        return {_text(condition)}
-    if (
-        condition.type == "binary_expression"
-        and _text(condition.child_by_field_name("operator")) == "&&"
-    ):
-        return _conjuncts(condition.child_by_field_name("left")) | _conjuncts(
-            condition.child_by_field_name("right")
-        )
-    return set()
+    """The plain names a condition requires: `(p)`, `(p && q)`. Iterative (a long `&&` chain
+    is a deep tree)."""
+    out: set[str] = set()
+    stack = [condition]
+    while stack:
+        current = stack.pop()
+        while current is not None and current.type == "parenthesized_expression":
+            current = current.named_children[0] if current.named_children else None
+        if current is None:
+            continue
+        if current.type == "identifier":
+            out.add(_text(current))
+        elif (
+            current.type == "binary_expression"
+            and _text(current.child_by_field_name("operator")) == "&&"
+        ):
+            stack += (current.child_by_field_name("left"), current.child_by_field_name("right"))
+    return out
 
 
 def _function_name(function: ts.Node) -> str | None:

@@ -365,3 +365,12 @@ comparison enforce wouldn't make). The counts now tell them apart with
 `funnel.report_count(via, entered, mode)`: draws stay counted apart; shadow-mode gate losses
 count in M1 and M2 and are listed as losses. See [0036's addendum of the same
 date](0036-review-item-unit.md#addendum-2026-12-23-ultrareview-of-7-shadow-mode-gate-losses-are-counted).
+
+## Addendum (2026-12-24, fix loop F1): a version the analysis failed on passes
+
+`GATES_VERSION` 7. An exception from one package's content in a rule or a reading (decision
+0038) is that version's `<stage>.unanalysed` finding, MEDIUM: gate 2 and gate 3 pass it on
+signal, like any MEDIUM. Gate 2's own reading of a version (`_facts`, the code diff) is
+guarded too: on a failure the version has no code facts and no diff, so it can't count as
+`install-code:unchanged`, and its `static.unanalysed` finding passes it. Also: install
+fingerprint v5 (decision 0035 addendum).

@@ -12,7 +12,6 @@ import bisect
 import functools
 import ipaddress
 import itertools
-import json
 import re
 from collections.abc import Iterator, Sequence
 from typing import ClassVar, Final
@@ -24,6 +23,7 @@ from kitsunox.rules.invisible import InvisibleUnicode
 from kitsunox.rules.padding import PaddedCode
 from kitsunox.rules.self_publish import SelfPublish
 from kitsunox.rules.signatures import KnownSignature, decoded_strings
+from kitsunox.util import jsonsafe
 
 MAX_MATCHES_PER_RULE: Final = 3
 SNIPPET_RADIUS: Final = 60
@@ -1358,7 +1358,7 @@ def _catalog(text: str) -> bool:
     else:
         return False
     try:
-        json.loads(text)
+        jsonsafe.loads(text)
     except ValueError:
         return False
     return True

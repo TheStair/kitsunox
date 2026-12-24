@@ -80,10 +80,12 @@ MEDIA: Final = frozenset(
 # Rust sources in base64, in the replay). Text with more of one language's markers than of
 # the script language's is that language's source, not a script. A bracketed part is at most
 # 200 characters: unbounded, `int a(` repeated with no `)` scanned to the end of the text from
-# every start (quadratic: 480 KB of decoded text took 10.6 s; review fix).
+# every start (quadratic: 480 KB of decoded text took 10.6 s; review fix). A line-start
+# marker's indent is `[ \t]*` (v5, review of #6, R6-3): `^\s*` ran across every blank line
+# that follows, from each line start.
 SOURCE_MARKERS: Final[dict[str, tuple[re.Pattern[str], ...]]] = {
     "Rust": (
-        re.compile(r"^\s*use\s+(?:std|core|alloc|crate|super|self)::", re.MULTILINE),
+        re.compile(r"^[ \t]*use\s+(?:std|core|alloc|crate|super|self)::", re.MULTILINE),
         re.compile(r"\bfn\s+\w+\s*[<(]"),
         re.compile(r"\bimpl\b(?:\s*<[^>]{0,200}>)?\s+[\w:]+"),
         re.compile(r"#!?\[(?:derive|cfg|inline|test|allow|repr)\b"),
@@ -97,14 +99,14 @@ SOURCE_MARKERS: Final[dict[str, tuple[re.Pattern[str], ...]]] = {
         re.compile(r"\bfmt\.(?:Println|Printf|Sprintf|Errorf)\("),
     ),
     "C or C++": (
-        re.compile(r"^\s*#\s*include\s*[<\"]", re.MULTILINE),
-        re.compile(r"^\s*#\s*(?:define|ifndef|ifdef|endif|pragma)\b", re.MULTILINE),
+        re.compile(r"^[ \t]*#\s*include\s*[<\"]", re.MULTILINE),
+        re.compile(r"^[ \t]*#\s*(?:define|ifndef|ifdef|endif|pragma)\b", re.MULTILINE),
         re.compile(r"\bint\s+main\s*\(|\bstd::\w+|\b(?:size_t|uint\d+_t|unsigned\s+int)\b"),
         re.compile(r"\b(?:void|int|char|static)\s+\**\w+\s*\([^)]{0,200}\)\s*\{"),
     ),
     "Java or C#": (
         re.compile(r"\bpublic\s+(?:static\s+)?(?:final\s+)?(?:class|void|interface)\b"),
-        re.compile(r"^\s*(?:using\s+System|import\s+java\.)", re.MULTILINE),
+        re.compile(r"^[ \t]*(?:using\s+System|import\s+java\.)", re.MULTILINE),
         re.compile(r"\bSystem\.(?:out\.println|Console)|\bConsole\.WriteLine\("),
         re.compile(r"\b(?:private|protected)\s+(?:static\s+)?\w+(?:<[^>]{0,200}>)?\s+\w+\s*[;=(]"),
     ),
@@ -324,9 +326,12 @@ class EncodedBlob:
     # bundlers' runtimes, is no "dynamic code" in decoded JavaScript (`static.dynamic-code`
     # exempts it; a Vite inline worker with webpack's runtime was MEDIUM by E1), and the
     # compiled-language markers are bounded (they were quadratic without a closing bracket).
+    # v5 (fix loop F1, review of #6, R6-3): the script and source markers are linear: a
+    # line-start marker indents with `[ \t]*`, and `import ... from` reads at most 64 words
+    # (one base64 literal of `import ` repeated took 21 s for 187 KB).
 
     id: ClassVar[str] = "static.encoded-blob"
-    version: ClassVar[int] = 4
+    version: ClassVar[int] = 5
     severity: ClassVar[Severity] = Severity.LOW
     weight: ClassVar[float] = 1.0
     escalated_weight: ClassVar[float] = 3.0

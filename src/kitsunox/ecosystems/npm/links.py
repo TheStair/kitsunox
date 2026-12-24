@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import json
 import posixpath
 import threading
 from collections.abc import Mapping
@@ -35,6 +34,7 @@ from kitsunox.ecosystems.npm.install import (
 )
 from kitsunox.ecosystems.npm.packument import is_registry_placeholder
 from kitsunox.stages.links import NEW_PACKAGE_DAYS, FileKeys, ReleaseKeys, endpoint_keys
+from kitsunox.util import jsonsafe
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.sketch import sketch
 
@@ -117,7 +117,7 @@ def release_keys(
 def _manifest(tree: Mapping[str, bytes]) -> Mapping[str, Any]:
     raw = tree.get("package.json")
     try:
-        parsed = json.loads(raw) if raw is not None else None
+        parsed = jsonsafe.loads(raw) if raw is not None else None
     except ValueError:
         return {}
     return parsed if isinstance(parsed, Mapping) else {}

@@ -82,7 +82,7 @@ from kitsunox.lang.javascript import language_for
 from kitsunox.rules.partial import omitted_files
 from kitsunox.util.binary import read_as_binary
 from kitsunox.util.hashing import sha256_hex
-from kitsunox.util.volatile import masked
+from kitsunox.util.volatile import MAX_MASKED_BYTES, masked
 
 # The one bar every gate uses (`signal`): a score of 4 is a weak MEDIUM plus a LOW, or LOWs
 # that a single MEDIUM would equal. Measured on the 13 live runs of 2026-12-17, no report is
@@ -160,8 +160,10 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # package.json fields and data files install code names, so fewer releases are `unchanged`;
 # 5 (ultrareview of #7, 2026-12-23): `install_fingerprint` v3 also covers what the install
 # rules read besides (`_READ_FIELDS`, `_declared_run`, a program named in another case); 6
-# (ultrareview of #7, re-review): `install_fingerprint` v4.
-GATES_VERSION: Final = 6
+# (ultrareview of #7, re-review): `install_fingerprint` v4; 7 (fix loop F1, 2026-12-24):
+# `install_fingerprint` v5, and gate 2 passes a version whose files it couldn't read on its
+# `static.unanalysed` finding (`core.guard`).
+GATES_VERSION: Final = 7
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -347,8 +349,10 @@ InstallSources = Callable[[Tree], Mapping[str, bytes]]
 # 2026-12-23): the scripts a shell script starts (`npm.install.script_started`) are read with
 # only the lines that start outside a quoted string as comments and messages
 # (`lang.shell.mask_script_messages`), so a script named on a line of a string spanning lines
-# is no longer missed.
-FINGERPRINT_VERSION: Final = 4
+# is no longer missed. 5 (fix loop F1, 2026-12-24): `util.volatile` masking is linear (a
+# prerelease or build is masked up to 256 characters, a content hash at most 64), and a named
+# data file over `MAX_MASKED_BYTES` (1 MiB) is hashed unmasked.
+FINGERPRINT_VERSION: Final = 5
 # package.json fields left out of the fingerprint although install code may read them: ones
 # nearly every release changes and that can't name a download source (the version a download
 # URL is built from is the release's own; dependencies are registry packages, other rules'),
@@ -479,8 +483,11 @@ def _data_hash(path: str, content: bytes) -> str:
     text with the strings that change with every release masked (`util.volatile`: versions,
     dates and build stamps, digests, integrity values), as `npm.install-script-changed`
     compares install code. A `checksums.json` or `VERSION` file that only follows the
-    release's version is the same input."""
-    if read_as_binary(path, content):
+    release's version is the same input. A file over `MAX_MASKED_BYTES` (fingerprint v5) is
+    hashed as it is, unmasked: masking up to 16 MB for every version in two stages cost more
+    than it saves, and a big data file read as changed only keeps the install code "changed"
+    (ultrareview of #7, finding 7)."""
+    if read_as_binary(path, content) or len(content) > MAX_MASKED_BYTES:
         return sha256_hex(content)
     return sha256_hex(masked(content.decode("utf-8", "replace")).encode())
 

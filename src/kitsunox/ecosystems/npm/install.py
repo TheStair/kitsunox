@@ -36,7 +36,6 @@ files are read (every expansion however it is embedded, variables, included file
 
 from __future__ import annotations
 
-import json
 import posixpath
 import re
 from collections.abc import Iterable, Mapping
@@ -47,6 +46,7 @@ from kitsunox.ecosystems.npm.gyp import gyp_commands as gyp_commands
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.lang.javascript import language_for, local_paths
 from kitsunox.lang.shell import mask_script_messages
+from kitsunox.util import jsonsafe
 
 _TOKEN: Final = re.compile(r"[\s;&|()<>]+")
 INLINE_PREFIX: Final = "package.json#scripts."
@@ -65,7 +65,7 @@ def install_commands(files: Mapping[str, bytes]) -> dict[str, str]:
     if raw is None:
         return {}
     try:
-        manifest = json.loads(raw)
+        manifest = jsonsafe.loads(raw)
     except ValueError:
         return {}
     if not isinstance(manifest, dict):

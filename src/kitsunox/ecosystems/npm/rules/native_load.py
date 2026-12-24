@@ -32,7 +32,6 @@ load whose exports nothing takes, with any failure swallowed, is the shape. MEDI
 
 from __future__ import annotations
 
-import json
 import posixpath
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Final
@@ -45,6 +44,7 @@ from kitsunox.ecosystems.npm.entry import load_sources
 from kitsunox.ecosystems.npm.install import install_sources
 from kitsunox.lang.cursor import parsed
 from kitsunox.lang.javascript import MAX_SOURCE_BYTES, _parser, fold_string, language_for
+from kitsunox.util import jsonsafe
 
 MAX_SHOWN: Final = 3
 SNIPPET_CHARS: Final = 160
@@ -75,7 +75,7 @@ def build_files(files: Mapping[str, bytes]) -> bool:
     ):
         return True
     try:
-        manifest = json.loads(files.get("package.json", b"{}"))
+        manifest = jsonsafe.loads(files.get("package.json", b"{}"))
     except ValueError:
         return False
     if not isinstance(manifest, dict):

@@ -1,0 +1,70 @@
+# 0038: One package's content never fails a stage: per-package guards
+
+**Date:** 2026-12-24
+**Status:** Accepted (fix loop F1: review of #6 R6-1 to R6-6, review of #8 R8-1, ultrareview
+#9 U9-7 and U9-8, known issues K-4 and K-5).
+**Code:** `core/guard.py` (`guarded`, `unanalysed`, the `<stage>.unanalysed` ids),
+`core/rules.py` (`run_rules`, Stage 1), `stages/static.py` (Stage 2: file, artifact and gate 2
+reading), `stages/ast.py` + `rules/unanalysed.py` (Stage 3: the extractor, the rules, the link
+store), `stages/correlate.py` + `stages/gitdeps.py` (Stage 4), `util/jsonsafe.py` (JSON from
+package content).
+
+## Context
+
+The reviews found inputs a few kilobytes long that raised out of a rule or the extractor
+(`int()` on a 5,000-digit char code, `RecursionError` on a 3,000-term `+` chain or a
+`package.json` nested 100,000 deep, pydantic refusing a manifest nested 300 deep) or ran for
+minutes to hours (quadratic regexes in Stage 2, `VOLATILE`, a split scanned against every
+verbatim span, one regex per alias). A raise failed the whole stage for the run: every other
+package of the tick was then not analysed, and the run retried the same crash on every tick.
+A publisher who wants a release ignored only has to ship one such file, and a raise anywhere
+also hides every other release of the run.
+
+Each reader is fixed at its root (iterative, bounded or linear; the stage docs list them). A
+search for every other recursive helper package content reaches (`lang/`, `util/`, the npm
+readers) found more; they are bounded too. But a fix per reader can't prove there is no next
+one.
+
+## Decision
+
+**Every place a stage runs package-content analysis is guarded per package:** each Stage 1
+rule (`run_rules`), each Stage 2 file rule and artifact rule, gate 2's reading of a version
+(`_facts`, `LoadedFiles`, the code diff), each Stage 3 file's extraction
+(`CapabilityCache.get`), a version's reading and each Stage 3 rule, the link store's calls,
+each Stage 4 rule and a git dependency's inner analysis. An exception there becomes that
+version's finding:
+
+- `metadata.unanalysed`, `static.unanalysed`, `code.unanalysed`, `correlate.unanalysed`:
+  **MEDIUM, weight 3** ("Part of the package could not be analysed"), with the rule or step
+  and the error (type and message, at most 200 characters). It counts as signal, so gate 2
+  and gate 3 pass the version (decision 0030) and the report shows it. Input that makes the
+  analysis fail is crafted far more often than not; it is never read as "clean".
+- A file the extractor could not read whole (`FileCapabilities.unread`: an exception, a tree
+  nested deeper than tree-sitter's query depth, folded strings over the fold budget) is
+  Stage 3's `code.unanalysed` rule: MEDIUM when the version shipped it new or changed, LOW
+  (weight 1) when the previous release shipped the same bytes. A failed file is not cached;
+  the next run tries again.
+- **Not caught:** `DiskSpaceError` (a full disk crashes the VM; the stage stops, decision
+  0027) and `FetchError`, so `TransientFetchError` (network failures are retried, never
+  skipped, decision 0009). Both pass through every guard as before.
+- JSON from package content is read with `util.jsonsafe.loads`: what `json.loads` can't
+  nest is read with its containers past `MAX_JSON_DEPTH` (128) cut to `null`, long integers
+  as doubles (as `JSON.parse` reads them). Manifests stored in records (`Packument.snapshot`,
+  a git dependency's) are cut the same way, so a record always validates and serialises.
+
+Options considered: (1) catch at the stage runner and record the package as failed, as
+Stage 0 does (`skipped.jsonl`): the package drops out of analysis, the very result the
+attacker wants; (2) fix each reader only: no proof there is no next one; (3) guard per rule
+and give a finding (chosen): the other rules still run on the version, and the version is
+reported for what made the analysis fail.
+
+## Consequences
+
+- A rule bug that raises on many benign releases now makes them MEDIUM instead of failing
+  the run. That is loud (a new `*.unanalysed` rule id in the reports and the daily summary)
+  and the guard's text names the rule, so it is found quickly; before, it stopped the stage.
+- Not measured on live data (the fix loop runs no evaluation). The `*.unanalysed` findings
+  can only add reports. The fold budget (16 M characters a file, or twice its size) is far
+  over what a bundle folds; a file over it is LOW when the previous release shipped it.
+- Rule versions: `code.unanalysed` v1, and see the stage docs for what moved with the root
+  fixes (extractor 21, install fingerprint 5, gates 7).

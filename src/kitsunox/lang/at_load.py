@@ -72,6 +72,7 @@ _FUNCTIONS: Final = frozenset(
 _DECLARATIONS: Final = frozenset({"function_declaration", "generator_function_declaration"})
 MAX_DEPTH: Final = 64  # functions followed from one call before giving up (counts as not run)
 MAX_CALLERS: Final = 200  # calls of one name examined
+MAX_WRAPS: Final = 32  # calls handed a network function followed (`_network_value`)
 
 
 def _names(names: frozenset[str]) -> str:
@@ -417,9 +418,9 @@ def _command_texts(call: ts.Node, values: dict[str, list[ts.Node]]) -> Iterator[
     heads = values.get(_text(first), []) if first.type == "identifier" else [first]
     rest = []
     if len(given) > 1 and given[1].type == "array":
-        rest = [_literal(v) for v in given[1].named_children]
+        rest = [literal_text(v) for v in given[1].named_children]
     for head in heads:
-        text = " ".join(w for w in (_literal(head), *rest) if w)
+        text = " ".join(w for w in (literal_text(head), *rest) if w)
         if text.strip():
             yield text
 
@@ -456,23 +457,46 @@ def _command_text(call: ts.Node, bound: dict[str, ts.Node]) -> str:
     first = values[0]
     if first.type == "identifier" and _text(first) in bound:
         first = bound[_text(first)]
-    words = [_literal(first)]
+    words = [literal_text(first)]
     if len(values) > 1 and values[1].type == "array":
-        words.extend(_literal(v) for v in values[1].named_children)
+        words.extend(literal_text(v) for v in values[1].named_children)
     return " ".join(w for w in words if w)
 
 
-def _literal(node: ts.Node) -> str:
+def literal_text(node: ts.Node) -> str:
     """A string's or template's text as written (substitutions kept as `${...}`), a `+` of
-    those (other operands as `…`); `""` for anything else."""
-    if node.type in ("string", "template_string"):
-        return _text(node)[1:-1]
-    if node.type == "parenthesized_expression" and node.named_child_count == 1:
-        return _literal(node.named_children[0])
-    if node.type == "binary_expression" and _text(node.child_by_field_name("operator")) == "+":
-        parts = (node.child_by_field_name("left"), node.child_by_field_name("right"))
-        return "".join(_literal(p) or "…" if p is not None else "" for p in parts)
-    return ""
+    those (other operands as `…`); `""` for anything else. Iterative: a `+` of 3,000 terms
+    (12 KB) is a tree 3,000 deep, and the recursive reader raised `RecursionError` out of
+    Stage 3 (review of #8, R8-1)."""
+    node = _unwrapped(node)
+    if not _plus(node):
+        return _leaf_text(node)
+    out: list[str] = []
+    stack: list[ts.Node | None] = [node]
+    while stack:
+        current = stack.pop()
+        if current is None:
+            continue
+        current = _unwrapped(current)
+        if _plus(current):
+            stack += (current.child_by_field_name("right"), current.child_by_field_name("left"))
+        else:
+            out.append(_leaf_text(current) or "…")
+    return "".join(out)
+
+
+def _unwrapped(node: ts.Node) -> ts.Node:
+    while node.type == "parenthesized_expression" and node.named_child_count == 1:
+        node = node.named_children[0]
+    return node
+
+
+def _plus(node: ts.Node) -> bool:
+    return node.type == "binary_expression" and _text(node.child_by_field_name("operator")) == "+"
+
+
+def _leaf_text(node: ts.Node) -> str:
+    return _text(node)[1:-1] if node.type in ("string", "template_string") else ""
 
 
 # Calls that reach the network (step 4 W13f, `npm.canary-callback` v2): `fetch(...)`,
@@ -589,10 +613,12 @@ def _network_name(name: str, target: str | None) -> bool:
     )
 
 
-def _network_value(value: ts.Node, values: Mapping[str, str]) -> bool:
+def _network_value(value: ts.Node, values: Mapping[str, str], depth: int = 0) -> bool:
     """Whether a value is a network function: `fetch`, `https.get`, `x.get.bind(x)`, or what a
     call handed one returns (`promisify(dns.resolveTxt)`: `_wraps`, canary v5); `values`: the
-    text names are bound to (`h.get` with `const h = require("https")`)."""
+    text names are bound to (`h.get` with `const h = require("https")`). Wrappers are followed
+    `MAX_WRAPS` deep; deeper, the value counts as one (it may be: a canary call must not hide
+    behind a thousand `promisify(` layers, which raised `RecursionError`)."""
     if value.type == "call_expression":
         callee = value.child_by_field_name("function")
         if callee is None:
@@ -601,7 +627,9 @@ def _network_value(value: ts.Node, values: Mapping[str, str]) -> bool:
             callee.type != "member_expression"
             or _text(callee.child_by_field_name("property")) != "bind"
         ):
-            return _wraps(value, lambda arg: _network_value(arg, values))
+            if depth >= MAX_WRAPS:
+                return True
+            return _wraps(value, lambda arg: _network_value(arg, values, depth + 1))
         value = callee.child_by_field_name("object") or value
     if value.type == "identifier":
         return _network_name(_text(value), None)

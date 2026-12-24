@@ -483,6 +483,17 @@ package). Change-based rules can't see these, because the diff base already cont
 release is the one that matters. Per compromised package, 767 of 1,002 had at least one flagged
 version.
 
+## Fix loop F1 (2026-12-24)
+
+`run_rules` runs each rule under `core.guard` ([decision
+0038](../decisions/0038-per-package-guards.md)): an exception from one release's metadata is
+its **`metadata.unanalysed`** finding (MEDIUM 3: "Part of the package could not be
+analysed", naming the rule and the error), so gate 1 passes the release on signal and the
+rest of the run is triaged. A `DiskSpaceError` or a `FetchError` still propagates. A
+manifest nested past what a record holds is cut at 128 levels when the snapshot is made
+(`Packument.snapshot`, `util.jsonsafe.capped`). Tests: `tests/core/test_guard.py`,
+`tests/ecosystems/npm/test_packument.py`.
+
 ## Known limits
 
 - **Payloads in normal code are invisible here.** 42% of first-release shape-B samples have no

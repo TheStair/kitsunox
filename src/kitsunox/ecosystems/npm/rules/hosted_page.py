@@ -54,7 +54,6 @@ from __future__ import annotations
 
 import ipaddress
 import itertools
-import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -63,6 +62,7 @@ from typing import Final
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity, VersionSnapshot
 from kitsunox.core.rules import BaseRule
 from kitsunox.rules.partial import omitted_files
+from kitsunox.util import jsonsafe
 from kitsunox.util.shipped import non_executing
 
 # Version 1's template.
@@ -144,7 +144,7 @@ def html_entries(files: Mapping[str, bytes], fallback: Mapping[str, object]) -> 
     raw = files.get("package.json")
     if raw is not None:
         try:
-            manifest = json.loads(raw)
+            manifest = jsonsafe.loads(raw)
         except ValueError:
             return []
     if not isinstance(manifest, dict):

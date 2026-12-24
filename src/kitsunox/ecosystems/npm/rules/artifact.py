@@ -18,7 +18,6 @@ metadata has, which is not the dangerous direction and is not flagged).
 
 from __future__ import annotations
 
-import json
 import re
 import shlex
 from collections.abc import Mapping, Sequence
@@ -35,6 +34,7 @@ from kitsunox.rules.disguised import DisguisedFile
 from kitsunox.rules.format_mismatch import FormatMismatch
 from kitsunox.rules.host_ip import HostIpIdentity
 from kitsunox.rules.partial import PartialRead, omitted_files
+from kitsunox.util import jsonsafe
 
 SIZE_TOLERANCE_BYTES: Final = 1024
 SIZE_TOLERANCE_RATIO: Final = 0.01
@@ -59,7 +59,7 @@ class HiddenInstallScript(BaseRule):
         if raw is None:
             return ()
         try:
-            packed = json.loads(raw)
+            packed = jsonsafe.loads(raw)
         except ValueError:
             return ()
         if not isinstance(packed, dict):
@@ -217,7 +217,7 @@ class InstallTargetMissing(BaseRule):
         if raw is None or "binding.gyp" in files or not _whole(snapshot, files):
             return ()
         try:
-            packed = json.loads(raw)
+            packed = jsonsafe.loads(raw)
         except ValueError:
             return ()
         if not isinstance(packed, dict):
@@ -357,7 +357,7 @@ class InstallStub(BaseRule):
         if raw is None or not _whole(snapshot, files):
             return ()
         try:
-            packed = json.loads(raw)
+            packed = jsonsafe.loads(raw)
         except ValueError:
             return ()
         if not isinstance(packed, dict):

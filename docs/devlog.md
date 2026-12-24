@@ -2,6 +2,67 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: fix loop F1: stage crashes and hangs
+
+**Stage(s):** Stages 1-4 (per-package guards), Stage 2 (script and source markers,
+`util.volatile`, JSON readers), Stage 3 (the extractor's folding, aliases and recursive
+readers).
+**Context:** the reviews of #6 and #8, ultrareview #9 and two known issues listed inputs a
+few kilobytes long that raised out of a stage or ran for minutes to hours: R6-1 (`int()` on
+a 5,000-digit char code), R8-1 (`_literal` recursion on a 3,000-term `+` chain), R6-4
+(`Fold.part` scanned every verbatim span: 9 s for 4 splits), R6-5 (one regex per alias: 2.4 s
+for 4,000), R6-6/U9-8 (the fold cache held ~5 GB for a 440 KB file), R6-3 (Stage 2 markers:
+93 s for a PNG magic and 50,000 newlines), U9-7 (`VOLATILE`: hours), K-4 (every other
+recursive reader) and K-5 (`json.loads` `RecursionError`). A raise failed the stage for the
+whole run, and the tick retried it every hour. Each item was reproduced at `2359a3a` with an
+inert probe before it was fixed.
+
+### Decisions
+- **Fix each at its root**: iterative readers (`literal_text`, `fold_string`, `_conjuncts`,
+  `_env_opt_in`, `_mode`, `_export_targets`, `npm.obfuscation-only`'s walk), bounded ones
+  where depth is the attack and the bound reads conservatively (`_json_path` 32: not "only
+  JSON"; `_env_value_ok` 256: the whole environment; `_network_value` 32 wrappers: a network
+  function), a binary search in `visible`, one pass for all aliases, a fold budget (16 M
+  characters or twice the file), possessive bounded regexes, JSON read past the parser's
+  depth with deep containers cut (`util.jsonsafe`). K-4's search: every self-calling
+  function in `lang/`, `util/` and the npm readers, then a probe per hit (seven raised at `2359a3a`).
+- **And guard every runner per package** ([decision 0038](decisions/0038-per-package-guards.md)):
+  a fix per reader can't prove there is no next one. An exception is the version's
+  `<stage>.unanalysed` finding, MEDIUM 3, so the gates pass it and the reviewer sees it;
+  rejected: dropping the package as failed (exactly what an attacker wants) and fixes only.
+  `DiskSpaceError` and `FetchError` still propagate (decisions 0027, 0009).
+- **A file not read whole is a finding, not clean**: Stage 3's `code.unanalysed` rule is
+  MEDIUM for an unread file the release shipped new or changed, LOW when the previous
+  release shipped the same bytes (the guard cannot tell noise from intent there, and a
+  file the base had is not news).
+- Versions: `EXTRACTOR_VERSION` 21, install fingerprint 5, `GATES_VERSION` 7,
+  `static.format-mismatch` v3, `static.disguised-file` v5, `static.encoded-blob` v5,
+  `npm.install-persistence` v12, `npm.install-script-changed` v10, `npm.install-download`
+  v14, `code.unanalysed` v1. The Stage 2 content cache and the Stage 3 capability cache are
+  keyed by these (the rules fingerprint; `v{EXTRACTOR_VERSION}`).
+
+### Challenges
+- **`HttpResponse.json` left as it was.** Reading registry responses through the new loader
+  changed the error Stage 1's dependency lookups record for a too-deep packument
+  (`test_a_deeply_nested_packument_is_malformed_not_a_crash`), which was already handled;
+  only package content goes through `util.jsonsafe`, and `Packument.snapshot` caps what a
+  record stores.
+- **A `static.unanalysed` match was lowered as "in the previous version"**: its fixed text
+  matched the base's failure on another file. File rules read only new content, so it is
+  now in `ALWAYS_NEW` (found by `tests/core/test_guard.py`).
+
+### Evaluation snapshot
+- Not measured (the fix loop runs no evaluation). Every change keeps what was read below
+  the bounds and can only add findings; the probes take 0.1-0.3 s where they took seconds to
+  hours. Tests: `tests/lang/test_robustness.py`, `tests/rules/test_linear_markers.py`,
+  `tests/util/test_jsonsafe.py`, `tests/core/test_guard.py`.
+
+### Open questions / next steps
+- How often `*.unanalysed` fires on live data, and whether the fold budget ever trips on a
+  benign bundle: watch the daily summaries after deploy.
+- Known limits: an `exports` target nested over 128 levels deep is no entry point; a
+  prerelease over 256 characters is masked in part.
+
 ## 2026-12-23: ultrareview of #7: fixes
 
 **Stage(s):** Stage 1 (dependency placeholders), Stage 2 (`static.exfil-endpoint`,

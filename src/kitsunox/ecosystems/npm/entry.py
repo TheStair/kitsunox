@@ -16,11 +16,11 @@ not reached at all, which is what keeps TypeScript sources, templates and test h
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator, Mapping
 from typing import Final
 
 from kitsunox.ecosystems.npm.install import followed_files, resolve
+from kitsunox.util import jsonsafe
 
 LOAD_DEPTH: Final = 8
 MAX_LOAD_FILES: Final = 300
@@ -51,7 +51,7 @@ def entry_specifiers(files: Mapping[str, bytes], *, root: bool = False) -> tuple
     a stylesheet condition (`style`, `sass`, `less`, `stylus`)."""
     raw = files.get("package.json")
     try:
-        manifest = json.loads(raw) if raw is not None else None
+        manifest = jsonsafe.loads(raw) if raw is not None else None
     except ValueError:
         manifest = None
     if not isinstance(manifest, dict):
@@ -68,17 +68,22 @@ def entry_specifiers(files: Mapping[str, bytes], *, root: bool = False) -> tuple
 
 def _export_targets(exports: object, *, skip: frozenset[str] = frozenset()) -> Iterator[str]:
     """Each file target of an `exports` value (a string, a list, or a map of subpaths and
-    conditions), without type declarations' conditions and `*` patterns."""
-    if isinstance(exports, str):
-        if "*" not in exports:
-            yield exports
-    elif isinstance(exports, list):
-        for item in exports:
-            yield from _export_targets(item, skip=skip)
-    elif isinstance(exports, Mapping):
-        for key, value in exports.items():
-            if key not in _TYPES_CONDITIONS and key not in skip and "*" not in str(key):
-                yield from _export_targets(value, skip=skip)
+    conditions), without type declarations' conditions and `*` patterns, in document order.
+    Iterative: a deeply nested `exports` raised `RecursionError` (fix loop F1, K-5)."""
+    stack = [exports]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if "*" not in current:
+                yield current
+        elif isinstance(current, list):
+            stack.extend(reversed(current))
+        elif isinstance(current, Mapping):
+            stack.extend(
+                value
+                for key, value in reversed(list(current.items()))
+                if key not in _TYPES_CONDITIONS and key not in skip and "*" not in str(key)
+            )
 
 
 def load_sources(

@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -59,6 +58,7 @@ from kitsunox.rules.static import (
     ProcessExec,
     SensitivePath,
 )
+from kitsunox.util import jsonsafe
 from kitsunox.util.binary import FORMATS, looks_binary, source_file, without_nul
 from kitsunox.util.formats import WALKS, program_format, walk
 
@@ -124,7 +124,11 @@ _BASE64: Final = re.compile(rb"[A-Za-z0-9+/=_\-\s]+")
 _DATA_URI: Final = re.compile(rb"\s*data:[\w.+/-]+(?:;[\w=.+-]+)*;base64,")
 
 # Script markers: a language counts when at least two different markers of it occur (or a
-# shebang names it).
+# shebang names it). Each is linear in the text (review of #6, R6-3, `static.format-mismatch`
+# v3 and `static.disguised-file` v5): a line-start marker's indent is `[ \t]*`, not `\s*`
+# (which ran across every blank line that follows, from each line start: a PNG's magic number
+# and 50,000 newlines took 93 s), and an `import ... from` reads at most 64 possessive words
+# (`import ` repeated 20,000 times rescanned the rest of the text from each).
 _SHEBANG: Final = re.compile(
     r"\A\s*#!\s*(?:\S*/)?(?:env\s+(?:-\S+\s+)*)?"
     r"(node|nodejs|bash|sh|zsh|dash|ksh|python[\d.]*|pwsh|bun|deno)\b"
@@ -136,7 +140,9 @@ SCRIPT_MARKERS: Final[Mapping[str, tuple[re.Pattern[str], ...]]] = {
         re.compile(r"\b(?:const|let|var)\s+[\w$]+\s*="),
         re.compile(r"\bfunction\b\s*[\w$]*\s*\("),
         re.compile(r"=>"),
-        re.compile(r"\bimport\s+[\w${},*\s]+\s+from\s+[\"'`]|\bimport\s*\(\s*[\"'`]"),
+        re.compile(
+            r"\bimport\s++(?:(?!from\b)[\w${},*]++\s*+){1,64}+from\s*+[\"'`]|\bimport\s*\(\s*[\"'`]"
+        ),
         re.compile(r"\bprocess\.(?:env|argv|platform|exit|cwd)\b"),
         re.compile(r"\}\s*\)\s*\(\s*\)|\bawait\s+[\w$]"),
     ),
@@ -144,8 +150,8 @@ SCRIPT_MARKERS: Final[Mapping[str, tuple[re.Pattern[str], ...]]] = {
         re.compile(r"\b(?:curl|wget)\s+-"),
         re.compile(r"\|\s*(?:ba|z|da)?sh\b"),
         re.compile(r"\bchmod\s+[+0-7]"),
-        re.compile(r"^\s*export\s+\w+=", re.MULTILINE),
-        re.compile(r"^\s*(?:if\s+\[|fi$|then$|done$)", re.MULTILINE),
+        re.compile(r"^[ \t]*export\s+\w+=", re.MULTILINE),
+        re.compile(r"^[ \t]*(?:if\s+\[|fi$|then$|done$)", re.MULTILINE),
         re.compile(r"\$\{?HOME\}?/|\bnohup\b|/dev/null\s+2>&1"),
     ),
     "PowerShell": (
@@ -156,17 +162,17 @@ SCRIPT_MARKERS: Final[Mapping[str, tuple[re.Pattern[str], ...]]] = {
         re.compile(r"-(?:EncodedCommand|ExecutionPolicy|WindowStyle)\b", re.IGNORECASE),
     ),
     "Python": (
-        re.compile(r"^\s*import\s+\w+", re.MULTILINE),
-        re.compile(r"^\s*from\s+[\w.]+\s+import\s", re.MULTILINE),
-        re.compile(r"^\s*def\s+\w+\s*\(.*\)\s*:", re.MULTILINE),
+        re.compile(r"^[ \t]*import\s+\w+", re.MULTILINE),
+        re.compile(r"^[ \t]*from\s+[\w.]+\s+import\s", re.MULTILINE),
+        re.compile(r"^[ \t]*def\s+\w+\s*\(.*\)\s*:", re.MULTILINE),
         re.compile(r"\bsubprocess\.|\bos\.(?:system|popen|environ)\b"),
         re.compile(r"__name__\s*==\s*[\"']__main__[\"']"),
     ),
     "batch": (
-        re.compile(r"^\s*@echo\s+off\b", re.MULTILINE | re.IGNORECASE),
-        re.compile(r"^\s*set\s+\w+=", re.MULTILINE | re.IGNORECASE),
+        re.compile(r"^[ \t]*@echo\s+off\b", re.MULTILINE | re.IGNORECASE),
+        re.compile(r"^[ \t]*set\s+\w+=", re.MULTILINE | re.IGNORECASE),
         re.compile(r"%~dp0|%APPDATA%|%TEMP%", re.IGNORECASE),
-        re.compile(r"^\s*(?:start|call)\s+", re.MULTILINE | re.IGNORECASE),
+        re.compile(r"^[ \t]*(?:start|call)\s+", re.MULTILINE | re.IGNORECASE),
     ),
 }
 SCRIPT_NAMES: Final = {
@@ -432,7 +438,7 @@ def disguise(ext: str | None, content: bytes, *, native: bool = False) -> Disgui
         return _script(inner, encoded=True)
     if stripped[0] in "{[":
         try:
-            json.loads(stripped)
+            jsonsafe.loads(stripped)
         except ValueError:
             pass
         else:
@@ -493,10 +499,15 @@ class DisguisedFile(BaseRule):
     `ET_REL`/`ET_CORE`, Mach-O object, core and dSYM files: node-gyp's
     `build/Release/obj.target/**/*.o` leftovers were HIGH on every release); `.pyd`, `.out`
     (`a.out`), `.debug` and `.bundle` are native names; and a script's "dynamic code" leaves out
-    the `Function("return this")` global lookup, as `static.dynamic-code` does."""
+    the `Function("return this")` global lookup, as `static.dynamic-code` does.
+
+    v5 (fix loop F1, 2026-12-24): the script markers are linear (`SCRIPT_MARKERS`: line-start
+    markers indent with `[ \\t]*`, `import ... from` reads at most 64 words), and a file of
+    JSON nested past what Python's parser follows (`[` x 100,000 under a claimed binary name
+    raised `RecursionError`, K-5) is read as JSON by `util.jsonsafe`."""
 
     id = "static.disguised-file"
-    version = 4
+    version = 5
     severity = Severity.HIGH
     weight = 5.0
     title = "File disguised as another type"

@@ -34,6 +34,7 @@ from kitsunox.rules.decoded import RULES as DECODED_RULES
 from kitsunox.rules.folded import RULES as FOLDED_RULES
 from kitsunox.rules.load_exfil import RULES as LOAD_EXFIL_RULES
 from kitsunox.rules.remote_eval import RULES as REMOTE_EVAL_RULES
+from kitsunox.rules.unanalysed import RULES as UNANALYSED_RULES
 from kitsunox.stages.ast import CodeRule, record_ast
 from kitsunox.stages.funnel import FunnelMode
 from kitsunox.stages.links import LinkStore
@@ -59,6 +60,7 @@ CODE_RULES: Final[tuple[CodeRule, ...]] = (
     *NPM_LOAD_RULES,
     *NPM_DOWNLOAD_EXEC_RULES,
     *NPM_SHIPPED_EXE_RULES,
+    *UNANALYSED_RULES,
 )
 
 

@@ -305,7 +305,10 @@ class FormatMismatch(BaseRule):
     # svg", ...)` was MEDIUM "network", and minified code matched the shell's `| sh`); a script
     # whose only "dynamic code" is `Function("return this")` uses none; a font collection whose
     # table directories overlap is broken (`util.formats`: the walk was fonts x tables long).
-    version = 2
+    # v3 (fix loop F1, review of #6, R6-3): the script markers are linear (`rules.disguised`):
+    # a PNG's magic number and 50,000 newlines took 93 s, `import ` repeated after an `IEND`
+    # 10 s for 140 KB.
+    version = 3
     severity = Severity.HIGH
     weight = 5.0
     title = "File holds more than its format"

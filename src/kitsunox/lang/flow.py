@@ -509,19 +509,25 @@ def _opted_in(node: ts.Node) -> bool:
 
 
 def _env_opt_in(condition: ts.Node | None) -> bool:
-    while condition is not None and condition.type == "parenthesized_expression":
-        condition = condition.named_children[0] if condition.named_children else None
-    if condition is None or condition.type != "binary_expression":
-        return False
-    if _text(condition.child_by_field_name("operator")) == "&&":
-        return _env_opt_in(condition.child_by_field_name("left")) or _env_opt_in(
-            condition.child_by_field_name("right")
-        )
-    match = _OPT_IN.match(" ".join(_text(condition).split()))
-    if match is None:
-        return False
-    variable = next(group for group in match.groups() if group)
-    return not variable.lower().startswith("npm_")
+    """Whether `condition` (or one of its `&&` terms) tests an opt-in variable. Iterative: a
+    chain of thousands of `&&` raised `RecursionError` (fix loop F1)."""
+    stack = [condition]
+    while stack:
+        current = stack.pop()
+        while current is not None and current.type == "parenthesized_expression":
+            current = current.named_children[0] if current.named_children else None
+        if current is None or current.type != "binary_expression":
+            continue
+        if _text(current.child_by_field_name("operator")) == "&&":
+            stack += (current.child_by_field_name("right"), current.child_by_field_name("left"))
+            continue
+        match = _OPT_IN.match(" ".join(_text(current).split()))
+        if match is None:
+            continue
+        variable = next(group for group in match.groups() if group)
+        if not variable.lower().startswith("npm_"):
+            return True
+    return False
 
 
 def _declaration(ref: ts.Node) -> bool:

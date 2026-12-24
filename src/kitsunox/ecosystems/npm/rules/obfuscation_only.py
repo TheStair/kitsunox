@@ -63,15 +63,18 @@ LIFECYCLE: Final = (
 
 
 def _strings(value: Any) -> Iterator[str]:
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            yield str(key)
-            yield from _strings(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _strings(item)
+    """Every string in a manifest value, keys too, in document order. Iterative (a deeply
+    nested value raised `RecursionError`)."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, dict):
+            for key, item in reversed(list(current.items())):
+                stack += (item, str(key))
+        elif isinstance(current, list):
+            stack.extend(reversed(current))
 
 
 def names_html(manifest: dict[str, Any]) -> bool:

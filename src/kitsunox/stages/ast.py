@@ -31,12 +31,14 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Final, Protocol
 
 import httpx
 from pydantic import Field
 
+from kitsunox.core.guard import CODE_UNANALYSED, PASS_THROUGH, error_text, guarded, unanalysed
 from kitsunox.core.models import (
     Candidate,
     Finding,
@@ -98,6 +100,9 @@ class CapabilityCache:
         self.store = SqliteCache(path, f"v{EXTRACTOR_VERSION}", clock=clock) if path else None
 
     def get(self, content: bytes, language: str) -> FileCapabilities:
+        """The file's capabilities. An exception from the analysis (`core.guard`: one file's
+        content never fails the stage) gives a file not read whole (`FileCapabilities.unread`
+        says why), which is not cached: the next run tries again."""
         key = f"{sha256_hex(content)}-{language}"
         cached = self.store.get(key) if self.store is not None else None
         if cached is not None:
@@ -105,7 +110,14 @@ class CapabilityCache:
                 return FileCapabilities.model_validate(json.loads(cached))
             except ValueError:
                 pass  # a damaged entry is a miss: recompute and overwrite it
-        result = analyse_source(content, language)
+        try:
+            result = analyse_source(content, language)
+        except PASS_THROUGH:
+            raise
+        except Exception as exc:  # one file's content must not fail the stage
+            return FileCapabilities(
+                language=language, parse_errors=True, uses=(), unread=error_text(exc)
+            )
         if self.store is not None:
             self.store.put(key, result.model_dump_json().encode())
         return result
@@ -160,6 +172,15 @@ class PathProgramUse(Record):
     use: ProgramUse
 
 
+class PathUnread(Record):
+    """A file Stage 3 did not read whole (`FileCapabilities.unread`): why, and its SHA-256
+    (a release that ships the same bytes again is no new failure)."""
+
+    path: str
+    why: str
+    sha256: str
+
+
 class Profile(Record):
     """Capabilities of one version's code, with where each is used (paths sorted); the
     packages its own files load by name (not files under `node_modules/`), the packages
@@ -188,6 +209,9 @@ class Profile(Record):
     exfils: tuple[PathExfil, ...] = ()
     agent_writes: tuple[PathAgentWrite, ...] = ()
     program_uses: tuple[PathProgramUse, ...] = ()
+    # The files not read whole (extractor v21, `FileCapabilities.unread`), for
+    # `code.unanalysed`.
+    unread: tuple[PathUnread, ...] = ()
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -255,6 +279,7 @@ def profile(
     sent: list[PathExfil] = []
     agent: list[PathAgentWrite] = []
     programs: list[PathProgramUse] = []
+    unread: list[PathUnread] = []
     packages: list[PathPackage] = []
     bundled: set[str] = set()
     count = errors = 0
@@ -280,6 +305,8 @@ def profile(
         sent.extend(PathExfil(path=path, flow=f) for f in result.exfils)
         agent.extend(PathAgentWrite(path=path, write=w) for w in result.agent_writes)
         programs.extend(PathProgramUse(path=path, use=u) for u in result.program_uses)
+        if result.unread:
+            unread.append(PathUnread(path=path, why=result.unread, sha256=sha256_hex(tree[path])))
         if vendored is None:
             packages.extend(PathPackage(path=path, load=load) for load in result.packages)
     return Profile(
@@ -297,6 +324,7 @@ def profile(
         exfils=tuple(sent),
         agent_writes=tuple(agent),
         program_uses=tuple(programs),
+        unread=tuple(unread),
     )
 
 
@@ -546,9 +574,17 @@ def analyse_batch(
         if isinstance(tree, Unavailable):
             unavailable.add(snapshot.ref.version)
             return
-        readings[snapshot.ref.version] = read(tree, cache, ecosystem, snapshot.manifest, load=False)
+        try:
+            readings[snapshot.ref.version] = read(
+                tree, cache, ecosystem, snapshot.manifest, load=False
+            )
+        except PASS_THROUGH:
+            raise
+        except Exception:  # a base Stage 3 can't read is no base: every capability is new
+            unavailable.add(snapshot.ref.version)
+            return
         if links is not None:
-            link_bases[snapshot.ref.version] = links.base(tree)
+            _link_base(links, link_bases, snapshot.ref.version, tree)
 
     if batch.base is not None:
         load(batch.base)
@@ -582,17 +618,36 @@ def analyse_batch(
             )
             updated.append(_gated(_with(candidate, (), decision), salt))
             continue
-        reading = read(tree, cache, ecosystem, snapshot.manifest)
-        change = _change(
-            snapshot,
-            tree,
-            reading,
-            base,
-            previous.ref.version if previous else None,
-            build_commands,
-            previous.manifest if previous else None,
+        try:
+            reading = read(tree, cache, ecosystem, snapshot.manifest)
+            change = _change(
+                snapshot,
+                tree,
+                reading,
+                base,
+                previous.ref.version if previous else None,
+                build_commands,
+                previous.manifest if previous else None,
+            )
+        except PASS_THROUGH:
+            raise
+        except Exception as exc:  # `core.guard`: this version's finding, never the stage's
+            failed = unanalysed(CODE_UNANALYSED, "Stage 3's reading of the files", error_text(exc))
+            decision = StageDecision(
+                stage=STAGE_ID,
+                forwarded=True,
+                reason=f"rules: {CODE_UNANALYSED}",
+                flagged=True,
+            )
+            updated.append(_gated(_with(candidate, (failed,), decision), salt))
+            continue
+        findings = tuple(
+            f
+            for rule in rules
+            for f in guarded(
+                CODE_UNANALYSED, f"Stage 3 rule `{rule.id}`", partial(rule.evaluate_code, change)
+            )
         )
-        findings = tuple(f for rule in rules for f in rule.evaluate_code(change))
         flagged = sorted({f.rule_id for f in findings if at_least(f.severity, threshold)})
         decision = StageDecision(
             stage=STAGE_ID,
@@ -603,9 +658,28 @@ def analyse_batch(
         updated.append(_gated(_with(candidate, findings, decision), salt))
         readings[snapshot.ref.version] = reading
         if links is not None:
-            links(snapshot, tree, link_bases.get(previous.ref.version) if previous else None)
-            link_bases[snapshot.ref.version] = links.base(tree)
+            base_keys = link_bases.get(previous.ref.version) if previous else None
+            try:
+                links(snapshot, tree, base_keys)
+            except PASS_THROUGH:
+                raise
+            except Exception:  # noqa: S110 - the link store misses this version, nothing else
+                pass
+            _link_base(links, link_bases, snapshot.ref.version, tree)
     return batch.model_copy(update={"versions": tuple(updated)})
+
+
+def _link_base(
+    links: LinkSink, bases: dict[str, Mapping[str, str]], version: str, tree: Tree
+) -> None:
+    """`links.base(tree)` kept as `version`'s; a tree whose keys can't be read has none (a
+    later version is then compared with no base: all its role files count as new)."""
+    try:
+        bases[version] = links.base(tree)
+    except PASS_THROUGH:
+        raise
+    except Exception:  # noqa: S110 - `core.guard`: one package never fails the stage
+        pass
 
 
 def _change(

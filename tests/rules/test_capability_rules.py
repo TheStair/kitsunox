@@ -885,7 +885,7 @@ def test_a_nul_byte_in_install_code_reads_like_its_twin(prefix: bytes) -> None:
     (found,) = InstallScriptCode().evaluate_code(change(padded, clean))
     (expected,) = InstallScriptCode().evaluate_code(change(twin, clean))
     assert found.explanation == expected.explanation and found.severity is Severity.MEDIUM
-    assert InstallScriptCode.version == 6 and InstallScriptChanged.version == 9
+    assert InstallScriptCode.version == 6 and InstallScriptChanged.version == 10
     hidden = install_code.hidden_code("p.js", prefix + b"\n" + _PADDED)
     assert hidden == install_code.hidden_code("p.js", b" " * len(prefix) + b"\n" + _PADDED)
     # A change to such a file is read, not "binary code": an inert one stays LOW.

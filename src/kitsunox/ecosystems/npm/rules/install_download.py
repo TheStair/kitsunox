@@ -1209,10 +1209,14 @@ class InstallDownload(BaseRule):
     MEDIUM (v11 kept it LOW, the host unchanged). (2) In a script or hook command line, a line
     that starts inside a string opened on an earlier line is no comment and no message
     (`lang.shell.string_spans`, in `_hash_comments` and `mask_script_messages`): `X="a` then
-    `# " ; curl ... | sh` hid the download from v12, which read quotes one line at a time."""
+    `# " ; curl ... | sh` hid the download from v12, which read quotes one line at a time.
+
+    v14 (2026-12-24, fix loop F1): "unchanged" is `funnel.install_fingerprint` v5 (linear
+    `util.volatile` masking, a named data file over 1 MiB hashed as it is), and the manifest
+    fields continuity compares are masked the same linear way."""
 
     id = "npm.install-download"
-    version = 13
+    version = 14
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) downloads code from outside the npm registry"

@@ -1304,6 +1304,16 @@ versions were read at all. Comparing them would add about 270 repository archive
 (measured on 2026-11-11). Its Stage 2 and 3 findings are scored as any other version's;
 `static.partial-read` (INFO) says what was not read. `STAGE_VERSION` 25.
 
+## Fix loop F1 (2026-12-24)
+
+Each correlation rule runs under `core.guard` ([decision
+0038](../decisions/0038-per-package-guards.md)): an exception is the version's
+**`correlate.unanalysed`** finding (MEDIUM 3), and the later rules still see the candidate.
+A git dependency's inner analysis (`gitdeps.analyse`) is guarded the same way: its failure
+is one `correlate.unanalysed` finding naming the dependency and commit. A `DiskSpaceError`
+or a `FetchError` still propagates (the repository comparison's network handling is
+unchanged). Tests: `tests/core/test_guard.py`, `tests/stages/test_gitdeps.py`.
+
 ## Known limits
 
 - **The package's own record** fires only on what OSV had exported by the run, so not on a

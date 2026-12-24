@@ -23,11 +23,22 @@ import time
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Final, Literal
 
 import httpx
 
+from kitsunox.core.guard import (
+    PASS_THROUGH,
+    STATIC_UNANALYSED,
+    UNANALYSED_TITLE,
+    UNANALYSED_VERSION,
+    UNANALYSED_WEIGHT,
+    error_text,
+    guarded,
+    unanalysed,
+)
 from kitsunox.core.interfaces import Ecosystem, PartialArtifacts
 from kitsunox.core.models import (
     Candidate,
@@ -70,6 +81,7 @@ from kitsunox.stages.funnel import (
 )
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.triage import at_least
+from kitsunox.util import jsonsafe
 from kitsunox.util.archive import KeepPolicy
 from kitsunox.util.binary import SOURCE_EXTENSIONS, looks_binary, source_file
 from kitsunox.util.binary import extension as file_extension
@@ -211,7 +223,8 @@ class ContentCache:
             except ValueError, TypeError:
                 pass  # a damaged entry is a miss: recompute and overwrite it
         result = analyse(content, self.rules, source=True)
-        if self.store is not None:
+        # A rule that raised (`unanalysed_match`) is tried again next time, not cached.
+        if self.store is not None and not any(m.rule_id == STATIC_UNANALYSED for m in result):
             self.store.put(digest, json.dumps([m.model_dump(mode="json") for m in result]).encode())
         return result
 
@@ -299,7 +312,7 @@ def _metadata_url(manifest: bytes, line: int) -> bool:
         return False
     entry = _JSON_URL_LINE.fullmatch(lines[line - 1].decode("utf-8", "replace"))
     try:
-        parsed = json.loads(manifest)
+        parsed = jsonsafe.loads(manifest)
     except ValueError:
         return False
     if entry is None or not isinstance(parsed, dict):
@@ -331,7 +344,11 @@ def _key(match: FileMatch) -> tuple[str, str]:
 # but its base already followed, so it was reported only with this). A fork that tags the
 # user's messages with its channel (`static.channel-tagging`, 2026-11-09) does so in every
 # release too.
-ALWAYS_NEW: Final = frozenset({KnownSignature.id, ChannelFollow.id, ChannelTagging.id})
+# A rule that failed on a file (`static.unanalysed`, fix loop F1) did so on new content (file
+# rules read only what the previous release didn't ship): its fixed text is no previous match.
+ALWAYS_NEW: Final = frozenset(
+    {KnownSignature.id, ChannelFollow.id, ChannelTagging.id, STATIC_UNANALYSED}
+)
 # The same for one form of a rule: `static.shell-startup`'s `inject` (v2, round 11 P3,
 # `docs/proposals/gap-fixes-round11-N2.md`). Code that plants a sourced file or a command prompt
 # in the user's shell start-up files does so on every release that ships it (`@atedone/
@@ -368,8 +385,10 @@ def _demoted(
     doc = non_executing(path)
     ip_data = match.rule_id == HardcodedIp.id and IP_DATA_FILES.search(path) is not None
     test = TEST_FILES.search(path) is not None
-    if EncodedBlob.kept_in_docs(match):
-        doc = test = False  # E3 is about exactly that place (`_encoded_by_path`)
+    if EncodedBlob.kept_in_docs(match) or match.rule_id == STATIC_UNANALYSED:
+        # E3 is about exactly that place (`_encoded_by_path`); a file that made a rule fail
+        # was crafted, whatever its name
+        doc = test = False
     if _key(match) in before and not always_new(match):
         note = previous_note
     elif doc and path not in loaded:
@@ -759,13 +778,33 @@ def analyse(
 
 
 def _matches(content: bytes, rules: Sequence[FileRule]) -> tuple[FileMatch, ...]:
-    """The file rules' matches of `content` read whole as text (`analyse`)."""
+    """The file rules' matches of `content` read whole as text (`analyse`). A rule that raises
+    on it gives `unanalysed_match` instead (`core.guard`: one file never fails the stage)."""
     raw = content.decode("utf-8", errors="replace")
     text = raw.replace("\x00", " ") if "\x00" in raw else raw
-    return tuple(
-        m
-        for rule in rules
-        for m in rule.evaluate_text(raw if isinstance(rule, NulInSource) else text)
+    out: list[FileMatch] = []
+    for rule in rules:
+        try:
+            out.extend(rule.evaluate_text(raw if isinstance(rule, NulInSource) else text))
+        except PASS_THROUGH:
+            raise
+        except Exception as exc:  # one file's content must not fail the stage
+            out.append(unanalysed_match(f"Stage 2 file rule `{rule.id}`", error_text(exc)))
+    return tuple(out)
+
+
+def unanalysed_match(what: str, why: str) -> FileMatch:
+    """`static.unanalysed` for one file's content (`core.guard.unanalysed` as a match)."""
+    finding = unanalysed(STATIC_UNANALYSED, what, why)
+    return FileMatch(
+        rule_id=STATIC_UNANALYSED,
+        rule_version=UNANALYSED_VERSION,
+        severity=Severity.MEDIUM,
+        weight=UNANALYSED_WEIGHT,
+        title=UNANALYSED_TITLE,
+        explanation=finding.explanation,
+        line=1,
+        snippet=why,
     )
 
 
@@ -872,22 +911,44 @@ def analyse_batch(
                 missing[version] = tree
                 continue
             by_artifact[version] = tuple(
-                f for rule in artifact_rules for f in rule.evaluate_artifact(snapshot, tree)
+                f
+                for rule in artifact_rules
+                for f in guarded(
+                    STATIC_UNANALYSED,
+                    f"Stage 2 artifact rule `{rule.id}`",
+                    partial(rule.evaluate_artifact, snapshot, tree),
+                )
             )
             if omitted := omitted_files(tree):
                 partial_notes[version] = f"{PARTIAL_NOTE}{partial_summary(omitted)}"
-            facts, install = _facts(tree, snapshot.ref.ecosystem, snapshot.manifest)
-            loaded[version] = LoadedFiles(snapshot.ref.ecosystem, tree, install)
-            compared[0], previous = own_previous(candidate)
-            if facts is not None:
-                diffs[version] = code_diff(candidate, facts, previous)
+            try:
+                facts, install = _facts(tree, snapshot.ref.ecosystem, snapshot.manifest)
+                loaded[version] = LoadedFiles(snapshot.ref.ecosystem, tree, install)
+                compared[0], previous = own_previous(candidate)
+                if facts is not None:
+                    diffs[version] = code_diff(candidate, facts, previous)
+            except PASS_THROUGH:
+                raise
+            except Exception as exc:  # `core.guard`: gate 2 passes it on its finding
+                facts = None
+                loaded[version] = LoadedFiles(snapshot.ref.ecosystem, tree, None)
+                compared[0] = base_files
+                failed = unanalysed(STATIC_UNANALYSED, "Gate 2's reading", error_text(exc))
+                by_artifact[version] += (failed,)
+                diffs[version] = CodeDiff((), None, "files not read", False, 0)
             last[:] = [(version, tree, facts)]
             yield version, tree
 
     found: dict[str, list[tuple[str, FileMatch]]] = {}
     for item, content in new_contents(base_tree, versions()):
         version = item.first_version
-        for match in content_matches(item, content, compared[0], cache, loaded[version]):
+        try:
+            matches = content_matches(item, content, compared[0], cache, loaded[version])
+        except PASS_THROUGH:
+            raise
+        except Exception as exc:  # one file's content must not fail the stage
+            matches = [unanalysed_match("Stage 2's reading of the file", error_text(exc))]
+        for match in matches:
             found.setdefault(version, []).append((item.path, match))
     updated = []
     for candidate in batch.versions:

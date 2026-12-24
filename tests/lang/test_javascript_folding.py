@@ -19,7 +19,7 @@ def caps(source: str, language: str = "javascript") -> set[tuple[Capability, str
 
 
 def test_extractor_version() -> None:
-    assert EXTRACTOR_VERSION == 20  # ultrareview of #7: block-scoped shadowing
+    assert EXTRACTOR_VERSION == 21  # fix loop F1: no file's content fails the stage
 
 
 # Each probe of `scratch-step4/bypass-ideas/scripts/bypass2.py` (section 4) and the plain code

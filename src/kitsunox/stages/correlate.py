@@ -51,12 +51,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Final, Protocol, get_args, overload
 
 from pydantic import Field
 
+from kitsunox.core.guard import CORRELATE_UNANALYSED, guarded
 from kitsunox.core.models import (
     Candidate,
     Change,
@@ -656,7 +657,11 @@ def correlate(
     """Run the rules in order (each sees the findings of those before it), make the findings
     an explanation accounts for LOW (`explained`), and decide."""
     for rule in rules:
-        found = tuple(rule.evaluate_candidate(candidate, ctx))
+        found = guarded(
+            CORRELATE_UNANALYSED,
+            f"Stage 4 rule `{rule.id}`",
+            partial(rule.evaluate_candidate, candidate, ctx),
+        )
         if found:
             candidate = candidate.model_copy(update={"findings": candidate.findings + found})
     findings = explained(candidate.findings)

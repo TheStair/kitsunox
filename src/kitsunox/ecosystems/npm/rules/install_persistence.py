@@ -102,9 +102,11 @@ SYSTEM_PACKAGE_ARGV: Final = re.compile(
     r"(?:apt-get|apt|aptitude|dnf|yum|zypper|apk|pacman|brew|port|winget|choco|scoop|snap)"
     r"""["'`]\s*,\s*\[?\s*(?:["'`]-[\w-]+["'`]\s*,\s*)*["'`](?:install|add|-S|-Sy|-Syu)["'`]"""
 )
-# Script lines that only talk: comments, `echo`/`printf`/`Write-Host`/`print` messages.
+# Script lines that only talk: comments, `echo`/`printf`/`Write-Host`/`print` messages. The
+# indent is `[ \t]*` (v12): `^\s*` ran across every blank line before the next line start from
+# each line start (quadratic), and blanked the newlines it crossed.
 _SCRIPT_TALK: Final = re.compile(
-    r"^\s*(?:#|REM\b|::|@?echo\b|printf\b|Write-(?:Host|Output|Warning)\b|print\().*$",
+    r"^[ \t]*(?:#|REM\b|::|@?echo\b|printf\b|Write-(?:Host|Output|Warning)\b|print\().*$",
     re.MULTILINE | re.IGNORECASE,
 )
 _SHELL_STARTUP: Final = ShellStartup()
@@ -182,10 +184,15 @@ class InstallPersistence(BaseRule):
     with `string_spans`): a line of a string opened on an earlier line (`X="a` then `# " ; curl
     ... | sh`) was blanked whole, and the command after the string's closing quote with it.
     "Unchanged" is `funnel.install_fingerprint` v4, whose install files are found the same
-    way."""
+    way.
+
+    v12 (2026-12-24, fix loop F1): "unchanged" is `funnel.install_fingerprint` v5 (linear
+    `util.volatile` masking; a named data file over `MAX_MASKED_BYTES` is hashed as it is),
+    and another file's talk lines are blanked without the blank lines before them, so lines
+    are kept as `code_text` says (`_SCRIPT_TALK` was quadratic on a run of blank lines)."""
 
     id = "npm.install-persistence"
-    version = 11
+    version = 12
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) changes the user's machine beyond the project"

@@ -268,10 +268,14 @@ class InstallScriptChanged(BaseRule):
     v9 (2026-12-23, ultrareview of #7, re-review of finding 4): a script's comment and message
     lines are only those that start outside a quoted string (`lang.shell.mask_script_messages`
     with `string_spans`): a line of a string opened on an earlier line (`X="a` then `# " ; curl
-    ... | sh`) was blanked whole, and the command after the string's closing quote with it."""
+    ... | sh`) was blanked whole, and the command after the string's closing quote with it.
+
+    v10 (2026-12-24, fix loop F1): `VOLATILE` is linear (a prerelease or build is masked up to
+    256 characters, a content-hash name at most 64): a line holding `1.2.3-` and a million
+    letters took hours to compare."""
 
     id = "npm.install-script-changed"
-    version = 9
+    version = 10
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Code an install script runs changed"

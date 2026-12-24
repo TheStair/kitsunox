@@ -562,3 +562,21 @@ def test_a_git_dependency_within_the_caps_enters_stage4(tmp_path: Path, router: 
         "g4:pass:git-dependency",
         "g1:drop:no-signal:clean",
     ]
+
+
+def test_a_dependency_whose_install_code_makes_a_rule_raise_is_its_finding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix loop F1 (`core.guard`): the dependency's finding, not a failed Stage 4."""
+    from kitsunox.stages import gitdeps as gitdeps_stage
+
+    def explode(*args: object, **kwargs: object) -> object:
+        raise RecursionError("deep")
+
+    monkeypatch.setattr(gitdeps_stage, "_analyse", explode)
+    spec = github_spec("github:o/d")
+    assert spec is not None
+    files = read_dependency({"package.json": b'{"name": "d"}'}, spec)
+    (finding,), evidence = analyse(files, A, label="d")
+    assert finding.rule_id == "correlate.unanalysed" and evidence == ()
+    assert finding.severity is Severity.MEDIUM and "`d`" in finding.explanation
