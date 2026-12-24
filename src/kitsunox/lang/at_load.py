@@ -32,6 +32,7 @@ its `main`, in a loop started at load.
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections.abc import Callable, Iterator, Mapping
 from functools import cache
@@ -613,7 +614,7 @@ def _network_name(name: str, target: str | None) -> bool:
     )
 
 
-def _network_value(value: ts.Node, values: Mapping[str, str], depth: int = 0) -> bool:
+def _network_value(value: ts.Node, values: _Bindings, depth: int = 0) -> bool:
     """Whether a value is a network function: `fetch`, `https.get`, `x.get.bind(x)`, or what a
     call handed one returns (`promisify(dns.resolveTxt)`: `_wraps`, canary v5); `values`: the
     text names are bound to (`h.get` with `const h = require("https")`). Wrappers are followed
@@ -634,21 +635,99 @@ def _network_value(value: ts.Node, values: Mapping[str, str], depth: int = 0) ->
     if value.type == "identifier":
         return _network_name(_text(value), None)
     if value.type == "member_expression":
-        target = _text(value.child_by_field_name("object"))
-        return _network_name(
-            _text(value.child_by_field_name("property")), values.get(target, target)
-        )
+        target = value.child_by_field_name("object")
+        held = values.held(target) if target is not None else ""
+        return _network_name(_text(value.child_by_field_name("property")), held)
     return False
 
 
-def _network_aliases(root: ts.Node, language: ts.Language) -> tuple[frozenset[str], dict[str, str]]:
-    """The local names (`_ALIAS_QUERY`) bound to a network function, and the text each name is
-    bound to (its first binding), to read an object's name as what it holds."""
+MAX_VALUE_TEXT: Final = 4096  # bytes of a bound value read as text (`_Bindings`)
+
+
+class _Bindings(Mapping[str, str]):
+    """Each name's first binding (`_ALIAS_QUERY`), as the readers of a name's value need it:
+    whether it names an HTTP client (`_HTTP_CLIENT`) or something DNS (`_DNS_CLIENT`), and
+    the text of a network module reference (`_NETWORK_MODULE`). Fix loop F2 (U9-9): the text
+    of every value was kept, and a value holds the declarations nested in it, so 2,000 nested
+    functions (45 KB) held 45 M characters and a 1.2 MB file about 10 GB. A value is read
+    once per name and kept as `reading` gives it; one over `MAX_VALUE_TEXT` bytes is not
+    decoded at all (`_Clients` answers for its bytes)."""
+
+    def __init__(self, root: ts.Node) -> None:
+        self._nodes: dict[str, ts.Node] = {}
+        self._read: dict[str, str] = {}
+        self._clients = _Clients(root)
+
+    def bind(self, name: str, value: ts.Node) -> None:
+        self._nodes.setdefault(name, value)
+
+    def __getitem__(self, name: str) -> str:
+        if name not in self._read:
+            self._read[name] = self.reading(self._nodes[name])
+        return self._read[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._nodes)
+
+    def __len__(self) -> int:
+        return len(self._nodes)
+
+    def held(self, node: ts.Node) -> str:
+        """What `node` is read as: a bound name's value, else `node` itself (`reading`)."""
+        if node.type == "identifier" and (name := _text(node)) in self._nodes:
+            return self[name]
+        return self.reading(node)
+
+    def reading(self, node: ts.Node) -> str:
+        """`node`'s text where every reader of it gives the same answer: the text of a network
+        module reference (its readers take it apart), else `"http"` and/or `"dns"` for the
+        client words it holds (its readers only search it for them)."""
+        if node.end_byte - node.start_byte <= MAX_VALUE_TEXT:
+            text = _text(node)
+            if _NETWORK_MODULE.fullmatch(text.strip()):
+                return text
+            http, dns = bool(_HTTP_CLIENT.search(text)), bool(_DNS_CLIENT.search(text))
+        else:  # no module reference is that long
+            http, dns = self._clients.within(node.start_byte, node.end_byte)
+        return " ".join(word for word, found in (("http", http), ("dns", dns)) if found)
+
+
+class _Clients:
+    """Where the file names an HTTP client or DNS (`_HTTP_CLIENT`, `_DNS_CLIENT` over its
+    bytes), found once, to tell whether a long value holds one without decoding it."""
+
+    _HTTP: Final = re.compile(_HTTP_CLIENT.pattern.encode(), re.IGNORECASE)
+    _DNS: Final = re.compile(_DNS_CLIENT.pattern.encode(), re.IGNORECASE)
+
+    def __init__(self, root: ts.Node) -> None:
+        self._root = root
+        self._found: tuple[list[tuple[int, int]], list[tuple[int, int]]] | None = None
+
+    def within(self, start: int, end: int) -> tuple[bool, bool]:
+        if self._found is None:
+            content = self._root.text or b""
+            self._found = (
+                [m.span() for m in self._HTTP.finditer(content)],
+                [m.span() for m in self._DNS.finditer(content)],
+            )
+        http, dns = self._found
+        return _inside(http, start, end), _inside(dns, start, end)
+
+
+def _inside(spans: list[tuple[int, int]], start: int, end: int) -> bool:
+    """Whether one of `spans` (in order, not overlapping) lies within `[start, end)`."""
+    i = bisect.bisect_left(spans, (start, -1))
+    return i < len(spans) and spans[i][1] <= end
+
+
+def _network_aliases(root: ts.Node, language: ts.Language) -> tuple[frozenset[str], _Bindings]:
+    """The local names (`_ALIAS_QUERY`) bound to a network function, and what each name is
+    bound to (its first binding, `_Bindings`), to read an object's name as what it holds."""
     matches = [match for _, match in cursor(_alias_queries(language)[0]).matches(root)]
-    values: dict[str, str] = {}
+    values = _Bindings(root)
     for match in matches:
         if "name" in match:
-            values.setdefault(_text(match["name"][0]), _text(match["value"][0]))
+            values.bind(_text(match["name"][0]), match["value"][0])
     names: set[str] = set()
     for match in matches:
         value = match["value"][0]
@@ -656,8 +735,7 @@ def _network_aliases(root: ts.Node, language: ts.Language) -> tuple[frozenset[st
             if _network_value(value, values):
                 names.add(_text(match["name"][0]))
             continue
-        source = _text(value)
-        source = values.get(source, source)
+        source = values.held(value)
         for field in match["pattern"][0].named_children:
             key = field if field.type == "shorthand_property_identifier_pattern" else None
             if field.type == "pair_pattern":
@@ -671,9 +749,7 @@ def _network_aliases(root: ts.Node, language: ts.Language) -> tuple[frozenset[st
     return frozenset(names), values
 
 
-def _module_names(
-    root: ts.Node, language: ts.Language, values: Mapping[str, str]
-) -> frozenset[str]:
+def _module_names(root: ts.Node, language: ts.Language, values: _Bindings) -> frozenset[str]:
     """The local names bound to a network module (`NETWORK_MODULES`) or to something of one:
     `const dns = require("dns")`, `const p = require("node:dns").promises`, `const { resolve }
     = require("dns")`, `import * as dns from "dns"`, `import { get as g } from "https"`;
@@ -687,8 +763,7 @@ def _module_names(
     for _, match in cursor(_alias_queries(language)[0]).matches(root):
         if "pattern" not in match:
             continue
-        source = _text(match["value"][0]).strip()
-        if not _NETWORK_MODULE.fullmatch(values.get(source, source)):
+        if not _NETWORK_MODULE.fullmatch(values.held(match["value"][0]).strip()):
             continue
         for field in match["pattern"][0].named_children:
             if field.type == "shorthand_property_identifier_pattern":
@@ -793,8 +868,7 @@ def network_calls(root: ts.Node, language: ts.Language) -> Iterator[ts.Node]:
         elif target is None:
             network = name in NETWORK_FUNCTIONS or name in local
         else:
-            object_text = _text(target[0])
-            network = _network_name(name, values.get(object_text, object_text))
+            network = _network_name(name, values.held(target[0]))
         if not network and call.type == "call_expression":
             callee = call.child_by_field_name("function")
             network = callee is not None and _module_call(callee, modules)

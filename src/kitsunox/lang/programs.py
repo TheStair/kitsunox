@@ -29,7 +29,7 @@ package ships. Nothing runs: tree-sitter parses the file.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from functools import cache
 from typing import Final
 
@@ -37,6 +37,7 @@ import tree_sitter as ts
 
 from kitsunox.lang.at_load import COMMAND_RUNNERS, load_reach
 from kitsunox.lang.cursor import cursor
+from kitsunox.lang.work import Work
 
 COPY_CALLS: Final = frozenset(
     {
@@ -91,11 +92,14 @@ def _char(code: int) -> str:
 
 
 def program_uses(
-    root: ts.Node, language: ts.Language
+    root: ts.Node, language: ts.Language, work: Work | None = None
 ) -> Iterator[tuple[str, tuple[str, ...], ts.Node, bool]]:
     """Each call that runs or copies a path the file names (module docstring), as (kind, the
     strings its path may be made of, the call, whether it runs when the file is loaded), in
-    source order. A call whose path holds no string gives nothing."""
+    source order. A call whose path holds no string gives nothing. `work`: the nodes the
+    arguments' walks may visit (`lang.work`); once it is spent no more calls are read
+    (`work.exhausted` says so)."""
+    work = work if work is not None else Work(root.end_byte)
     calls_query, values_query = _queries(language)
     found: list[tuple[str, ts.Node, ts.Node]] = []
     for _, match in cursor(calls_query).matches(root):
@@ -109,9 +113,9 @@ def program_uses(
             found.append(("run", call, arguments or given[0]))
         elif name in COPY_CALLS:
             found.append(("copy", call, given[0]))
-        elif name in WRITE_CALLS and len(given) > 1 and (read := _read_call(given[1])):
+        elif name in WRITE_CALLS and len(given) > 1 and (read := _read_call(given[1], work)):
             found.append(("copy", call, read))
-    if not found:
+    if not found or work.exhausted:
         return
     values: dict[str, list[ts.Node]] = {}
     for _, match in cursor(values_query).matches(root):
@@ -119,18 +123,21 @@ def program_uses(
         if len(listed) < MAX_VALUES:
             listed.append(match["value"][0])
     runs: Callable[[ts.Node], bool] | None = None
+    held: dict[tuple[int, int], tuple[str, ...]] = {}
     for kind, call, argument in sorted(found, key=lambda f: f[1].start_byte):
-        strings = tuple(dict.fromkeys(_strings(argument, values, MAX_HOPS)))[:MAX_STRINGS]
+        strings = _distinct(_strings(argument, values, MAX_HOPS, held, work))
+        if work.exhausted:
+            return
         if any(s != PACKAGE_DIR for s in strings):
             runs = runs or load_reach(root, language)
             yield kind, strings, call, runs(call)
 
 
-def _read_call(node: ts.Node) -> ts.Node | None:
+def _read_call(node: ts.Node, work: Work) -> ts.Node | None:
     """The path argument of a `readFile`/`readFileSync` call in `node` (the data a write is
-    given), or None."""
+    given), or None (also once `work` is spent)."""
     stack = [node]
-    while stack:
+    while stack and work.spend():
         current = stack.pop()
         if current.type == "call_expression":
             callee = current.child_by_field_name("function")
@@ -146,13 +153,36 @@ def _read_call(node: ts.Node) -> ts.Node | None:
     return None
 
 
-def _strings(node: ts.Node, values: dict[str, list[ts.Node]], hops: int) -> Iterator[str]:
+def _distinct(strings: Iterable[str]) -> tuple[str, ...]:
+    """The first `MAX_STRINGS` distinct strings of `strings`, in order (the rest are not
+    drawn)."""
+    out: dict[str, None] = {}
+    for string in strings:
+        out.setdefault(string, None)
+        if len(out) >= MAX_STRINGS:
+            break
+    return tuple(out)
+
+
+def _strings(
+    node: ts.Node,
+    values: dict[str, list[ts.Node]],
+    hops: int,
+    held: dict[tuple[int, int], tuple[str, ...]],
+    work: Work,
+) -> Iterator[str]:
     """The strings in `node`, in order: string and template text (cut at
     `MAX_STRING_CHARS`), `PACKAGE_DIR` for the package's own directory, and the strings of the
-    values a variable is given (`hops` deep)."""
+    values a variable is given (`hops` deep). Fix loop F2 (R8-6): what a value gives is read
+    once per value and hop count, as its first `MAX_STRINGS` distinct strings (`held`; the
+    first `MAX_STRINGS` distinct strings of a call's argument are among them, in the same
+    order), and each node visited counts against `work`: `x = [y, y, ...]` with `y =
+    [__dirname, ...]` drew every string of every `y` again for each call."""
     stack = [node]
     while stack:
         current = stack.pop()
+        if not work.spend():
+            return
         kind = current.type
         if kind == "string":
             yield _text(current)[1:-1][:MAX_STRING_CHARS]
@@ -167,7 +197,12 @@ def _strings(node: ts.Node, values: dict[str, list[ts.Node]], hops: int) -> Iter
             elif hops > 0:
                 for value in values.get(name, ()):
                     if not (value.start_byte <= current.start_byte < value.end_byte):
-                        yield from _strings(value, values, hops - 1)
+                        key = (value.id, hops - 1)
+                        if key not in held:
+                            held[key] = _distinct(_strings(value, values, hops - 1, held, work))
+                        if not work.spend(len(held[key])):
+                            return
+                        yield from held[key]
             continue
         if kind == "meta_property":  # `import.meta.url`, `import.meta.dirname`
             yield PACKAGE_DIR

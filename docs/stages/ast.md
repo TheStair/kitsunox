@@ -173,7 +173,7 @@ is the malicious set.
 | `npm.install-agent-user-wide` (v1) | install code that names an agent directory refers to the user's home directory (`os.homedir()`, `process.env.HOME`, `~/`, `$HOME` in the hook line, ...): it may write skills or agent settings user-wide, which the owner rules unwanted (decision 0015, addendum 2026-11-09). A reviewer's note: such code is never S3; [below](#s3-v2-copies-into-the-project-only-2026-11-09) | INFO (weight 0) | live: 311 of 479 versions whose install code names an agent directory (5.6 days), most unreported; reviewed: 148 of 202 | `vm-day1`: 1 of the 433 reported only through install rules (`aicp-tracker@1.0.7`, reported as before) |
 | `npm.install-download` (v14; v14, fix loop F1: fingerprint v5's, [below](#fix-loop-f1-2026-12-24)) | new or changed install code (or a hook command line; since v7, step 4 W11, nothing when `CodeChange.install_unchanged` is True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, downloads files, scripts or binaries from outside the npm registry, its own host included, in named forms: `fetch` (third-party host), `own`, `downloader` (host built at run time), `prebuilt`, `tool` (`playwright install`, `pip install`, `webdriver-manager update`, ...), `npx` (a package that isn't a dependency), `guard` (`npx only-allow`), `npm` (installing packages that aren't dependencies), `exe` (a Windows executable run at install, v8: shipped or downloaded); v8: `#` comments, release pages and an `npx` in a loaded file not run at load don't count; v9 (step 4 W15, form continuity): LOW, weight 1, on an update whose forms are only `own`, `prebuilt`, `tool` or `guard` and whose previous release's install code had them all, with the same repository, homepage host and authors (`own`) and tool words (`tool`); v10 (step 4 review): continuity also needs a package tool's arguments (`pip install kx-cli` is not `pip install evil-stealer`) and a prebuilt's source (`repository`, `binary`), a `#` comment in JavaScript ends at the first quote, and "unchanged" is fingerprint v2's (the package.json fields and data files install code names); v11 (ultrareview of #7): continuity reads a tool's constant argument as its value, compares a prebuilt's `config`, and needs no download host the previous release's install code didn't name, and "unchanged" is fingerprint v3's (also what this rule reads without the code naming it: `artifactDownloadUrls`, declared dependencies `npx` runs, a shipped program in another case); v12 (ultrareview of #7): a `#` comment is blanked only where it is one (in JavaScript only a line of a document kept in a multi-line string; in a script not inside quotes), and an `npx` in a loaded file counts when install code calls into the file; v13 (re-review): continuity compares the account a download URL names on a host that serves anyone's files (`github.com/kxorg` is not `github.com/evil`), and a line inside a shell string that spans lines is no comment; never explained away; [below](#install-time-downloads-npminstall-download-round-6) | MEDIUM (weight 3); LOW (weight 1) when continued | live: see the round-6 R proposal; v7: 1,033 → 314 reports in the 24-run window; with fingerprint v2 (step 4 review): 372 | `vm-day1`: adds findings only; v7: `baseline-1217` −14 (`esoftplay` follow-ons; −10 was a miscount, corrected in the step 4 review), 0 OSV-labelled |
 | `npm.install-persistence` (v12; v12, fix loop F1: a linear talk-line mask, fingerprint v5's; v11, re-review: scripts read as the loader v3 reads them, fingerprint v4's; v9, step 4 review: "unchanged" is fingerprint v2's, so a changed template the installer copies counts; v10, ultrareview of #7: fingerprint v3's) | new or changed install code (or a hook command line; v6, round 8 R: for the `agent` form any install code, changed or not; v7, round 9 Q4: also for `shell-rc`; since v8, step 4 W12, every form only when `CodeChange.install_unchanged` is not True, [decision 0035](../decisions/0035-install-code-change-not-state.md)), comments and messages aside, writes an AI agent's configuration user-wide, a shell start-up file or the persistent PATH, or installs system packages; v2 (round 5): a system-package command that JavaScript only prints, returns or keeps in a table doesn't count, an argument list (`spawnSync("sudo", ["apt-get", "install", ...])`) does; v3 (round 5 M): changing the global or system git configuration for a key that runs code or redirects data in every repository (`git config --global core.hooksPath`, `credential.helper`, `url.*.insteadOf`, ...), or writing `~/.gitconfig`; v5 (round 6 S): in JavaScript an agent path or shell start-up file counts only when its value reaches a write (`lang/flow.py`), or the install code runs an installer it cannot read; an agent CLI command kept as data does not count; [below](#install-code-that-changes-the-machine-beyond-the-project-npminstall-persistence-2026-11-09) | MEDIUM (weight 3) | live (reviewed versions with install code): see the round-4 proposal | `vm-day1`: adds findings only |
-| `code.unanalysed` (v1, fix loop F1, `rules/unanalysed.py`, [decision 0038](../decisions/0038-per-package-guards.md)) | a file of the version, its install code or its load code was not read whole (`FileCapabilities.unread`: the analysis raised, the tree is nested past the query depth, or its folded strings are over the fold budget); also the guard's finding when the version's reading or a Stage 3 rule raised; [below](#fix-loop-f1-2026-12-24) | MEDIUM (weight 3) for a file new or changed in the version, LOW (weight 1) for one the previous release shipped unchanged | not measured (fix loop) | n/a |
+| `code.unanalysed` (v1, fix loop F1, `rules/unanalysed.py`, [decision 0038](../decisions/0038-per-package-guards.md)) | a file of the version, its install code or its load code was not read whole (`FileCapabilities.unread`: the analysis raised, the tree is nested past the query depth, its folded strings are over the fold budget, or, since extractor 22 (fix loop F2), its calls' arguments are over the reading budget); also the guard's finding when the version's reading or a Stage 3 rule raised; [below](#fix-loop-f1-2026-12-24) | MEDIUM (weight 3) for a file new or changed in the version, LOW (weight 1) for one the previous release shipped unchanged | not measured (fix loop) | n/a |
 | `npm.install-script-loader` (v3; v3, re-review of the ultrareview of #7: a script line inside a string spanning lines is no comment or message) | a shell, PowerShell or batch install script (run by a hook or started by install code) or a hook command line, comments and messages aside, fetches or decodes code and runs it, or hides it: `curl ... \| sh`, `bash -c "$(curl ...)"`, `base64 -d \| sh`, `/dev/tcp/`, `-EncodedCommand`, `irm ... \| iex`, `iex` of decoded text, `[char]` chains, `-join` reversals, `certutil -urlcache`/`-decode`, `bitsadmin /transfer`, `mshta`, `regsvr32 /i:http`, batch substring chains, code behind 100+ spaces that the hidden-code check skips; only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3); LOW (weight 1) for a download piped into a shell from the package's own site | live: 0 of the 3,716 verdicted versions change (64 have install scripts); 0 fires in a day of 2,044 hooked versions | `vm-day1`: fires on 8 malicious samples, all reported already (one, `@optimystic99/dev-utils@1.0.17`, otherwise only by `npm.install-hook`); 0 of 1,452 benign |
 | `npm.install-script-exfil` (v3; v3, as the loader's) | the same scripts and hook lines pipe command output into an upload, upload a file, read the cloud metadata service, or name a credential file (SSH private key, `~/.npmrc`, `.aws/credentials`, ...); only shapes new to the install code; [below](#shell-powershell-and-batch-loaders-in-install-code-npminstall-script-loader-npminstall-script-exfil-2026-11-10) | MEDIUM (weight 3) | live: as above, 0 | `vm-day1`: fires on 81; **3 newly reported** (`justgetit@1.2.4`, `ts-form-helpers` 1.0.3 and 1.0.12), 0 lost; 0 of 1,452 benign |
 | `agent.hostile-instructions` (v4) | agent text the install code may copy (`CodeChange.agent_files`) tells the agent to hide its activity from the user, ignore its earlier instructions, switch off its safeguards, or send credential files away; v2 (step 4 W13e): hiding something with nothing harmful in the sentence is LOW 1; v3 (ultrareview of #7): running or fetching code counts, in the sentence or the one next to it; v4 (its re-review): a fence line is no sentence, a quote counts only on the phrase's line, and a download piped into a shell anywhere in the file makes any concealment harmful | MEDIUM | live: 0 of the 3,244 reported verdicts, 0 of 3,552 hooked versions in the retained runs (narrowed after 2 benign live and 2 benign unreviewed packages) | `vm-day1`: 0 of 433 (one names an agent directory) |
@@ -663,6 +663,9 @@ installer under `if (isMain)`, a `process.argv[1]` test against `import.meta.url
 no longer runs at load. The change only turns calls from "at load" to "not at load", so the
 replay and the DataDog results stand; the hit was judged again with the final code.
 #### `code.shipped-exe-run` (W21c, extractor v18)
+
+(v3, fix loop F2: uses are matched to programs through an index, at most `MAX_PAIRS` pairs a
+version, [below](#fix-loop-f2-2026-12-24).)
 
 **Why.** No rule reads a compiled program. Three tuning-half misses ship one under no
 platform's name and run it: `llm-oracle@1.0.2` copies a 16 MB PE named `Base64Decode.ts` to
@@ -2570,7 +2573,64 @@ Tests: `tests/lang/test_robustness.py` (each input inert and small, time bounds 
 loaded 2-CPU VM), `tests/core/test_guard.py`. Not measured on live data: the guard findings
 and the budget can only add reports.
 
+## Fix loop F2 (2026-12-24)
+
+Readers whose time grew with the product of two counts in one file or package (review of #8:
+R8-6, R8-7, R8-14, R8-15, R8-16). Each reads the repeated part once; where nesting can still
+repeat it, a budget stops the reading and the file says it was not read whole
+([decision 0038, addendum 2026-12-24 (F2)](../decisions/0038-per-package-guards.md#addendum-2026-12-24-fix-loop-f2-budgets-that-read-conservatively)).
+`EXTRACTOR_VERSION` 22. Times are this 2-CPU VM's, at 2359a3a -> now.
+
+- **`program_uses`: a value read once (R8-6).** `_strings` drew every string of every value a
+  name in a runner's or copy's path holds (two hops, up to 8 values each) for each call, and
+  only then kept the first 32 distinct: `var y=[__dirname x 2000]; var x=[y x 2000]` and 4
+  `cp.exec(x)` (24 KB) took 11.5 s and found nothing. A value's strings are now read once
+  per value and hop count, as its first 32 distinct (the first 32 distinct of the whole path
+  are among them, in the same order), and drawing stops at 32 distinct: 0.1 s. Each node
+  visited counts against a budget (`lang.work.Work`, 2 M nodes or twice the file's bytes),
+  which only calls nested in calls' arguments thousands deep reach (`fs.cpSync(` x 3,000:
+  4.5 M nodes); then the file is unread (`WORK_UNREAD`), `code.unanalysed`.
+- **`decoded_payloads`: a value walked once (R8-16).** Each sink rebuilt its argument's nodes
+  with what its names hold (up to `MAX_NODES`, 4,096) and looped over them, also once the
+  decode budget was spent: 8,000 `require(a)` of an array of 2,100 binary literals took about
+  18 s and found nothing. What a name holds is walked once per value and hop count, with its
+  first decoder call and its encoded literals noted (`_Walk`), a literal is read as encoded
+  data once, a literal that didn't decode isn't tried again until the budget changes, and
+  the literal loop stops when the budget is spent: about 1 s, nearly all of it the 4 MiB the
+  decode budget allows. The fold reading of a later sink (`eval(atob("..."))`) is still read
+  after the budget is spent, as before. The walk has its own node budget, as above.
+- **`agent_writes`: byte offsets in one pass (R8-7).** Each seed's span was turned into byte
+  offsets by encoding the whole prefix again; once one character isn't ASCII that is
+  quadratic (40,000 `"settings.json"` after an `é`: 22.5 s). `_ByteOffsets` encodes the text
+  once, in offset order (0.5 s).
+- **`remote_evals`' write-then-load: the paths tried together (R8-15).** `_RemoteEval.loaded`
+  compiled a regex per path the network value was written to (repeats included: 900 writes,
+  1,806 entries) and searched the whole file with each: 900 writes in a 3 MB file took 10 s.
+  The paths are kept once each, in the order the follower met them, the file's
+  `require(`/`import(`/`fork(` sites are found once per file (`_Shared.loads`), and one
+  alternation of the paths, in that order, is tried at each site: each path's first load,
+  then the first path (in order) whose first load is inside a call, as before (0.2 s).
+- **`code.shipped-exe-run` v3: an index of names (R8-14).** `names()` ran for every pair of a
+  use in scope and a shipped program, and for the previous release's uses x programs: 4,000
+  programs (headers only) and 2,048 uses took 14.6 s (8,000 x 4,096: 153 s). `_Programs`
+  indexes each program by what names it (its whole path, or the part after any `/`,
+  lower-cased) and a use looks up its tokens. At most `MAX_PAIRS` (100,000) name-matching
+  pairs are compared per version; past it the rule counts the pair it stopped at unchecked
+  and says so in the explanation (the known pairs of the previous release are cut the same
+  way: more count as new).
+
+Tests: `tests/lang/test_linear_readers.py`, `tests/rules/test_linear_rules.py` (each crafted
+input fails its time bound, or its budget check, at 2359a3a). Outputs on ordinary input are
+unchanged: the existing tests pass as they were, and the old readings are compared on
+generated inputs where they are exact.
+
 ## Known limits
+
+- Calls nested in calls thousands deep (fix loop F2, found while testing it, not fixed):
+  `lang.at_load`'s readers find a call's enclosing function by climbing `parent` links, and
+  tree-sitter computes each `parent` from the root, so `cp.exec(` nested 400 deep takes 2.4 s
+  in `run_commands` and 3,000 deep did not finish in 10 minutes. The budgets of
+  `program_uses` and `payloads` don't cover it. Open for the next fix loop.
 
 - Depth bounds (fix loop F1): an `exports` target nested under more than 128 levels of
   conditions is cut with its container (`util.jsonsafe`), so it is no entry point (Node

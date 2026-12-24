@@ -266,6 +266,7 @@ class _Shared:
         self.functions: dict[str, list[tuple[str, ts.Node]]] | None = None
         self.words: dict[bytes, list[int]] | None = None
         self.declared: dict[tuple[int, int], set[str]] | None = None
+        self.loads: list[tuple[int, int]] | None = None  # load sites (`_RemoteEval.loaded`)
         self.steps = 0
 
 
@@ -432,21 +433,38 @@ class _RemoteEval(_Taint):
                 self.written.append(_text(_arguments(given[0])[0]))
 
     def loaded(self) -> ts.Node | None:
-        """A load of a path the value was written to (`require(p)` after `writeFile(p, v)`)."""
-        for written in self.written:
-            if not written:
+        """A load of a path the value was written to (`require(p)` after `writeFile(p, v)`):
+        the first path written (in the order the follower met the writes) that a `require(`,
+        `import(` or `fork(` of the file is given, at its first such load inside a call. Fix
+        loop F2 (R8-15): each path is tried once (a write met again is the same path), all of
+        them together at each load site of the file (`_Shared.loads`, found once), in the
+        order written; one full-file search per write took 79 s for 950 writes in a 4 MB
+        file."""
+        written = list(dict.fromkeys(w.encode() for w in self.written if w))
+        if not written:
+            return None
+        if self.shared.loads is None:
+            self.shared.loads = [(m.start(), m.end()) for m in _LOAD_SITE.finditer(self.content)]
+        given = re.compile(b"(" + b"|".join(re.escape(w) for w in written) + rb")\s*[,)]")
+        first: dict[bytes, tuple[int, int]] = {}  # each path's first load: (start, end)
+        for start, at in self.shared.loads:
+            if (match := given.match(self.content, at)) is not None:
+                first.setdefault(match.group(1), (start, match.end()))
+        root = self.root(PATH)
+        for path in written:
+            if path not in first:
                 continue
-            load = re.compile(
-                rb"\b(?:require|import|fork)\s*\(\s*" + re.escape(written.encode()) + rb"\s*[,)]"
-            )
-            if (match := load.search(self.content)) is not None:
-                root = self.root(PATH)
-                node = root.descendant_for_byte_range(match.start(), match.end() - 1)
-                while node is not None and node.type != "call_expression":
-                    node = node.parent
-                if node is not None:
-                    return node
+            start, end = first[path]
+            node = root.descendant_for_byte_range(start, end - 1)
+            while node is not None and node.type != "call_expression":
+                node = node.parent
+            if node is not None:
+                return node
         return None
+
+
+# Where a load's argument starts (`_RemoteEval.loaded`).
+_LOAD_SITE: Final = re.compile(rb"\b(?:require|import|fork)\s*\(\s*")
 
 
 class _Exfil(_Taint):

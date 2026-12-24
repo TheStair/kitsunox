@@ -130,10 +130,17 @@ class CanaryCallback(BaseRule):
     v5 (2026-12-23, re-review of the ultrareview of #7): a call of what a call handed a network
     function returns counts (`lang.at_load._wraps`): `util.promisify(dns.resolveTxt)(h)`,
     `const q = promisify(dns.lookup); q(h)`. v4 read the outer call's callee only by name or
-    member, so a DNS probe written in Node's usual promise idiom was no network call."""
+    member, so a DNS probe written in Node's usual promise idiom was no network call.
+
+    v6 (fix loop F2, 2026-12-24, U9-9): `network_at_load` keeps what each name is bound to as
+    the readings its readers need (a module reference's text, or whether it names an HTTP
+    client or DNS; `lang.at_load._Bindings`), not every value's text: 2,000 nested functions
+    (45 KB) held 45 M characters. A value over `MAX_VALUE_TEXT` (4 KiB) is searched for those
+    words in the file's bytes instead (ASCII case and word rules, where the text's search used
+    Unicode's); nothing else changes."""
 
     id = "npm.canary-callback"
-    version = 5
+    version = 6
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Tiny package that calls a random-id callback host (a probe's canary)"

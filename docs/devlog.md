@@ -2,6 +2,56 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: fix loop F2: rule time and memory
+
+**Stage(s):** Stage 2 (`static.html-redirector`, `static.self-publish`,
+`npm.canary-callback`'s reader), Stage 3 (the extractor's `program_uses`, `decoded_payloads`,
+`agent_writes`, `remote_evals`; `code.shipped-exe-run`).
+**Context:** the review of #8 (R8-5 to R8-8, R8-14 to R8-16) and ultrareview #9 (U9-9) listed
+readers whose cost was the product of two counts: sites x declarations (118 s for 27 KB),
+assignments x file (13 s for 189 KB), seeds x prefix (22 s for 640 KB once one character
+isn't ASCII), calls x what their names hold (11.5 s, 18 s), writes x file (10 s for 3 MB),
+uses x programs (14.6 s, 153 s), nesting x size (47 MB held for a 45 KB file, ~10 GB for
+1.2 MB). Each was reproduced at `2359a3a` with a test that now passes; the same tests'
+behavioural cases pass at `2359a3a` too, which is the check that outputs didn't move.
+
+### Decisions
+- **Index or memoise the repeated part, keep the answers**: `hosted_page.Values` (declarations
+  in one pass, heads memoised per name and hops), `self_publish.written_back` (the set of
+  targets written back, read once), `agent_writes._ByteOffsets`, `programs._strings` and
+  `payloads._Finder._walk` (a value read once per value and hop count, its first 32 distinct
+  strings / its walk), `_RemoteEval.loaded` (one ordered alternation at the load sites found
+  once per file), `shipped_exe._Programs` (an index of the names naming each program),
+  `at_load._Bindings` (readings, not texts). Where the reading is exact the old one is kept
+  in the tests as an oracle over generated inputs (`value_head`, `_renamed`, byte offsets).
+  No version change for the two exact Stage 2 rules (`static.html-redirector` v3,
+  `static.self-publish` v2): their findings can't change.
+- **Budgets that read conservatively where nesting still repeats work** (decision 0038,
+  addendum F2): an argument walk over its node budget leaves the file unread
+  (`code.unanalysed`); past 100,000 compared pairs `code.shipped-exe-run` counts the pair it
+  stopped at. Extractor 22, `code.shipped-exe-run` v3, `npm.canary-callback` v6 (a value over
+  4 KiB is searched for client words in the file's bytes: ASCII word and case rules there).
+- **Not the review's "return once the decode budget is spent"** in `payloads`: a later
+  `eval(atob(...))` is still read by its fold today, and a crafted file could spend the
+  budget on junk first. The spent budget stops the literal loop only; the walks are cheap.
+
+### Challenges
+- **A nested-runner test ran for over 10 minutes.** `cp.exec(` nested 3,000 deep: not
+  `program_uses` (its budget stopped it in 0.1 s) but `at_load`'s `_enclosing_function`,
+  which climbs `parent` links tree-sitter computes from the root (cubic in the depth; 400
+  deep: 2.4 s). Out of this group's items: the test uses nested copies instead, and the
+  limit is in `docs/stages/ast.md`'s known limits, open for the next loop.
+- **The pair budget's fallback had to be a finding.** Stopping early with no finding would
+  be exactly the quiet cut the owner ranks worst; the pair it stopped at is counted
+  unchecked and the explanation says why.
+
+### Evaluation snapshot
+- Not measured (the fix loop runs no evaluation). Ordinary files read the same; the budgets
+  are 2 M nodes (or twice the file) and 100,000 pairs.
+
+### Open questions / next steps
+- `at_load`'s parent climbs on deep nesting (above).
+
 ## 2026-12-24: fix loop F1: stage crashes and hangs
 
 **Stage(s):** Stages 1-4 (per-package guards), Stage 2 (script and source markers,

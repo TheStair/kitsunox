@@ -189,4 +189,4 @@ fetch("https://status.example.invalid/ping");
 
 
 def test_version_5() -> None:
-    assert CanaryCallback.version == 5
+    assert CanaryCallback.version == 6  # fix loop F2: bound values read as their readings

@@ -184,26 +184,65 @@ class Head:
     via: tuple[str, ...] = ()
 
 
-def value_head(text: str, at: int, hops: int = MAX_HOPS) -> Head | None:
+# A `const`/`let`/`var` declaration (or one after a comma) of any name; group 2 (empty) is
+# where its value starts. A lookahead, so that every start is tried, as one name's own search
+# did.
+_DECLARED: Final = re.compile(
+    r"(?=(?:\b(?:const|let|var)\s+|,\s*)([A-Za-z_$][\w$]*)\s*=(?![=>])\s*())"
+)
+
+
+class Values:
+    """The values the declarations of one text start with, indexed once (fix loop F2, R8-5):
+    each name's declarations (name -> where each value starts, in order) and each name's head
+    per hop count, memoised. `value_head` scanned the whole text for each declaration of each
+    name it followed, for each site, so 20 sites and 3,000 declarations took 118 s; read here
+    it is linear in the text and gives the same heads."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self._declared: dict[str, list[int]] | None = None
+        self._heads: dict[tuple[str, int], Head | None] = {}
+
+    def head(self, at: int, hops: int = MAX_HOPS) -> Head | None:
+        """`value_head(self.text, at, hops)`."""
+        text = self.text
+        while at < len(text) and text[at] in " \t\r\n(":
+            at += 1
+        if quote := _STRING.match(text, at):
+            return Head(text[quote.end() : quote.end() + HEAD_CHARS], quote.start())
+        name = _NAME.match(text, at)
+        if name is None or hops <= 0 or name.group(1) in _NOT_A_VARIABLE:
+            return None
+        return self._held(name.group(1), hops)
+
+    def _held(self, name: str, hops: int) -> Head | None:
+        key = (name, hops)
+        if key in self._heads:
+            return self._heads[key]
+        if self._declared is None:
+            self._declared = {}
+            for declaration in _DECLARED.finditer(self.text):
+                self._declared.setdefault(declaration.group(1), []).append(declaration.start(2))
+        found = None
+        for value in self._declared.get(name, ()):
+            head = self.head(value, hops - 1)
+            if head is not None:
+                found = Head(head.text, head.at, (name, *head.via))
+                break
+        self._heads[key] = found
+        return found
+
+
+def value_head(
+    text: str, at: int, hops: int = MAX_HOPS, values: Values | None = None
+) -> Head | None:
     """The string literal the JavaScript value at `text[at:]` starts with: a literal there, or
     a variable (followed by `+`, `;` or the end of the value, not a call or a member) whose
     `const`/`let`/`var` declaration in the same text starts with one, at most `hops`
-    declarations away. None when the value starts with anything else."""
-    while at < len(text) and text[at] in " \t\r\n(":
-        at += 1
-    if quote := _STRING.match(text, at):
-        return Head(text[quote.end() : quote.end() + HEAD_CHARS], quote.start())
-    name = _NAME.match(text, at)
-    if name is None or hops <= 0 or name.group(1) in _NOT_A_VARIABLE:
-        return None
-    declared = re.compile(
-        r"(?:\b(?:const|let|var)\s+|,\s*)" + re.escape(name.group(1)) + r"\s*=(?![=>])\s*"
-    )
-    for declaration in declared.finditer(text):
-        head = value_head(text, declaration.end(), hops - 1)
-        if head is not None:
-            return Head(head.text, head.at, (name.group(1), *head.via))
-    return None
+    declarations away. None when the value starts with anything else. `values`: the text's
+    declarations already indexed (`Values`), shared by the sites of one file."""
+    return (values if values is not None else Values(text)).head(at, hops)
 
 
 def external_host(head: str) -> str | None:
@@ -240,14 +279,15 @@ MODULE_EXPORTS: Final = re.compile(
 )
 
 
-def navigation(path: str, text: str) -> Shape | None:
+def navigation(path: str, text: str, values: Values | None = None) -> Shape | None:
     """The first navigation in `text` to an external URL (module docstring). A JavaScript
     file that exports something is a library, whose navigation runs when an application
     calls it: not this shape (v3)."""
     if not path.lower().endswith(_PAGE) and MODULE_EXPORTS.search(text):
         return None
+    values = values if values is not None else Values(text)
     for site in NAV_SITE.finditer(text):
-        head = value_head(text, site.end())
+        head = values.head(site.end())
         host = external_host(head.text) if head is not None else None
         if head is None or host is None:
             continue
@@ -266,7 +306,7 @@ def navigation(path: str, text: str) -> Shape | None:
     return None
 
 
-def external_send(text: str) -> tuple[re.Match[str], str] | None:
+def external_send(text: str, values: Values | None = None) -> tuple[re.Match[str], str] | None:
     """The first step in `text` that sends data off the page's host: a service that takes it
     elsewhere (`SEND_SERVICES`), a form `action`, or a `fetch`/`$.post`/`$.ajax`/
     `axios.post`/`sendBeacon`/`XMLHttpRequest` POST/`.action =` whose URL is an external
@@ -276,18 +316,19 @@ def external_send(text: str) -> tuple[re.Match[str], str] | None:
     for action in FORM_ACTION.finditer(text):
         if host := external_host(text[action.end() : action.end() + HEAD_CHARS]):
             return action, host
+    values = values if values is not None else Values(text)
     for call in SEND_CALLS.finditer(text):
-        head = value_head(text, call.end())
+        head = values.head(call.end())
         if head is not None and (host := external_host(head.text)):
             return call, host
     return None
 
 
-def credential_form(path: str, text: str) -> Shape | None:
+def credential_form(path: str, text: str, values: Values | None = None) -> Shape | None:
     """A password field and a step that sends what is typed off the page's host, in one
     file."""
     password = PASSWORD.search(text)
-    sends = external_send(text) if password is not None else None
+    sends = external_send(text, values) if password is not None else None
     if password is None or sends is None:
         return None
     step, to = sends
@@ -298,10 +339,11 @@ def credential_form(path: str, text: str) -> Shape | None:
     return Shape(f"has a password field and sends what is typed to `{to}`", evidence)
 
 
-def page_writer(path: str, text: str) -> Shape | None:
+def page_writer(path: str, text: str, values: Values | None = None) -> Shape | None:
     """A `document.write` of a whole HTML page (a literal, or a variable holding one)."""
+    values = values if values is not None else Values(text)
     for site in DOC_WRITE.finditer(text):
-        head = value_head(text, site.end())
+        head = values.head(site.end())
         if head is not None and WHOLE_PAGE.match(head.text):
             evidence = (_evidence(path, text, site.start(), site.end()),)
             return Shape("writes a whole HTML page with `document.write`", evidence)
@@ -312,8 +354,10 @@ SHAPES: Final = (navigation, credential_form, page_writer)
 
 
 def hosted_page(path: str, text: str) -> tuple[Shape, ...]:
-    """Version 2's shapes found in one HTML or JavaScript file's text."""
-    return tuple(shape for find in SHAPES if (shape := find(path, text)) is not None)
+    """Version 2's shapes found in one HTML or JavaScript file's text (its declarations
+    indexed once for all of them, `Values`)."""
+    values = Values(text)
+    return tuple(shape for find in SHAPES if (shape := find(path, text, values)) is not None)
 
 
 def shipped_files(files: Mapping[str, bytes], limit: int = MAX_CODE_FILES) -> list[str]:

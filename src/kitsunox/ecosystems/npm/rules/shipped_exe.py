@@ -45,7 +45,7 @@ MEDIUM, weight 3.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
@@ -55,6 +55,9 @@ from kitsunox.lang.programs import PACKAGE_DIR
 from kitsunox.stages.ast import CodeChange, PathProgramUse
 
 MAX_SHOWN: Final = 3
+# (use, program) pairs whose names match, compared per version (v3, fix loop F2). Past it the
+# rule stops and counts the pair it stopped at, unchecked: a stall would hide the package.
+MAX_PAIRS: Final = 100_000
 _OS: Final = (
     r"(?:linux|darwin|macos|osx|win32|win64|windows|freebsd|openbsd|netbsd|sunos|android)"
     r"(?:musl|gnu|msvc)?"
@@ -126,21 +129,55 @@ def candidates(path: str) -> bool:
 def names(strings: Sequence[str], program: str) -> str | None:
     """The string (or the joined strings) of a path argument that names `program` (condition
     3), or None."""
+    suffixes = _suffixes(program)
+    for text, token in _tokens(strings):
+        if token in suffixes:
+            return text
+    return None
+
+
+def _tokens(strings: Sequence[str]) -> Iterator[tuple[str, str]]:
+    """The tokens of a path argument's strings that can name a program, lower-cased, with
+    the string (or the joined strings) each is in, in `names`' order: a token with a
+    directory, a file name with an extension, or any name when the strings join the
+    package's own directory."""
     joined_package = PACKAGE_DIR in strings
     parts = [s for s in strings if s != PACKAGE_DIR]
     texts = [*parts, "/".join(p.strip("/\\") for p in parts if p.strip("/\\"))]
     for text in texts:
         for token in text.replace("\\", "/").split():
             token = token.strip("\"'`").removeprefix("./").lstrip("/")
-            if not token or (
-                token.lower() != program.lower()
-                and not program.lower().endswith("/" + token.lower())
-            ):
+            if not token:
                 continue
             base = token.rsplit("/", 1)[-1]
             if "/" in token or "." in base.lstrip(".") or joined_package:
-                return text
-    return None
+                yield text, token.lower()
+
+
+def _suffixes(program: str) -> set[str]:
+    """What a token may be to name `program`: its whole path, or the part after any `/`
+    (lower-cased)."""
+    lower = program.lower()
+    return {lower, *(lower[i + 1 :] for i, c in enumerate(lower) if c == "/")}
+
+
+class _Programs:
+    """Programs indexed by what names them (`_suffixes`), so that a use is matched by its
+    tokens' lookups, not against every program (fix loop F2, R8-14: 8,000 shipped programs
+    and 4,096 uses took 153 s)."""
+
+    def __init__(self, programs: Iterable[str]) -> None:
+        self.named: dict[str, set[str]] = {}
+        for program in programs:
+            for suffix in _suffixes(program):
+                self.named.setdefault(suffix, set()).add(program)
+
+    def named_by(self, strings: Sequence[str]) -> set[str]:
+        """The programs a path argument's strings name (`names` is not None)."""
+        out: set[str] = set()
+        for token in {token for _, token in _tokens(strings)}:
+            out |= self.named.get(token, set())
+        return out
 
 
 def command_word(snippet: str) -> str | None:
@@ -193,10 +230,13 @@ class ShippedExeRun(BaseRule):
     not built for some platforms (module docstring). MEDIUM, weight 3.
 
     v2 (step 4 review fixes): an object file or a core dump is no program
-    (`util.formats.program_format`), so copying a `.o` doesn't count."""
+    (`util.formats.program_format`), so copying a `.o` doesn't count. v3 (fix loop F2,
+    R8-14): uses are matched to programs through an index of the names that name each
+    (`_Programs`), not by testing every pair, and at most `MAX_PAIRS` matching pairs are
+    compared; past them the pair the rule stopped at counts as found."""
 
     id = "code.shipped-exe-run"
-    version = 2
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Runs or copies a native program it ships"
@@ -209,21 +249,33 @@ class ShippedExeRun(BaseRule):
         if not programs:
             return ()
         before = change.programs_before or {}
-        known = {
-            _key(item, program)
-            for item in (change.before.program_uses if change.before is not None else ())
-            for program in before
-            if names(item.use.strings, program) is not None
-        }
+        known: set[tuple[str, str, str]] = set()
+        base = _Programs(before)
+        pairs = 0
+        for item in change.before.program_uses if change.before is not None else ():
+            if pairs > MAX_PAIRS:
+                break  # fewer known pairs: more count as new
+            for program in base.named_by(item.use.strings):
+                pairs += 1
+                known.add(_key(item, program))
+        index = _Programs(programs)
         found: list[tuple[str, PathProgramUse]] = []
+        pairs, over = 0, False
         for item in _scope(change):
-            for program in programs:
-                if names(item.use.strings, program) is None or hands_over(item, program):
+            for program in sorted(index.named_by(item.use.strings)):
+                pairs += 1
+                if pairs > MAX_PAIRS:
+                    found.append((program, item))  # counted, unchecked: the rule stops here
+                    over = True
+                    break
+                if hands_over(item, program):
                     continue
                 unchanged = before.get(program) == change.programs[program]
                 if unchanged and _key(item, program) in known:
                     continue
                 found.append((program, item))
+            if over:
+                break
         if not found:
             return ()
         shown = list({(p, i.path, i.use.line): (p, i) for p, i in found}.values())[:MAX_SHOWN]
@@ -238,7 +290,13 @@ class ShippedExeRun(BaseRule):
                 f"{verbs} the native program{plural} {listed} it ships. The package is not "
                 "built for some platforms (no `os` or `cpu` field, no "
                 "platform in its name or the program's path), and no rule reads a compiled "
-                "program: what it does is unknown.",
+                "program: what it does is unknown."
+                + (
+                    f" Its code names its programs more than {MAX_PAIRS:,} times; the rule "
+                    "stopped there and counted the last one unchecked."
+                    if over
+                    else ""
+                ),
                 *(
                     Evidence(
                         kind=EvidenceKind.FILE_SPAN,

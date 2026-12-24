@@ -47,7 +47,7 @@ settings would otherwise count). Nothing runs: tree-sitter parses the file.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Final
 
 import tree_sitter as ts
@@ -94,11 +94,13 @@ def agent_writes(
         return
     text = masked.decode("utf-8", "surrogateescape")
     runs = load_reach(root, grammar, main_guard=True)
-    for target, spans in _seeds(text).items():
+    seeds = _seeds(text)
+    offsets = _ByteOffsets(text, [o for spans in seeds.values() for s in spans for o in s])
+    for target, spans in seeds.items():
         if not spans:
             continue
         write = reaches_write(
-            {_FILE: (content, language)}, {_FILE: [_bytes(text, s) for s in spans]}
+            {_FILE: (content, language)}, {_FILE: [offsets.span(s) for s in spans]}
         )
         if write is None or not write.text:  # none, or the analysis gave up: not counted
             continue
@@ -107,7 +109,7 @@ def agent_writes(
             yield target, node, runs(node)
     for pattern in (BASE_URL_SET, BASE_URL_WRITE):
         if (match := pattern.search(text)) is not None:
-            start, end = _bytes(text, match.span())
+            start, end = _ByteOffsets(text, match.span()).span(match.span())
             node = _node(root, start, end)
             if node is not None:
                 yield "base-url", node, runs(node)
@@ -128,11 +130,25 @@ def _seeds(text: str) -> dict[str, list[tuple[int, int]]]:
     return seeds
 
 
-def _bytes(text: str, span: tuple[int, int]) -> tuple[int, int]:
-    def size(s: str) -> int:
-        return len(s.encode("utf-8", "surrogateescape"))
+class _ByteOffsets:
+    """The UTF-8 byte offsets of character offsets in `text` (decoded with
+    `surrogateescape`, so one undecodable byte is one character), for a set of offsets known
+    in advance: one pass over the text in offset order (fix loop F2, R8-7). Encoding the whole
+    prefix again for each seed was quadratic once one character wasn't ASCII (40,000
+    `"settings.json"` literals after an `é` took 22 s)."""
 
-    return size(text[: span[0]]), size(text[: span[1]])
+    def __init__(self, text: str, offsets: Iterable[int]) -> None:
+        self._bytes: dict[int, int] = {}
+        ascii_text = text.isascii()
+        at, size = 0, 0
+        for offset in sorted(set(offsets)):
+            if not ascii_text:
+                size += len(text[at:offset].encode("utf-8", "surrogateescape"))
+                at = offset
+            self._bytes[offset] = offset if ascii_text else size
+
+    def span(self, span: tuple[int, int]) -> tuple[int, int]:
+        return self._bytes[span[0]], self._bytes[span[1]]
 
 
 def _node(root: ts.Node, start: int, end: int) -> ts.Node | None:

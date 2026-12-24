@@ -109,7 +109,9 @@ def _renamed(text: str) -> re.Match[str] | None:
     call), and the value is computed (not one fixed string) and isn't built from `X`'s own name
     (`pkg.name = "@owner/" + pkg.name`, a GitHub Packages scope). `this.name = "MyError"` in an
     error class and `fn.name = ...` are no such thing (review fix: they made an ordinary release
-    script MEDIUM)."""
+    script MEDIUM). What the file writes back is read once (`written_back`), not searched for
+    again at each assignment (fix loop F2, R8-8)."""
+    written: frozenset[str] | None = None
     for found in _NAME_SET.finditer(text):
         target, value = found.group("target"), found.group("value")
         if target == "this" or _FIXED.fullmatch(value):
@@ -117,14 +119,59 @@ def _renamed(text: str) -> re.Match[str] | None:
         own = re.escape(target)
         if re.search(rf"""(?<![\w$.]){own}(?:\.name\b|\[\s*["'`]name)""", value):
             continue
-        written = re.search(
-            rf"""JSON\.stringify\s*\(\s*{own}\b(?!\s*\.)"""
-            rf"""|(?:write|output)J(?:son|SON)(?:Sync)?\s*\([^;]{{0,200}}?[,(]\s*{own}\s*[,)]""",
-            text,
-        )
-        if written is not None:
+        written = written if written is not None else written_back(text)
+        if target in written:
             return found
     return None
+
+
+# What a file writes back as JSON: `JSON.stringify(X`, and `X` handed to a `writeJson`-style
+# call (after its opening parenthesis, within `_WRITE_WINDOW` characters and no `;`).
+_STRINGIFY: Final = re.compile(r"JSON\.stringify\s*\(\s*")
+_WRITE_JSON: Final = re.compile(r"(?:write|output)J(?:son|SON)(?:Sync)?\s*\(")
+_WRITE_WINDOW: Final = 200
+_TARGET: Final = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
+_WORD: Final = re.compile(r"\w")
+_NOT_MEMBER: Final = re.compile(r"\b(?!\s*\.)")
+_SPACE: Final = re.compile(r"\s*")
+_ARGUMENT_END: Final = re.compile(r"\s*[,)]")
+
+
+def written_back(text: str) -> frozenset[str]:
+    """Every `X` (a name or a dotted path, as `_NAME_SET` reads a target) for which the file
+    has `JSON.stringify(X` not followed by a member (`X\\b(?!\\s*\\.)`), or a `writeJson`/
+    `outputJson`-style call whose arguments hold `, X)` or `(X,`-like (`[,(]\\s*X\\s*[,)]`)
+    within `_WRITE_WINDOW` characters: the set one search per target found, read in one pass
+    over the text."""
+    out: set[str] = set()
+    for call in _STRINGIFY.finditer(text):
+        chain = _TARGET.match(text, call.end())
+        if chain is None:
+            continue
+        start, path = call.end(), chain.group(0)
+        # A target ends where `\b` holds and no `.` follows: the whole path (when no member
+        # follows it), or inside one of its words where a `$` meets a word character.
+        for end in range(1, len(path)):
+            if (
+                path[end - 1] != "."
+                and path[end] != "."
+                and bool(_WORD.match(path, end - 1)) != bool(_WORD.match(path, end))
+            ):
+                out.add(path[:end])
+        if _NOT_MEMBER.match(text, start + len(path)):
+            out.add(path)
+    for call in _WRITE_JSON.finditer(text):
+        for at in range(call.end(), min(call.end() + _WRITE_WINDOW + 1, len(text))):
+            if text[at] == ";":
+                break
+            if text[at] not in ",(":
+                continue
+            first = _SPACE.match(text, at + 1)
+            begin = first.end() if first is not None else at + 1
+            chain = _TARGET.match(text, begin)
+            if chain is not None and _ARGUMENT_END.match(text, chain.end()):
+                out.add(chain.group(0))
+    return frozenset(out)
 
 
 class SelfPublish:

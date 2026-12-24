@@ -31,6 +31,7 @@ Decoded bytes count only as text (`text_like`): mostly printable UTF-8 of at lea
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -42,6 +43,7 @@ import tree_sitter as ts
 from kitsunox.lang.at_load import COMMAND_RUNNERS, load_reach
 from kitsunox.lang.cursor import cursor
 from kitsunox.lang.fold import Folder, fold_string, unparenthesized
+from kitsunox.lang.work import Work
 from kitsunox.util.encoded import MAX_DECODED_BYTES, Segment, decode, encoded_text
 
 ReadsAs = Literal["code", "command", "module"]
@@ -117,19 +119,24 @@ def text_like(data: bytes) -> str | None:
     return text if printable >= MIN_PRINTABLE * len(text) else None
 
 
-def payloads(root: ts.Node, content: bytes, language: ts.Language) -> Iterator[Payload]:
+def payloads(
+    root: ts.Node, content: bytes, language: ts.Language, work: Work | None = None
+) -> Iterator[Payload]:
     """The decoded payloads of the file parsed as `root` (module docstring), in source
-    order."""
+    order. `work`: the nodes the arguments' walks may visit (`lang.work`); once it is spent
+    no more sinks are read (`work.exhausted` says so)."""
     if not _HINT.search(content):
         return
     sink_query, declarations_query = _queries(language)
     matches = sorted(cursor(sink_query).matches(root), key=lambda m: m[1]["call"][0].start_byte)
     if not matches:
         return
-    finder = _Finder(root, declarations_query)
+    finder = _Finder(root, declarations_query, work if work is not None else Work(len(content)))
     runs = None
     found = 0
     for _, match in matches:
+        if finder.work.exhausted:
+            return
         call, name = match["call"][0], _text(match["name"][0])
         if name == "Script" and call.type != "new_expression":
             continue
@@ -150,21 +157,28 @@ class _Finder:
     """Decodes sink arguments of one file, with its names' declarations and a decoded-bytes
     budget shared by the file."""
 
-    def __init__(self, root: ts.Node, declarations_query: ts.Query) -> None:
+    def __init__(self, root: ts.Node, declarations_query: ts.Query, work: Work) -> None:
         self.root = root
         self.query = declarations_query
         self.folder = Folder()
         self.budget = MAX_DECODED_BYTES
+        self.work = work
         self._declared: dict[str, list[ts.Node]] | None = None
         self._assigned: set[str] = set()
+        # What a name's value expands to, per value and hop count (`_walk`), and each string
+        # literal's reading as encoded text (`_encoded`): fix loop F2 (R8-16), a value many
+        # sinks are given is walked once, not once per sink.
+        self._walks: dict[tuple[int, int], _Walk] = {}
+        self._literals: dict[int, str | None] = {}
+        self._undecoded: set[tuple[int, int]] = set()  # (literal, budget) that didn't decode
 
     def decoded(self, arguments: list[ts.Node]) -> Iterator[tuple[str, tuple[str, ...]]]:
         seen: set[str] = set()
         for argument in arguments:
             if argument.type in ("object", "number", "true", "false", "null", "undefined"):
                 continue
-            nodes = self._nodes(argument)
-            if any(self._decoder(n) for n in nodes):
+            walk = self._walk(argument, 0)
+            if walk.decoder_at < MAX_NODES:
                 value = self.folder.value(argument)
                 if value is not None and (text := text_like(value.encode("utf-8"))) is not None:
                     if text not in seen:
@@ -172,14 +186,15 @@ class _Finder:
                         self.budget -= len(value)
                         yield text, ("fold",)
                     continue
-            for node in nodes:
-                if node.type not in ("string", "template_string") or self.budget <= 0:
-                    continue
-                literal = fold_string(node)
-                if literal is None or len(literal) < MIN_ENCODED or not encoded_text(literal):
+            for node in walk.encoded:
+                if self.budget <= 0:
+                    break  # it is never refilled
+                literal = self._literals[node.id]
+                if literal is None or (node.id, self.budget) in self._undecoded:
                     continue
                 out = decode(Segment(0, len(literal), "quoted", 1, literal), self.budget)
                 if out is None:
+                    self._undecoded.add((node.id, self.budget))  # the same until it changes
                     continue
                 self.budget -= len(out.data)
                 text = text_like(out.data)
@@ -187,22 +202,55 @@ class _Finder:
                     seen.add(text)
                     yield text, out.layers
 
-    def _nodes(self, start: ts.Node) -> list[ts.Node]:
-        """`start`'s nodes, and those of what its names hold (`MAX_HOPS`, `MAX_NODES`)."""
+    def _walk(self, start: ts.Node, hops: int) -> _Walk:
+        """`start`'s nodes in preorder, a name followed by the nodes of what it holds
+        (`MAX_HOPS` from the argument), at most `MAX_NODES` (`_nodes` before fix loop F2);
+        with the first decoder call's index and the string literals that read as encoded data
+        (`_encoded`). What a name holds is walked once per value and hop count (`_walks`);
+        each node visited counts against `work`."""
         out: list[ts.Node] = []
-        stack: list[tuple[ts.Node, int]] = [(start, 0)]
+        decoder_at = MAX_NODES
+        at: list[int] = []  # the encoded literals' indexes in `out`
+        encoded: list[ts.Node] = []
+        stack = [start]
         while stack and len(out) < MAX_NODES:
-            node, hops = stack.pop()
+            node = stack.pop()
+            if not self.work.spend():
+                break
             out.append(node)
-            if node.type == "identifier" and hops < MAX_HOPS:
-                value = self._value(node)
-                if value is not None:
-                    stack.append((value, hops + 1))
+            kind = node.type
+            if kind == "identifier":
+                if hops < MAX_HOPS and (value := self._value(node)) is not None:
+                    key = (value.id, hops + 1)
+                    held = self._walks.get(key)
+                    if held is None:
+                        held = self._walks[key] = self._walk(value, hops + 1)
+                    offset, taken = len(out), MAX_NODES - len(out)
+                    if decoder_at == MAX_NODES and held.decoder_at < taken:
+                        decoder_at = offset + held.decoder_at
+                    kept = bisect.bisect_left(held.at, taken)
+                    at.extend(map(offset.__add__, held.at[:kept]))
+                    encoded.extend(held.encoded[:kept])
+                    out.extend(held.nodes[:taken])
                 continue
-            if node.type in ("string", "template_string"):
+            if kind in ("string", "template_string"):
+                if self._encoded(node) is not None:
+                    at.append(len(out) - 1)
+                    encoded.append(node)
                 continue  # a literal is read whole; its fragments are not nodes to follow
-            stack.extend((c, hops) for c in reversed(node.named_children))
-        return out
+            if decoder_at == MAX_NODES and self._decoder(node):
+                decoder_at = len(out) - 1
+            stack.extend(reversed(node.named_children))
+        return _Walk(tuple(out), decoder_at, tuple(at), tuple(encoded))
+
+    def _encoded(self, node: ts.Node) -> str | None:
+        """A string literal's text when it reads as encoded data (`MIN_ENCODED`
+        characters at least, `util.encoded.encoded_text`), else None; once per literal."""
+        if node.id not in self._literals:
+            literal = fold_string(node)
+            ok = literal is not None and len(literal) >= MIN_ENCODED and encoded_text(literal)
+            self._literals[node.id] = literal if ok else None
+        return self._literals[node.id]
 
     def _value(self, identifier: ts.Node) -> ts.Node | None:
         """What a name holds: its `const` (`Folder.binding`), else a `let`/`var` declared once
@@ -242,6 +290,18 @@ class _Finder:
                 and _text(target.child_by_field_name("function")) == "Buffer.from"
             )
         return name in _DECODERS
+
+
+@dataclass(frozen=True)
+class _Walk:
+    """An argument's (or a value's) nodes as `_Finder._walk` reads them, in preorder; the
+    index of its first decoder call (`MAX_NODES` when none); its string literals that read as
+    encoded data, and their indexes."""
+
+    nodes: tuple[ts.Node, ...]
+    decoder_at: int
+    at: tuple[int, ...]
+    encoded: tuple[ts.Node, ...]
 
 
 def _text(node: ts.Node | None) -> str:

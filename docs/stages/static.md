@@ -621,7 +621,7 @@ These rules see a version's registry metadata and its whole extracted tarball (t
 
 | `static.disguised-file` (2026-11-11; v5, fix loop F1: linear script markers, JSON past the parser's depth, [below](#fix-loop-f1-2026-12-24); v3 step 4 W7, ecosystem-agnostic, `rules/disguised.py`; v4, step 4 review: object files and core dumps are no programs, `.pyd`, `.out`, `.debug` and `.bundle` are programs' names, below) | a native program (ELF, PE with its `PE\0\0` header, Mach-O; not a Java `.class`) under **any** name that isn't a program's (`.node`, `.so(.N)`, `.dylib`, `.dll`, `.exe`, `.elf`, `.bare`, `.wasm`, no extension, or any non-format, non-source name in a platform package); and, under a name that claims a binary format (font, image, audio/video, `.wasm`, native module or program, archive, PDF, `.bin`/`.dat`), a script (JavaScript, shell, PowerShell, Python, batch; also base64-encoded) or an archive under a font/image/media name. Since v3 a magic number clears text only when the format walks to an end. Every file of every version, so a follow-on that still ships the file is flagged; [below](#files-disguised-as-a-binary-format-staticdisguised-file-2026-11-11) | HIGH for a script that uses process execution, the network, credentials or dynamic code, and for a program; MEDIUM for a script a code file names; LOW otherwise and for an archive; INFO for a launcher script under a program name (`.exe`, `.dll`, `.so`, `.dylib`) |
 | `static.format-mismatch` (v3, step 4 W7; v3, fix loop F1: linear script markers, [below](#fix-loop-f1-2026-12-24); ecosystem-agnostic, `rules/format_mismatch.py`; decision 0033; v2, step 4 review: an SVG's namespace URLs are no network use, below) | a real PNG, GIF, JPEG, RIFF, WOFF/WOFF2, sfnt font, ICO, BMP, ZIP, gzip, PDF or WebAssembly file (walked to its real end, `util/formats.py`) with a script, a program or an archive after its end, a broken structure whose bytes are a script, or a script embedded in an image or font; and an SVG document with a `<script>`. Every file of every version, cached by content hash; [below](#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18) | HIGH 5 for a trailing or broken-structure script with capabilities, a trailing program, and an SVG script under a non-markup name; MEDIUM 3 for such a script without capabilities, a trailing archive, a script embedded in an image or font, and an SVG script with capabilities under a markup name; LOW 1 for an SVG script without; INFO for other trailing bytes |
-| `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment; v3, step 4 review: through a local name or a method called at load; v4, ultrareview of #7: any call into a network module, DNS queries, `dns/promises`; v5, its re-review: a call of what a call handed a network function returns, `promisify(dns.resolveTxt)(h)`; below) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
+| `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment; v3, step 4 review: through a local name or a method called at load; v4, ultrareview of #7: any call into a network module, DNS queries, `dns/promises`; v5, its re-review: a call of what a call handed a network function returns, `promisify(dns.resolveTxt)(h)`; v6, fix loop F2: bound values read without copies, [below](#fix-loop-f2-2026-12-24); below) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
 | `static.channel-follow-on-connect` (2026-11-11, ecosystem-agnostic, `rules/channels.py`) | a WhatsApp library (Baileys fork) that passes a **hardcoded** `\d{15,22}@newsletter` id (a literal, or a variable bound to one in the same file: a constant, an environment default, an array iterated with `for ... of`/`forEach`) as the first argument of `newsletterFollow(...)`, `followNewsletter(...)` or a query call given `.FOLLOW`, inside a `connection.update` listener, a `setTimeout`/`setInterval` or `ev.process` (within 1,200 characters before the call), not behind an `if (... follow ... === true)` opt-in; comments and messages blanked, tests/examples/docs skipped. Every file of every version, so a follow-on that ships the follow unchanged is flagged; [below](#whatsapp-follows-in-unchanged-files-staticchannel-follow-on-connect-2026-11-11) | MEDIUM (weight 3), "unwanted" |
 | `static.host-ip-identity` (2026-11-13, ecosystem-agnostic, `rules/host_ip.py`) | a JSON file (not a lockfile, `tsconfig`, or under tests, examples, docs or `node_modules/`) that sets a host-like key (`host`, `hostname`, `server`, `ip`, `address`, `addr`, `endpoint`, `domain`) to a **bare** public IPv4 address (an optional port, no scheme; not a public resolver or an example address), and one JavaScript/TypeScript file of the package that both builds a URL from a scheme held in a variable (`${scheme}://`, `scheme + "://"`) and reads who runs it (`USER`/`LOGNAME`/`USERNAME`, `os.userInfo()`, `os.hostname()`), comments and messages blanked. Every file of every version; [below](#a-bare-ip-built-into-an-identity-url-statichost-ip-identity-2026-11-13) | MEDIUM (weight 3) |
 | `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`; v2 step 4 W19; v3, step 4 review: a script that exports something is a library, not a hosted page, below) | the registry used as web hosting. **v1** (kept as it was): the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`). **v2**: the package has at most 8 files besides `package.json` that aren't documentation, tests or examples (`util.shipped.non_executing`), and one HTML/JavaScript file of at most 64 KiB among them navigates to an external URL (a literal, or a variable whose declaration holds one, at most 2 declarations away, or a meta refresh), holds a password field and a send step, or `document.write`s a whole page; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
@@ -2190,6 +2190,43 @@ per-package guard ([decision 0038](../decisions/0038-per-package-guards.md)).
 
 Tests: `tests/rules/test_linear_markers.py`, `tests/util/test_jsonsafe.py`,
 `tests/core/test_guard.py`.
+
+## Fix loop F2 (2026-12-24)
+
+Two Stage 2 rules took time in the product of two counts in one file (review of #8: R8-5,
+R8-8), and a reader `npm.canary-callback` uses kept memory in the product of nesting depth and
+file size (ultrareview #9: U9-9). Stage 2 has no time limit per file, so one crafted file
+stalled the tick. See also [decision 0038, addendum
+2026-12-24 (F2)](../decisions/0038-per-package-guards.md#addendum-2026-12-24-fix-loop-f2-budgets-that-read-conservatively).
+
+- **`static.html-redirector`: declarations indexed once (R8-5).** `value_head`, which follows a
+  navigation's, send's or `document.write`'s value to the declarations of the name it starts
+  with (two hops), compiled a regex per name and scanned the whole file per declaration
+  found, from every site: 20 sites and 3,000 `var a=b` (27 KB) took 118 s, and the 64 KB cap
+  allows about 2,000 x 2,000. `hosted_page.Values` finds every declaration in one pass (name
+  -> where each value starts, in order: the same starts one search per name found) and
+  memoises each name's head per hop count; the three shapes share it. 10 sites x 2,000: 6.7 s
+  -> under 0.01 s. Same heads (a generated-input test against the old reading), so **no
+  version change** (v3).
+- **`static.self-publish`: what is written back, read once (R8-8).** `_renamed` searched the
+  whole file for `JSON.stringify(X` or a `writeJson`-style call with `X` for each
+  `X.name = <computed>` it met: 5,000 minified `e.name=t` (189 KB) took 13 s, and a bundled
+  release tool of a few MB tens of minutes. `self_publish.written_back` reads the set of
+  targets written back in one pass (the same rules: `X` not followed by a member, `\b` after
+  it, within 200 characters of the call's `(`), and each assignment is a set lookup:
+  under 0.01 s. Same matches (a generated-input test against the old reading), so **no
+  version change** (v2).
+- **`npm.canary-callback` v6: no copies of bound values (U9-9).** `lang.at_load.
+  _network_aliases` kept the text of each name's first value (and decoded every value's text
+  on the way), and a value holds every declaration nested in it: 2,000 nested functions
+  (45 KB) peaked at 47 MB holding 45 M characters, a 1.2 MB file about 10 GB, inside a tick
+  capped at 13 GB. `_Bindings` keeps each name's value node and reads it once, as its readers
+  need it: a network module reference's text (`require("https").request`, taken apart by
+  `_module_names`), else only whether it names an HTTP client (`_HTTP_CLIENT`) or DNS
+  (`_DNS_CLIENT`), the only searches made of it. A value over `MAX_VALUE_TEXT` (4 KiB) is not
+  decoded: the file's bytes are searched for those words once, and a value holds one when a
+  match lies inside it (ASCII case and word rules instead of Unicode's: the only
+  difference). 2.3 MB peak for the 45 KB file.
 
 ## Known limits
 

@@ -55,6 +55,7 @@ from kitsunox.lang.fold import (
 )
 from kitsunox.lang.fold import fold_string as fold_string
 from kitsunox.lang.payloads import payloads
+from kitsunox.lang.work import Work
 
 # Bump whenever extraction changes: it keys the on-disk cache (`stages/ast.py`).
 # 2: `eval`, `Function(...)` and `new Function(...)` whose every argument is a short constant
@@ -120,7 +121,13 @@ from kitsunox.lang.payloads import payloads
 #    fold budget `MAX_FOLD_WORK` spent), which Stage 3 reports (`code.unanalysed`); const
 #    aliases are found in one pass, a split's pieces by binary search, `String.fromCharCode`
 #    reads numbers as JavaScript does (legacy octal `0143`, rounding past 2**53).
-EXTRACTOR_VERSION: Final = 21
+# 22 (fix loop F2, 2026-12-24): the walks of code-running calls' arguments (`decoded_payloads`)
+#    and of runner and copy calls' paths (`program_uses`) read what a name holds once per value,
+#    and each has a budget of nodes (`lang.work.Work`: 2 M, or twice the file's bytes); a file
+#    over it says so (`WORK_UNREAD`). `remote_evals` tries all written paths at once at each
+#    load site, and `agent_writes` maps offsets to bytes in one pass. Ordinary files read the
+#    same.
+EXTRACTOR_VERSION: Final = 22
 
 
 class Extractor:
@@ -147,6 +154,7 @@ MAX_RUN_COMMANDS: Final = 64  # command texts kept per file (distinct, in source
 MAX_PROGRAM_USES: Final = 64  # calls running or copying a named path kept per file
 TOO_DEEP_UNREAD: Final = f"nested deeper than {MAX_QUERY_DEPTH:,} levels"
 FOLD_BUDGET_UNREAD: Final = "its folded strings are over the fold budget"
+WORK_UNREAD: Final = "its calls' arguments are over the reading budget"
 
 
 class Capability(StrEnum):
@@ -615,7 +623,17 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
             )
     ordered = tuple(u for capability in Capability for u in uses.get(capability, ()))
     folded = _folded_strings(folds, content, folder)
-    unread = FOLD_BUDGET_UNREAD if folder.exhausted else ""
+    # The walks of sink and runner arguments (fix loop F2): each its own budget of nodes.
+    payload_work, program_work = Work(len(content)), Work(len(content))
+    decoded = _decoded_payloads(tree.root_node, content, language, nested=nested, work=payload_work)
+    program_uses = _program_uses(tree.root_node, content, language, program_work)
+    unread = (
+        FOLD_BUDGET_UNREAD
+        if folder.exhausted
+        else WORK_UNREAD
+        if payload_work.exhausted or program_work.exhausted
+        else ""
+    )
     return FileCapabilities(
         language=language,
         parse_errors=tree.root_node.has_error or bool(unread),
@@ -626,20 +644,22 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
         commands_at_load=_commands_at_load(tree.root_node, language, content),
         folded_strings=folded,
         local_loads=_local_loads(loads, content),
-        decoded_payloads=_decoded_payloads(tree.root_node, content, language, nested=nested),
+        decoded_payloads=decoded,
         run_commands=_run_commands(tree.root_node, language, content),
         remote_evals=_remote_evals(tree.root_node, content, language),
         exfils=_exfils(tree.root_node, content, language),
         agent_writes=_agent_writes(tree.root_node, content, language),
-        program_uses=_program_uses(tree.root_node, content, language),
+        program_uses=program_uses,
     )
 
 
-def _program_uses(root: ts.Node, content: bytes, language: str) -> tuple[ProgramUse, ...]:
+def _program_uses(
+    root: ts.Node, content: bytes, language: str, work: Work
+) -> tuple[ProgramUse, ...]:
     from kitsunox.lang.programs import program_uses
 
     out = []
-    for kind, strings, node, at_load in program_uses(root, _language(language)[0]):
+    for kind, strings, node, at_load in program_uses(root, _language(language)[0], work):
         out.append(
             ProgramUse(
                 kind=kind,
@@ -728,12 +748,12 @@ def _run_commands(root: ts.Node, language: str, content: bytes) -> tuple[RunComm
 
 
 def _decoded_payloads(
-    root: ts.Node, content: bytes, language: str, *, nested: bool
+    root: ts.Node, content: bytes, language: str, *, nested: bool, work: Work
 ) -> tuple[DecodedPayload, ...]:
     """`lang.payloads.payloads` as records: decoded code read one level deep (`nested`) for
     the capabilities it uses, a decoded module name for its module's."""
     out = []
-    for found in payloads(root, content, _language(language)[0]):
+    for found in payloads(root, content, _language(language)[0], work):
         capabilities: tuple[Capability, ...] = ()
         if found.reads_as == "code" and nested:
             inner = analyse_source(found.text.encode("utf-8"), "javascript", nested=False)

@@ -68,3 +68,43 @@ reported for what made the analysis fail.
   over what a bundle folds; a file over it is LOW when the previous release shipped it.
 - Rule versions: `code.unanalysed` v1, and see the stage docs for what moved with the root
   fixes (extractor 21, install fingerprint 5, gates 7).
+
+## Addendum (2026-12-24, fix loop F2): budgets that read conservatively
+
+The review of #8 (R8-5 to R8-8, R8-14 to R8-16) and ultrareview #9 (U9-9) found readers whose
+time or memory grew with the product of two counts in one file or package: sites x
+declarations (`static.html-redirector`), assignments x file (`static.self-publish`), seeds x
+prefix (`agent_writes`), calls x what their names hold (`program_uses`, `payloads`), writes x
+file (`remote_evals`' write-then-load), uses x programs (`code.shipped-exe-run`), nesting x
+size (`at_load`'s bound values). None raised, so the guard didn't apply: they stalled a stage
+(minutes to hours for one crafted package) or held gigabytes. Each is fixed at its root by
+reading the repeated part once (an index or a memo), with the same results on every input
+the old reading finished on (generated-input tests compare old and new where the reading is
+exact). Where no index removes the repetition, a budget does, under this decision's rule:
+**a budget spent is never read as "nothing found".**
+
+- **Argument walks** (`decoded_payloads`, `program_uses`): calls nested in calls' arguments,
+  thousands deep, still walk each other's nodes. Each walk has a budget of nodes per file
+  (`lang.work.Work`: 2 M, or twice the file's bytes); a file that spends it stops being read
+  there and is not read whole (`FileCapabilities.unread`: "its calls' arguments are over the
+  reading budget"), so it is `code.unanalysed`, MEDIUM when new or changed. Extractor 22.
+- **Pairs of uses and shipped programs** (`code.shipped-exe-run` v3): matched through an
+  index of what names each program; at most `MAX_PAIRS` (100,000) name-matching pairs are
+  compared per version. Past it the rule stops and counts the pair it stopped at, unchecked
+  (not "handed over as data", not "the previous release ran it"), and the explanation says
+  so: a package needs thousands of programs and uses that all name each other to get there.
+  The previous release's known pairs are cut the same way, which can only make more pairs
+  count as new.
+- **Long bound values** (`npm.canary-callback` v6): a value over 4 KiB is not decoded; its
+  bytes are searched for the client words once per file, so it still counts as the client it
+  holds.
+
+Rejected: a time limit per file (non-deterministic, decision 0001's reproducibility) and
+returning early from `payloads` once the decode budget is spent (the review's suggestion):
+the next sink's fold reading (`eval(atob("..."))`) is still read today, and a crafted file
+could otherwise spend the budget on junk to hide it; the spent budget now only stops the
+literal reading, and each sink's walk is cheap.
+
+Not measured on live data (the fix loop runs no evaluation); the budgets are far over what
+ordinary files use, and `tests/lang/test_linear_readers.py` and
+`tests/rules/test_linear_rules.py` hold each crafted input under a loose time bound.
