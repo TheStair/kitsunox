@@ -2,6 +2,153 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-23: ultrareview of #7: fixes
+
+**Stage(s):** Stage 1 (dependency placeholders), Stage 2 (`static.exfil-endpoint`,
+`npm.canary-callback`), Stage 3 (the extractor, the install rules and their continuity, the
+install fingerprint and gate 2, `agent.hostile-instructions`), the report (review items).
+**Context:** an ultrareview of PR #7 (step 4 part 3: install-code-unchanged, the noise cuts,
+review items, placeholder dependencies) raised 10 findings (`/srv/kitsunox/notes/ultrareview-7.md`
+on the VM). The review read #7's own diff, so each finding was first reproduced at the top of
+the stack (`227cf3b`, after the review fixes `36ce583`) with a failing inert test; where HEAD
+already handled it, a regression test went in instead. The owner's rule for every change: a
+cut that quietly hides malware is worse than a little noise, so each fix restores recall as
+narrowly as it can without reopening the noise the cut removed. Seven group commits on branch
+`step4-fixes` (`3dab5ac`, `7d00b63`, `4fdf373`, `14f942e`, `827cb0f`, `c08fd84`, `e9c3e65`); the
+last is an adversarial re-review of the first six.
+
+### Decisions
+- **Install fingerprint v3, then v4 (findings 1, and 4's follow-up)** (`3dab5ac`, `e9c3e65`):
+  v2 already counted the review's own example (prebuilt-tool fields moved under a fallback).
+  Three inputs the install rules read were still outside it: `artifactDownloadUrls` (read
+  whenever install code reaches the network), the names of declared dependencies an install
+  command runs (a release that drops `kx-helper` under an unchanged `npx kx-helper setup`
+  made npx download it, yet counted as unchanged), and shipped `.exe`/`.msi` names in another
+  case. Only dependency *names* are hashed, never ranges, so bumps still count as unchanged.
+  `FINGERPRINT_VERSION` 2 -> 4, `GATES_VERSION` 4 -> 6. Rejected: `os`/`cpu`, `homepage` and
+  the rest of `repository` (no install rule gated on unchanged reads them as a trigger).
+  Decision 0035 addendum.
+- **Continuity v11-v13 (finding 2)** (`3dab5ac`, `e9c3e65`): a package-tool argument held in a
+  JavaScript constant, a re-pointed host that kept the form (`--download <url>`,
+  `--<module>_binary_host_mirror`, `PLAYWRIGHT_DOWNLOAD_HOST`) and a prebuilt's `config` no
+  longer continue at LOW. The re-review showed the host check alone let a move from
+  `github.com/kxorg` to `github.com/evil` continue, so on hosts that serve anyone's files
+  (GitHub, GitLab, Bitbucket, Codeberg) the key is host plus account.
+- **`#`-comment masking (finding 4) and npx in called helpers (finding 5)** (`7d00b63`,
+  `e9c3e65`): v10 had already fixed the review's exact example. In JavaScript a `#` is now a
+  comment only on a line of a multi-line string (the YAML/TOML/shell document v8 was written
+  for); in scripts and hooks a `#` inside shell quotes is no comment, and the re-review's
+  multi-line string case is read from the script's start (`lang.shell.string_spans`), which
+  also stops `mask_script_messages` blanking lines inside a string (so every rule that reads
+  scripts was bumped). An npx in a loaded-only file counts again when install code *calls
+  into* it; W13d's "only loaded" cut stays for a bare `require("./x")` or unused bindings.
+- **`static.exfil-endpoint` v14-v15 (finding 3)** (`4fdf373`, `e9c3e65`): an escaped template
+  holding an exfil URL stays LOW only when nothing in the file can run code it is handed;
+  a file that can (eval in any form, the Function constructor as a value, `.constructor(`,
+  vm, child processes, Worker, `_compile`, `data:` imports, a computed global call) is MEDIUM,
+  weight 3, and the old tied shapes stay HIGH. MEDIUM, not HIGH, because a regex can't follow
+  the text through returned values and objects; MEDIUM already reports alone. The live case
+  (`@eggysh/cli`, `@eggysh/core` 0.0.1) stays LOW. Decision 0028 addendum.
+- **Extractor v20 (finding 6)** (`14f942e`): a `let`/`const`/`class` shadows a name only in its
+  own block, so a dead `if (0) { let F; }` no longer hides `F(payload)()`.
+- **`npm.canary-callback` v4-v5 (finding 7)** (`14f942e`, `e9c3e65`): DNS (`resolve*`,
+  `reverse`, `Resolver`, `dns/promises`), dgram `send`, ES imports, and any call at load of a
+  network-module name (configuration and server calls excluded); `promisify(dns.x)(h)`.
+- **`agent.hostile-instructions` v3-v4 (finding 8)** (`827cb0f`, `e9c3e65`): a concealment next
+  to running or installing code (the sentence before or after it), after a fenced code block,
+  or in a file that pipes a download into a shell is HIDE (MEDIUM). Widening the window or
+  counting any command in the file was rejected: W13e's live files name commands. Words like
+  "script" and "command" make a concealment harmful on purpose (documented, pinned by a test).
+  Decision 0015 addendum.
+- **Only npm's own `0.0.1-security` is a placeholder (finding 9)** (`827cb0f`):
+  `npm.dependency.fresh-foreign` and `.missing` v6. A stranger's `0.0.1-security` with a
+  postinstall is a release. Decision 0005 addendum.
+- **Shadow-mode `via=audit` (finding 10)** (`c08fd84`): in shadow mode a report whose `via` is
+  `audit` but that did not enter by an audit draw is a gate loss, and it now counts in M1, M2,
+  the notify counts and the replay summary (`shadow_lost`), listed apart from audit draws.
+  Where draw and loss can't be told apart, it counts as a loss. Decisions 0036 and 0030
+  addenda.
+
+### Challenges
+- **Most findings were half-fixed already.** The review fixes (`36ce583`) had covered the
+  examples of findings 1, 2, 4 and 7. Reproducing at HEAD first kept us from re-fixing them and
+  found what was still open around each example.
+  - **Resolution:** a regression test for each covered example, a failing test for each gap.
+- **The first fixes had holes of their own.** The re-review of `3dab5ac..c08fd84` found six:
+  continuity by host alone, a fenced command and one filler sentence around a concealment,
+  sinks `_CAN_RUN` did not know, a shell string spanning lines, and `promisify`.
+  - **Resolution:** `e9c3e65`. Why it worked: each probe is now a test and passes.
+- **`exfil-endpoint` v14's first regex was 4-8x slower than v13** on large files.
+  - **Resolution:** every alternative starts with a word, and the template-run result is
+    computed once per template; about v13's speed.
+
+### Evaluation snapshot
+- **Tests:** at `e9c3e65` 4,770 passed, 1 skipped (needs shellcheck); ruff, ruff format and
+  mypy clean. Each finding's failing tests are named in its commit message.
+- **DataDog `baseline-1217`, tuning half** (`eval run --predictor full --subset tune`, at
+  `e9c3e65`, 2 evaluation threads as in W24: 1 h 26 min, 7.6 GB peak), compared sample by
+  sample with W24's `full` dump (`36ce583`): **unchanged**. Tune M4 1,550 / 1,725 (89.86%;
+  A 98.99%, A follow-on 99.62%, B 92.51%, B follow-on 74.58%), M3 98 / 1,547 (6.33%) under
+  both label sets, uninspected 61 / 1,480 (4.12%); **0 samples gained, 0 lost**, and no
+  finding changed severity on any tuning sample (only rule versions moved: e.g. 588
+  `static.exfil-endpoint` HIGH and 26 LOW stay as they were; 446 `npm.install-download` MEDIUM
+  stay MEDIUM). The held-out half was not run (its looks are used up).
+- **DataDog benign samples** (all 1,306, which are in neither half; `--samples-file`, 36 min,
+  4.2 GB): **2 of 1,306 reported before and after**, the same 2 provisional shape-A samples
+  (0 of 349 settled); no benign finding changed severity.
+- So the fixes neither gain nor lose a DataDog sample: the shapes they restore (escaped
+  templates next to a sink, a concealment next to a command, a stranger's `0.0.1-security`,
+  DNS-only beacons, a block-scoped shadow) do not occur in the tuning half in a way that
+  changes a finding. Their recall rests on the tests that reproduce each finding.
+- **Offline replay, 6 of the 27 copied development runs** (`063633Z`, `104033Z`, `144433Z`,
+  `182208Z`, `222333Z` on 2026-12-17 and `032433Z` on 12-18; 6.07 feed-hours; 32,600
+  versions), `replay run --to replay/ws-fix7` against `replay/ws-final` (`36ce583`), `replay
+  summary --run ...`, both sides over these 6 runs only, so per-run counts can differ from
+  W24's 27-run table): M1 **73 -> 78** (288.8 -> 308.6 a day), M2 **65 -> 68** (257.1 -> 269.0);
+  per day 2026-12-17 M1 322.2 -> 345.9, M2 284.3 -> 298.5; 2026-12-18 119.6 -> 119.6 (both).
+  Labelled reported 2 / 2 (`create-shopnex-app@3.56.5`, `tailwind-animated-css-plugin@3.2.9`),
+  missed 2 / 2, unchanged. 0 removed.
+- **All 5 added reports are a sampling artefact, not the fixes**, and all look benign:
+  `@phnx-labs/agents-cli@1.23.105`, `@agentgates/cli@0.197.0` and `@0.200.0`,
+  `teamclaude-cloud@1.23.3`, `peer-bridge@0.11.8`. Each carries only a new
+  `correlate.follow-on` (MEDIUM 3) whose parent was reported by the live tick of a run this
+  sample did not replay (`093933Z`, `134333Z`, `192213Z`, `124233Z`); `ws-final`, which
+  replayed every run, did not report any of those parents (scores 1-3), so with the full chain
+  there is no follow-on. They are AI-agent CLIs whose postinstall installs skills or agent
+  settings user-wide (`npm.install-agent-user-wide` INFO), the install-persistence shape step 4
+  cut as noise (W12's cut removed `peer-bridge` x6 and `@phnx-labs/agents-cli` x4). Each names
+  its own GitHub repository, and three of the five were published by GitHub Actions with
+  trusted publishing; none has a download, exfiltration or obfuscation finding (only LOW
+  process, network, sensitive-path and encoded-volume matches). Two already-reported
+  releases (`@phnx-labs/agents-cli@1.23.106`, `@dev-anywhere/proxy@0.19.2`) gain the same
+  artefact follow-on (score 6 -> 9), which also moves one review item between runs.
+- **Per version, the code changes one thing in 32,600 versions:** `boxtape@0.0.19`'s gate-2
+  code goes `g2:pass:install-code:unchanged` -> `g2:pass:install-code` (fingerprint v4 hashes
+  the name of the dependency its `postinstall: patch-package` runs, and `patch-package` moved
+  from devDependencies to dependencies). It passes the gate either way and is not reported.
+  Every other finding, severity, score and gate code is identical
+  (a per-version diff of each run's `correlate.jsonl`). Without the artefact, M1 and M2 are
+  unchanged. Scripts and outputs: `/srv/kitsunox/scratch-step4/fix7/` (VM).
+- **Time:** 314 min for the 6 runs against `ws-final`'s 260 (+21%; Stage 3 +34%), 3.1-4.5 GB
+  peak. Not a controlled measure: `ws-fix7` ran cold (extractor v20 misses every Stage 3
+  cache row), `ws-final`'s caches were seeded from the held-out workspace, and ticks
+  overlapped both. Part of it may be continuity's extra parses (G1 open issue).
+
+### Open questions / next steps
+- Hook commands with an environment assignment before the tool
+  (`PLAYWRIGHT_DOWNLOAD_HOST=<url> npx playwright install`) are no download form at all
+  (`_START`): a detection gap outside continuity, in ast.md's known limits.
+- `lang.taint.network_call` still has no DNS or dgram sink: a secret sent as
+  `dns.resolve(secret + '.x.y')` may be missed by `code.load-exfil` (needs an extractor bump).
+- `called_into` (finding 5) is over-inclusive: install code calling any export of a loaded file
+  makes every npx in it count.
+- The neighbours of the W13e concealment sentences (`@plannotator/opencode`, `amicus`) are not
+  in the replay copy, so hostile-instructions v3/v4 is unmeasured on them.
+- Shadow-mode M1/M2 now include gate losses (finding 10): compare them with step 4's W16/W24
+  numbers with that in mind. Old reports without `entered` count `via=audit` as a loss.
+- Extractor v20 makes the next live tick's Stage 3 cold (about 55 minutes for 1,178 releases
+  in the review fixes' measure).
+
 ## 2026-12-21: hotfix: a tar entry name with invalid UTF-8 failed a whole run's Stage 2
 
 **Stage(s):** Stage 2 (archive extraction), the finding models, every stage's JSONL writer.
