@@ -2,6 +2,138 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-25: Stage 3 speed restored; two regressions fixed
+
+**Stage(s):** Stages 1-4, measured (the code under test is Stage 3's: `11235e0` speed-up,
+`60022e7` regressions, `093cba0` review fixup; extractor v31, `code.load-exfil` v6,
+`code.remote-eval` v2).
+**Context:** the loop's measurement (entry "step 4 fix-and-review loop", `745c67f`) found
+Stage 3 2.3x slower than fix7 (`2359a3a`) and two regressions: `acoe-fireflink-mcp@1.0.0`
+(`??=` read as a body) and two benign `code.remote-eval` LOW findings (`Rn.eval`,
+`this.eval` fed by `searchParams.get`). The three entries below fixed them. This entry
+measures `093cba0` the way the loop was measured, and answers whether Stage 3 now fits an
+hourly tick. No code changed.
+
+### Decisions
+- **Measured like the loop, with a timer-safe driver.** Gates; `analyse_source` on the
+  loop's 1,017 files at `2359a3a`, `745c67f` and `093cba0` in one session; the same 6 replay
+  runs into `replay/ws-perf` (`--copy replay/data`); the 1,306 DataDog benign samples
+  (`--samples-file`) and the tuning half (`--subset tune`, `WORKERS=2`, OSV labels
+  `20261220T133657Z`, `--inspected`), compared sample by sample with the loop's dumps. The
+  held-out half was not run. Each job started only when `kitsunox-collect.service` was
+  inactive **and** the timer's next elapse was at least 5 minutes away (the loop's driver
+  started a run 4 s before a tick).
+- **Two extra measurements for the tick question.** A cold replay overstates a live tick,
+  whose Stage 2/3 caches hold up to two days of files. (a) A sampled Stage 3 bench: every
+  15th batch of `063633Z` (121 of 1,812), `analyse_batch` with the npm wiring and
+  `CODE_RULES`, a cold cache, one thread, at `2359a3a` and `093cba0`. (b) A warm-cache replay
+  of the hour after the sixth run (`20261218T042534Z`, 1.00 feed-hours, 4,075 changes), in
+  fresh workspaces whose `cache/` is a copy of the cold replay's: `ws-fix7-warm` at
+  `2359a3a`'s code, `ws-perf-warm` at `093cba0`'s. Neither overlapped a tick.
+
+### Challenges
+- **Every replay run overlapped a tick** (5-30 minutes each, as in the loop and fix7). Run 2
+  also overlapped the sampled bench (24 minutes). Per-run ratios against fix7 are therefore
+  noisy (1.04x to 1.36x). The six-run total and the warm pair, which overlapped nothing, are
+  the numbers to use.
+  - **Resolution:** the warm pair gives the same ratio as the cold total (1.12x), so the
+    remaining gap is real and not tick noise.
+- **The speed-up entry's `745c67f` figure does not reproduce.** It gives 33.8-37.5 s for
+  `analyse_source` on the 1,017 files. A pristine `git archive` of `745c67f` (identical to
+  the speed-up's `head-src`) takes 63.1-63.4 s here, alternated with the other two trees.
+  That is 2.35x `2359a3a`, in line with the loop's 2.3-2.6x. The speed-up's own result
+  (0.80x `2359a3a`) does reproduce.
+- **`analyse_source` is 0.80x fix7 but Stage 3 is still 1.12x.** The sampled bench shows
+  why: 176.4 -> 191.1 CPU s (1.08x), and the whole gap is one version.
+  `@skyramp/testbot-core` takes 58.5 -> 73.5 s; the other 120 batches take 117.9 -> 117.5 s.
+  Under cProfile (71.4 -> 92.0 s) its extra time is in the per-file passes and code rules on
+  its bundles, not in the query walks (22.7 -> 23.6 s):
+  - `mask_comments_and_messages`/`_walk_messages`: 10.7 -> 15.1 s, same 8.34M calls.
+  - `programs.program_uses`: 6.4 -> 10.4 s.
+  - `taint._declarations`: 3.4 -> 5.9 s.
+  - `agent_paths.agent_spans`: 2.3 -> 4.0 s.
+  - `words._index` (new): 4.1 s.
+  - `flow.defined` got faster: 10.4 -> 7.3 s.
+  Not fixed here (next steps).
+
+### Evaluation snapshot
+- **Gates at `093cba0`:** 5,698 passed, 1 skipped (needs shellcheck), 1 deselected. ruff,
+  ruff format (417 files) and mypy (317 files) are clean.
+- **`analyse_source`, 1,017 files (35.5 MB), quiet VM, two alternated rounds:**
+  - `2359a3a` 26.92 / 26.84 s; `745c67f` 63.12 / 63.41 s; `093cba0` **21.46 / 21.44 s**
+    (0.80x fix7, 0.34x the loop).
+  - The 2.6 MB `context-edhk79sk.js`: 3.60 s, 18.1 s, 3.9 s.
+  - cProfile at `093cba0` (29.2 s profiled): query walks 6.6 s (1,569 walks), parse 2.9 s,
+    `flow.defined` 3.0 s, `program_uses` 3.7 s, `words._index` 3.3 s.
+- **Offline replay, the same 6 runs** (6.07 feed-hours, 32,600 versions; extractor v31, so
+  Stage 3 was cold for every row, as it was in `ws-loop` (v29) and `ws-fix7` (v20)):
+  - M1 **78 -> 78** (308.6 a day), M2 **68 -> 68** (269.0 a day) against both `ws-loop` and
+    `ws-fix7`. 0 added and 0 removed. Labelled releases: 2 reported and 2 missed, unchanged.
+    Shadow-mode gate losses 0. `*.unanalysed` fired 0 times.
+  - Per version against `ws-loop` (`cmp_runs.py`), **2 of 32,600 change and neither is
+    reported.** Both are the intended v2 cut of `code.remote-eval` LOW: `@lionlang/factory@0.2.0`
+    (`Rn.eval(Ai,Cn)` in a bundled web asset, score 5 -> 4) and
+    `@rtpackx/dsh-cluster-mesh@0.2.0` (a Redis client's `this.eval(<Lua>)` with
+    `n.searchParams.get("sessionId")` as the "request", 3 -> 2). Against `ws-fix7`, 5 change
+    (the loop's 7 minus these two): U9-6's four `g2:pass:install-code:unchanged` and K-6's
+    `joplin-plugin-jotdrop` `padded-code` LOW. None is reported.
+  - **Minutes per feed-hour** (fix7 / loop / now):
+
+    | stage | `ws-fix7` | `ws-loop` | `ws-perf` |
+    |---|---|---|---|
+    | triage | 0.26 | 0.25 | 0.24 |
+    | static | 7.73 | 9.38 | 8.54 |
+    | ast | 41.19 | 95.54 | **46.29** |
+    | correlate | 2.59 | 2.68 | 2.45 |
+    | all four | 51.77 | 107.85 | **57.52** |
+
+    Stage 3 is 0.48x the loop and 1.12x fix7. The loop's target was within ~10% of fix7: just
+    missed. Wall time for the 6 runs: 350 minutes (53 / 72 / 77 / 65 / 44 / 39) against
+    `ws-fix7`'s 314 and `ws-loop`'s 654. Peak memory per run was 3.1-4.3 GB.
+- **Warm-cache replay of `042534Z`** (no tick overlap; `2359a3a` -> `093cba0`): ast 22.65 ->
+  25.36 minutes (1.12x), static 5.03 -> 5.92, correlate 0.82 -> 0.82, triage 0.14 -> 0.14; all
+  four 28.66 -> 32.27 minutes. Per version 1 of 4,075 changes and it is not reported (U9-6's
+  `@kw-yeh/vibeflow@5.3.0`). Reported 9 both sides. For scale, the live tick of that hour
+  (step-3 code, live cache, network) took ast 11.9, static 9.7, correlate 2.9, capture 0.5.
+- **DataDog benign samples** (26 min 40 s, 4.8 GB peak, no tick overlap; loop 62 min, fix7
+  36 min): **3 -> 2 of 1,306 reported** (0 of 349 settled). The one removed is
+  `acoe-fireflink-mcp@1.0.0` (`code.load-exfil` MEDIUM gone: `headers["Content-Type"] ??=` is
+  now a header write). The other 1,305 samples have the same forwarded flag, score and rules
+  (versions aside).
+- **DataDog tuning half** (1 h 42 min, 8.1 GB peak; two ticks overlapped 61 of the 102
+  minutes; loop 2 h 24 min, fix7 1 h 26 min): M4 **1,550 -> 1,550 / 1,725** (89.86%). A 98.99%,
+  A follow-on 99.62%, B 92.74%, B follow-on 74.40%, all unchanged. OSV-labelled missed 98 /
+  1,547 (6.33%), uninspected missed 62 / 1,480, unchanged. 0 gained, 0 lost. **All 1,725
+  samples have the same forwarded flag, score and rules** apart from the version strings, so
+  neither v2 narrowing of `code.remote-eval` nor v6 of `code.load-exfil` moved a malicious
+  sample. `*.unanalysed`: 0 in both runs.
+- **Does Stage 3 fit an hourly tick (budget 45 minutes)?**
+  - **Cold cache: no.** Stage 3 alone is 46.3 minutes per feed-hour, and all four stages are
+    57.5. A tick after the NVMe cache is wiped, or a backlog, will overrun. fix7 did not fit
+    cold either (51.8).
+  - **Warm cache, an ordinary hour: yes, with little headroom.** The four stages take 32.3
+    minutes offline. Adding a live tick's extras gives about 40 minutes: ingest (~2 min), Stage
+    2's tarball fetches (live static 9.7 against 5.9 offline) and capture (0.5). The live cache
+    holds two days of files, not the warm replay's six hours, so the real Stage 3 is probably
+    lower. A busy hour, like `144433Z` (62 minutes of cold Stage 3), would still overrun.
+  - **So:** the speed is back to fix7's order (1.12x). Stage 3 no longer blocks deployment on
+    an ordinary hour, but the margin is thin. A shadow-mode tick of the new code on the live
+    cache is the real test.
+- Scripts and outputs: `/srv/kitsunox/scratch-step4/perf/` (drivers and logs, `ab3`,
+  `s3bench`/`s3one` and their profiles, `timings.py`, `cmp_dd.py` (two old dumps),
+  `diff_dumps.py`, replay summaries, per-version diffs, DataDog comparisons). The dumps
+  themselves are in `/home/azureuser/.claude/jobs/c0106299/tmp/perf/final/`.
+
+### Open questions / next steps
+- **The last 12% of Stage 3.** It sits on large bundles in the per-file passes and code rules,
+  not in the tree walks: `_walk_messages` (+41% on the same call count), `program_uses`,
+  `taint._declarations`, `agent_spans` and the new word index. Start with
+  `@skyramp/testbot-core` (58.5 -> 73.5 s) and a golden output, as the speed-up did.
+- **Tick headroom.** Before enforce mode or more Stage 3 rules, measure a real tick on the
+  live cache, and decide what should happen when a tick overruns its hour.
+- The two regressions are fixed and the DataDog cost is 0. The `sysverify@2.0.10` options
+  (2026-12-25 regression entry) are still open.
+
 ## 2026-12-25: Review of the measured regressions: v30's two carve-outs were too wide
 
 **Stage(s):** Stage 3 (`lang/taint.py`, `lang/words.py`; extractor v31; `code.remote-eval`
