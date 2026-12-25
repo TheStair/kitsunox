@@ -2,6 +2,160 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-24: step 4 fix-and-review loop
+
+**Stage(s):** Stages 1-4 (the whole fix loop, measured end to end).
+**Context:** branch `step4-fixes` started this loop at `2359a3a`, the top of stacked PRs #5-#9.
+The loop worked through four known-issue lists: ultrareview #9 (U9-1..10), the review of #6
+and #8 (R6-1..22, R8-1..24) and `notes/step4/known-issues-2.md` (K-1..7). It also added a
+per-package guard. That was eight group commits (F1 `96d2069`, F2 `a5dfd85`, F3 `87f2267`, F4
+`be3d039`, F5 `add3405`, F6 `24e0b32`, F7 `817ca02`, F8 `3790315`). Then came three
+adversarial review rounds of those fixes (round1-1..23 `2ae2ce7`, round2-1..23 `30fb234`,
+round3-1..24 `201f87c`). The group entries below record each change. This entry measures the
+result the way the #7 fixes were measured (2026-12-23), at `201f87c`: extractor v29,
+fingerprint v10, gates v12. It also records every item's outcome.
+
+### Item outcomes (by reference; details in the group entries below)
+- **Fixed:**
+  - U9-1..10.
+  - R6-1 and R6-3..22.
+  - R8-1..8, R8-10..16 and R8-18..24.
+  - K-1..7. K-6's three parts are in F4, F5 and F6.
+  - The per-package guard (`core/guard.py`, decision 0038).
+  - round1-1..9 and round1-11..23.
+  - round2-1..23.
+  - round3-1..24. round3-18 was confirmed only as plausible.
+- **Partially fixed, with the rest documented as known limits:**
+  - **R6-2:** Stage 2's text rules still skip binary-looking content that isn't named as code.
+  - **R8-9:** the taint source cap remains. A payload behind more than 16 higher-ranked
+    sources is not followed.
+  - **R8-17:** the per-platform publisher and the scaffolder with a publish subcommand still
+    fire MEDIUM, by choice.
+  - **round1-10:** an authorization header counts only when it goes to a destination Stage 2
+    rates.
+- **Rejected:** none.
+- **Revised by the review rounds:** several F fixes were revised later. Examples are K-6
+  scoping (round1-1, round2-2/21, round3-19), R8-2's header test (round1-20, round2-1,
+  round3-1/24), R8-17's tie (round1-2, round2-3, round3-5), K-7's options (round1-3,
+  round2-4/19, round3-2/16) and U9-6's names (round1-6, round2-7/20, round3-7/20). The table
+  in the loop's final report gives each item's commit.
+
+### Decisions
+- **Measured exactly as the #7 fixes were.** The DataDog tuning half ran through W24's
+  `evalrun.py` with 2 threads (`eval run baseline-1217 --predictor full --subset tune`, OSV
+  labels `20261220T133657Z`, `--inspected`), then the 1,306 benign samples
+  (`--samples-file`). Each was compared sample by sample with fix7's dumps and W24's, using
+  fix7's `cmp_dd.py`. The held-out half was not run. The same 6 development runs were
+  replayed into a new `replay/ws-loop` and compared with `ws-fix7` (`replay summary --against`,
+  plus fix7's per-version `cmp_runs.py`).
+- **No fixes in this step.** The step is measurement. The three findings below (one
+  DataDog loss, one benign gain, and the Stage 3 cost) are left for the next loop, each with a
+  reproduction.
+
+### Challenges
+- **Stage 3 time more than doubled.** The replay showed it: ast 41.19 -> 95.54 minutes per
+  feed-hour. The DataDog runs showed it too (tune 1 h 26 min -> 2 h 24 min).
+  - **Resolution:** profiled `lang.javascript.analyse_source` at HEAD and at `2359a3a` over the
+    same 1,017 JavaScript files of 40 benign DataDog tarballs (35.5 MB). CPU time went from
+    40.4 s to 106.4 s (2.6x). On one 2.6 MB bundle of `opencode-magic-context@0.49.145` it
+    went from 5.7 s to 29.5 s. Of those 29.5 s, 15.0 s are `at_load._Mentions._search`: one
+    whole-file regular expression per function name (662 names, 23 ms each), so the cost is
+    names times bytes. Next are `programs.program_uses` (5.2 s), the taint source cap's load
+    test `_chosen` (3.5 s) and `run_commands` (2.5 s). Not fixed here (see next steps).
+- **Collector ticks overlapped the replay.** The first run started 4 s before a tick, because
+  the driver's inactive check races the timer. Every run (77-142 minutes) outlasted the hour
+  between ticks anyway, as in fix7. Peak memory stayed under 4.6 GB for the replay and 7.8 GB
+  for the DataDog runs, and free disk never fell below 414 GB.
+
+### Evaluation snapshot
+- **Gates at `201f87c`:** 5,563 passed, 1 skipped (needs shellcheck), 1 deselected. ruff, ruff
+  format and mypy are clean.
+- **DataDog tuning half** (2 h 24 min, 7.8 GB peak), against fix7's dump (= W24's on this
+  half): M4 **1,550 -> 1,550 / 1,725** (89.86%). By cell: A 98.99% and A follow-on 99.62%,
+  both unchanged; B 92.51% -> 92.74%; B follow-on 74.58% -> 74.40%. M3 is 98 / 1,547 (6.33%)
+  under both label sets, unchanged. Uninspected misses went 61 -> 62 / 1,480. Net change: 1
+  sample gained and 1 lost.
+  - **Gained:** `node-telegram-sdk@0.64.0` (B, OSV-labelled), score 1 -> 7, through
+    `code.load-exfil` MEDIUM and `npm.load-fingerprint` MEDIUM. Its regenerator-compiled
+    `addBotId` (handed to `regeneratorRuntime.async`, called from the client's constructor)
+    sends `os.userInfo().username` and the IP to `telegram.api.validator.icu`, and writes an
+    attacker SSH key to `~/.ssh/authorized_keys`. At `2359a3a` the flow was found but not as
+    run at load. The loop's load reading (a function handed on runs) now counts it at load.
+    That is generous, because the constructor runs it, but the payload is real.
+  - **Lost:** `sysverify@2.0.10` (B follow-on, OSV-labelled, not inspected), score 6 -> 3.
+    It lost `code.download-exec` MEDIUM. Its bin `bin/kalamasha-tool.js` runs
+    `execSync('npm install ' + missing.join(' ') + ' --no-save')`, where `missing` is a
+    subset of its own declared dependencies (`uiohook-napi`, `koffi`). R8-24 says a bin
+    command's npm install is a form only when it is global or installs from outside the
+    registry. So the old fire was a right answer for the wrong reason: it was R8-24's benign
+    shape. The package's real behaviour has only LOW signals left (`static.sensitive-path`
+    on `"Local State"`, process and network): a PowerShell Chrome-cookie reader under `bin/`,
+    an Electron binary copied under a stealth name with a respawning watchdog, and a
+    keyboard hook.
+  - **Rule-level changes, all on malicious samples except one:**
+    - `static.self-publish` +28 MEDIUM and +2 LOW (`@emilgroup/*` SDKs and others).
+    - `npm.publish-at-load` +12 MEDIUM (the `armed-brown-loon` spam family and others).
+    - `code.load-exfil` +12 MEDIUM, +1 HIGH, and 7 MEDIUM -> HIGH.
+    - `npm.load-fingerprint` +2 MEDIUM.
+    - `static.padded-code` -2 MEDIUM (`@strapbuild/...@0.4.6` and `llm-oracle@1.0.2`, both
+      still reported).
+    - `code.download-exec` -1 (`sysverify`).
+- **DataDog benign samples** (1 h 02 min, 4.7 GB): **2 -> 3 of 1,306 reported** (0 of 349
+  settled). The added one is `acoe-fireflink-mcp@1.0.0` (B, provisional), with
+  `code.load-exfil` MEDIUM: "sends `FIREFLINK_BEARER_TOKEN`". It is an MCP server that sends
+  its own bearer token to the base URL its user configures. Its header object is held in
+  `headers`, spread with `opts.headers`, then extended with `headers["Content-Type"] ??=
+  "application/json"`. An inert probe shows the cause. With `headers[k] = v` the rule is
+  quiet; with `??=` it gives MEDIUM, because a logical assignment to a member is not a use
+  round3-1 knows as a header, and round3-1 reads any unknown use as a body. A regression from
+  round 3. Benign, and it costs review time.
+- **Offline replay, the same 6 runs** (6.07 feed-hours, 32,600 versions; `ws-loop` against
+  `ws-fix7`): M1 **78 -> 78** (308.6 a day), M2 **68 -> 68** (269.0 a day). 0 added and 0
+  removed. Labelled releases: 2 / 2 reported, 2 / 2 missed, unchanged. Shadow-mode gate
+  losses: 0 -> 0. `*.unanalysed` fired 0 times in the replay and 0 times in the DataDog
+  runs, so no new budget tripped.
+- **Per version, 7 of 32,600 change, and none is reported on either side:**
+  - Four `g2:pass:install-code` -> `g2:pass:install-code:unchanged`: `@kw-yeh/vibeflow@5.2.0`,
+    `@yunhozz/arc@0.8.3`, `firefly-memory@0.5.17` and `quarscope-harness@1.1.0-beta.22`. Each
+    has a postinstall of the form `node <dir>/postinstall.mjs` whose data files under that
+    directory changed. This is U9-6's intended cut: fingerprint v10 no longer names every data
+    file under the directory of a run path.
+  - Two new `code.remote-eval` LOW findings, both benign noise:
+    - `@lionlang/factory@0.2.0` (score 4 -> 5): a bundled web asset's `Rn.eval(Ai,Cn)`, an
+      expression library's own method.
+    - `@rtpackx/dsh-cluster-mesh@0.2.0` (2 -> 3): a Redis client's `this.eval(<Lua script>)`
+      with `n.searchParams.get("sessionId")` read as a network request.
+  - One `static.padded-code` LOW lost: `joplin-plugin-jotdrop@1.9.17`, a tar read as text,
+    which is F6's K-6 fix. It was an audit draw in `ws-fix7` and is not drawn now.
+- **Time:** 654 minutes for the 6 runs against `ws-fix7`'s 314 (2.08x; per run 94 / 114 /
+  142 / 141 / 86 / 78 against 47 / 64 / 72 / 62 / 32 / 38). Per feed-hour: ast 41.19 -> 95.54,
+  static 7.73 -> 9.38, correlate 2.59 -> 2.68, triage 0.26 -> 0.25. Both workspaces ran Stage
+  3 cold (extractor v20 and v29 each miss every cached row), and ticks overlapped both. Peak
+  memory per run was 3.3-4.5 GB. DataDog: tune 1 h 26 min -> 2 h 24 min (+67%), benign 36 ->
+  62 minutes (+72%).
+- Scripts and outputs: `/home/azureuser/.claude/jobs/c0106299/tmp/loop/meas/` (VM): driver,
+  logs, the dumps of both sides, `dd-cmp.json`, `replay-sum.json`, and the profile scripts in
+  `../scripts/`.
+
+### Open questions / next steps
+- **Stage 3's cost blocks deployment.** At 95.5 minutes of Stage 3 per feed-hour, a live
+  hourly tick cannot keep up. The first fix is to resolve `_Mentions` from one identifier word
+  index per file (as `taint.word_index` does) instead of one regular-expression scan per name.
+  Then profile `program_uses` and `_chosen` again. Re-measure on this replay; the target is
+  within ~10% of `ws-fix7`'s 41 minutes per feed-hour.
+- **round3-1's header test** should read `??=`, `||=`, `&&=` and compound assignments to a
+  member of the header object as header writes, like `=`. That removes
+  `acoe-fireflink-mcp@1.0.0`. Keep its twin, a body that is assigned the secret, firing.
+- **`code.remote-eval`:** a method named `eval` on an arbitrary object, and
+  `URLSearchParams.get`, should not be an eval sink or a network source. Both are LOW today,
+  and not reported.
+- **`sysverify`:** decide whether a Windows cookie reader or a stealth respawn shipped under
+  `bin/` deserves a MEDIUM rule of its own. Do not restore the incidental npm-install fire;
+  R8-24's cut is right.
+- **Not measured:** the held-out half (its looks are used up), and live data after deploy. The
+  budgets (fold budget, work budgets, pair budget) never tripped here. Watch `*.unanalysed`
+  after deploy.
+
 ## 2026-12-24: review round 3 of the fix loop: round 2's regressions and costs
 
 **Stage(s):** Stage 2 (`static.self-publish` v6, `static.html-redirector` v7), Stage 3
