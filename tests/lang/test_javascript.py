@@ -283,6 +283,45 @@ def test_the_twins_still_reach_the_constructor(code: str) -> None:
     assert {d for c, d in caps(code) if c is C.DYNAMIC_CODE} & FUNCTION_ALIASES
 
 
+# Ultrareview of #7, finding 6 (extractor v20): a `let`/`const`/`class` in a nested block names
+# another variable only in that block; v12-v19 let it hide the outer variable function-wide.
+@pytest.mark.parametrize(
+    "code",
+    [
+        "const F = (() => {}).constructor; function h() { if (0) { let F; } return F(p) }",
+        "const F = (() => {}).constructor; function h() { if (0) { const F = 1 } return F(p) }",
+        "const F = (() => {}).constructor; function h() { if (0) { class F {} } return F(p) }",
+        "const F = (() => {}).constructor; const h = () => { { let F } return F(p) }; h()",
+        "const F = (() => {}).constructor; function h(x) { for (let F = 0;;) {} F(x) }",
+        "const F = (() => {}).constructor; function h(x) { switch (x) { case 1: let F } F(x) }",
+        # a guard-shaped dead block in front of the real call
+        "const AF = (async () => {}).constructor;\n"
+        "function run(src) {\n  try { let AF = null; } catch {}\n  return AF(src)();\n}\n",
+    ],
+)
+def test_a_nested_blocks_let_does_not_hide_the_constructor(code: str) -> None:
+    assert {d for c, d in caps(code) if c is C.DYNAMIC_CODE} & FUNCTION_ALIASES
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # what still names another variable: the block's own `let`/`const`/`class`, a loop's
+        # own, a `switch` case's, and a `var` or parameter anywhere in the function
+        "const F = (() => {}).constructor; function h() { if (1) { let F = 1; run(F) } }",
+        "const F = (() => {}).constructor; function h() { { class F {} run(F) } }",
+        "const F = (() => {}).constructor; function h(xs) { for (const F of xs) run(F) }",
+        "const F = (() => {}).constructor; function h() { for (let F = 0; F < 3; F++) run(F) }",
+        "const F = (() => {}).constructor; function h(x) { switch (x) { case 1: let F; run(F) } }",
+        "const F = (() => {}).constructor; function h() { if (1) { var F = 1 } return run(F) }",
+        "const F = (() => {}).constructor; function h(xs) { for (var F in xs) {} run(F) }",
+        "const F = (() => {}).constructor; function h({ a: F }) { if (1) { run(F) } }",
+    ],
+)
+def test_block_scoped_names_still_name_another_variable(code: str) -> None:
+    assert not {d for c, d in caps(code) if c is C.DYNAMIC_CODE} & FUNCTION_ALIASES
+
+
 def test_references_examined_are_capped() -> None:
     """A minified bundle can name thousands of things `t`: only the first MAX_REFERENCES are
     looked at."""
@@ -495,8 +534,9 @@ def test_shown_or_kept_follows_one_variable(after: str, kept: bool) -> None:
 
 def test_local_loads_lists_relative_specifiers_once_in_order() -> None:
     """Step 4 W8: what a file loads by a relative specifier, through folds and `require`
-    aliases; packages, type-only imports, `path.join` and `new URL` are not loads."""
-    from kitsunox.lang.javascript import MAX_LOCAL_LOADS, analyse_source
+    aliases; packages, type-only imports and `new URL` are not loads. Since fix loop F7
+    (R6-9) `path.join(__dirname, ...)` is one."""
+    from kitsunox.lang.javascript import analyse_source
 
     source = (
         b'const r = require; r("./a.css"); require("./b" + ".foo"); require("./a.css");\n'
@@ -505,9 +545,9 @@ def test_local_loads_lists_relative_specifiers_once_in_order() -> None:
         b'new URL("./w.wasm", import.meta.url); require("."); require(".."); require(name);\n'
     )
     loads = analyse_source(source, "typescript").local_loads
-    assert loads == ("./a.css", "./b.foo", "./c.vue", "../d.txt", "./e", ".", "..")
-    many = "".join(f'require("./f{i}.foo");' for i in range(MAX_LOCAL_LOADS + 5)).encode()
-    assert len(analyse_source(many, "javascript").local_loads) == MAX_LOCAL_LOADS
+    assert loads == ("./a.css", "./b.foo", "./c.vue", "../d.txt", "./e", "./z.foo", ".", "..")
+    many = "".join(f'require("./f{i}.foo");' for i in range(300)).encode()
+    assert len(analyse_source(many, "javascript").local_loads) == 300
 
 
 def test_local_loads_leave_out_imports_with_attributes() -> None:
@@ -522,3 +562,17 @@ def test_local_loads_leave_out_imports_with_attributes() -> None:
     )
     for language in ("javascript", "typescript"):
         assert analyse_source(source, language).local_loads == ("./k.css", "./m.foo", "./e.x")
+
+
+def test_masking_a_long_concatenation_is_linear() -> None:
+    # Review fix: each string climbed to its call through tree-sitter's `parent` (a walk from
+    # the root each time): 3,000 `"a" + ...` terms took about 90 s in each mask.
+    import time
+
+    source = ("var x = " + "+".join(['"a"'] * 3000) + "; console.log('hi ' + x);").encode()
+    started = time.perf_counter()
+    masked = mask_comments_and_messages(source, "javascript")
+    printed = mask_printed_text(source, "javascript")
+    assert time.perf_counter() - started < 1.0
+    assert masked.endswith(b"console.log('   ' + x);") and masked.count(b'"a"') == 3000
+    assert printed is not None and printed.endswith(b"console.log('\x00' + x);")

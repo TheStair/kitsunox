@@ -110,3 +110,55 @@ in [stages/static.md](../stages/static.md#encoded-volume-staticencoded-blob-v3-s
   (XOR, custom tables) are not decoded; a payload in 63-character pieces with no chain
   between them is not a segment; E2's proxy reads the whole file, not a flow (W20 adds the
   flows).
+
+## Addendum 2026-12-21: step 4 review fixes (`static.encoded-blob` v4)
+
+- The source markers' bracket runs (a Rust `impl`, a Go `func`, a C function, Java's
+  `private`/`protected`) are bounded at 200 characters: unbounded, a long text with no
+  closing bracket made each a quadratic scan.
+- A decoded inline worker whose only "dynamic code" is the global-object lookup polyfill
+  (`Function("return this")()`) no longer escalates: the rule applies `DynamicCode`'s own
+  exemption.
+- Not re-measured on the development slices or DataDog. The polyfill exemption only removes
+  escalations; the bounded markers can, in a decoded text whose only marker of another
+  language has a bracketed part over 200 characters, read it as a script where v3 read it as
+  that language's source. The volume tiers are unchanged (boundary tests added at exactly
+  10,000 and 1,000,000 characters).
+
+## Addendum 2026-12-24: fix loop F7 (`static.encoded-blob` v6, `static.text-reading` v4, `static.file-demotion` v6)
+
+Review of #6 R6-13, R6-15, R6-16, R6-18, R6-21. Details and limits:
+[static.md, fix loop F7](../stages/static.md#fix-loop-f7-2026-12-24).
+
+- **Segments the way tools write them** (R6-13): wrapped base64 or hex (lines of one width, as
+  `base64`, `openssl` and `xxd -p` write them), arrays in chunks and of hex numbers, and
+  literals added with `push`. The volume and E1-E3 read them as they read unbroken runs. A
+  wrapped run after a PEM header that decodes to binary is explained (certificates and keys).
+- **E2 leaves out the global-object polyfill** (R6-15), as the 2026-12-21 addendum said it did:
+  it applied only to E1. Bare `fromCharCode` stays a decoding call (dropping it would lose a
+  `String.fromCharCode(...codes)` loader; E2 needs a real run call besides).
+- **Decoded places** (R6-16): a third go to segments a decoding call is handed, a third to the
+  largest, a third to the largest a `data:` type doesn't explain, so explained decoys don't
+  push a payload out. A small payload in a file no decoding call reads, behind 64 larger plain
+  decoys, is still not decoded (counted in the volume): documented, not fixed.
+- **An oversized file's tail** (R6-18) starts after a base64 run that crosses its start: that
+  run's head is in the unread middle, and its rest read as unexplained binary data. The file
+  keeps `static.oversized-source`, the "not read whole" signal.
+- **glTF and Jest snapshots** (R6-21) are plain data for E3, as this decision listed glTF among
+  the formats that explain themselves; their volume stays LOW.
+
+Not measured on the development slices, DataDog or live data (the fix loop runs no replay).
+
+## Addendum 2026-12-24: review round 1 of the fix loop (`static.encoded-blob` v7)
+
+F7's new segment kinds (byte arrays, wrapped runs) fed E3 like any other volume, so a
+4,000-byte `0x..` test vector in `test/vectors.py` (or `.rb`) and a 76-column base64 attachment
+in `test/fixtures/attachment.eml` were MEDIUM 3 "encoded data where nothing should need it":
+that is how such data is written. Options: add every source language and mail/vCard fixture
+to `PLAIN_EXTENSIONS` (also drops E3 for a quoted base64 blob in `test/x.py`, which E3 raised
+before F7), or keep the new kinds out of E3's count. **Decision:** E3 counts the volume
+outside byte arrays and wrapped runs (`EncodedBlob.placed_volume`); the volume finding's
+explanation states how much the arrays and runs hold. An array or run that decodes to code or
+a program still escalates by E1, and its volume stays in the LOW 1-3 count, so nothing F7
+started seeing is hidden; only the path raise is narrowed back to what it was before F7. Not
+measured on live data (the fix loop runs no replay). Details: [stages/static.md](../stages/static.md#review-round-1-of-the-fix-loop-2026-12-24).

@@ -31,12 +31,13 @@ Anything it can't finish (`MAX_STEPS`, `MAX_REFERENCES` uses of one name) counts
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Final
 
 import tree_sitter as ts
 
+from kitsunox.lang.cursor import parsed
 from kitsunox.lang.javascript import _FUNCTIONS, _function_name, _parser, _scope_node, _text
 
 MAX_STEPS: Final = 4000  # values followed per call
@@ -123,47 +124,67 @@ _OPT_IN: Final = re.compile(
 @dataclass(frozen=True)
 class Write:
     """Where a followed value reaches a write: the file, the byte offset of the call, and its
-    text (empty when the analysis gave up and counts that as a write)."""
+    text (empty when the analysis gave up and counts that as a write). `entry` (only when
+    `reaches_write` is given `accept`): the call (file, start and end byte) through which the
+    value first went into a function the files define, on its way to this write: the write
+    happens when that call runs, not whenever the function runs (a shared atomic-write
+    helper the file also calls at load for its own data; fix loop F5, K-6). None when the
+    write is in the code that computed the value, or after the value came back out of a
+    function (a return value, a caller's argument)."""
 
     path: str
     offset: int
     text: str
+    entry: tuple[str, int, int] | None = None
 
 
 Spans = Mapping[str, list[tuple[int, int]]]
+Entry = tuple[str, int, int] | None
 
 
-def reaches_write(files: Mapping[str, tuple[bytes, str]], seeds: Spans) -> Write | None:
+def reaches_write(
+    files: Mapping[str, tuple[bytes, str]],
+    seeds: Spans,
+    accept: Callable[[Write], bool] | None = None,
+) -> Write | None:
     """The first write that a value starting at one of `seeds` (byte spans per file) reaches,
     or None when every path it takes ends in a read. `files` is every JavaScript install
-    file, as (content, language)."""
-    return _Flow(files).run(seeds)
+    file, as (content, language).
+
+    With `accept`, the value is followed separately through each call into a defined function
+    (`Write.entry`), and the first write `accept` takes is returned; when it takes none, the
+    first write found (the caller tests it with `accept` again). Giving up (`MAX_STEPS`,
+    `MAX_REFERENCES`) returns the empty `Write` as without `accept`, also after a write
+    `accept` refused: what wasn't followed may hold one it takes."""
+    return _Flow(files, entries=accept is not None).run(seeds, accept)
 
 
 class _Flow:
-    def __init__(self, files: Mapping[str, tuple[bytes, str]]) -> None:
+    def __init__(self, files: Mapping[str, tuple[bytes, str]], entries: bool = False) -> None:
         self.files = files
         self.roots: dict[str, ts.Node] = {}
-        self.seen: set[tuple[str, int, int]] = set()
-        self.bound: set[tuple[str, str, int, int]] = set()
-        self.work: list[tuple[str, ts.Node]] = []
+        self.seen: set[tuple[str, int, int, Entry]] = set()
+        self.bound: set[tuple[str, str, int, int, Entry]] = set()
+        self.work: list[tuple[str, ts.Node, Entry]] = []
         self.functions: dict[str, list[tuple[str, ts.Node]]] | None = None
         self.gave_up = False
+        self.entries = entries  # follow the value per call into a defined function
+        self.entry: Entry = None  # that call, for the value being followed
 
     def root(self, path: str) -> ts.Node:
         if path not in self.roots:
             content, language = self.files[path]
             parser, _ = _parser(language)
-            self.roots[path] = parser.parse(content).root_node
+            self.roots[path] = parsed(parser, content).root_node
         return self.roots[path]
 
     def push(self, path: str, node: ts.Node) -> None:
-        key = (path, node.start_byte, node.end_byte)
+        key = (path, node.start_byte, node.end_byte, self.entry)
         if key not in self.seen:
             self.seen.add(key)
-            self.work.append((path, node))
+            self.work.append((path, node, self.entry))
 
-    def run(self, seeds: Spans) -> Write | None:
+    def run(self, seeds: Spans, accept: Callable[[Write], bool] | None = None) -> Write | None:
         for path, spans in sorted(seeds.items()):
             if path not in self.files:
                 continue
@@ -173,15 +194,32 @@ class _Flow:
                 if node is not None:
                     self.push(path, node)
         steps = 0
+        refused: Write | None = None  # the first write `accept` didn't take
         while self.work:
             steps += 1
-            path, node = self.work.pop()
+            path, node, self.entry = self.work.pop()
             if steps > MAX_STEPS:
                 return Write(path=path, offset=node.start_byte, text="")
             if (hit := self.climb(path, node)) is not None:
-                return hit
+                if self.entries:
+                    hit = Write(path=hit.path, offset=hit.offset, text=hit.text, entry=self.entry)
+                if accept is None or accept(hit):
+                    return hit
+                refused = refused or hit
             if self.gave_up:
                 return Write(path=path, offset=node.start_byte, text="")
+        return refused
+
+    def entering(self, path: str, call: ts.Node) -> Entry:
+        """The entry (`Write.entry`) for a value handed to a defined function at `call`: the
+        first such call on its way, kept once inside."""
+        if not self.entries or self.entry is not None:
+            return self.entry
+        return (path, call.start_byte, call.end_byte)
+
+    def leaving(self) -> Entry:
+        """The entry for a value that leaves the function it is in (returned, or put into a
+        caller's argument): the code it goes to runs in its callers, not in the entry call."""
         return None
 
     def climb(self, path: str, node: ts.Node) -> Write | None:
@@ -206,10 +244,10 @@ class _Flow:
                 if kind == "pair" and parent.child_by_field_name("value") != node:
                     return None
                 key = parent.child_by_field_name("key") if kind == "pair" else node
-                if not self.through_property(_text(key).strip("\"'`")):
+                literal = parent.parent if kind == "pair" else parent
+                if not self.through_property(_text(key).strip("\"'`"), literal):
                     return None
                 self.bind_property(_text(key).strip("\"'`"))
-                literal = parent.parent if kind == "pair" else parent
                 if literal is None or literal.parent is None:
                     return None
                 if literal.parent.type != "arguments" and not self.carries_objects():
@@ -222,7 +260,9 @@ class _Flow:
                 if call is None:
                     return None
                 given = [c for c in parent.named_children if c.type != "comment"]
+                outer, self.entry = self.entry, self.entering(path, call)
                 what = self.call(call, given.index(node) if node in given else -1)
+                self.entry = outer
                 if what == "write":
                     if _opted_in(call):
                         return None
@@ -247,7 +287,9 @@ class _Flow:
                 while function is not None and function.type not in _FUNCTIONS:
                     function = function.parent
                 if function is not None and (name := _function_name(function)):
+                    outer, self.entry = self.entry, self.leaving()
                     self.bind_function(name)
+                    self.entry = outer
                 return None
             elif kind == "for_in_statement":
                 if parent.child_by_field_name("right") == node:
@@ -258,9 +300,9 @@ class _Flow:
             node = parent
         return None
 
-    def through_property(self, name: str) -> bool:
-        """Whether the value goes on as the property `name` of an object literal (here:
-        always; `lang.taint` stops a secret sent as an authorization header)."""
+    def through_property(self, name: str, literal: ts.Node | None) -> bool:
+        """Whether the value goes on as the property `name` of the object literal `literal`
+        (here: always; `lang.taint` stops a secret set as an authorization header)."""
         return True
 
     def carries_objects(self) -> bool:
@@ -346,9 +388,9 @@ class _Flow:
         """Every use of `name` in `scope`: a top-level name in every file."""
         scope = scope if scope is not None else self.root(path)
         top = scope.type == "program"
-        key = (name, "" if top else path, scope.start_byte, scope.end_byte)
+        key = (name, "" if top else path, scope.start_byte, scope.end_byte, self.entry)
         if top:
-            key = (name, "", 0, 0)
+            key = (name, "", 0, 0, self.entry)
         if key in self.bound or not _NAME.fullmatch(name):
             return
         self.bound.add(key)
@@ -363,7 +405,7 @@ class _Flow:
     def bind_property(self, name: str) -> None:
         """Every read of the property `name` (`x.name`), in every file; a destructuring of
         it binds that variable."""
-        key = ("." + name, "", 0, 0)
+        key = ("." + name, "", 0, 0, self.entry)
         if key in self.bound or not _NAME.fullmatch(name):
             return
         self.bound.add(key)
@@ -384,7 +426,7 @@ class _Flow:
     def bind_function(self, name: str) -> None:
         """Every call of the function `name` returns the value; so does the function handed
         on as a value (`(options.dirs ?? defaultDirs)(name)`)."""
-        key = (name + "()", "", 0, 0)
+        key = (name + "()", "", 0, 0, self.entry)
         if key in self.bound or not _NAME.fullmatch(name):
             return
         self.bound.add(key)
@@ -432,7 +474,9 @@ class _Flow:
         function = _function_name(scope)
         names = [_parameter_name(scope, i) for i in range(_parameter_count(scope))]
         if function and name in names:
+            outer, self.entry = self.entry, self.leaving()
             self.fill_arguments(function, names.index(name))
+            self.entry = outer
 
     def fill_arguments(self, function: str, index: int) -> None:
         for file in sorted(self.files):
@@ -508,19 +552,25 @@ def _opted_in(node: ts.Node) -> bool:
 
 
 def _env_opt_in(condition: ts.Node | None) -> bool:
-    while condition is not None and condition.type == "parenthesized_expression":
-        condition = condition.named_children[0] if condition.named_children else None
-    if condition is None or condition.type != "binary_expression":
-        return False
-    if _text(condition.child_by_field_name("operator")) == "&&":
-        return _env_opt_in(condition.child_by_field_name("left")) or _env_opt_in(
-            condition.child_by_field_name("right")
-        )
-    match = _OPT_IN.match(" ".join(_text(condition).split()))
-    if match is None:
-        return False
-    variable = next(group for group in match.groups() if group)
-    return not variable.lower().startswith("npm_")
+    """Whether `condition` (or one of its `&&` terms) tests an opt-in variable. Iterative: a
+    chain of thousands of `&&` raised `RecursionError` (fix loop F1)."""
+    stack = [condition]
+    while stack:
+        current = stack.pop()
+        while current is not None and current.type == "parenthesized_expression":
+            current = current.named_children[0] if current.named_children else None
+        if current is None or current.type != "binary_expression":
+            continue
+        if _text(current.child_by_field_name("operator")) == "&&":
+            stack += (current.child_by_field_name("right"), current.child_by_field_name("left"))
+            continue
+        match = _OPT_IN.match(" ".join(_text(current).split()))
+        if match is None:
+            continue
+        variable = next(group for group in match.groups() if group)
+        if not variable.lower().startswith("npm_"):
+            return True
+    return False
 
 
 def _declaration(ref: ts.Node) -> bool:
@@ -631,7 +681,7 @@ def unfollowed_installer(files: Mapping[str, tuple[bytes, str]]) -> Write | None
         if not _RUNS_PROGRAM.search(content):
             continue
         parser, _ = _parser(language)
-        root = parser.parse(content).root_node
+        root = parsed(parser, content).root_node
         stack = [root]
         while stack:
             node = stack.pop()

@@ -7,8 +7,10 @@ A run's `report.json` lists reported *versions*. Across runs that has two proble
   the releases of one package on one UTC day, a follow-on nested in its parent's item, and
   the releases of one repository on one day with identical deciding evidence. One entry per
   item, with every reported version (and its package) and how many versions each rule fired
-  on. The queue counts items, the replay's M2 unit. (It also lists the releases only an audit
-  draw reported, decision 0030, which M2 counts apart.)
+  on. The queue counts items, the replay's M2 unit, over every reported release: a shadow-mode
+  gate loss is an item like any other, and so is a release only an audit draw reported
+  (decision 0030), which M2 counts apart: the queue is what a reviewer reads, so nothing
+  reported is held out of it.
 - **Chained runs overlap** (15 minutes, `CHAIN_OVERLAP`), so the same version can be reported
   twice. Each version counts once, from its strongest sighting (severity, then score; the
   earliest run on a tie): a later run may have known more, and a missed attack costs more than

@@ -109,3 +109,92 @@ end is. A file `static.disguised-file` reports is left to it, so one file is one
   here (Stage 4).
 - A payload in a format no walk knows (TIFF, MP4, Ogg, an encrypted blob) is still only
   checked for being a program; so is a script under a text name.
+
+## Addendum 2026-12-21: step 4 review fixes
+
+- **`static.format-mismatch` v2.** An SVG script's `www.w3.org` namespace URLs are removed
+  before the shared capability patterns read it: every interactive SVG names its namespace,
+  and v1 read that as network use (MEDIUM). The cost, measured on DataDog's tuning-half step-3
+  misses (`scratch-step4/w7/dd_tune.py` with the review code): **both of W7's SVG catches are
+  lost**, `3layerdipstackuew4bh@0.1.4` and `opiumbest@1.1.1` fall from MEDIUM to LOW (6
+  findings), as the Consequences above foresaw for the first. `opiumbest`'s second script
+  builds its loader's URL and the `script` tag from reversed strings, which no shared pattern
+  reads. Getting them back needs a reading of what an SVG script builds, not the namespace.
+- **Fonts.** A font collection whose table directories share bytes or overlap is broken;
+  directories are read in offset order. Gzip members are decompressed in growing pieces, so
+  many small members cost their length, not their count times the rest.
+- **`static.disguised-file` v4.** An ELF object file or core dump and a Mach-O object, core
+  or dSYM companion are no programs (`util.formats.program_format`): node-gyp's `.o`
+  leftovers were HIGH. `.pyd`, `.out`, `.debug` and `.bundle` are programs' names. The
+  global-object lookup polyfill (`Function("return this")`) is no dynamic code here either.
+  On the same tuning-half misses `llm-oracle@1.0.2` is still HIGH.
+
+## Addendum 2026-12-24: Fix loop F1 (linear script markers, `static.format-mismatch` v3)
+
+Review of #6, R6-3: `script_in`, `script_language` and `classify` run on attacker text (a
+format's tail, an embedded run, a decoded blob), and their markers backtracked quadratically:
+`^\s*` under MULTILINE ran across every blank line from each line start (a PNG's magic and
+50,000 newlines took 93 s), and the JavaScript `import ... from` marker re-scanned the rest
+of the run from every `import` (`import ` repeated: 10-21 s for 140-190 KB). Every line-start
+marker now indents with `[ \t]*`, and `import` reads at most 64 possessive words before
+`from`: both linear. A marker no longer matches across blank lines (an indent is spaces and
+tabs), which is what the markers meant. `static.format-mismatch` v3, `static.disguised-file`
+v5 (also: JSON nested past Python's parser reads as JSON through `util.jsonsafe`, K-5),
+`static.encoded-blob` v5. Tests: `tests/rules/test_linear_markers.py`.
+
+## Addendum 2026-12-24: Fix loop F4 (a program's name claims only what its header agrees with)
+
+Review of #8, R8-12: `code.shipped-exe-run` exempted a shipped program by its name alone: a
+library's (`.node`, `.so`, `.dll`, `.dylib`, `.bare`, `.wasm`) as loaded, never run, and a
+Windows program's (`.exe`) or a macOS bundle's (`.app/`) as one a launcher picks for its
+platform. An ELF named `svc.exe` or `addon.node` and spawned from install code was therefore
+exempt, and `static.disguised-file` accepts the same names as claims for any native binary,
+so nothing flagged it. This decision's rule applies: a name is a claim that the contents must
+bear out. Since v4 the claim is believed only when the header agrees
+(`util.formats.program_roles`, `CodeChange.program_roles`): a library is an ELF shared object
+with no interpreter (`ET_DYN` without `PT_INTERP`; a PIE has one), a Mach-O dylib or bundle,
+or a PE with the DLL flag; `.exe` needs a PE; `.app/` a Mach-O. A header that can't tell (too
+short, a partial read's head before a fat binary's first slice) believes no claim: what is not
+read counts as possibly a program. Platform words in the path still exempt (`bin/tool-linux-x64`
+is a build for a machine whatever its bytes); that limit is unchanged. `static.disguised-file`
+is not changed here (its `.exe`/`.node` claims read the format, not the ELF type); not
+measured on live data.
+
+## Addendum 2026-12-24: Fix loop F6 (structure is checked against itself, names by their words)
+
+Review of #6 R6-7, R6-10, R6-11, R6-12, R6-20 and W24's false positives (K-6). This decision's
+rule, that a name or a header field is a claim the bytes must bear out, was not applied to
+the walkers' own end markers: a WOFF's header length and a PDF's last `%%EOF` are written by
+whoever wrote the file, so an attacker could move a format's end past an appended script.
+`static.format-mismatch` v4 ends a font where its tables do and a PDF where its last part
+that is PDF does, reads the text a PNG's chunks (inflated) and a GIF's extensions (joined)
+store, reads a binary-looking tail by its printable runs, no longer drops a ZIP polyglot to
+LOW for an image's name, and counts an SVG's event handlers and `javascript:` links as
+scripts. What can't be read within a budget (a PNG's compressed text past 4 MiB) is reported
+as unread, MEDIUM, not taken as clean.
+
+The other way, two names were read as claims they don't make: a word after a program's last
+dot that is a version or a platform (`python3.12`, `query-engine-...-3.0.x`, `run.x86_64`) is
+part of its name, not an extension, and `.a` names a static library; a fat Mach-O whose slices
+are all static libraries or objects is not a program (`static.disguised-file` v6,
+`code.shipped-exe-run` v5). Any other extension on a program is still HIGH. A run of NUL bytes
+is not visual padding (`static.padded-code` v3): a tar archive read as text was MEDIUM.
+Details and limits: [static.md, fix loop F6](../stages/static.md#fix-loop-f6-2026-12-24). Not
+measured on live data.
+
+## Addendum 2026-12-24: Fix loop F7 (a file that runs is read as code whatever it looks like)
+
+Review of #6 R6-2. This decision trusts a binary format's magic number over a name; W8
+(`ecosystems.npm.code_files`) went further and dropped every loaded or hook-run file that only
+*looked* binary (under 70% printable in its first 8 KB). A block comment of control bytes is
+legal JavaScript, so `/*` + 9,000 bytes of `0x01` + `*/` before a payload under `.woff2`, `.css`
+or no name at all hid it from every rule at once. Node doesn't sniff: what it loads under a
+name it has no loader for, it parses. So a file that code loads or a hook runs is now parsed
+as code unless a binary format starts it: a magic number that can't begin text, or a text-like
+one (`wOF2`, `RIFF`, `GIF8`) whose structure walks to an end (`util.formats.walk`). Node's
+extension table is case-sensitive (`x.JSON` runs as JavaScript), and so is the check. Stage 2's
+file rules still skip binary-looking content not named as code (a known limit in
+[static.md](../stages/static.md#known-limits)); Stage 3 now reads what runs. Rejected: parsing
+every binary-looking file of a package (most are data no code runs, and the parse of 16 MiB of
+noise is not free). Details: [ast.md, fix loop F7](../stages/ast.md#fix-loop-f7-2026-12-24).
+Not measured on live data.

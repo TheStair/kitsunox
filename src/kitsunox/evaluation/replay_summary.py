@@ -7,11 +7,14 @@ W2, decision 0032).
 left it, kept by the re-score under `before-rescore/`). Two sides are compared on the runs both
 have.
 
-**M1, releases a day.** Unique `name@version` reported (Stage 4's last decision forwarded) via
-the funnel or the follow-on pass (`StageDecision.via`; a run from before the funnel has no
-`via` and counts as reported), times 24 / feed-hours. A release reported by two overlapping runs
-counts once, in the first. Reports enforce mode would make only through an audit draw
-(`via` `audit`) are counted apart. Feed-hours: each run's window less the part an earlier
+**M1, releases a day.** Unique `name@version` reported (Stage 4's last decision forwarded),
+times 24 / feed-hours. A release reported by two overlapping runs counts once, in the first.
+Reports enforce mode would make only through an audit draw are counted apart (`audit_only`);
+a shadow run's reports enforce mode would not make at all (the gates drop the version, no
+draw carries it on) count, and are counted again as `shadow_lost` (`funnel.report_count`,
+with the run's mode from its `correlate.json`; Ultrareview of #7: they used to be counted
+apart with the draws, so a cut that removed one never showed). A run from before the funnel
+has no `via` and counts as reported. Feed-hours: each run's window less the part an earlier
 copied run already covered (chained windows overlap by 15 minutes), so the runs' hours add up
 to the window they cover together, and a `sample`-tier run counts only its own hour.
 
@@ -63,6 +66,7 @@ from kitsunox.evaluation.replay_copy import LABELS
 from kitsunox.evaluation.replay_run import read_replays
 from kitsunox.reporting import items as review
 from kitsunox.stages.correlate import CORRELATE_INFO, CandidateFile, decide
+from kitsunox.stages.funnel import funnel_mode, report_count
 
 LIVE: Final = "live"
 LISTED: Final = 200  # added or removed releases listed at most, each way
@@ -96,6 +100,7 @@ class SideData:
     name: str
     releases: dict[str, Release] = field(default_factory=dict)  # first report of each
     audit_only: set[str] = field(default_factory=set)
+    shadow_lost: set[str] = field(default_factory=set)  # of `releases`: enforce would lose them
     fires: Counter[str] = field(default_factory=Counter)  # unique releases, every version read
     fires_reported: Counter[str] = field(default_factory=Counter)
     marginal: Counter[str] = field(default_factory=Counter)
@@ -141,6 +146,11 @@ class SideSummary(Record):
     versions: int
     releases: int
     audit_only: int
+    shadow_lost: int = Field(
+        default=0,
+        description="Of `releases`, the ones only shadow mode reported: enforce mode's gates "
+        "would lose them (`funnel.report_count` `shadow-loss`). Counted in M1 and M2.",
+    )
     items: int
     m1: float
     m2: float
@@ -206,21 +216,38 @@ def read_side(
     manifests: Mapping[str, RunManifest],
     labels: LabelSet | None,
 ) -> SideData:
-    """Stream each run's `correlate.jsonl` (`run_files`, oldest run first)."""
+    """Stream each run's `correlate.jsonl` (`run_files`, oldest run first), with its funnel
+    mode from the `correlate.json` beside it (`run_mode`)."""
     side = SideData(name=name)
     for run_id in sorted(run_files):
         day = manifests[run_id].as_of.date()
+        mode = run_mode(run_files[run_id])
         versions = CandidateFile(run_files[run_id])
         try:
             for candidate in versions:
-                _read_one(side, run_id, day, candidate, labels)
+                _read_one(side, run_id, day, candidate, labels, mode)
         finally:
             versions.close()
     return side
 
 
+def run_mode(correlate_jsonl: Path) -> str | None:
+    """The funnel mode of the run whose `correlate.jsonl` this is, from the `correlate.json`
+    beside it (None: none there, or unreadable; `funnel.report_count` reads that as shadow)."""
+    try:
+        info = json.loads(correlate_jsonl.with_name(CORRELATE_INFO).read_bytes())
+    except OSError, ValueError:
+        return None
+    return funnel_mode(info) if isinstance(info, dict) else None
+
+
 def _read_one(
-    side: SideData, run_id: str, day: date, candidate: Candidate, labels: LabelSet | None
+    side: SideData,
+    run_id: str,
+    day: date,
+    candidate: Candidate,
+    labels: LabelSet | None,
+    mode: str | None = None,
 ) -> None:
     ref = candidate.change.new.ref
     key = f"{ref.name}@{ref.version}"
@@ -237,13 +264,20 @@ def _read_one(
             matched = labels.match(ref.name, ref.version)
             if matched:
                 side.labelled[key] = matched
-    if not _reported(candidate) or key in side.releases:
+    if not _reported(candidate):
         return
     last = candidate.history[-1]
-    if last.via == "audit":
+    count = report_count(last.via, last.entered, mode)
+    if key in side.releases:
+        if count == "reported":
+            side.shadow_lost.discard(key)  # a later run reports it the way enforce would
+        return
+    if count == "audit-draw":
         side.audit_only.add(key)
         return
     side.audit_only.discard(key)
+    if count == "shadow-loss":
+        side.shadow_lost.add(key)
     deciding = sorted(
         {
             _rule_term(f.rule_id, f.rule_version, f.severity)
@@ -362,6 +396,7 @@ def summarize_side(
         versions=side.versions,
         releases=len(side.releases),
         audit_only=len(side.audit_only),
+        shadow_lost=len(side.shadow_lost),
         items=len(items),
         m1=_rate(len(side.releases), total_hours),
         m2=_rate(len(items), total_hours),
@@ -497,7 +532,10 @@ def render(summary: ReplaySummary) -> str:
         f"| M1, releases a day | {b.m1:g} | {c.m1:g} |",
         f"| review items (M2 count) | {b.items} | {c.items} |",
         f"| M2, items a day | {b.m2:g} | {c.m2:g} |",
-        f"| reported only via an audit draw | {b.audit_only} | {c.audit_only} |",
+        f"| of them, shadow-mode gate losses (enforce would not report) | {b.shadow_lost} | "
+        f"{c.shadow_lost} |",
+        f"| reported only via an audit draw (in neither M1 nor M2) | {b.audit_only} | "
+        f"{c.audit_only} |",
         f"| labelled releases reported | {len(b.labelled_reported)} | {len(c.labelled_reported)} |",
         f"| labelled releases missed | {len(b.labelled_missed)} | {len(c.labelled_missed)} |",
         f"| versions whose files Stage 2 could not read | {b.files_unavailable} | "

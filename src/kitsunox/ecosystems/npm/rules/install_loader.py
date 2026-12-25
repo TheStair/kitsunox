@@ -276,10 +276,15 @@ class InstallScriptLoader(BaseRule):
     `docs/proposals/precision-round4-G.md`).
 
     v2 (step 4 W3, 2026-12-18): a script install file with a NUL byte in its first 8 KB is
-    read, its NUL bytes as spaces (`is_script`); until then it was binary and not read."""
+    read, its NUL bytes as spaces (`is_script`); until then it was binary and not read.
+
+    v3 (2026-12-23, ultrareview of #7, re-review of finding 4): a script's comment and message
+    lines are only those that start outside a quoted string (`lang.shell.mask_script_messages`
+    with `string_spans`): a line of a string opened on an earlier line (`X="a` then `# " ; curl
+    ... | sh`) was blanked whole, and the command after the string's closing quote with it."""
 
     id = "npm.install-script-loader"
-    version = 2
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code downloads or decodes code and runs it"
@@ -328,10 +333,15 @@ class InstallScriptExfil(BaseRule):
     `metadata.google.internal` for a GCP token).
 
     v2 (step 4 W3, 2026-12-18): a script install file with a NUL byte in its first 8 KB is
-    read, its NUL bytes as spaces (`is_script`), like `npm.install-script-loader` v2."""
+    read, its NUL bytes as spaces (`is_script`), like `npm.install-script-loader` v2.
+
+    v3 (2026-12-23, ultrareview of #7, re-review of finding 4): a script's comment and message
+    lines are only those that start outside a quoted string (`lang.shell.mask_script_messages`
+    with `string_spans`): a line of a string opened on an earlier line (`X="a` then `# " ; curl
+    ... | sh`) was blanked whole, and the command after the string's closing quote with it."""
 
     id = "npm.install-script-exfil"
-    version = 2
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install script sends data away or reads credentials"
@@ -471,7 +481,7 @@ def loader_text(path: str, data: bytes) -> str:
     hides `echo <base64> | base64 -d | sh`)."""
     if language_for(path) is not None:
         return code_text(path, data)
-    return mask_script_messages(data.decode("utf-8", "replace"))
+    return mask_script_messages(data.decode("utf-8", "replace"), path)
 
 
 def _blank(match: re.Match[str]) -> str:

@@ -102,9 +102,11 @@ SYSTEM_PACKAGE_ARGV: Final = re.compile(
     r"(?:apt-get|apt|aptitude|dnf|yum|zypper|apk|pacman|brew|port|winget|choco|scoop|snap)"
     r"""["'`]\s*,\s*\[?\s*(?:["'`]-[\w-]+["'`]\s*,\s*)*["'`](?:install|add|-S|-Sy|-Syu)["'`]"""
 )
-# Script lines that only talk: comments, `echo`/`printf`/`Write-Host`/`print` messages.
+# Script lines that only talk: comments, `echo`/`printf`/`Write-Host`/`print` messages. The
+# indent is `[ \t]*` (v12): `^\s*` ran across every blank line before the next line start from
+# each line start (quadratic), and blanked the newlines it crossed.
 _SCRIPT_TALK: Final = re.compile(
-    r"^\s*(?:#|REM\b|::|@?echo\b|printf\b|Write-(?:Host|Output|Warning)\b|print\().*$",
+    r"^[ \t]*(?:#|REM\b|::|@?echo\b|printf\b|Write-(?:Host|Output|Warning)\b|print\().*$",
     re.MULTILINE | re.IGNORECASE,
 )
 _SHELL_STARTUP: Final = ShellStartup()
@@ -166,10 +168,41 @@ class InstallPersistence(BaseRule):
     and registry hooks all the previous release's). v1-v7 compared the install files only
     (`ONLY_WHEN_CHANGED`), so a changed hook command with the same files read as unchanged and
     kept only the `agent` and `shell-rc` forms; it now reads as changed, every form counting.
-    The text no longer cites the retired "unwanted" ruling (decision 0031)."""
+    The text no longer cites the retired "unwanted" ruling (decision 0031).
+
+    v9 (step 4 review fixes): "unchanged" also needs the package.json fields and shipped data
+    files the install code names unchanged (`funnel.install_fingerprint` v2). v8 read an
+    installer that copies `templates/` into the user's home as unchanged when only the
+    templates changed (a `settings.json` that now adds agent hooks).
+
+    v10 (2026-12-23, ultrareview of #7): "unchanged" is `funnel.install_fingerprint` v3, which
+    also covers what `npm.install-download` reads without the install code naming it; this
+    rule reads nothing new, but its "unchanged" moves with the fingerprint's.
+
+    v11 (2026-12-23, ultrareview of #7, re-review of finding 4): a script's comment and message
+    lines are only those that start outside a quoted string (`lang.shell.mask_script_messages`
+    with `string_spans`): a line of a string opened on an earlier line (`X="a` then `# " ; curl
+    ... | sh`) was blanked whole, and the command after the string's closing quote with it.
+    "Unchanged" is `funnel.install_fingerprint` v4, whose install files are found the same
+    way.
+
+    v12 (2026-12-24, fix loop F1): "unchanged" is `funnel.install_fingerprint` v5 (linear
+    `util.volatile` masking; a named data file over `MAX_MASKED_BYTES` is hashed as it is),
+    and another file's talk lines are blanked without the blank lines before them, so lines
+    are kept as `code_text` says (`_SCRIPT_TALK` was quadratic on a run of blank lines).
+
+    v13 (2026-12-24, fix loop F5, R8-13): the agent form's home expressions
+    (`lang.agent_paths.HOME_CALL`) include `require("os").homedir()` and
+    `os.userInfo().homedir`, and an agent directory added to one with `+`
+    (`os.homedir() + "/.claude/skills"`, `process.env.HOME + "/.codex"`) is an agent path.
+
+    v14 (2026-12-24, fix loop F8, U9-6): "unchanged" is `funnel.install_fingerprint` v7, which
+    names data files by whole paths and base names (a directory a longer path passes through,
+    `dist` of `node dist/postinstall.js`, no longer names every file below it). The rule
+    reads nothing new."""
 
     id = "npm.install-persistence"
-    version = 8
+    version = 14
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install code that changed (or is new) changes the user's machine beyond the project"
@@ -542,7 +575,7 @@ def code_text(path: str, data: bytes) -> str:
         return mask_comments_and_messages(data, language).decode("utf-8", "replace")
     text = data.decode("utf-8", "replace")
     if path.lower().endswith(SCRIPT_SUFFIXES):
-        return mask_script_messages(text)
+        return mask_script_messages(text, path)
     return _SCRIPT_TALK.sub(lambda m: " " * len(m.group(0)), text)
 
 

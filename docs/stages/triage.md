@@ -116,6 +116,20 @@ watchlist and the lookups; no repository comparison, follow-on or git dependenci
   intel findings equal those of the live Stage 4 on all 86,119 versions of the 16 runs of
   2026-12-17 (957 intel findings, every moved rule among them).
 
+## Link store (step 4 W23)
+
+After the intel rules, Stage 1 writes every triaged release to the link store
+(`data/links.sqlite`, [decision 0037](../decisions/0037-campaign-links.md); `record_links`):
+package, version, publish time, the run and when it was first seen, whether the package is
+new-like (here: a first release; Stage 4 marks the reported updates of young packages), and
+its account keys (`ecosystems/npm/links.py`, `account_keys`): the publisher unless the release
+came through trusted publishing, and the `_npmUser` and maintainer e-mail addresses,
+normalised (`normalise_email`: lower case, `+tag` dropped, Gmail dots dropped and
+`googlemail.com` folded into `gmail.com`; no-reply, OIDC and `npmjs.com` addresses and npm's
+own accounts dropped). Nothing in Stage 1's output changes. `triage.json` `links` counts the
+releases written, or names the store's `error` (a store that can't be written loses the run's
+keys, never the stage). Stage 4 reads the store ([correlate](correlate.md#campaign-links-campaign-stage-version-32)).
+
 ## Gate 1 (decision 0030)
 
 Since step 3 W5 ([decision 0030](../decisions/0030-funnel-gates-and-audit-sample.md)),
@@ -182,7 +196,7 @@ Malicious is the 1,870 DataDog *first* malicious releases (see below).
 | `npm.publish-method.downgrade` (v7): previous release had trusted publishing or provenance, this one has neither. With a co-signal (another Stage 1 rule below fires: install hook, non-registry or added dependency, maintainer added (since v7 only when an added maintainer publishes the release), unfamiliar publisher, suspicious version; a dropped `gitHead` is none since v5; an added dependency alone is none when the previous release came from token CI by the same account, v6): HIGH when watched, MEDIUM weight 3 otherwise. Without: one step lower, MEDIUM weight 3 when watched, LOW weight 1 otherwise. A MEDIUM downgrade reports only beside other signals (`correlate.WEAK_ALONE`). LOW, weight 1, on a prerelease, which npm installs only when asked for (v3) | HIGH / MEDIUM / LOW | 0.18% | 15.4% | n/a | 107 / n/a |
 | `npm.dependency.non-registry` (v10): new dependency from git/URL/GitHub shorthand/`file:`; not for a protocol npm can't fetch (v3); LOW, weight 1, for a local path and for SheetJS's own CDN, `https://cdn.sheetjs.com/` (v4), and for uWebSockets.js's GitHub repository at a tag or branch (v10, owner); LOW, weight 1, on an update whose previous release already took this dependency from the same account, or names that GitHub account as its repository, unless the new reference is a commit id or pull-request ref (v5); LOW, weight 1, for the registry's own tarball of another package in the dependent's npm scope (v6); LOW, weight 1, for a spec npm reads as a local path (`@scope/name@1.0.0`, `./x`: v7); LOW, weight 1, on an update whose previous release took this dependency from the same account *and* names that GitHub account as its repository, also for a commit (v8) | MEDIUM | 0.05% A, 0.30% B | 7.3% | 1.8% | 44 / 12 |
 | `npm.version.suspicious` (v6): major ≥ 90, CalVer exempt (v2), a major that is a date (`YYYYMM`, `YYYYMMDD`) exempt (v3), a year major with a 0 or month-day minor and a `YYMM` major exempt (v4), a release that declares another package at its own major exempt (v5); LOW, weight 1, when published by trusted publishing or with a provenance attestation (v6) | MEDIUM | 0.01% A, 0.21% B | 0% | 12.2% | 0 / 6 |
-| `npm.publisher.unfamiliar` (v3): publisher not a previous maintainer (v2: LOW); nothing when the release was published by trusted publishing *with* a provenance attestation (v3, step 4 W14: moving to CI through OIDC is the opposite of a takeover) | LOW | 2.57% | 7.5% | n/a | 10 / n/a |
+| `npm.publisher.unfamiliar` (v4): publisher not a previous maintainer (v2: LOW); nothing when the release was published by trusted publishing *with* a provenance attestation (v3, step 4 W14: moving to CI through OIDC is the opposite of a takeover) from the repository the previous release declared (v4, step 4 review: the registry ties the provenance's source repository to the declared `repository`, so a takeover that sets up trusted publishing from the attacker's own repository still fires) | LOW | 2.57% | 7.5% | n/a | 10 / n/a |
 | `npm.dependency.added` | LOW | | | | |
 | `npm.maintainer.added` | LOW | | | | |
 | `npm.dormant-revived`: more than 365 days since the previous release | LOW | | | | |
@@ -468,6 +482,17 @@ package). Change-based rules can't see these, because the diff base already cont
 `stage1-rules` catches 2.7% (A) and 21.7% (B) of them. In live operation the first malicious
 release is the one that matters. Per compromised package, 767 of 1,002 had at least one flagged
 version.
+
+## Fix loop F1 (2026-12-24)
+
+`run_rules` runs each rule under `core.guard` ([decision
+0038](../decisions/0038-per-package-guards.md)): an exception from one release's metadata is
+its **`metadata.unanalysed`** finding (MEDIUM 3: "Part of the package could not be
+analysed", naming the rule and the error), so gate 1 passes the release on signal and the
+rest of the run is triaged. A `DiskSpaceError` or a `FetchError` still propagates. A
+manifest nested past what a record holds is cut at 128 levels when the snapshot is made
+(`Packument.snapshot`, `util.jsonsafe.capped`). Tests: `tests/core/test_guard.py`,
+`tests/ecosystems/npm/test_packument.py`.
 
 ## Known limits
 

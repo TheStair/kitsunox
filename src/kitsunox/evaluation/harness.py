@@ -37,6 +37,7 @@ from kitsunox.evaluation.dataset import (
 )
 from kitsunox.evaluation.funnel_eval import Variant, dump_path
 from kitsunox.evaluation.labels import OSV_MAX_DOWNLOAD, LabelSet, fetch_label_set, label_store
+from kitsunox.evaluation.links_eval import LinkEvaluation, Mode, evaluate_links, scratch_dir
 from kitsunox.evaluation.metrics import PREDICTORS, EvalReport, Predictor, evaluate
 from kitsunox.evaluation.redecide import Cuts, Redecision, redecide
 from kitsunox.evaluation.split import (
@@ -62,7 +63,7 @@ from kitsunox.evaluation.static_eval import (
 )
 from kitsunox.stages.ingest import changes_file
 from kitsunox.util.hashing import sha256_hex
-from kitsunox.util.http import BlobStore, FetchMode, HttpFetcher, Snapshot
+from kitsunox.util.http import BlobStore, FetchMode, HttpFetcher, OfflineNetwork, Snapshot
 
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
@@ -417,6 +418,55 @@ def run_redecide(
     path, _ = redecision_store(data).save(
         ecosystem, f"{dataset_name}--redecide--{result.digest}", result
     )
+    return result, path
+
+
+def links_store(data: DataDir) -> RecordStore[LinkEvaluation]:
+    return RecordStore(data.root / "eval" / "reports", LinkEvaluation)
+
+
+def run_links(
+    data: DataDir,
+    *,
+    ecosystem: str,
+    dataset_name: str,
+    mode: Mode = "strict",
+    code_medium: bool = False,
+    osv_labels: str | None = None,
+    inspected: frozenset[str] = frozenset(),
+) -> tuple[LinkEvaluation, Path]:
+    """Replay the link store over the dataset in time order and re-decide its `full` dump with
+    the `campaign.*` findings (`links_eval.evaluate_links`, step 4 W23); save the result.
+    Files come from the evaluation's caches only: the tarball fetcher is offline."""
+    store = dataset_store(data)
+    sha = store.sha256(ecosystem, dataset_name)
+    dataset = store.load(ecosystem, dataset_name, sha256=sha)
+    measures = _measures(data, ecosystem, dataset, sha, osv_labels, inspected)
+    labels: Mapping[str, LabelSet] = (
+        measures.labels if measures else label_sets(data, ecosystem, dataset, osv_labels)
+    )
+    external = _external_sets(data, ecosystem)
+    source = FunnelPredictor(data, full_dump(data, ecosystem, dataset_name), "full", sha256=sha)
+    files = StaticRules(data, external, client=OfflineNetwork().client())
+    changes = load_sample_changes(data.root / "runs", dataset, external)
+    try:
+        result = evaluate_links(
+            dataset,
+            sha,
+            changes,
+            source,
+            files,
+            labels=labels,
+            measures=measures,
+            mode=mode,
+            code_medium=code_medium,
+            scratch=scratch_dir(data.root),
+        )
+    finally:
+        files.cache.close()
+        files.capabilities.close()
+    suffix = f"{mode}{'-code-medium' if code_medium else ''}"
+    path, _ = links_store(data).save(ecosystem, f"{dataset_name}--links--{suffix}", result)
     return result, path
 
 

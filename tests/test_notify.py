@@ -38,6 +38,7 @@ from kitsunox.notify import (
     send,
     summary_due,
 )
+from kitsunox.reporting.items import reported
 from kitsunox.reporting.queue import Queue
 from kitsunox.util.disk import GIB
 
@@ -546,3 +547,26 @@ def test_the_daily_summary_has_one_live_eval_line() -> None:
         "🧪 Live eval (labels 20261124T000000Z): 40 / 150 malicious reported (27%); "
         "+4 newly labeled, 1 reported; review sample: 3 to review"
     )
+
+
+def test_a_shadow_mode_gate_loss_counts_in_items_severity_top_items_and_colour() -> None:
+    """Ultrareview of #7, finding 10: a report shadow mode made that enforce's gates would
+    drop (`via` audit, no audit draw) is a review item like any other (severity count, top
+    items, the embed's colour) and is said to be a gate loss, not an audit draw."""
+    run = manifest()
+    current = report(
+        run.run_id,
+        entry(1, "evil-pkg", "1.0.3", 14, Severity.HIGH).model_copy(update={"via": "audit"}),
+        entry(2, "drawn", "0.1", 3, Severity.MEDIUM).model_copy(
+            update={"via": "audit", "entered": "audit"}
+        ),
+        correlation={"funnel": {"mode": "shadow"}},
+    )
+    shown = lines(
+        render_tick(Tick(manifest=run, reports=(current,)), started=T0, elapsed=timedelta(0))
+    )
+    assert "**1 review item (1 release, 1 shadow gate loss, 1 audit-only)** to review." in shown
+    assert "🔴 HIGH: 1" in shown
+    assert r"Top review items: 🔴 **evil\-pkg** · score 14, HIGH" in shown
+    flagged = notify._flagged("Flagged that day", reported([current]))
+    assert flagged["color"] == notify.SEVERITY_COLOUR[Severity.HIGH]

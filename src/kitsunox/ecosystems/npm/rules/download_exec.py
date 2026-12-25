@@ -13,11 +13,14 @@ its `bin` names, and fires on these forms:
 - **`pipe`**: a download piped into an interpreter or a shell (`curl ... | sh`, `wget -qO-
   ... | python3`, `iwr ... | iex`), or run from a command substitution (`bash -c "$(curl
   ...)"`, `iex (iwr ...)`, `DownloadString(...) | iex`);
-- **`fetch-run`**: a download saved to a file (`curl -o P`, `curl ... > P`, `wget -O P`,
-  `-OutFile P`, `DownloadFile(url, P)`) that a command of the same file then makes executable
-  or runs (`chmod +x P`, `P`, `sh P`, `python3 P`, `node P`, `cscript P`, `nohup ... P`);
+- **`fetch-run`**: a download saved to a file (`curl -o P`, `curl -fsSLo P`, `curl -o/P`,
+  `curl ... > P`, `wget -qO P`, `-OutFile P`, `DownloadFile(url, P)`) that a command of the
+  same file then makes executable or runs (`chmod +x P`, `P`, `sh P`, `python3 P`, `node P`,
+  `cscript P`, `nohup ... P`);
 - **`npm`**: `npm install` of packages that are not the package's dependencies
-  (`install_download._foreign_package`), the same test as `npm.install-download`'s `npm` form.
+  (`install_download._foreign_package`), the same test as `npm.install-download`'s `npm` form;
+  for a command only in a `bin` file, only a global install or a spec from outside the
+  registry (`REMOTE_SPEC`, v2): a scaffolder's `npm install -D <tooling>` is not a download.
 
 A download on its own is not a form: runtime code that asks `curl` for an API response, or
 fetches a page, is ordinary. Only new or changed commands count: on an update, a command
@@ -47,8 +50,10 @@ _FETCH_WORD: Final = (
 # Where a command word starts: the start of the text, after a separator, a quote or `$(`.
 _AT: Final = r"(?:^|(?<=[\s;&|(\"'`]))"
 FETCH: Final = re.compile(_AT + _FETCH_WORD + r"(?![\w.-])", re.IGNORECASE)
+# `| env bash`, `| /usr/bin/env -i sh` (v2, fix loop F4, R8-11).
+_ENV: Final = r"(?:(?:(?:/usr)?(?:/local)?/bin/)?env\s+(?:-\S+\s+)*(?:\w+=\S*\s+)*)?"
 _INTERPRETER: Final = (
-    r"(?:sudo\s+(?:-\S+\s+)*)?(?:(?:/usr)?(?:/local)?/bin/)?"
+    r"(?:sudo\s+(?:-\S+\s+)*)?" + _ENV + r"(?:(?:/usr)?(?:/local)?/bin/)?"
     r"(?:sh|bash|zsh|dash|ksh|python[\d.]*|node|perl|ruby|php|iex|Invoke-Expression"
     r"|powershell|pwsh)(?:\.exe)?(?![\w.-])"
 )
@@ -56,16 +61,21 @@ PIPE: Final = re.compile(
     _AT + _FETCH_WORD + r"(?![\w.-])[^|\n]*\|\s*" + _INTERPRETER, re.IGNORECASE
 )
 SUBSHELL: Final = re.compile(
-    r"(?:sh|bash|zsh|python[\d.]*|node|eval)\s+(?:-\w+\s+)*[\"']?\$\(\s*(?:curl|wget)\b"
+    r"(?:sh|bash|zsh|python[\d.]*|node|eval)\s+(?:-\w+\s+)*[\"']?(?:\$\(|`)\s*(?:curl|wget)\b"
     r"|\b(?:iex|Invoke-Expression)\b[^\n]{0,60}?"
     r"(?:\biwr\b|\birm\b|Invoke-WebRequest|Invoke-RestMethod|DownloadString|Net\.WebClient)"
     r"|DownloadString\s*\([^)]*\)\s*\|\s*(?:iex|Invoke-Expression)\b",
     re.IGNORECASE,
 )
 _PATH: Final = r"[\"']?([^\s\"'&;|<>()`]+)"
-# Where a download command saves what it fetched (group 1).
+# Where a download command saves what it fetched (group 1). v2 (fix loop F4, R8-11): also a
+# cluster of short flags ending in the output flag (`-fsSLo P`, `wget -qO P`), the value
+# attached to `-o` when it is a path (`-o/tmp/x`), and `>` with no space before it.
 OUTPUT: Final = re.compile(
-    r"(?:\s(?:-o|--output|-O|--output-document|-OutFile|-Destination)(?:\s+|=)|\s>\s*)" + _PATH,
+    r"(?:\s(?:--output|--output-document|-OutFile|-Destination)(?:\s+|=)"
+    r"|\s-[a-z]*o(?:\s+|=)"
+    r"|\s-o(?=[/.~$%]|[a-z]:[\\/])"
+    r"|(?<![\d&>])>>?\s*)" + _PATH,
     re.IGNORECASE,
 )
 DOWNLOAD_FILE: Final = re.compile(
@@ -137,9 +147,51 @@ def runs_file(text: str, path: str, skip: int | None = None) -> bool:
     return False
 
 
-def forms(text: str, others: Sequence[str], manifest: Mapping[str, Any], name: str) -> list[str]:
+# A spec `npm install` fetches from outside the registry: a URL, a git or hosted-git spec, a
+# remote tarball, GitHub's `owner/repo` shorthand (v2, fix loop F4, R8-24).
+# v3 (review round 1 of the fix loop): also a `file:` spec and a tarball's path
+# (`npm install file:/tmp/x.tgz`, `./x.tar.gz`), which a CLI fetched first.
+REMOTE_SPEC: Final = re.compile(
+    r"^(?:https?:|git(?:\+[a-z]+)?:|(?:github|gitlab|bitbucket|gist):|file:"
+    r"|[a-z0-9][\w.-]*/[\w.-]+(?:#\S*)?$|\S+\.(?:tgz|tar\.gz)$)",
+    re.IGNORECASE,
+)
+# An install outside the user's project (v3 adds `--global=true`, a cluster of short flags
+# with `g` (`-gf`) and `--prefix`/`-C` with an absolute or home path; v4, review round 2 of
+# the fix loop: the same configured through npm's environment, `npm_config_global=true`,
+# `NPM_CONFIG_PREFIX=/abs`, `npm_config_location=global`, and a prefix from any substitution,
+# `--prefix ${os.homedir()}/.kx`, `$HOME`). v5 (review round 3): a substitution only when it
+# names a home or system place (`$HOME`, `${os.homedir()}`, `${process.env.APPDATA}`,
+# `$(npm root -g)`); `--prefix ${targetDir}` or `$PWD` is the user's project, where a
+# scaffolder installs its tooling.
+_HOME_PLACE: Final = (
+    r"\$(?:HOME\b|\{\s*(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_\w+)\s*\}"
+    r"|\{\s*(?:os\s*\.\s*)?homedir\s*\(\s*\)\s*\}"
+    r"|\{\s*process\s*\.\s*env\s*\.\s*(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA"
+    r"|XDG_\w+|npm_config_prefix|NPM_CONFIG_PREFIX)\s*\}"
+    r"|\(\s*npm\s+(?:root|prefix|config\s+get\s+prefix)\s+-g\s*\)"
+    r"|\{\s*(?:homedir|home|HOME_DIR|homeDir)\s*\})"
+)
+GLOBAL_FLAG: Final = re.compile(
+    r"(?:^|\s)(?:(?:-[a-zA-Z]*g[a-zA-Z]*|--global(?:=(?!false\b|0\b)\S*)?|--location[= ]global)"
+    r"(?=\s|$)|(?:--prefix|-C)(?:=|\s+)[\"']?(?:/|~|" + _HOME_PLACE + r"|%\w+%|[A-Za-z]:[\\/])"
+    r"|(?i:npm_config_(?:global=(?![\"']?(?:false|0)\b)\S|prefix=\S|location=[\"']?global\b)))"
+)
+
+
+def forms(
+    text: str,
+    others: Sequence[str],
+    manifest: Mapping[str, Any],
+    name: str,
+    *,
+    bin_command: bool = False,
+) -> list[str]:
     """The forms of one command `text` (module docstring); `others`: the other commands of
-    its file, where a saved download may be run."""
+    its file, where a saved download may be run. `bin_command`: `text` is only in a file the
+    package's `bin` names (v2, R8-24): its `npm` form needs a global install or a spec from
+    outside the registry, since a CLI that installs tooling into the user's project
+    (`npm install -D tailwindcss`) is a scaffolder, not a download it runs."""
     found = []
     if PIPE.search(text) or SUBSHELL.search(text):
         found.append("pipe")
@@ -148,22 +200,36 @@ def forms(text: str, others: Sequence[str], manifest: Mapping[str, Any], name: s
             found.append("fetch-run")
             break
     for match in (*NPM_INSTALL.finditer(text), *NPM_INSTALL_ARGV.finditer(text)):
-        if any(_foreign_package(n, manifest, name) for n in _npm_names(match.group(1))):
+        names = [n for n in _npm_names(match.group(1)) if _foreign_package(n, manifest, name)]
+        if bin_command and not GLOBAL_FLAG.search(
+            match.group(0).replace('"', " ").replace("'", " ")
+        ):
+            names = [n for n in names if REMOTE_SPEC.match(n)]
+        if names:
             found.append("npm")
             break
     return found
 
 
-def _scope(change: CodeChange) -> Iterator[PathRunCommand]:
-    """The commands of the files loading the package runs and of the files its `bin` names."""
+def _scope(change: CodeChange) -> Iterator[tuple[PathRunCommand, bool]]:
+    """The commands of the files loading the package runs and of the files its `bin` names,
+    each with whether it is only in a `bin` file (not loaded)."""
     seen = set()
     for item in change.load.run_commands if change.load is not None else ():
         seen.add((item.path, item.command.line, item.command.text))
-        yield item
+        yield item, False
     bins = bin_files(change.snapshot.manifest)
     for item in change.after.run_commands:
         if item.path in bins and (item.path, item.command.line, item.command.text) not in seen:
-            yield item
+            yield item, True
+
+
+def _where(item: PathRunCommand, bin_only: bool) -> str:
+    """Where the evidence's command runs: in a `bin` command (v2: it said "at load" when the
+    call ran at the `bin` file's top level), or at load."""
+    if bin_only:
+        return ", bin"
+    return ", at load" if item.command.at_load else ""
 
 
 def _normal(text: str) -> str:
@@ -173,10 +239,38 @@ def _normal(text: str) -> str:
 class DownloadExec(BaseRule):
     """Runtime code (what loading the package or its `bin` commands run) downloads something
     and runs it, or installs packages it doesn't depend on (module docstring). Only commands
-    the previous version's code didn't run count."""
+    the previous version's code didn't run count.
+
+    v2 (fix loop F4, 2026-12-24): an output flag in a cluster of short flags or with its path
+    attached and `>` with no space (`OUTPUT`), `| env bash` and a backtick substitution
+    (R8-11); a `bin` command's `npm` form needs `-g` or a spec from outside the registry
+    (R8-24), and its evidence says `bin`, not `at load`; with extractor v24 a variable's
+    values are those of its own scope (K-6) and `npm.install-download`'s command start reads
+    environment assignments (K-1).
+
+    v3 (review round 1 of the fix loop, extractor v27): a wrapper handed its command through
+    a callback (`setTimeout(run, 0, c)`, `[c].forEach(run)`, `run.call(null, c)`) or an
+    inline callback's parameter keeps the file's values of its name, and a parameter's
+    default value is one of its values (`lang.at_load._Scopes`); a `bin` command's global
+    install also by `--global=true`, `-gf` or `--prefix /abs`, and a `file:` or tarball
+    spec counts as from outside the registry.
+
+    v4 (review round 2 of the fix loop, extractor v28): a wrapper stored in an object or on a
+    member (`{ run }`, `exports.run = run`, `o.go = (c) => ...`, a class field, a prototype
+    method) is followed through the method calls of that property, so its parameter gets
+    their arguments; a member of another object named like the wrapper (`argv.run`) no longer
+    hands it on; a `bin` command's global install also through npm's environment
+    (`npm_config_global=true`, `NPM_CONFIG_PREFIX=/abs`) or a substituted prefix.
+
+    v5 (review round 3 of the fix loop, extractor v29): a substituted prefix is global only
+    when it names a home or system place (`$HOME`, `${os.homedir()}`, `$(npm root -g)`):
+    `npm install --prefix ${targetDir} tailwindcss` installs into the user's project; a
+    member read of a method's name on another object (`if (argv.run)`, `stats.run += 1`)
+    no longer hands on a member-assigned function, a class field or method, or an object's
+    method (`lang.at_load._Scopes`)."""
 
     id = "code.download-exec"
-    version = 1
+    version = 5
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Runtime code downloads something and runs it"
@@ -191,19 +285,22 @@ class DownloadExec(BaseRule):
         by_path: dict[str, list[str]] = {}
         for item in change.after.run_commands:
             by_path.setdefault(item.path, []).append(item.command.text)
-        found: list[tuple[str, PathRunCommand]] = []
-        for item in _scope(change):
+        found: list[tuple[str, PathRunCommand, bool]] = []
+        for item, bin_only in _scope(change):
             text = item.command.text
             if _normal(text) in before:
                 continue
             others = [o for o in by_path.get(item.path, []) if o != text]
-            found += [(form, item) for form in forms(text, others, manifest, name)]
+            found += [
+                (form, item, bin_only)
+                for form in forms(text, others, manifest, name, bin_command=bin_only)
+            ]
         if not found:
             return ()
-        names = sorted({form for form, _ in found}, key=list(FORM_TEXT).index)
-        shown: dict[str, tuple[str, PathRunCommand]] = {}
-        for form, item in found:
-            shown.setdefault(form, (form, item))
+        names = sorted({form for form, _, _ in found}, key=list(FORM_TEXT).index)
+        shown: dict[str, tuple[str, PathRunCommand, bool]] = {}
+        for form, item, bin_only in found:
+            shown.setdefault(form, (form, item, bin_only))
         return (
             self.finding(
                 "Code this version runs when it is loaded or when its command is typed "
@@ -215,10 +312,10 @@ class DownloadExec(BaseRule):
                         path=item.path,
                         line_start=item.command.line,
                         line_end=item.command.line,
-                        snippet=f"[{form}{', at load' if item.command.at_load else ''}] "
+                        snippet=f"[{form}{_where(item, bin_only)}] "
                         + _normal(item.command.text)[:SNIPPET_CHARS],
                     )
-                    for form, item in list(shown.values())[:MAX_SHOWN]
+                    for form, item, bin_only in list(shown.values())[:MAX_SHOWN]
                 ),
             ),
         )

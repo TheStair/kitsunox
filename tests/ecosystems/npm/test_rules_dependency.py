@@ -468,7 +468,7 @@ def test_a_missing_unrelated_dependency_reports_alone() -> None:
         {"@utilitycraft/tailwindcss-motion-atelier": "^1.0.4", "kept": "^1"},
     )
     (found,) = missing(candidate, ctx(kept=packument("kept", OLD)))  # unknown names are 404
-    assert found.rule_id == "npm.dependency.missing" and found.rule_version == 5
+    assert found.rule_id == "npm.dependency.missing" and found.rule_version == 6
     assert found.severity is Severity.MEDIUM and found.weight == 3.0
     assert "`@utilitycraft/tailwindcss-motion-atelier`" in found.explanation
     assert "HTTP 404" in found.explanation and "`kept`" not in found.explanation
@@ -739,7 +739,7 @@ def test_a_stub_only_dependency_fires_whoever_created_it() -> None:
     shared account kept `fresh-foreign` quiet."""
     candidate, context = wrapper(), payload()
     (found,) = missing(candidate, context)
-    assert found.rule_version == 5
+    assert found.rule_version == 6
     assert (found.severity, found.weight) == (Severity.MEDIUM, 3.0)
     assert found.explanation.startswith(
         "Depends on `postcss-animated-css-plugin` (only registry placeholders: 0.0.0-stage), "
@@ -824,13 +824,18 @@ def test_a_dependency_unpublished_by_as_of_fires() -> None:
 
 
 def test_a_security_holder_only_dependency_fires() -> None:
-    """npm took the dependency down and left `0.0.1-security`: nothing to install. Anyone can
-    publish that version string, so it counts whoever published it."""
-    for who in ("npm", CAMPAIGN):
-        holder = ("0.0.1-security", FRESH, who, {"description": "security holding package"})
-        (found,) = missing(wrapper(), payload(holder))
-        assert found.severity is Severity.MEDIUM
-        assert "(only registry placeholders: 0.0.1-security)" in found.explanation
+    """npm took the dependency down and left `0.0.1-security`: nothing to install. The holder
+    is npm's when npm's account published it; v5 counted the version string from anyone, and
+    this test said so (ultrareview of #7, finding 9: that is the bug, see below)."""
+    holder = ("0.0.1-security", FRESH, "npm", {"description": "security holding package"})
+    (found,) = missing(wrapper(), payload(holder))
+    assert found.severity is Severity.MEDIUM
+    assert "(only registry placeholders: 0.0.1-security)" in found.explanation
+    # The campaign's own `0.0.1-security` is a release; `^1.0.4` still finds nothing in it.
+    own = ("0.0.1-security", FRESH, CAMPAIGN, {"description": "security holding package"})
+    (found,) = missing(wrapper(), payload(own))
+    assert found.severity is Severity.MEDIUM
+    assert "(no version satisfies `^1.0.4`; it has 0.0.1-security)" in found.explanation
     # The holder plus taken-down versions that would fit: they still count (see above).
     taken = registry(
         "postcss-animated-css-plugin",
@@ -838,6 +843,34 @@ def test_a_security_holder_only_dependency_fires() -> None:
         removed=("1.0.4",),
     )
     assert not missing(wrapper(), ctx(**{"postcss-animated-css-plugin": taken}))
+
+
+def test_a_security_version_from_another_account_is_a_release() -> None:
+    """Ultrareview of #7, finding 9 (`fresh-foreign` v6, `missing` v6): anyone can publish
+    `0.0.1-security`. A stranger's, with an install hook, under a sibling's name: v5 called it
+    a placeholder, so `fresh-foreign` gave nothing and `missing` only its sibling INFO."""
+    armed = {"scripts": {"postinstall": "node setup.js"}}
+    record = registry(
+        "node-audio-core",
+        [("0.0.1-security", FRESH, "stranger", armed)],
+        maintainers=("stranger",),
+    )
+    assert [v.placeholder for v in record.versions] == [False]
+    for spec in ("0.0.1-security", "^0.0.1-security", "*", "latest"):
+        candidate = update({"node-audio-core": spec})
+        context = ctx(**{"node-audio-core": record})
+        (found,) = fresh_foreign(candidate, context)
+        assert (found.severity, found.rule_version) == (Severity.MEDIUM, 6)
+        assert "(stranger; this package: ehindero)" in found.explanation
+        assert not missing(candidate, context)
+    # npm's own holder under the same name is still a placeholder: `missing`'s sibling INFO.
+    npm_holder = registry("node-audio-core", [("0.0.1-security", FRESH, "npm", {})])
+    context = ctx(**{"node-audio-core": npm_holder})
+    candidate = update({"node-audio-core": "0.0.1-security"})
+    assert not fresh_foreign(candidate, context)
+    (found,) = missing(candidate, context)
+    assert found.severity is Severity.INFO
+    assert "(only registry placeholders: 0.0.1-security)" in found.explanation
 
 
 def test_a_stub_with_install_code_is_not_a_placeholder() -> None:
@@ -934,7 +967,7 @@ def test_fresh_foreign_does_not_count_a_placeholder_as_the_author() -> None:
         maintainers=("ehindero", "stranger"),
     )
     (found,) = fresh_foreign(update({"helper": "^1"}), ctx(helper=record))
-    assert found.severity is Severity.MEDIUM and found.rule_version == 5
+    assert found.severity is Severity.MEDIUM and found.rule_version == 6
     assert "(stranger; this package: ehindero)" in found.explanation
     # Its age counts from its first version, the stub included.
     assert "0.0.0-stage published" in (found.evidence[1].snippet or "")
@@ -974,10 +1007,14 @@ def test_dependency_record_flags_placeholders() -> None:
     assert flags == {
         "0.0.0-stage": True,
         "0.0.0-stage-armed": False,
-        "0.0.1-security": True,  # by its version, listed or not
+        "0.0.1-security": True,  # unlisted: no publisher to check
         "1.0.0": False,
         "2.0.0": True,
     }
+    # Listed, only npm's own account's is a placeholder (ultrareview of #7, finding 9).
+    for who, placeholder in (("npm", True), ("someone", False), (None, False)):
+        listed = registry("dep", [("0.0.1-security", FRESH, who, {})])
+        assert [v.placeholder for v in listed.versions] == [placeholder]
 
 
 def test_missing_stays_a_declared_only_follow_on_rule() -> None:

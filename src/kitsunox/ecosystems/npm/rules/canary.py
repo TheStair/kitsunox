@@ -60,11 +60,12 @@ CANARY_HOST: Final = re.compile(
     + r"(?![\w-]))",
     re.IGNORECASE,
 )
-# The code (or command) uses the network: a fetch, an HTTP/DNS/socket module, a browser
-# request API, a download or lookup command.
+# The code (or command) uses the network: a fetch, an HTTP/DNS/socket module (`dns/promises`
+# too, since v4), a browser request API, a download or lookup command.
 NETWORK_USE: Final = re.compile(
     r"(?<![\w$.])fetch\s*\(|\bXMLHttpRequest\b|\bsendBeacon\s*\(|\baxios\b|\bnew\s+WebSocket\b"
-    r"|(?:require\s*\(\s*|import\s*\(\s*|\bfrom\s+)[\"'`](?:node:)?(?:https?|http2|net|tls|dns|dgram)[\"'`]"
+    r"|(?:require\s*\(\s*|import\s*\(\s*|\bfrom\s+)[\"'`](?:node:)?(?:https?|http2|net|tls|dns|dgram)"
+    r"(?:/promises)?[\"'`]"
     r"|\b(?:curl|wget|nslookup|dig|Invoke-WebRequest|Invoke-RestMethod)\b",
 )
 
@@ -109,10 +110,62 @@ class CanaryCallback(BaseRule):
     volceapi.com`) as a constant; `@messagebird/sdk` names a SIP trunk host in a doc comment.
     Hook command lines and shell scripts run at install, as before. Known limit: a call that
     runs at load only through another file's call to one of this file's functions is not
-    seen."""
+    seen.
+
+    v3 (step 4 review fixes): `network_at_load` also follows a local name for a network
+    function (`const g = https.get; g(u)`, `const { get } = require("https")`) and a method
+    called at load (`const o = { run() { fetch(u) } }; o.run()`); v2 missed both, so a probe
+    could hide its load-time call behind one assignment.
+
+    v4 (ultrareview of #7, 2026-12-23): v2-v3 knew network calls only by a list of names, so
+    several of the modules `NETWORK_USE` accepts had calls that counted as none: a plain
+    `dns.resolve` (and `resolveMx`, `resolveSrv`, `reverse`, a `Resolver`'s), a `dgram`
+    socket's `createSocket(...).send(...)`, an ES-imported `get`. `network_at_load` now also
+    counts a DNS query on something named like DNS and any call into a network module the file
+    binds or requires (`lang.at_load._module_names`), except configuration and servers
+    (`NOT_NETWORK`: `createServer`, `setDefaultResultOrder`, `isIP`, ...). `NETWORK_USE`
+    accepts `dns/promises` (`"dns/promises"` matched no module before). An SDK whose calls
+    sit in functions the user calls still gives nothing.
+
+    v5 (2026-12-23, re-review of the ultrareview of #7): a call of what a call handed a network
+    function returns counts (`lang.at_load._wraps`): `util.promisify(dns.resolveTxt)(h)`,
+    `const q = promisify(dns.lookup); q(h)`. v4 read the outer call's callee only by name or
+    member, so a DNS probe written in Node's usual promise idiom was no network call.
+
+    v6 (fix loop F2, 2026-12-24, U9-9): `network_at_load` keeps what each name is bound to as
+    the readings its readers need (a module reference's text, or whether it names an HTTP
+    client or DNS; `lang.at_load._Bindings`), not every value's text: 2,000 nested functions
+    (45 KB) held 45 M characters. A value over `MAX_VALUE_TEXT` (4 KiB) is searched for those
+    words in the file's bytes instead (ASCII case and word rules, where the text's search used
+    Unicode's); nothing else changes.
+
+    v7 (fix loop F3, 2026-12-24): a JavaScript file nested deeper than the queries follow
+    (`lang.cursor.MAX_QUERY_DEPTH`) counts as reaching the network at load, as a file too
+    large to parse does (U9-1: v2-v6 read it as the stand-in tree, so a long `"a"+"a"+...`
+    chain hid the call); and a method's object is read as every value its name is bound to,
+    through names, and as its own name (U9-2: `let https = null; try { https =
+    require("https") } catch {}` or `const lib = require("https"); const https = lib` then
+    `https.get(...)` was no network call in v3-v6, `lang.at_load._Bindings`).
+
+    v8 (review round 1 of the fix loop, extractor v27): a name keeps a client's value bound
+    past its first eight (`d = 0` eight times, then `d = require("https")`), is read through
+    names up to 64 deep (`a5 = a4`), and past either cap reads as any client; a function
+    handed on by name (`setTimeout(beacon, 0)`, `.then(beacon)`) runs when the call it is
+    given runs, as an inline one did.
+
+    v9 (review round 2 of the fix loop, extractor v28): a value past a name's first eight is
+    tested by the client words found once in the file, not read (a 200 KB `d=d=...` chain took
+    18 s), and a name past the cap of name values reads as any client; a function assigned to
+    a member or a class field runs when a method call of that name does; where a function's
+    name is handed on is found per name (`lang.at_load._Mentions`).
+
+    v10 (review round 3 of the fix loop, extractor v29): outside a page no call is read as
+    only wrapping the function it is given (Node's `net.connect(port, host, cb)` and
+    `tls.connect` run `cb`; a file's own `lazy`, `inject` or `q.freeze` may), and a name beside
+    non-ASCII white space (U+00A0, U+FEFF, U+2028) is still handed on (`lang.at_load`)."""
 
     id = "npm.canary-callback"
-    version = 2
+    version = 10
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Tiny package that calls a random-id callback host (a probe's canary)"

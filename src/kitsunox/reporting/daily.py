@@ -10,6 +10,8 @@ A day's summary is built from three things the data directory already holds:
   and joined into review items (M2, `reporting.items`, decision 0036). A follow-on of a
   release reported on an earlier day belongs to that day's item: it counts in M1, not in M2,
   and is listed apart. Releases only an audit draw reported (decision 0030) count in neither;
+  releases only shadow mode reported (enforce mode's gates would lose them) count like any
+  other and are named again as shadow-mode gate losses;
   a release the last run of the day before already reported is counted again (the runs
   overlap by 15 minutes);
 - the newest live evaluation built by the end of the day (`data/eval/live/log.jsonl` and its
@@ -376,6 +378,11 @@ def reported_lines(found: Reported) -> list[str]:
             f"  - {joined:,} of the releases belong to items of earlier days (follow-ons of an "
             "earlier report): counted in M1, not in M2"
         )
+    if found.lost:
+        out.append(
+            f"  - {len(found.lost):,} of the releases only shadow mode reported: enforce mode's "
+            "gates would lose them (shadow-mode gate losses, decision 0030), counted in M1 and M2"
+        )
     if found.audit:
         out.append(
             f"  - plus {len(found.audit):,} only an audit draw reported (decision 0030), "
@@ -407,6 +414,22 @@ def _reported(inputs: DayInputs) -> list[str]:
         out += _item_lines(item)
     if left:
         out += ["", f"... and {left:,} more {_plural(left, 'item')} left out of this list."]
+    if found.lost:
+        out += [
+            "",
+            "Shadow-mode gate losses (decision 0030): reported above, counted in M1 and M2; "
+            "enforce mode's gates would lose them:",
+            "",
+        ]
+        for sighting in found.lost[:MAX_ITEM_RELEASES]:
+            entry = sighting.entry
+            out.append(
+                f"- {_code(f'{entry.name}@{entry.version}', MAX_NAME, defang_at=False)}: score "
+                f"{entry.score:g}, {entry.severity.value}"
+            )
+        more = len(found.lost) - MAX_ITEM_RELEASES
+        if more > 0:
+            out.append(f"- ... and {more:,} more")
     if found.audit:
         out += ["", "Reported only by an audit draw (decision 0030; not counted in M1 or M2):", ""]
         for sighting in found.audit[:MAX_ITEM_RELEASES]:

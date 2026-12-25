@@ -183,16 +183,59 @@ def test_feed_hours_count_each_runs_own_part_of_the_window() -> None:
     assert feed_hours({"r1": manifests["r1"]}) == {"r1": 1.25}
 
 
-def _side(root: Path, versions_by_run: dict[str, list[LiveVersion]]) -> Path:
+def _side(
+    root: Path, versions_by_run: dict[str, list[LiveVersion]], funnel: str = "shadow"
+) -> Path:
     for i, (run_id, versions) in enumerate(sorted(versions_by_run.items())):
         write_live_run(
             root / "runs",
             run_id,
             versions,
             as_of=REPORT_AS_OF + timedelta(hours=i),
-            funnel="shadow",
+            funnel=funnel,
         )
     return root
+
+
+def test_a_shadow_mode_gate_loss_counts_in_m1_and_m2_and_an_audit_draw_apart(
+    tmp_path: Path,
+) -> None:
+    """Ultrareview of #7, finding 10: on a shadow run a report the gates would drop (`via`
+    audit, no audit draw) counts in M1 and M2 (so a cut that removes it shows as removed) and
+    is counted as a shadow-mode gate loss; a report only an audit draw makes stays apart. On
+    an enforce run every `via` audit is an audit draw, as decided (decision 0030)."""
+    medium = (("npm.install-download", Severity.MEDIUM),)
+
+    def v(name: str, entered: str | None, via: str) -> LiveVersion:
+        return LiveVersion(
+            name=name,
+            g1="g1:pass:signal",
+            reported=True,
+            entered=entered,  # type: ignore[arg-type]
+            via=via,  # type: ignore[arg-type]
+            rules=medium,
+            score=3.0,
+        )
+
+    run = "20261029T210500Z-npm"
+    versions = [
+        v("kx-lost", None, "audit"),
+        v("kx-drawn", "audit", "audit"),
+        v("kx", "gates", "funnel"),
+    ]
+    shadow = _side(tmp_path / "shadow", {run: versions})
+    result = summarize(SideSource("live", shadow, live=True), SideSource("c", shadow, live=True))
+    side = result.candidate
+    assert (side.releases, side.shadow_lost, side.audit_only, side.items) == (2, 1, 1, 2)
+    text = render(result)
+    assert "| of them, shadow-mode gate losses (enforce would not report) | 1 | 1 |" in text
+    # The same lines from an enforce run: `via` audit is the audit's (enforce never
+    # correlates a drop no draw carries on; this one stands for a chained follow-on).
+    enforce = _side(tmp_path / "enforce", {run: versions}, funnel="enforce")
+    side = summarize(
+        SideSource("live", enforce, live=True), SideSource("c", enforce, live=True)
+    ).candidate
+    assert (side.releases, side.shadow_lost, side.audit_only) == (1, 0, 2)
 
 
 def test_summary_compares_two_sides_and_lists_labelled_releases(tmp_path: Path) -> None:

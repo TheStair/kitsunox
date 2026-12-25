@@ -36,7 +36,6 @@ files are read (every expansion however it is embedded, variables, included file
 
 from __future__ import annotations
 
-import json
 import posixpath
 import re
 from collections.abc import Iterable, Mapping
@@ -47,6 +46,7 @@ from kitsunox.ecosystems.npm.gyp import gyp_commands as gyp_commands
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.lang.javascript import language_for, local_paths
 from kitsunox.lang.shell import mask_script_messages
+from kitsunox.util import jsonsafe
 
 _TOKEN: Final = re.compile(r"[\s;&|()<>]+")
 INLINE_PREFIX: Final = "package.json#scripts."
@@ -65,12 +65,37 @@ def install_commands(files: Mapping[str, bytes]) -> dict[str, str]:
     if raw is None:
         return {}
     try:
-        manifest = json.loads(raw)
+        manifest = jsonsafe.loads(raw)
     except ValueError:
         return {}
     if not isinstance(manifest, dict):
         return {}
     return {k: v for k, v in scripts(manifest).items() if k in INSTALL_HOOKS}
+
+
+# A few bin names whose package differs (`npx tsc` runs `typescript`).
+BIN_PACKAGES: Final = {
+    "tsc": "typescript",
+    "node-pre-gyp": "@mapbox/node-pre-gyp",
+    "electron-rebuild": "@electron/rebuild",
+    "browsers": "@puppeteer/browsers",
+}
+
+
+def declared(manifest: Mapping[str, object]) -> set[str]:
+    """The packages installed with this one (lower case): runtime, optional, peer and bundled
+    dependencies. What `npm.install-download`'s `npx` and `npm` forms read, and
+    `funnel.install_fingerprint` v3 with them."""
+    out: set[str] = set()
+    for field in ("dependencies", "optionalDependencies", "peerDependencies"):
+        value = manifest.get(field)
+        if isinstance(value, dict):
+            out |= {str(k).lower() for k in value}
+    for field in ("bundleDependencies", "bundledDependencies"):
+        value = manifest.get(field)
+        if isinstance(value, list):
+            out |= {str(k).lower() for k in value}
+    return out
 
 
 def inline_code(command: str) -> list[str]:
@@ -232,7 +257,7 @@ def script_started(sources: Mapping[str, bytes], files: Mapping[str, bytes]) -> 
     for _ in range(SCRIPT_DEPTH):
         following = []
         for script in level:
-            text = mask_script_messages(files[script].decode("utf-8", "replace"))
+            text = mask_script_messages(files[script].decode("utf-8", "replace"), script)
             directory = posixpath.dirname(script)
             for match in _PATH_TOKEN.finditer(text):
                 if _IN_URL.search(text, max(0, match.start() - 300), match.start()):

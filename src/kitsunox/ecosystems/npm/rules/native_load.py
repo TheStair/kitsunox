@@ -32,7 +32,6 @@ load whose exports nothing takes, with any failure swallowed, is the shape. MEDI
 
 from __future__ import annotations
 
-import json
 import posixpath
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Final
@@ -43,7 +42,9 @@ from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity, Vers
 from kitsunox.core.rules import BaseRule
 from kitsunox.ecosystems.npm.entry import load_sources
 from kitsunox.ecosystems.npm.install import install_sources
+from kitsunox.lang.cursor import parsed
 from kitsunox.lang.javascript import MAX_SOURCE_BYTES, _parser, fold_string, language_for
+from kitsunox.util import jsonsafe
 
 MAX_SHOWN: Final = 3
 SNIPPET_CHARS: Final = 160
@@ -74,7 +75,7 @@ def build_files(files: Mapping[str, bytes]) -> bool:
     ):
         return True
     try:
-        manifest = json.loads(files.get("package.json", b"{}"))
+        manifest = jsonsafe.loads(files.get("package.json", b"{}"))
     except ValueError:
         return False
     if not isinstance(manifest, dict):
@@ -123,7 +124,7 @@ def swallowed_native_loads(
     if b".node" not in content and b"\\" not in content:  # v2: or written with escapes
         return
     parser, _ = _parser(language)
-    stack = [parser.parse(content).root_node]
+    stack = [parsed(parser, content).root_node]
     while stack:
         node = stack.pop()
         stack.extend(reversed(node.children))

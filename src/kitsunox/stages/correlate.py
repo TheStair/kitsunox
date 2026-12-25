@@ -51,12 +51,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Final, Protocol, get_args, overload
 
 from pydantic import Field
 
+from kitsunox.core.guard import CORRELATE_UNANALYSED, guarded
 from kitsunox.core.models import (
     Candidate,
     Change,
@@ -92,6 +93,7 @@ from kitsunox.stages.funnel import (
     stage4_exit,
 )
 from kitsunox.stages.ingest import dump_jsonl
+from kitsunox.stages.links import CampaignLink
 from kitsunox.stages.repo import NetworkRequests, RepoComparison
 from kitsunox.stages.triage import at_least
 from kitsunox.util.files import LineFile, atomic_output, atomic_write, sync_file
@@ -159,8 +161,12 @@ STAGE_ID: Final = "correlate"
 # report's `via`, the comparison's outcome (`compare`) and `would_compare`; reported releases
 # carry `via` (`FOLLOW_ON_INDEX`); `correlate.json` gains a `funnel` block. Enforce mode (step 3
 # W9) keeps 31: shadow output is unchanged, and `funnel.mode` says which mode wrote a run.
+# 32 (step 4 W23, decision 0037): a campaign pass after the follow-on pass
+# (`correlate_run(campaign=...)`): a version the link store ties to a seed (a release in another
+# package we confirmed malicious) is correlated again with the links (`ctx.campaign`, the
+# `campaign.*` rules), and `correlate.json` counts the pass under `campaign`.
 # Output without the field is 1.
-STAGE_VERSION: Final = 31
+STAGE_VERSION: Final = 32
 CORRELATE_INFO: Final = "correlate.json"
 # Repository (and dependency) lookups that failed on the network are tried again after the
 # first pass, at most this many times, and only while a pass still recovers some (decision 0010
@@ -236,8 +242,10 @@ class DependencyVersion:
     """One version of a dependency, as its registry record has it. `accounts` (maintainers and
     publisher) is empty for a version the registry no longer lists (taken down). `placeholder`:
     the registry made it, not the package's author (`packument.is_registry_placeholder`: a
-    staged-publishing `0.0.0-stage` stub or npm's security holder), or its version is
-    `0.0.1-security`. It holds nothing to install (step 4 W17)."""
+    staged-publishing `0.0.0-stage` stub or npm's security holder, published by npm's own
+    account), or it is a `0.0.1-security` the registry no longer lists (no publisher to
+    check). It holds nothing to install (step 4 W17; a listed `0.0.1-security` by anyone else
+    is a release since the ultrareview of #7)."""
 
     version: str
     published_at: datetime
@@ -434,6 +442,26 @@ class CorrelationContext:
     dependencies: DependencyLookup | None = None
     follow_on: FollowOn | None = None
     source_dependencies: tuple[SourceDependency, ...] = ()
+    campaign: tuple[CampaignLink, ...] = ()
+
+
+class CampaignLookup(Protocol):
+    """The link store for Stage 4's campaign pass (step 4 W23, `stages/links.py`)."""
+
+    def __call__(
+        self, releases: Sequence[tuple[str, str]], as_of: datetime, /
+    ) -> Mapping[tuple[str, str], tuple[CampaignLink, ...]]:
+        """The links of each of `releases` (name, version) to seeds known by `as_of`."""
+        ...
+
+    def reported(self, releases: Sequence[tuple[str, str]], /) -> None:
+        """The run's reported releases: they may become seeds, so the store records whether
+        each one's package was new (`links.ReleaseKeys.new_like`)."""
+        ...
+
+    def stats(self) -> Mapping[str, object]:
+        """Counts (and an error) for `correlate.json`."""
+        ...
 
 
 class RepoLookup(Protocol):
@@ -629,7 +657,11 @@ def correlate(
     """Run the rules in order (each sees the findings of those before it), make the findings
     an explanation accounts for LOW (`explained`), and decide."""
     for rule in rules:
-        found = tuple(rule.evaluate_candidate(candidate, ctx))
+        found = guarded(
+            CORRELATE_UNANALYSED,
+            f"Stage 4 rule `{rule.id}`",
+            partial(rule.evaluate_candidate, candidate, ctx),
+        )
         if found:
             candidate = candidate.model_copy(update={"findings": candidate.findings + found})
     findings = explained(candidate.findings)
@@ -1206,6 +1238,7 @@ def correlate_run(
     salt: bytes = TEST_SALT,
     mode: FunnelMode = "shadow",
     timings: Mapping[str, float] | None = None,
+    campaign: CampaignLookup | None = None,
 ) -> CandidateFile:
     """Stage 4 over a run Stage 3 has processed. Reads every triaged version
     (`triage.jsonl`), taking Stages 2-3's version of those routed to them (`ast.jsonl`); writes
@@ -1230,6 +1263,13 @@ def correlate_run(
     previous release is there instead of in this run is checked against it the same way. The
     run writes its own reported releases with payload evidence to `FOLLOW_ON_INDEX` and the
     `history` entries it used to `FOLLOW_ON_HISTORY`, so a re-score can read exactly those.
+
+    With `campaign` (step 4 W23), a campaign pass follows the follow-on pass
+    (`_campaign_pass`): every version the first pass correlated (in enforce mode, the work
+    set) is looked up in the link store, and each one linked to a seed known by `ctx.as_of` is
+    correlated again with its links (`ctx.campaign`), keeping what the follow-on pass carried.
+    Then the run's reported releases are handed to `CampaignLookup.reported`. Counted in
+    `correlate.json` under `campaign`.
 
     `intel`: what Stage 1's intel recorded (`triage.json`, decision 0029), copied into
     `correlate.json` as `intel`; its label set is `known_bad` there when `ctx` has none.
@@ -1309,7 +1349,12 @@ def correlate_run(
     def source_lookup(i: int) -> tuple[SourceDependency, ...]:
         return sources(versions[i]) if sources is not None else ()
 
-    def run_rules(i: int, comparison: RepoComparison | None, follow: FollowOn | None) -> Candidate:
+    def run_rules(
+        i: int,
+        comparison: RepoComparison | None,
+        follow: FollowOn | None,
+        links: tuple[CampaignLink, ...] = (),
+    ) -> Candidate:
         return correlate(
             versions[i],
             replace(
@@ -1317,14 +1362,17 @@ def correlate_run(
                 repo=comparison,
                 follow_on=follow,
                 source_dependencies=at(from_source, i) or (),
+                campaign=links,
             ),
             rules,
             report_score=report_score,
         )
 
-    def correlated(i: int, follow: FollowOn | None = None) -> Candidate:
+    def correlated(
+        i: int, follow: FollowOn | None = None, links: tuple[CampaignLink, ...] = ()
+    ) -> Candidate:
         comparison = at(comparisons, i)
-        candidate = run_rules(i, comparison, follow)
+        candidate = run_rules(i, comparison, follow, links)
         *earlier, decision = candidate.history
         if i in plan.over_budget:
             decision = decision.model_copy(update={"reason": decision.reason + BUDGET_UNCOMPARED})
@@ -1354,7 +1402,7 @@ def correlate_run(
                 and via != "audit"
                 and comparison is not None
                 and i not in funnel.would_compare
-                and not run_rules(i, None, follow).history[-1].forwarded
+                and not run_rules(i, None, follow, links).history[-1].forwarded
             ):
                 # Shadow mode compared a version enforce wouldn't (`would_compare`), and the
                 # report rests on that comparison: enforce would not make it, so it is a loss.
@@ -1378,6 +1426,7 @@ def correlate_run(
     def one(i: int) -> Candidate:
         candidate = correlated(i)
         totals.add(candidate)
+        releases.correlated(i, candidate)
         if follow_on is not None:
             if enforced is None:
                 releases.place(i, candidate.change)
@@ -1463,6 +1512,7 @@ def correlate_run(
                 else:
                     funnel = enforced.funnel
                     _dump_lines(tmp, _in_order(pool, line, len(versions)))
+                replaced = False
                 if follow_on is not None:
                     follow_info, used = _follow_ons(
                         pool,
@@ -1475,8 +1525,15 @@ def correlate_run(
                         retry_passes,
                         history or {},
                     )
-                    if follow_info.pop("replaced"):
-                        _replace_lines(tmp, releases.replaced)
+                    replaced = bool(follow_info.pop("replaced"))
+                if campaign is not None:
+                    campaign_info = _campaign_pass(
+                        campaign, ctx.as_of, releases, correlated, first, totals
+                    )
+                    replaced = replaced or bool(campaign_info["re_correlated"])
+                if replaced:
+                    _replace_lines(tmp, releases.replaced)
+                if follow_on is not None:
                     _write_records(run_dir / FOLLOW_ON_HISTORY, [(history or {})[k] for k in used])
                     _write_records(
                         run_dir / FOLLOW_ON_INDEX,
@@ -1531,6 +1588,8 @@ def correlate_run(
             }
         if follow_on is not None:
             info["follow_on"] = follow_info
+        if campaign is not None:
+            info["campaign"] = campaign_info
         if intel is not None:
             info["intel"] = dict(intel)
         info["funnel"] = {
@@ -1647,6 +1706,18 @@ class _RunReleases:
         self.reported: dict[tuple[str, str], ReportedRelease] = {}
         self._reported_at: dict[tuple[str, str], int] = {}
         self.replaced: dict[int, Candidate] = {}
+        # Every version the first pass correlated (the campaign pass's input), whether it was
+        # reported, and what the follow-on pass carried into the versions it replaced.
+        self.seen: dict[tuple[str, str], int] = {}
+        self.forwarded: dict[int, bool] = {}
+        self.follows: dict[int, FollowOn] = {}
+
+    def correlated(self, i: int, candidate: Candidate) -> None:
+        """Version `i` as the first pass correlated it."""
+        key = (candidate.change.new.ref.name, candidate.change.new.ref.version)
+        with self._lock:
+            self.seen[key] = min(self.seen.get(key, i), i)
+            self.forwarded[i] = candidate.history[-1].forwarded
 
     def place(self, i: int, change: Change) -> None:
         """Where the release of `change` is in the run (every version, before `report`)."""
@@ -1657,10 +1728,11 @@ class _RunReleases:
             if change.previous is not None:
                 self.followers.append((i, *key, change.previous.ref.version))
 
-    def report(self, i: int, candidate: Candidate) -> None:
-        """Version `i` as correlated: a reported release with evidence to carry, if it is."""
+    def report(self, i: int, candidate: Candidate, follow: FollowOn | None = None) -> None:
+        """Version `i` as correlated (with what it carried as a follow-on, `follow`): a
+        reported release with evidence to carry, if it is."""
         key = (candidate.change.new.ref.name, candidate.change.new.ref.version)
-        release = reported_release(candidate)
+        release = reported_release(candidate, follow)
         with self._lock:
             if release is not None and self._reported_at.get(key, i) >= i:
                 self._reported_at[key] = i
@@ -1740,6 +1812,7 @@ def _follow_ons(
             totals.add(old, -1)
             totals.add(new)
             releases.replaced[i] = new
+            releases.follows[i] = follow
             forwarded = new.history[-1].forwarded
             counts["reported"] += forwarded
             counts["newly_reported"] += forwarded and not old.history[-1].forwarded
@@ -1748,6 +1821,56 @@ def _follow_ons(
                 releases.reported[key] = release
     info = {**counts, "replaced": bool(releases.replaced), "errors": dict(sorted(errors.items()))}
     return info, sorted(used)
+
+
+def _campaign_pass(
+    lookup: CampaignLookup,
+    as_of: datetime,
+    releases: _RunReleases,
+    correlated: Callable[[int, FollowOn | None, tuple[CampaignLink, ...]], Candidate],
+    first: Callable[[int], Candidate],
+    totals: _Totals,
+) -> dict[str, object]:
+    """The campaign pass of `correlate_run` (step 4 W23). Each version the first pass
+    correlated that the link store ties to a seed is correlated again with its links (and with
+    what the follow-on pass carried into it, if anything), in run order; then every reported
+    release of the run goes to `lookup.reported`. Returns the counts for `correlate.json`."""
+    order = sorted(releases.seen.items(), key=lambda item: item[1])
+    links = lookup([key for key, _ in order], as_of)
+    counts: Counter[str] = Counter()
+    families: Counter[str] = Counter()
+    for key, i in order:
+        found = links.get(key)
+        if not found:
+            continue
+        families.update({link.family for link in found})
+        old = releases.replaced.get(i) or first(i)
+        follow = releases.follows.get(i)
+        new = correlated(i, follow, tuple(found))
+        totals.add(old, -1)
+        totals.add(new)
+        releases.replaced[i] = new
+        # With the follow-on's `FollowOn` (U9-5): without it, the entry the follow-on pass
+        # made (`reported_release(new, follow)`) lost what the version carried on.
+        releases.report(i, new, follow)
+        forwarded = new.history[-1].forwarded
+        counts["re_correlated"] += 1
+        counts["reported"] += forwarded
+        counts["newly_reported"] += forwarded and not old.history[-1].forwarded
+    for i, candidate in releases.replaced.items():
+        releases.forwarded[i] = candidate.history[-1].forwarded
+    reported = sorted(key for key, i in order if releases.forwarded.get(i))
+    lookup.reported(reported)
+    return {
+        "looked_up": len(order),
+        "linked": len(links),
+        "re_correlated": counts["re_correlated"],
+        "reported": counts["reported"],
+        "newly_reported": counts["newly_reported"],
+        "families": dict(sorted(families.items())),
+        "run_reported": len(reported),
+        **lookup.stats(),
+    }
 
 
 def _write_records(path: Path, records: Iterable[Record]) -> None:

@@ -297,3 +297,76 @@ def test_truncated_files_never_raise(fmt: str, cut: int) -> None:
     walked = walk(content[: max(0, len(content) - cut)], fmt)
     if walked is not None and walked.end is not None:
         assert walked.end <= len(content)
+
+
+def _collection(offsets: list[int], tables: int, at: int) -> bytes:
+    """A TTC whose fonts point at `offsets`, with one font's table directory at `at`."""
+    head = b"ttcf\x00\x01\x00\x00" + struct.pack(">I", len(offsets))
+    head += b"".join(struct.pack(">I", offset) for offset in offsets)
+    head += bytes(at - len(head))
+    directory = b"\x00\x01\x00\x00" + struct.pack(">HHHH", tables, 16, 0, 0)
+    directory += b"".join(b"abcd" + struct.pack(">III", 0, 0, 4) for _ in range(tables))
+    return head + directory
+
+
+def test_a_collection_whose_fonts_share_a_directory_is_broken() -> None:
+    # Review fix: fonts that all point at one directory made the walk fonts x tables long
+    # (4,000 x 4,000 in 80 KB took 8.5 s).
+    fonts = 4000
+    content = _collection([12 + 4 * fonts] * fonts, 4000, 12 + 4 * fonts)
+    walked = walk(content)
+    assert walked is not None and walked.end is None
+    assert walked.problem == "table directories overlap"
+
+
+def test_a_collection_whose_directories_overlap_is_broken() -> None:
+    start = 12 + 4 * 2
+    content = _collection([start, start + 4], 1, start)  # the second reads 0 tables at +8
+    walked = walk(content)
+    assert walked is not None and walked.end is None
+    assert walked.problem in ("table directories overlap", "bad table directory")
+    content = _collection([start, start + 16], 1, start)
+    walked = walk(content + bytes(64))
+    assert walked is not None and walked.problem == "table directories overlap"
+    header_overlap = _collection([8, start], 1, start)
+    walked = walk(header_overlap)
+    assert walked is not None and walked.problem == "table directories overlap"
+
+
+_DECOMPRESSOBJ = zlib.decompressobj
+
+
+class _CountingStream:
+    """A gzip decompressor that counts the input bytes it is given."""
+
+    fed = 0
+
+    def __init__(self, wbits: int) -> None:
+        self.stream = _DECOMPRESSOBJ(wbits)
+
+    def decompress(self, data: bytes, max_length: int = 0) -> bytes:
+        _CountingStream.fed += len(data)
+        return self.stream.decompress(data, max_length)
+
+    @property
+    def eof(self) -> bool:
+        return self.stream.eof
+
+    @property
+    def unused_data(self) -> bytes:
+        return self.stream.unused_data
+
+    @property
+    def unconsumed_tail(self) -> bytes:
+        return self.stream.unconsumed_tail
+
+
+def test_many_gzip_members_cost_about_their_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Review fix: every member was given the whole rest of the file (a copy), so a file of
+    # tiny members was quadratic (4 MiB of empty members took 22.5 s).
+    monkeypatch.setattr("kitsunox.util.formats.zlib.decompressobj", _CountingStream)
+    member = gzip.compress(b"", mtime=0)
+    content = member * 5000 + gzip.compress(b"x" * 300_000, mtime=0) + b"rest"
+    _CountingStream.fed = 0
+    assert walk(content) == Walk(format="gzip", end=len(content) - 4)
+    assert _CountingStream.fed <= 4 * len(content) + 64 * 5001

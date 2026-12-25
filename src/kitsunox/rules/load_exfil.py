@@ -23,11 +23,13 @@ MEDIUM or above as a literal IP (`static.hardcoded-ip`), an OAST or exfiltration
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
+from kitsunox.lang.taint import UNKNOWN_OPTIONS
 from kitsunox.rules.static import ExfilEndpoint, HardcodedIp, SensitivePath, WebhookPlaceholder
 from kitsunox.stages.ast import CodeChange, PathExfil, Profile
 
@@ -60,6 +62,110 @@ def destination(item: PathExfil) -> str | None:
     return None
 
 
+# Own-vendor keys (v2, fix loop F3, K-7). The words of a variable name that say what a
+# secret is, not whose: `OPENAI_API_KEY` names the vendor `openai`.
+_GENERIC_WORDS: Final = frozenset(
+    {"API", "APIKEY", "KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "ACCESS", "AUTH",
+     "OAUTH", "PRIVATE", "CLIENT", "ID", "APP", "PASSWORD", "PASSWD", "PASS", "COOKIE", "ADMIN",
+     "USER", "SERVICE", "BEARER", "REFRESH", "SESSION", "PAT", "PERSONAL", "CREDENTIAL",
+     "CREDENTIALS", "ACCOUNT", "PROJECT", "ORG", "ENV", "PROD", "DEV", "TEST", "LIVE",
+     "SANDBOX", "BASE", "URL", "HOST", "SERVER", "MCP", "SDK", "SIGNING", "ENCRYPTION",
+     "MASTER", "ROOT", "LICENSE", "WEBHOOK", "NEXT", "VITE", "REACT", "NUXT", "EXPO", "MY",
+     "DEFAULT", "GLOBAL", "LOCAL", "REMOTE", "V1", "V2", "V3"}
+)  # fmt: skip
+# Vendors never taken as the key's own: their tokens publish packages or push to repositories
+# (a worm sends a stolen `NPM_TOKEN` or `GITHUB_TOKEN` to npm's and GitHub's own APIs), or
+# their hosts serve what anyone puts there (buckets, pages, workers, apps, webhooks), so a
+# secret sent to them may be sent to the attacker.
+NEVER_OWN: Final = frozenset(
+    {"npm", "npmjs", "yarn", "yarnpkg", "pnpm", "github", "gh", "githubusercontent", "gitlab",
+     "bitbucket", "gitea", "codeberg", "pypi", "docker", "aws", "amazon", "amazonaws",
+     "cloudfront", "azure", "microsoft", "windows", "azurewebsites", "google", "googleapis",
+     "gcp", "gcloud", "firebase", "firebaseio", "firebaseapp", "web", "appspot", "cloudflare",
+     "workers", "pages", "r2", "vercel", "netlify", "heroku", "herokuapp", "render",
+     "onrender", "railway", "fly", "deno", "supabase", "glitch", "replit", "repl",
+     "digitalocean", "ngrok", "discord", "telegram", "slack", "pastebin", "webhook",
+     "pipedream", "requestbin"}
+)  # fmt: skip
+# Vendors whose API host is not named by the word their variables use.
+VENDOR_HOSTS: Final = {
+    "gemini": ("generativelanguage.googleapis.com",),
+    "claude": ("api.anthropic.com",),
+    "hf": ("huggingface.co",),
+    "datadog": ("datadoghq.com", "datadoghq.eu"),
+    "dd": ("datadoghq.com", "datadoghq.eu"),
+}
+_URL_HOST: Final = re.compile(
+    r"[\s\"'`(]*(?:https?|wss?)://([A-Za-z0-9.-]+)(?::\d+)?(?=[/?#\"'`]|\s*$)"
+)
+_FIELD_HOST: Final = re.compile(r"\bhost(?:name)?\s*:\s*[\"'`]([A-Za-z0-9.-]+)[\"'`]")
+_SECOND_LEVEL: Final = frozenset({"co", "com", "net", "org", "gov", "ac", "edu", "ne", "or"})
+_NO_URL_SINKS: Final = frozenset({"write", "end", "send"})  # told data, not where it goes
+
+
+def host(item: PathExfil) -> str | None:
+    """The host a flow's network call is told, when its first argument names exactly one: a
+    URL at its start (`"https://api.x.com/v1"`, a template starting so) or one `host`/
+    `hostname` field (`https.request({ hostname: "api.x.com" })`); else None. Since v3 a
+    later options object that may redirect the call (Node merges `https.request(url, {
+    hostname })` over the URL) starts the destination, so its host field is the one read.
+    Since v4 (review round 2 of the fix loop) that start is `lang.taint._redirecting`'s
+    summary of the options' own keys, read alone: `{ ... }` (an agent, a resolver, a proxy,
+    a spread, a computed key, options built by a call, held in a `let` or a mutated name)
+    names no host, and a spread in a nested `headers` object, or in `fetch`'s options, no
+    longer counts."""
+    if item.flow.sink in _NO_URL_SINKS:
+        return None
+    text = item.flow.destination
+    if text.lstrip().startswith("{"):
+        head = text[: text.find("}") + 1]
+        if UNKNOWN_OPTIONS in head:
+            return None
+        fields = {m.group(1).lower().strip(".") for m in _FIELD_HOST.finditer(head)}
+        return fields.pop() if len(fields) == 1 else None
+    if (match := _URL_HOST.match(text)) is not None:
+        return match.group(1).lower().strip(".")
+    return None
+
+
+def _registrable(host_name: str) -> str | None:
+    """The label a host's owner registered (`api.openai.com` -> `openai`, `x.co.uk` -> `x`),
+    approximately: no public-suffix list; None for an address or a one-label name."""
+    labels = [label for label in host_name.split(".") if label]
+    if len(labels) < 2 or all(label.isdigit() for label in labels):
+        return None
+    if len(labels) >= 3 and labels[-2] in _SECOND_LEVEL and len(labels[-1]) == 2:
+        return labels[-3]
+    return labels[-2]
+
+
+def own_vendor(item: PathExfil) -> bool:
+    """Whether a flow sends one environment variable to the vendor it is named for (v2, K-7):
+    a client sending its own API key to its own service (`OPENAI_API_KEY` to
+    `api.openai.com`, `FLYING_FREE_TOKEN` to `flying-free.app`). The variable's vendor words
+    (its `_`-separated words that are not `_GENERIC_WORDS`, each and run together) must equal
+    the label the host's owner registered, or the host must be one of `VENDOR_HOSTS`' for a
+    word; never a vendor in `NEVER_OWN`, never for the whole environment, an identity read or
+    a credential file, and never when the host is unknown."""
+    if not item.flow.source.startswith("env:") or (where := host(item)) is None:
+        return False
+    words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+", item.flow.source[4:]) if w]
+    vendor = [w for w in words if w.upper() not in _GENERIC_WORDS]
+    for word in vendor:
+        if any(where == h or where.endswith("." + h) for h in VENDOR_HOSTS.get(word, ())):
+            return True
+    if not vendor or any(w in NEVER_OWN for w in vendor):
+        return False
+    label = _registrable(where)
+    if label is None or label in NEVER_OWN:
+        return False
+    names = {w for w in vendor if len(w) >= 3}
+    names |= {
+        "".join(vendor[i:j]) for i in range(len(vendor)) for j in range(i + 2, len(vendor) + 1)
+    }
+    return label.replace("-", "") in names
+
+
 def _running(change: CodeChange) -> list[PathExfil]:
     profiles: list[Profile] = [p for p in (change.load, change.install) if p is not None]
     seen: set[tuple[str, int, str]] = set()
@@ -77,17 +183,65 @@ class LoadExfil(BaseRule):
     """A secret reaches the network at load (module docstring). New packages count; on an
     update, only a flow (its source, sink and the sink's code) the previous version's code
     didn't have. MEDIUM, weight 3; HIGH, weight 5, to a literal IP, an OAST endpoint or a
-    webhook. Step 4 W20d; measurements in `docs/stages/ast.md`."""
+    webhook. Step 4 W20d; measurements in `docs/stages/ast.md`.
+
+    v2 (fix loop F3, 2026-12-24, K-7): a flow that sends one environment variable to the
+    vendor it is named for (`own_vendor`: `OPENAI_API_KEY` to `api.openai.com`) is a client
+    calling its own service, not counted; a key sent to anyone else, any flow to a
+    destination Stage 2 rates (an IP, an OAST endpoint, a webhook), and npm's, git hosts',
+    clouds' and hosting platforms' keys (`NEVER_OWN`) still count.
+
+    v3 (review round 1 of the fix loop, 2026-12-24): the host is read from a later options
+    object that can override the URL (`https.request(vendorUrl, { hostname: other })`), and
+    an options object with `lookup`, an agent, a proxy, a socket path, a connection factory
+    or a spread names no host, so none of those is cut as the key's own vendor. A secret that
+    reaches the call only as an authorization header (`Exfil.header`; a client calling its
+    API, `lang.taint`) counts when Stage 2 rates the destination: `Authorization: "Bearer " +
+    NPM_TOKEN` to a literal IP is HIGH. Since then a header object held in a name, spread,
+    returned by a helper or built with `Object.assign` and handed to `headers` is a header.
+
+    v4 (review round 2 of the fix loop, extractor v28): an object with an authorization key is
+    a header only by its uses, never by its name, and not when one use may send it as a body
+    (`const auth = {...}; axios.post(u, auth)`); the options are read by their own keys
+    (`host`), so options that are mutated, merged, built by a call, held in a `let` or keyed by
+    a computed name are not the vendor's own, while a spread in a nested `headers` object, a
+    spread in `fetch`'s options or a keep-alive agent no longer turns the cut off.
+
+    v5 (review round 3 of the fix loop, extractor v29): a header object is a header only
+    while no use may send it (a member read, `${auth.Authorization}`, an `Object.assign`
+    outside `headers`, a sender the file names `setHeaders`), so a decoy `headers: auth`
+    beside a body no longer cuts the flow; `const headers = getHeaders()`, an arrow helper,
+    its keys or a log line keep a header. Options are read by the call's own arguments: a
+    body (`axios.post(url, data)`) is never options and names no host, a `hostname` counts
+    only for Node's `request`/`get` and a socket, and a named or bound callback, a
+    `JSON.stringify` body or `agent: false` no longer turns the own-vendor cut off. Callbacks
+    of Node's `net.connect`/`tls.connect` and of a file's own `lazy`/`inject` run at load.
+
+    v6 (2026-12-25, extractor v30): a logical or compound assignment to a member of a header
+    object (`headers["Content-Type"] ??= v`, `||=`, `&&=`, `+=`) is read like `=`: it sends
+    nothing, so the object stays a header. v5 read it as an unknown use, hence a body, and
+    `acoe-fireflink-mcp@1.0.0` (DataDog benign: an MCP server sending its own bearer token
+    to the base URL its user configures) became MEDIUM. A header object also sent as a body,
+    or assigned into one, still is a body. A secret sent to a URL's query parameters' `get`
+    is not sent (`url.searchParams.get(...)` is no request), unless the file itself puts a
+    client there (`{ searchParams: require("https") }`, `const URLSearchParams = axios`:
+    extractor v31).
+    """
 
     id = "code.load-exfil"
-    version = 1
+    version = 6
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Sends secrets to the network at load"
 
     def evaluate_code(self, change: CodeChange) -> Sequence[Finding]:
         seen = {key(r) for r in change.before.exfils} if change.before else set()
-        found = [item for item in _running(change) if key(item) not in seen]
+        found = [
+            item
+            for item in _running(change)
+            if key(item) not in seen
+            and (destination(item) is not None or (not item.flow.header and not own_vendor(item)))
+        ]
         if not found:
             return ()
         rated = [(item, destination(item)) for item in found]

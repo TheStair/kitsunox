@@ -10,7 +10,6 @@ records which was used.
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
 from typing import Final
@@ -25,6 +24,7 @@ from kitsunox.ecosystems.npm.rules.metadata import (
 )
 from kitsunox.githost.github import GitHubRepo
 from kitsunox.stages.repo import ManifestDifference
+from kitsunox.util import jsonsafe
 
 # Every dependency section a repository's manifest may list a package under: build tools move
 # entries between them (and rewrite `workspace:` specs), so only the name is compared.
@@ -175,7 +175,7 @@ def _manifest(tree: Mapping[str, bytes], path: str = "") -> dict[str, object] | 
     if raw is None:
         return None
     try:
-        manifest = json.loads(raw)
+        manifest = jsonsafe.loads(raw)
     except ValueError:
         return None
     return manifest if isinstance(manifest, dict) else None

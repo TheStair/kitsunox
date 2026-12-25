@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Final
+from typing import Annotated, Final, Literal
 
 import typer
 
@@ -71,6 +71,7 @@ from kitsunox.evaluation.harness import (
     make_predictor,
     make_split,
     run_eval,
+    run_links,
     run_redecide,
     select,
     sync_datadog,
@@ -78,6 +79,7 @@ from kitsunox.evaluation.harness import (
 )
 from kitsunox.evaluation.labels import label_store
 from kitsunox.evaluation.ledger import LIVE_DIR, backfill
+from kitsunox.evaluation.links_eval import render_links
 from kitsunox.evaluation.live import (
     DEFAULT_D,
     DEFAULT_WINDOWS,
@@ -1181,6 +1183,54 @@ def eval_redecide(
     if show_held:
         _look(looks_log, look_note, f"eval redecide {name} ({'; '.join(cuts.labels) or 'none'})")
     typer.echo(render_redecision(result, show_held=show_held))
+    typer.echo(f"saved to {path}")
+
+
+@eval_app.command("links")
+def eval_links(
+    name: str,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    same_run: Annotated[
+        bool,
+        typer.Option(
+            "--pass",
+            help="Model Stage 4's same-run pass: a caught sample is a seed at its release, not "
+            "2 h later (an upper bound: live seeds are verdicts, recorded after a run).",
+        ),
+    ] = False,
+    code_medium: Annotated[
+        bool, typer.Option(help="Measure campaign.code as MEDIUM 3 instead of LOW 1.")
+    ] = False,
+    osv_labels: OsvLabelsOption = None,
+    inspected: InspectedOption = None,
+    looks_log: LooksLogOption = None,
+    look_note: LookNoteOption = None,
+) -> None:
+    """Replay the link store over dataset NAME in time order (step 4 W23): every sample the
+    `full` dump catches that is malicious becomes a seed, and the samples linked to one are
+    re-decided with the campaign.* findings. Prints what each half gains, with the
+    OSV-labelled share; the held-out half only as a look (--looks-log and --look-note)."""
+    if looks_log is not None and look_note is None:
+        typer.echo("--looks-log needs --look-note", err=True)
+        raise typer.Exit(code=2)
+    mode: Literal["strict", "pass"] = "pass" if same_run else "strict"
+    try:
+        result, path = run_links(
+            DataDir(data_dir),
+            ecosystem=NPM,
+            dataset_name=name,
+            mode=mode,
+            code_medium=code_medium,
+            osv_labels=osv_labels,
+            inspected=_keys(inspected),
+        )
+    except (LookupError, FileNotFoundError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    show_held = looks_log is not None
+    if show_held:
+        _look(looks_log, look_note, f"eval links {name} ({mode}, code_medium={code_medium})")
+    typer.echo(render_links(result, show_held=show_held))
     typer.echo(f"saved to {path}")
 
 

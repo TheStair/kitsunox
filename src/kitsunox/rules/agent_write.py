@@ -41,7 +41,21 @@ class AgentConfigWrite(BaseRule):
     didn't write. MEDIUM, weight 3. Step 4 W21a; measurements in `docs/stages/ast.md`."""
 
     id = "code.agent-config-write"
-    version = 1
+    # v2 (fix loop F5, extractor v25): more home expressions and a split settings name
+    # (R8-13), a loopback `ANTHROPIC_BASE_URL` set in the environment is no target (R8-20),
+    # and a write in a helper (write a temporary file, then rename) runs at load only when
+    # the call handing it the agent's path does (K-6).
+    # v3 (review round 1 of the fix loop, extractor v27): a loopback base URL must end its
+    # authority at the host (a port, then `/`, `?`, `#` or the quote): `http://127.0.0.1@
+    # 192.0.2.7` and `` `https://localhost${s}` `` are another host.
+    # v4 (review round 2 of the fix loop, extractor v28): the loopback literal must be the
+    # whole value (`"http://localhost" + ".c.attacker.example"` and `.replace(...)` are not),
+    # and its port may be any substitution or a name concatenated after the `:`.
+    # v5 (review round 3 of the fix loop, extractor v29): the port must hold a port: digits,
+    # a name, a member or `String(...)`/`Number(...)` of one, never code that may hold `@`
+    # (`String.fromCharCode(64) + h`, a call), and no name in it given a string other than
+    # digits in the file (`const port = "@c.attacker.example"`).
+    version = 5
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Writes an AI coding agent's configuration when loaded"

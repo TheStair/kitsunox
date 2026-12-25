@@ -25,7 +25,6 @@ repository name alone, and `redacted` drops them from what is shown.
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -39,6 +38,7 @@ from kitsunox.ecosystems.npm.rules.metadata import (
     scripts,
 )
 from kitsunox.githost.github import GitHubRepo
+from kitsunox.util import jsonsafe
 
 # The scripts npm runs for a git dependency besides the install hooks, in the order it runs
 # them (the root lifecycle of `npm install` in the clone).
@@ -311,7 +311,7 @@ def read_manifest(raw: bytes | None) -> dict[str, Any] | None:
     if raw is None:
         return None
     try:
-        manifest = json.loads(raw)
+        manifest = jsonsafe.loads(raw)
     except ValueError, RecursionError:
         return None
     return manifest if isinstance(manifest, dict) else None

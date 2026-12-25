@@ -21,6 +21,7 @@ from kitsunox.core.models import (
     Window,
 )
 from kitsunox.ecosystems.npm import semver
+from kitsunox.util import jsonsafe
 
 ECOSYSTEM = "npm"
 
@@ -245,7 +246,10 @@ class Packument:
         return VersionSnapshot(
             ref=PackageVersionRef(ecosystem=ECOSYSTEM, name=self.name, version=version),
             publish=publish_info(manifest, self.publish_times.get(version)),
-            manifest={k: v for k, v in manifest.items() if k not in _DROPPED_MANIFEST_KEYS},
+            # capped: a record can't hold a value nested ~200 deep (`util.jsonsafe`)
+            manifest=jsonsafe.capped(
+                {k: v for k, v in manifest.items() if k not in _DROPPED_MANIFEST_KEYS}
+            ),
             artifact=artifact_ref(manifest),
         )
 

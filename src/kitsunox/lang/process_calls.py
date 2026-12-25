@@ -31,6 +31,8 @@ from typing import Final
 import tree_sitter as ts
 
 from kitsunox.core.models import Record
+from kitsunox.lang.at_load import literal_text as _literal
+from kitsunox.lang.cursor import parsed
 from kitsunox.lang.javascript import MAX_SOURCE_BYTES, _parser, fold_string
 
 MODULE_NAMES: Final = frozenset({"child_process", "node:child_process"})
@@ -67,7 +69,7 @@ def process_calls(content: bytes, language: str) -> tuple[ProcessCall, ...] | No
     if len(content) > MAX_SOURCE_BYTES:
         return None
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    root = parsed(parser, content).root_node
     try:
         return tuple(_calls(root))
     except _Unreadable:
@@ -260,16 +262,3 @@ def _command(call: ts.Node, bound: dict[str, ts.Node]) -> str:
     if len(values) > 1 and values[1].type == "array":
         words.extend(_literal(v) or "…" for v in values[1].named_children)
     return " ".join(words)
-
-
-def _literal(node: ts.Node) -> str:
-    """A string's or template's text as written (substitutions kept as `${...}`), a `+` of
-    those (other operands as `…`); `""` for anything else."""
-    if node.type in ("string", "template_string"):
-        return _text(node)[1:-1]
-    if node.type == "parenthesized_expression" and node.named_child_count == 1:
-        return _literal(node.named_children[0])
-    if node.type == "binary_expression" and _text(node.child_by_field_name("operator")) == "+":
-        parts = (node.child_by_field_name("left"), node.child_by_field_name("right"))
-        return "".join(_literal(p) or "…" if p is not None else "" for p in parts)
-    return ""

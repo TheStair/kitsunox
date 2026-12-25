@@ -27,7 +27,9 @@ declared in a nested block of a function in between is not seen, so it doesn't h
 from __future__ import annotations
 
 import base64
+import bisect
 import html
+import math
 import re
 from dataclasses import dataclass
 from typing import Final
@@ -37,6 +39,11 @@ import tree_sitter as ts
 MAX_FOLD_CHARS: Final = 64 * 1024  # characters of one folded value
 MAX_FOLD_DEPTH: Final = 8  # nested folds: a name's value, a decoder's argument, a substitution
 MAX_LIST: Final = 4096  # items of an array or a split being folded
+# Characters of new folded values one `Folder` may build (review of #6, R6-6): each fold is
+# cached, and 20,000 roots of `C + "x"` with a 60,000-character `C` held ~5 GB. Past it the
+# folder folds nothing more and says so (`Folder.exhausted`): Stage 3 reports such a file as
+# not read whole (`code.unanalysed`), never as clean.
+MAX_FOLD_WORK: Final = 16 * 1024 * 1024
 
 # Functions: each has its own parameters and body (Stage 3's scopes).
 FUNCTION_NODES: Final = frozenset(
@@ -74,6 +81,7 @@ PLAIN_ESCAPES: Final = frozenset(
 )
 _INTEGER: Final = re.compile(r"0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|[0-9]+")
 _DECIMAL: Final = re.compile(r"0|[1-9][0-9]{0,15}")
+_LEGACY_OCTAL: Final = re.compile(r"0[0-7]+")
 _BASE64: Final = re.compile(r"[A-Za-z0-9+/]*")
 _HEX: Final = re.compile(r"(?:[0-9a-fA-F]{2})*")
 _WHITESPACE: Final = re.compile(r"\s+")
@@ -193,8 +201,10 @@ def tagged(node: ts.Node) -> bool:
     """Whether `node` is the template of a tagged template (`String.raw` or `sql` before it):
     the tag gets the raw text as well and may return anything, so the template alone isn't
     the string (`raw_template` reads the whole call)."""
+    if node.type != "template_string":
+        return False  # first: a node's parent costs a walk from the root of the tree
     parent = node.parent
-    if node.type != "template_string" or parent is None or parent.type != "call_expression":
+    if parent is None or parent.type != "call_expression":
         return False
     arguments = parent.child_by_field_name("arguments")
     return arguments is not None and arguments.id == node.id
@@ -225,24 +235,30 @@ def _raw(node: ts.Node) -> str | None:
 def fold_string(node: ts.Node | None) -> str | None:
     """The string value of a literal, a template without substitutions, or a `+` of those,
     with escapes decoded (`fold_string` reads only what is written: no names, no calls)."""
-    node = unparenthesized(node)
-    if node is None:
-        return None
-    if tagged(node):
-        return None
-    template = raw_template(node)
-    if template is not None:
-        return _raw(template)
-    if node.type in ("string", "template_string"):
-        value = _literal(node)
-        return None if value is None else _well_formed(value)
-    if node.type != "binary_expression":
-        return None
-    terms = plus_terms(node)
-    if len(terms) < 2:
-        return None
-    values = [fold_string(term) for term in terms]
-    return None if any(v is None for v in values) else "".join(v or "" for v in values)
+    out: list[str] = []
+    stack = [node]
+    while stack:  # iterative: a `+` nested on the right (`"a" + ("b" + (...))`) is a deep tree
+        current = unparenthesized(stack.pop())
+        if current is None or tagged(current):
+            return None
+        template = raw_template(current)
+        if template is not None:
+            value = _raw(template)
+        elif current.type in ("string", "template_string"):
+            value = _literal(current)
+            value = None if value is None else _well_formed(value)
+        elif current.type == "binary_expression":
+            terms = plus_terms(current)
+            if len(terms) < 2:
+                return None
+            stack.extend(reversed(terms))
+            continue
+        else:
+            return None
+        if value is None:
+            return None
+        out.append(value)
+    return "".join(out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,7 +277,7 @@ class Fold:
 
     def part(self, start: int, end: int) -> Fold:
         """`value[start:end]`, verbatim where it lies within one verbatim span."""
-        inside = any(s <= start and end <= e for s, e in self.verbatim) and end > start
+        inside = end > start and visible(self.verbatim, start, end)
         return Fold(self.value[start:end], ((0, end - start),) if inside else ())
 
     @property
@@ -272,25 +288,68 @@ class Fold:
 
 def visible(verbatim: tuple[tuple[int, int], ...], start: int, end: int) -> bool:
     """Whether `[start, end)` of a folded value lies within one verbatim span: written as it
-    is in one literal of the file, so a regular expression over the file sees it too."""
-    return any(s <= start and end <= e for s, e in verbatim)
+    is in one literal of the file, so a regular expression over the file sees it too. The
+    spans are in order and don't overlap (every fold builds them so), so only the last span
+    that starts at or before `start` can hold it: a binary search (review of #6, R6-4: a scan
+    of every span for every piece of a split was pieces x spans)."""
+    index = bisect.bisect_right(verbatim, (start, _NO_END)) - 1
+    if index < 0:
+        return False
+    s, e = verbatim[index]
+    return s <= start and end <= e
+
+
+_NO_END: Final = 1 << 62  # sorts after every span starting at the same offset
+
+
+def concat(parts: list[Fold]) -> Fold:
+    """`parts` joined in order, in time linear in their total size (`a + b + c` copies the
+    value so far at every step: a long concatenation would be quadratic)."""
+    if len(parts) == 1:
+        return parts[0]
+    spans: list[tuple[int, int]] = []
+    shift = 0
+    for part in parts:
+        spans.extend((start + shift, end + shift) for start, end in part.verbatim)
+        shift += len(part.value)
+    return Fold("".join(part.value for part in parts), tuple(spans))
 
 
 def _joined(items: list[Fold], separator: Fold) -> Fold:
-    out = Fold("")
+    parts: list[Fold] = []
     for index, item in enumerate(items):
-        out = out + separator + item if index else item
-    return out
+        if index:
+            parts.append(separator)
+        parts.append(item)
+    return concat(parts) if parts else Fold("")
 
 
 class Folder:
     """Folds the expressions of one parsed file, with what it learns about the file's names
-    cached. Not thread-safe: one per file and analysis."""
+    cached. Not thread-safe: one per file and analysis. `budget`: the characters of new
+    values it may build (`MAX_FOLD_WORK`); once they are spent (`exhausted`) every fold not
+    already cached is None."""
 
-    def __init__(self) -> None:
+    def __init__(self, budget: int = MAX_FOLD_WORK) -> None:
         self._declared: dict[tuple[int, int, str], dict[str, ts.Node | None]] = {}
         self._parameters: dict[tuple[int, int, str], frozenset[str]] = {}
         self._bindings: dict[tuple[int, int], ts.Node | None] = {}
+        self._folds: dict[tuple[int, int, str, int], Fold | None] = {}
+        self._scopes: dict[tuple[int, int, str, str], ts.Node | None] = {}
+        self._parents: dict[tuple[int, int, str], ts.Node] = {}
+        # `s.split(sep)` by the split value (held, so its id stays its own) and separator:
+        # one `const` split at many call sites is split once (R6-4).
+        self._splits: dict[tuple[int, str], tuple[Fold, list[Fold] | None]] = {}
+        self.budget = budget
+        self.work = 0
+        self.exhausted = False
+
+    def spend(self, characters: int) -> bool:
+        """Counts `characters` of new values against the budget; False once it is spent."""
+        self.work += characters
+        if self.work > self.budget:
+            self.exhausted = True
+        return not self.exhausted
 
     def value(self, node: ts.Node | None, depth: int = 0) -> str | None:
         """The string `node` builds from constants, or None."""
@@ -299,10 +358,24 @@ class Folder:
 
     def fold(self, node: ts.Node | None, depth: int = 0) -> Fold | None:
         """`node` folded, with its verbatim spans; None if it isn't built from constants
-        alone, or the fold is too deep or too long."""
+        alone, or the fold is too deep or too long. Cached per node and depth: a `const`
+        used many times is folded once."""
         node = unparenthesized(node)
         if node is None or depth > MAX_FOLD_DEPTH:
             return None
+        key = (node.start_byte, node.end_byte, node.type, depth)
+        if key in self._folds:
+            return self._folds[key]
+        if self.exhausted:
+            return None
+        out = self._fold(node, depth)
+        # A name's fold is its `const`'s value, the same object: nothing new is built.
+        if out is not None and node.type != "identifier" and not self.spend(len(out.value)):
+            return None
+        self._folds[key] = out
+        return out
+
+    def _fold(self, node: ts.Node, depth: int) -> Fold | None:
         kind = node.type
         template = raw_template(node)
         if template is not None:
@@ -325,29 +398,34 @@ class Folder:
         return out
 
     def _literal(self, node: ts.Node, depth: int) -> Fold | None:
-        out = Fold("")
+        parts: list[Fold] = []
+        length = 0
         for child in node.named_children:
             if child.type == "string_fragment":
                 text = _text(child)
-                out = out + Fold(text, ((0, len(text)),))
+                part: Fold | None = Fold(text, ((0, len(text)),))
             elif child.type == "escape_sequence":
-                out = out + Fold(decode_escape(_text(child)))
+                part = Fold(decode_escape(_text(child)))
             elif child.type == "html_character_reference":
-                out = out + Fold(html.unescape(_text(child)))
+                part = Fold(html.unescape(_text(child)))
             elif child.type == "template_substitution":
                 inner = [c for c in child.named_children if c.type != "comment"]
-                folded = self.fold(inner[0], depth + 1) if len(inner) == 1 else None
-                if folded is None:
-                    return None
-                out = out + folded
-            if len(out.value) > MAX_FOLD_CHARS:
+                part = self.fold(inner[0], depth + 1) if len(inner) == 1 else None
+            else:
+                continue
+            if part is None:
                 return None
-        return _well_formed_fold(out)
+            parts.append(part)
+            length += len(part.value)
+            if length > MAX_FOLD_CHARS:
+                return None
+        return _well_formed_fold(concat(parts) if parts else Fold(""))
 
     def _raw(self, node: ts.Node, depth: int) -> Fold | None:
         """A `String.raw` template: the text as written, one verbatim span between
         substitutions."""
-        out, run = Fold(""), ""
+        parts: list[Fold] = []
+        run, length = "", 0
         for child in node.named_children:
             if child.type != "template_substitution":
                 run += _text(child)
@@ -356,31 +434,44 @@ class Folder:
             folded = self.fold(inner[0], depth + 1) if len(inner) == 1 else None
             if folded is None:
                 return None
-            out, run = out + Fold(run, ((0, len(run)),)) + folded, ""
-            if len(out.value) > MAX_FOLD_CHARS:
+            parts += [Fold(run, ((0, len(run)),)), folded]
+            length += len(run) + len(folded.value)
+            run = ""
+            if length > MAX_FOLD_CHARS:
                 return None
-        return out + Fold(run, ((0, len(run)),))
+        return concat([*parts, Fold(run, ((0, len(run)),))])
+
+    def term(self, node: ts.Node | None, depth: int, *, after: bool) -> Fold | None:
+        """One operand of a `+`, folded; `after`: something comes before it, so a decimal
+        integer reads as written (`"http://203.0.113." + 9`)."""
+        plain = unparenthesized(node)
+        if after and plain is not None and plain.type == "number":
+            text = _text(plain)
+            return Fold(text, ((0, len(text)),)) if _DECIMAL.fullmatch(text) else None
+        return self.fold(node, depth + 1)
+
+    def plus_parts(
+        self, terms: list[ts.Node], depth: int, *, after: bool = False, length: int = 0
+    ) -> tuple[list[Fold], bool]:
+        """The leading `terms` of a `+` that fold, each folded, while their value (with
+        `length` characters before them) stays within `MAX_FOLD_CHARS`; and whether all of
+        them did."""
+        parts: list[Fold] = []
+        for term in terms:
+            part = self.term(term, depth, after=after or bool(parts))
+            if part is None:
+                return parts, False
+            length += len(part.value)
+            if length > MAX_FOLD_CHARS:
+                return parts, False
+            parts.append(part)
+        return parts, True
 
     def _plus(self, node: ts.Node, depth: int) -> Fold | None:
         if _text(node.child_by_field_name("operator")) != "+":
             return None
-        out: Fold | None = None
-        for term in plus_terms(node):
-            plain = unparenthesized(term)
-            if out is not None and plain is not None and plain.type == "number":
-                # `"http://203.0.113." + 9`: a decimal integer after a string reads as written.
-                text = _text(plain)
-                if not _DECIMAL.fullmatch(text):
-                    return None
-                part: Fold | None = Fold(text, ((0, len(text)),))
-            else:
-                part = self.fold(term, depth + 1)
-            if part is None:
-                return None
-            out = part if out is None else out + part
-            if len(out.value) > MAX_FOLD_CHARS:
-                return None
-        return out
+        parts, whole = self.plus_parts(plus_terms(node), depth)
+        return concat(parts) if whole and parts else None
 
     def _call(self, node: ts.Node, depth: int) -> Fold | None:
         function = unparenthesized(node.child_by_field_name("function"))
@@ -474,7 +565,13 @@ class Folder:
             separator = self.value(args[0], depth + 1)
             if whole is None or separator is None:
                 return None
-            return _split(whole, separator)
+            key = (id(whole), separator)
+            if key not in self._splits:
+                if not self.spend(len(whole.value)):
+                    return None
+                self._splits[key] = (whole, _split(whole, separator))
+            pieces = self._splits[key][1]
+            return None if pieces is None else list(pieces)
         return None
 
     def binding(self, identifier: ts.Node) -> ts.Node | None:
@@ -486,24 +583,62 @@ class Folder:
         return self._bindings[key]
 
     def _resolve(self, identifier: ts.Node) -> ts.Node | None:
+        """Climbs from `identifier` to the scope that declares its name. What a name means
+        from an ancestor up is remembered (`_scopes`): the names of a long chain
+        (`"a" + C + C + ...`) share their ancestors, so each is climbed once."""
         name = _text(identifier)
         node = identifier
-        while (parent := node.parent) is not None:
+        visited: list[tuple[int, int, str, str]] = []
+        found: ts.Node | None = None
+        while (parent := self.parent(node)) is not None:
+            key = (parent.start_byte, parent.end_byte, parent.type, name)
+            if key in self._scopes:
+                found = self._scopes[key]
+                break
+            visited.append(key)
             kind = parent.type
             if kind in FUNCTION_NODES and name in self._parameters_of(parent):
-                return None
+                break
             if kind == "catch_clause" and name in _names(parent.child_by_field_name("parameter")):
-                return None
+                break
             if kind in ("for_in_statement", "for_statement") and name in _names(
                 parent.child_by_field_name("left" if kind == "for_in_statement" else "initializer")
             ):
-                return None
+                break
             if kind in _CONTAINERS:
                 declared = self._declarations(parent)
                 if name in declared:
-                    return declared[name]
+                    found = declared[name]
+                    break
             node = parent
-        return None
+        for key in visited:
+            self._scopes[key] = found
+        return found
+
+    def note_plus(self, node: ts.Node) -> None:
+        """Remembers `node` (a binary expression) as its operands' parent, through
+        parentheses: a tree-sitter node's `parent` is a walk from the root of the tree, so
+        climbing a long `+` chain with it is quadratic."""
+        for operand in (node.child_by_field_name("left"), node.child_by_field_name("right")):
+            while operand is not None and operand.end_byte > operand.start_byte:
+                self._parents[(operand.start_byte, operand.end_byte, operand.type)] = node
+                if operand.type != "parenthesized_expression":
+                    break
+                inner = [c for c in operand.named_children if c.type != "comment"]
+                operand = inner[0] if len(inner) == 1 else None
+
+    def parent(self, node: ts.Node) -> ts.Node | None:
+        """`node`'s parent: from `note_plus` when known, else from the tree."""
+        known = self._parents.get((node.start_byte, node.end_byte, node.type))
+        return known if known is not None else node.parent
+
+    def plus_parent(self, node: ts.Node) -> ts.Node | None:
+        """The `+` `node` is an operand of (through parentheses), from `note_plus`, or
+        None."""
+        parent = self._parents.get((node.start_byte, node.end_byte, node.type))
+        if parent is None or _text(parent.child_by_field_name("operator")) != "+":
+            return None
+        return parent
 
     def _parameters_of(self, function: ts.Node) -> frozenset[str]:
         key = (function.start_byte, function.end_byte, function.type)
@@ -579,6 +714,10 @@ class Folder:
         if node.type == "call_expression":
             function = unparenthesized(node.child_by_field_name("function"))
             args = _arguments(node)
+            if _creates_require(function):
+                # `createRequire(import.meta.url)`, `module.createRequire(__filename)`: a
+                # `require` of its own (fix loop F7, review of #6, R6-9)
+                return "require"
             if (
                 function is not None
                 and len(args) == 1
@@ -593,6 +732,18 @@ class Folder:
         if access.type == "member_expression":
             return _text(access.child_by_field_name("property"))
         return self.value(access.child_by_field_name("index"), depth)
+
+
+def _creates_require(function: ts.Node | None) -> bool:
+    """`createRequire` called by its name, or as a property (`module.createRequire`,
+    `require("module").createRequire`)."""
+    if function is None:
+        return False
+    if function.type == "identifier":
+        return _text(function) == "createRequire"
+    if function.type == "member_expression":
+        return _text(function.child_by_field_name("property")) == "createRequire"
+    return False
 
 
 def reached(owner: str, key: str | None) -> str | None:
@@ -623,6 +774,11 @@ def _arguments(call: ts.Node) -> list[ts.Node]:
 
 
 def _integer(node: ts.Node | None) -> int | None:
+    """An integer literal's value as JavaScript reads it: a double, so a literal past 2**53
+    is rounded and one past the largest double is Infinity (0 to `String.fromCharCode`'s
+    `ToUint16`); a legacy octal `0143` is 99. Decimal text is read with `float`, never
+    `int`: `int` raises on over 4,300 digits (review of #6, R6-1: one such literal in any
+    file failed Stage 3 for the whole run)."""
     node = unparenthesized(node)
     if node is None or node.type != "number":
         return None
@@ -630,8 +786,19 @@ def _integer(node: ts.Node | None) -> int | None:
     if not _INTEGER.fullmatch(text):
         return None
     if len(text) > 1 and text[0] == "0" and text[1] in "xXoObB":
-        return int(text[2:], {"x": 16, "o": 8, "b": 2}[text[1].lower()])
-    return int(text)
+        # powers of two: `int` has no digit limit for them, and the cost is linear
+        value = int(text[2:], {"x": 16, "o": 8, "b": 2}[text[1].lower()])
+    elif len(text) > 1 and text[0] == "0" and _LEGACY_OCTAL.fullmatch(text):
+        value = int(text, 8)
+    else:
+        number = float(text)  # correctly rounded, as JavaScript's literal; any length
+        return int(number) if math.isfinite(number) else 0
+    if value.bit_length() <= 53:
+        return value
+    try:
+        return int(float(value))
+    except OverflowError:
+        return 0  # Infinity
 
 
 def _base64(text: str) -> bytes | None:
@@ -647,7 +814,8 @@ def _hex(text: str) -> bytes | None:
 
 
 def _split(whole: Fold, separator: str) -> list[Fold] | None:
-    """`whole.value.split(separator)` as JavaScript splits (`""`: each character)."""
+    """`whole.value.split(separator)` as JavaScript splits (`""`: each character). Each
+    piece's verbatim span is a binary search (`Fold.part`)."""
     if separator == "":
         if len(whole.value) > MAX_LIST:
             return None

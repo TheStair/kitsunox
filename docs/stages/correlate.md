@@ -91,7 +91,9 @@ uv run kitsunox eval run <dataset> --predictor funnel       # enforce mode, from
   (Stage 4's own, the undeclared names; see [Dependency lookups](#dependency-lookups)) and,
   since stage version 30, `intel`: Stage 1's `triage.json` (its label set, watchlist, intel
   rules' fingerprint and lookup counts). `known_bad` is the label set the known-malware rules
-  used (Stage 1's since then; Stage 4 no longer loads one). `correlate.jsonl` is streamed to
+  used (Stage 1's since then; Stage 4 no longer loads one); since stage version 32,
+  `campaign` (the campaign pass, [below](#campaign-links-campaign-stage-version-32)).
+  `correlate.jsonl` is streamed to
   `correlate.jsonl.tmp` and renamed into place last, after `correlate.json` and
   `correlate-snapshot.json`, so a run that has it has finished Stage 4 (see
   [architecture](../architecture.md#stage-outputs-are-atomic)).
@@ -344,10 +346,11 @@ dependency's packument.
   Since step 4 W17 (2026-12-19) each version also says whether it is a **registry
   placeholder** (`DependencyVersion.placeholder`: `packument.registry_placeholder`, the test
   of `is_registry_placeholder`: a `0.0.0-stage` staged-publishing stub or npm's security
-  holder; or any `0.0.1-security`), and the record says when the whole package was
-  unpublished (`unpublished_at`, npm's `time.unpublished.time`), if it was. A placeholder holds
-  nothing to install and is not its creator's work: `npm.dependency.missing` v5 and
-  `fresh-foreign` v5 read them.
+  holder, published by npm's own account; or a `0.0.1-security` the registry no longer lists),
+  and the record says when the whole package was unpublished (`unpublished_at`, npm's
+  `time.unpublished.time`), if it was. A placeholder holds nothing to install and is not its
+  creator's work: `npm.dependency.missing` and `fresh-foreign` read them (v5; v6 below). A
+  listed `0.0.1-security` from any other account is a release (ultrareview of #7, v6).
 - **Network failures (decision 0009):** a lookup that fails on the network after the fetcher's
   own attempts (`TransientFetchError`) answers `FAILED`, `transient`, for the rest of the pass,
   so the versions depending on it don't each wait out the back-off. After the repository
@@ -404,6 +407,22 @@ dependency's packument.
   version, placeholder or not, and `name-embeds-popular` keeps its account check as it was.
   Live (27 copied runs): no MEDIUM+ change; 16 INFO "not evaluated" notes on
   `oxstyle@0.0.1`'s unpublished platform builds became `missing`'s INFO.
+- **Only npm's `0.0.1-security` is a holder (`fresh-foreign` v6 and `missing` v6, 2026-12-23,
+  ultrareview of #7, finding 9):** v5 took every `0.0.1-security` for npm's security holder,
+  whoever published it. Anyone can publish that version string, so a stranger's
+  `0.0.1-security` with an install hook, depended on by a wrapper (`"x-core":
+  "0.0.1-security"`, or `*`), made the dependency look empty: `fresh-foreign` was quiet and
+  `missing` gave a sibling-named one INFO. A listed `0.0.1-security` is now a placeholder only
+  when npm's own account published it (`registry_placeholder`, as decision 0005 has always
+  required of the labels); otherwise it is the dependency's own release, installable and
+  judged by its accounts like any other. A `0.0.1-security` the registry no longer lists has
+  no publisher to check and stays a placeholder. Not measured: npm publishes its holders from
+  `npm`, so only a non-npm `0.0.1-security` changes, from placeholder to release. That can
+  add `fresh-foreign` findings (a stranger's release) and can also take one away: `missing`
+  no longer fires when such a release satisfies the range, so a wrapper whose own account
+  published the dependency's only version as `0.0.1-security` is now treated like a wrapper
+  of any same-account release (neither rule fires on it; the dependency's release is read in
+  the feed by Stages 1-3 on its own). That is what npm does with it: it installs it.
 - **Established scopes (`fresh-foreign` v4, 2026-11-10, [round 4 C](../proposals/precision-round4-C.md)
   F1):** LOW, weight 1, with a note, when the fresh dependency is in an npm scope that also
   holds a package on the run's watchlist (`@earendil-works/pi-schema` beside a watched
@@ -668,6 +687,46 @@ only adds findings). The real `correlate_run` over every live run's recorded Sta
 whose previous version is a sample and that round 3 didn't report): A +0, B1 +12
 (`@operato/*`, `@things-factory/email-base`: the same install-time `bundle.js`, 6-27 minutes
 later), B2 +0, none lost.
+
+## Campaign links (`campaign.*`; stage version 32)
+
+Step 4 W23 ([decision 0037](../decisions/0037-campaign-links.md)). A release that shares an
+account, a role file or a strong endpoint with a release in another package that we
+confirmed malicious (a **seed**: our own `malicious` verdict, never an OSV record or a
+takedown) is correlated again with the links, after the follow-on pass.
+
+- **The store** is `data/links.sqlite` (`stages/links.py`, `LinkStore`): Stage 1 writes every
+  triaged release and its account keys ([triage](triage.md#link-store-step-4-w23)), Stage 3 the
+  new or changed role files of each version it reads, with their code and endpoint keys
+  ([ast](ast.md#link-store-keys-step-4-w23)). Retention: 90 days after a release is first seen
+  (`collect`'s prune), seeds' releases for good.
+- **Seeds** come from the verdict log, made again on every run (`StoreCampaign`,
+  `seeds_from_verdicts`): each span during which a release's latest verdict is `malicious`.
+- **The pass** (`_campaign_pass`): every version the first pass correlated (in enforce mode,
+  the work set) is looked up with `as_of` the run's; a linked version is correlated again with
+  `ctx.campaign` set (and with what the follow-on pass carried into it), and its line replaced.
+  Then the run's reported releases are marked `new_like` when their package was first released
+  at most 30 days before them (the run's recorded packuments, `RecordedFirstReleases`), so a
+  later verdict on one can seed account links.
+- **What links** (`LinkStore.links`): an account key of a new-like seed in another package
+  published 0-90 days before; a role file equal (raw or identifier-normalised hash) or nearly
+  equal (a shared band and Jaccard ≥ 0.8) to a seed's; an endpoint key in a seed's role file.
+  A code or endpoint key two or more other unrelated, unlabelled packages also have is generic
+  and links nothing (the document-frequency drop; OSV-labelled releases don't count, read only
+  when there are seeds). A key the release's own package had before the seed was published
+  links nothing either (first owner): in an earlier release the store holds, or (fix loop F8)
+  in the previous version of the changed role file Stage 3 recorded with it.
+- **`correlate.json` `campaign`:** `looked_up`, `linked`, `re_correlated`, `reported`,
+  `newly_reported`, `families` (linked versions per family), `run_reported`, and the lookup's
+  `seeds`, `active_seeds`, `labels`, `new_like_marked` and `error` (a store that can't be read
+  links nothing this run; Stage 4 goes on).
+- **Limits:** live seeding depends on recorded verdicts (none on the VM when this was built);
+  a verdict comes after its run, so the same-run pass links only to seeds confirmed earlier;
+  enforce mode doesn't look up the versions it drops.
+- **Measured** (decision 0037): DataDog +11 (9 OSV-labelled), +15 with the pass modelled as
+  instant verdicts, below the brief's +37 (+47); 0 fires on the live replay (no seeds).
+  `kitsunox eval links NAME [--pass] [--code-medium]` replays the store over a dataset in time
+  order (`evaluation/links_eval.py`).
 
 ## Git dependencies (`npm.git-dependency`; stage version 22)
 
@@ -1113,7 +1172,7 @@ with the candidate. Reports label them `Stage 1: intel`.
 | `npm.dependency.missing` (v5), *Stage 1* | an added dependency (as for `fresh-foreign`) was 404 when the run looked it up, or (v5) npm can't install it as of the run: only registry placeholders or no version by `as_of`, unpublished by then, or no version satisfying the declared range; a shared account doesn't clear it. Its name is unrelated to the release's (Missing dependencies, above). INFO, weight 0, when it looks like a sibling: exact specifier equal to the release's version, a name that extends the release's or starts with the same part, or a scope kin to the release's name (watched names never count), an alias into JSR's `@jsr/` scope (v2), and an `npm:` alias whose target is a version or range with no name, a publish bug (v4) | MEDIUM | 3 |
 | `npm.undeclared.missing` | a package Stage 3's `npm.undeclared-package` names (loaded at module load, not declared; not own scope, watched or a sibling) was 404 when the run looked it up (Undeclared and missing, above). INFO, weight 0, when the lookup failed or was over the limits | MEDIUM | 3 |
 | `npm.dependency.name-embeds-popular`, *Stage 1* | an added unscoped dependency (not watched) is, lowercased without `-_.`, a name with ≥ 1M downloads a month on the watchlist (≥ 5 characters) plus a prefix or suffix of 1-8 characters (`easy-day-js` / `dayjs`); not when its record (already looked up) shares an account with this release (`react-dom-utils` from React's maintainers) | LOW | 1 |
-| `npm.git-dependency` (v2) | a version adds or changes a dependency from outside the registry: the install rules' findings on a GitHub dependency's install code, each with its own rule id, severity and weight and `dep:<name>@<commit12>/` evidence; an INFO summary (commit, scripts npm runs, what the install code uses); an INFO `Not evaluated:` note when it wasn't read (Git dependencies, above) | INFO (its findings: theirs) | 0 |
+| `npm.git-dependency` (v3) | a version adds or changes a dependency from outside the registry: the install rules' findings on a GitHub dependency's install code, each with its own rule id, severity and weight and `dep:<name>@<commit12>/` evidence; an INFO summary (commit, scripts npm runs, what the install code uses); an INFO `Not evaluated:` note when it wasn't read (Git dependencies, above). v2: a GitHub dependency the version keeps unchanged is read too. v3 (step 4 W13b): a dependency pinned at the same full commit as in the previous release is compared with that commit (`stages.gitdeps.base_commit`), not read as a new package's install code, so only a changed repository or commit gives `npm.install-hook` and the other change-based install findings | INFO (its findings: theirs) | 0 |
 | `npm.git-dependency.build-only` | inside a git dependency: every command npm runs for it is an accepted build tool or, in `prepare` and the other git-only hooks, `tsc` / `publint` / removing build output (Git dependencies, above). Explains the dependency's `npm.install-hook` (LOW, weight 1) | INFO | 0 |
 | `repo.compared` | a comparison was attempted: what it found, or why there was none | INFO | 0 |
 | `repo.established-match` | a clean comparison with a repository that is not a fork or archived, ≥ 30 days old at the release, ≥ 5 stars, the commit on its default branch (Repository trust, above). Clears install-code MEDIUM findings in the decision | INFO | 0 |
@@ -1125,6 +1184,9 @@ with the candidate. Reports label them `Stage 1: intel`.
 | `npm.repo.install-script-not-in-repo` (v2) | the release's install hook isn't in the repository's `package.json` (or has another command). INFO instead when the repository's build writes it (`ManifestDifference.built_by`): every package file the command names is in the repository byte for byte, and another repository file holds the command (the release's version may be a placeholder there). First VM day: `@nutui/nutui-react-taro` (`scripts/build-taro.mjs`) and `@opencode/cli` (`script/pack.ts`); `@pulumi/*` still fire, since Pulumi's code generator, not the repository, writes their hook. With `repository.directory` only that directory is searched. v3: LOW, weight 1, when the previous release shipped the same hook (its version string aside), so a generated hook that is in every release (`@pulumi/*`) stops counting; the release that adds a hook still fires HIGH | HIGH | 5 |
 | `npm.repo.dependency-not-in-repo` | a runtime dependency the repository's `package.json` doesn't name in any section | LOW | 1 |
 | `npm.obfuscation-only` | a new package whose only finding above INFO is `static.obfuscated` MEDIUM, with no HTML page among the obfuscated files or in the manifest's entry fields, no script npm runs at some install (`prepare` included) and a declared `repository` or `homepage` (Decision and score, above). Explains `static.obfuscated` (LOW, weight 1) | INFO | 0 |
+| `campaign.account` | shares a publisher or e-mail key with a seed (our `malicious` verdict) in another package whose package was new-like, published 0-90 days before (Campaign links, above) | MEDIUM | 3 |
+| `campaign.code` (v2) | a role file (install target, entry point, bin) equal or nearly equal to a seed's in another package, not generic, and not code the release's package already had before the seed was published (v2, step 4 review: the seed copied it) | LOW | 1 |
+| `campaign.endpoint` (v2) | a role file or hook line names a public IP, OAST or tunnel host, webhook or bot id a seed's role file names, not generic, and not one the release's package named before the seed was published (v2, step 4 review: a typosquat that copies the victim's entry file names the victim's own service, and linked the victim) | MEDIUM | 3 |
 | `correlate.follow-on` | the previous release, published at most 7 days earlier, was reported by this run or (part C) an earlier one with payload evidence (`payload_evidence`) that this release still holds unchanged: the same bytes at the same path, or the same manifest value (Follow-on releases, above). INFO "not evaluated" when the files couldn't be read | MEDIUM | 3 |
 
 ## Evaluation
@@ -1243,6 +1305,51 @@ partially (decision 0021): not compared", as it said "package files unavailable"
 versions were read at all. Comparing them would add about 270 repository archives a day
 (measured on 2026-11-11). Its Stage 2 and 3 findings are scored as any other version's;
 `static.partial-read` (INFO) says what was not read. `STAGE_VERSION` 25.
+
+## Fix loop F1 (2026-12-24)
+
+Each correlation rule runs under `core.guard` ([decision
+0038](../decisions/0038-per-package-guards.md)): an exception is the version's
+**`correlate.unanalysed`** finding (MEDIUM 3), and the later rules still see the candidate.
+A git dependency's inner analysis (`gitdeps.analyse`) is guarded the same way: its failure
+is one `correlate.unanalysed` finding naming the dependency and commit. A `DiskSpaceError`
+or a `FetchError` still propagates (the repository comparison's network handling is
+unchanged). Tests: `tests/core/test_guard.py`, `tests/stages/test_gitdeps.py`.
+
+## Fix loop F8 (2026-12-24)
+
+Two fixes to the campaign pass (ultrareview #9, U9-4 and U9-5). `campaign.code` and
+`campaign.endpoint` v3, link keys `KEYS_VERSION` 3; `STAGE_VERSION` stays 32 (no decision
+of a version changes for the same links; the follow-on index keeps what it was meant to).
+Tests: `tests/stages/test_link_store.py` (`test_a_victim_owns_what_its_own_previous_release_had`,
+`test_prune_drops_prior_keys_with_their_file`), `tests/stages/test_follow_on.py`
+(`test_the_campaign_pass_keeps_the_evidence_a_follow_on_carried`, which fails at `817ca02`).
+See [decision 0037, addendum 2026-12-24 (F8)](../decisions/0037-campaign-links.md).
+
+- **First owner from the package's own history (U9-4).** `_owned_before` spared a victim only
+  when the store held an earlier victim release with the copied code, and it rarely does: it
+  keeps only the new or changed role files of releases Stage 3 read, for 90 days. A typosquat
+  seed that copied `victim/index.js` therefore linked the victim's next release (it changed
+  `index.js` a little) to the seed by code and by the victim's own endpoint. Stage 3 now
+  records, with each changed role file, the same path's file in the previous release
+  (`stages.links.PriorKeys`: its publish time, sketch and endpoint keys; tables `prior_file`
+  and `prior_key`, pruned with their file, never linked on). The first-owner test
+  (`_had_before`) also asks whether a prior file of any release of the package the store
+  holds, published before the seed, had the seed file's code (an equal raw or
+  identifier-normalised hash, or a shared band and Jaccard at least 0.8) or the endpoint. A
+  previous version published after the seed, or without that code or endpoint (a release
+  taken over to carry the payload), still links. Limits: only the same path (a file the
+  victim moved is not followed), only when Stage 3 had the previous release's files (no base:
+  no history, links as before), and a victim's taken-over release that only appends a payload
+  to its own file still near-matches its own previous version (as the earlier first-owner test
+  already allowed when the store held that version).
+- **The campaign pass keeps what a follow-on carried (U9-5).** The pass called
+  `releases.report(i, new)` without the version's `FollowOn`, so the entry the follow-on pass
+  had built (`reported_release(new, follow)`) was replaced by one from the version's own
+  findings: the payload it carried was lost from `FOLLOW_ON_INDEX`, and the next run's
+  follow-on chain broke. `_RunReleases.report` now takes the `FollowOn` and the pass passes it.
+- **Not measured** (no replay in the fix loop). U9-4 can only remove links (a victim spared);
+  U9-5 can only add carried evidence to the index.
 
 ## Known limits
 

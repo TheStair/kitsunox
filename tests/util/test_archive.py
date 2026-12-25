@@ -235,3 +235,18 @@ def test_zip_oversize_members_can_be_skipped() -> None:
         extract_zip(data, limits=limits)
     tree = extract_zip(data, limits=limits, skip_oversize=True)
     assert list(tree) == ["small.js"] and tree.skipped[0].reason == "over per-file limit"
+
+
+def test_an_invalid_utf8_name_is_kept_with_its_byte_written_out() -> None:
+    # tarfile decodes a name's invalid UTF-8 with surrogateescape; one such name (byte 0xff)
+    # failed a whole live run's Stage 2 on 2026-12-21, because JSON can't hold the surrogate.
+    data = make_tar_gz([TarEntry("package/a\udcffb.js", b"x")])
+    tree = extract_tar_gz(data, strip_components=1)
+    assert list(tree.files) == ["a<U+DCFF>b.js"]
+    assert next(iter(tree.files)).encode("utf-8")  # encodable, so it can be stored as JSON
+
+
+def test_an_unsafe_invalid_utf8_name_is_skipped_encodable() -> None:
+    data = make_tar_gz([TarEntry("/etc/\udcff", b"x")])
+    tree = extract_tar_gz(data)
+    assert [s.path for s in tree.skipped] == ["/etc/<U+DCFF>"]

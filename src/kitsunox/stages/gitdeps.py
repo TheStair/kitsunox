@@ -44,6 +44,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Final
 
+from kitsunox.core.guard import CORRELATE_UNANALYSED, PASS_THROUGH, error_text, unanalysed
 from kitsunox.core.models import (
     Candidate,
     Change,
@@ -273,7 +274,25 @@ def analyse(
     package's, or against `base` (the files at the commit the previous release pinned) as an
     update's; explained within the dependency. Then what the install code reaches, as evidence
     (`reaches`). Paths are relative to the dependency; `label` names it when its manifest has
-    no name."""
+    no name. An exception from the dependency's content (`core.guard`) is its finding
+    `correlate.unanalysed`, never the stage's failure."""
+    try:
+        return _analyse(files, commit, base, as_of=as_of, label=label)
+    except PASS_THROUGH:
+        raise
+    except Exception as exc:  # one package's content must not fail the stage
+        what = f"The install code of the git dependency `{label}` at {commit[:12]}"
+        return (unanalysed(CORRELATE_UNANALYSED, what, error_text(exc)),), ()
+
+
+def _analyse(
+    files: DependencyFiles,
+    commit: str,
+    base: tuple[DependencyFiles, str] | None,
+    *,
+    as_of: datetime,
+    label: str,
+) -> tuple[tuple[Finding, ...], tuple[Evidence, ...]]:
     snapshot = _snapshot(files, label, commit)
     before = _snapshot(base[0], label, base[1]) if base is not None else None
     base_files = base[0] if base is not None else None

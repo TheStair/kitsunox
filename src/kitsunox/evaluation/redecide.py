@@ -199,11 +199,15 @@ class Redecider:
 
 class Shift(Record):
     """Samples of one scope that a re-decision stops reporting (`dropped`) or starts reporting
-    (`added`), and how many of the dropped ones an OSV record covers, per label set id."""
+    (`added`), and how many of them an OSV record covers, per label set id."""
 
     dropped: int = 0
     added: int = 0
     dropped_osv: dict[str, int] = Field(default_factory=dict)
+    added_osv: dict[str, int] = Field(
+        default_factory=dict,
+        description="How many of the added ones an OSV record covers (`eval links`, W23).",
+    )
 
 
 class Redecision(Persisted):

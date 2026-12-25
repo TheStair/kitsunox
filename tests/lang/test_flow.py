@@ -104,3 +104,53 @@ def test_too_many_uses_count_as_a_write() -> None:
 def test_unfollowed_installer(files: dict[str, bytes], found: bool) -> None:
     code = {path: (data, "javascript") for path, data in files.items()}
     assert (unfollowed_installer(code) is not None) is found
+
+
+# Fix loop F5 (K-6): `accept` and the entry call into a defined function.
+
+HELPER = (
+    b"function save(f, d) { const t = f + '.tmp'; fs.writeFileSync(t, d); fs.renameSync(t, f) }\n"
+    b'function setup() { save(join(os.homedir(), ".claude"), d) }\n'
+    b'save(join(os.homedir(), ".claude", "x"), d)\n'
+)
+
+
+def _entries(files: dict[str, bytes], accept: object) -> Write | None:
+    code = {path: (data, "javascript") for path, data in files.items()}
+    seeds = {path: [m.span() for m in SEED.finditer(data)] for path, data in files.items()}
+    return reaches_write(code, seeds, accept=accept)  # type: ignore[arg-type]
+
+
+def test_entry_is_the_call_into_the_helper() -> None:
+    entries: list[tuple[str, int, int] | None] = []
+
+    def refuse(write: Write) -> bool:
+        entries.append(write.entry)
+        return False
+
+    found = _entries({"a.js": HELPER}, refuse)
+    calls = [HELPER.index(b"save(join"), HELPER.rindex(b"save(join")]
+    assert found is not None and found.text  # refused: the first write found
+    assert sorted({e[1] for e in entries if e is not None}) == calls
+    # a write in the seed's own code has no entry; without `accept` none is kept
+    direct = b'fs.writeFileSync(join(os.homedir(), ".claude", "x"), s)'
+    assert (hit := _entries({"a.js": direct}, lambda w: True)) is not None and hit.entry is None
+    assert (plain := flow({"a.js": HELPER})) is not None and plain.entry is None
+
+
+def test_giving_up_after_a_refused_write_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    # what wasn't followed may hold a write `accept` takes: the caller reads the file as before
+    import kitsunox.lang.flow as flow_module
+
+    refused: list[Write] = []
+
+    def refuse(write: Write) -> bool:
+        refused.append(write)
+        return False
+
+    monkeypatch.setattr(flow_module, "MAX_STEPS", 6)  # after two refused writes, work left
+    found = _entries({"a.js": HELPER}, refuse)
+    assert refused and found is not None and found.text == ""
+    monkeypatch.setattr(flow_module, "MAX_STEPS", 4000)  # finished: the first refused write
+    found = _entries({"a.js": HELPER}, lambda w: False)
+    assert found is not None and found.text

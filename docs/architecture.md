@@ -144,7 +144,15 @@ class Stage(Protocol):  # proposed: stages/ (Stage 1 is a function, stages/triag
 | 1 Metadata + intel | `Change` | OSV labels, the run's watchlist, packuments of added dependencies (since [0029](decisions/0029-intel-in-stage-1.md); `triage-snapshot.json`); each updated package's first release, from the packument Stage 0 recorded (`snapshot.json`, read from disk; gate 1's `young` route, step 4 W22) | Manifest and publish-info rules, then the intel rules (known malware, provenance, dependency reputation, revived-with-new-dependency). Gate 1 ([0030](decisions/0030-funnel-gates-and-audit-sample.md)): forward on a signal (MEDIUM+ or score ≥ 4, intel included) or Stage 1's routes (since W22 also `young`: an update of a package first released at most 7 days before it); emit `PackageBatch` per package per run ([stages/triage.md](stages/triage.md)) |
 | 2 Static | `PackageBatch` (all versions of one package in a run + base) | tarballs (every version + base) | Each distinct file content not in the base is analysed once (cached by content hash + rule versions across runs); findings are attributed to the first version containing them. Entropy, blob, URL/IP and keyword rules |
 | 3 AST | `Candidate` | nothing new | tree-sitter parse of changed JS/TS; per-file capability sets; **capability delta** findings |
-| 4 Correlate | every triaged `Candidate` (Stages 2-3's version where they ran) | repo refs + archive at `gitHead`/tag; with `GITHUB_TOKEN`, repository facts for clean comparisons and the previous release's commit against the release's (REST API); packuments of packages loaded without being declared | Tarball-vs-repo diff, undeclared-and-missing, follow-ons, git dependencies, score; report on MEDIUM+ or score ≥ `REPORT_SCORE` ([stages/correlate.md](stages/correlate.md)) |
+| 4 Correlate | every triaged `Candidate` (Stages 2-3's version where they ran) | repo refs + archive at `gitHead`/tag; with `GITHUB_TOKEN`, repository facts for clean comparisons and the previous release's commit against the release's (REST API); packuments of packages loaded without being declared | Tarball-vs-repo diff, undeclared-and-missing, follow-ons, git dependencies, campaign links (step 4 W23), score; report on MEDIUM+ or score ≥ `REPORT_SCORE` ([stages/correlate.md](stages/correlate.md)) |
+
+**The link store** (`data/links.sqlite`, step 4 W23, [decision 0037](decisions/0037-campaign-links.md))
+is the one store three stages share: Stage 1 writes releases and account keys, Stage 3 role
+files with code and endpoint keys, Stage 4 the seeds (our `malicious` verdicts, from the
+verdict log) and reads the links in its campaign pass. Tables `release`, `key`, `link_key`,
+`file`, `code_key`, `endpoint_key`, `seed`; retention 90 days by first sight (seeds' releases
+kept); each writer runs under the data-directory lock, and a store that can't be read or
+written costs links, never a stage.
 | Report | final candidates + ledger | n/a | `report.json` (canonical) → per-candidate Markdown + `index.md`; the cross-run review queue and a daily summary per UTC day, pushed to a private reports repository ([0026](decisions/0026-daily-summaries-in-a-private-reports-repository.md)). The queue, the daily summary, the notifications and the viewer count **review items** (`reporting/items.py`, [0036](decisions/0036-review-item-unit.md)): one package's releases of a UTC day, a follow-on with its parent, and one repository's releases that day with identical deciding evidence |
 
 ### Decision records
@@ -164,7 +172,7 @@ when unset, so a decision written before them reads and writes byte for byte as 
 | `score` | The score of the findings so far: on a gate's decision (Stages 1-3) the score the gate saw, on Stage 4's its score |
 | `audit` | On a drop: the audit rate (π) enforce mode would use, set only when the version's draw is below it (enforce would carry the drop on). Undrawn drops leave it out; their π is the run's `AUDIT_RATES` (`correlate.json`, `funnel.gates`) |
 | `entered` | Stage 4 only: how enforce mode would let the version in (`gates`, `git-dependency`, `follow-on`, `audit`); None when a gate would stop it, and then `code` is that gate's |
-| `via` | Stage 4 only, on a reported version: how enforce mode would reach the report (`funnel`, `follow-on`, `audit`: only an audit draw, if any, would) |
+| `via` | Stage 4 only, on a reported version: how enforce mode would reach the report (`funnel`, `follow-on`, `audit`: only an audit draw, if any, would). With `entered` and the run's mode, `funnel.report_count` tells an audit draw (counted apart from M1/M2) from a shadow-mode gate loss (counted; decision 0036 addendum 2026-12-23) |
 | `compare` | Stage 4 only: the repository comparison's outcome for a version it wanted compared (`ok`, `none:<reason>`, `over-budget`, `network`) |
 | `would_compare` | Stage 4 only: enforce mode would compare it (entered through the gates with a signal, or one of the run's first `MAX_AUDIT_COMPARISONS` audits) |
 

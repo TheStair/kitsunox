@@ -23,11 +23,13 @@ hash like Stage 2's.
 
 from __future__ import annotations
 
+import bisect
+import posixpath
 import re
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from enum import StrEnum
-from functools import cache
+from functools import cache, lru_cache
 from typing import Final
 
 import tree_sitter as ts
@@ -36,20 +38,26 @@ import tree_sitter_typescript as tsts
 
 from kitsunox.core.models import Record
 from kitsunox.lang.at_load import commands, identity_reads, network_calls, run_commands
+from kitsunox.lang.cursor import MAX_QUERY_DEPTH, cursor, joint_matches, parsed, too_deep
 from kitsunox.lang.fold import (
     BROWSER_GLOBALS,
     CANONICAL_NAMES,
     FUNCTION_NODES,
     MAX_FOLD_DEPTH,
+    MAX_FOLD_WORK,
     NODE_GLOBALS,
     Fold,
     Folder,
+    concat,
     has_hiding_escape,
+    plus_terms,
     reached,
     unparenthesized,
 )
 from kitsunox.lang.fold import fold_string as fold_string
+from kitsunox.lang.memo import file_scope
 from kitsunox.lang.payloads import payloads
+from kitsunox.lang.work import Work
 
 # Bump whenever extraction changes: it keys the on-disk cache (`stages/ast.py`).
 # 2: `eval`, `Function(...)` and `new Function(...)` whose every argument is a short constant
@@ -100,7 +108,106 @@ from kitsunox.lang.payloads import payloads
 #    server lists, hook files, `ANTHROPIC_BASE_URL`; `agent_writes`, `lang.agent_writes`).
 # 18 (step 4 W21c): the paths a file runs as a program or copies elsewhere (`program_uses`,
 #    `lang.programs`).
-EXTRACTOR_VERSION: Final = 18
+# 19 (step 4 review fixes): folds are linear (a long `+` chain was quadratic, and a chain that
+#    didn't fold was refolded from each inner `+`); a file nested deeper than tree-sitter's
+#    queries can follow (`lang.cursor.MAX_QUERY_DEPTH`) is not parsed.
+# 20 (ultrareview of #7, 2026-12-23): a `let`, `const` or `class` names another variable
+#    only in its own block (a `{ ... }`, a `switch`'s cases, a `for` loop's own); v12-v19
+#    counted one in any nested block for the whole function, so a dead `if (0) { let F; }`
+#    hid every call of an outer Function-constructor variable `F` in it. A `var` and a
+#    parameter still shadow function-wide.
+# 21 (fix loop F1, 2026-12-24): no exception from a file's content escapes (a decimal literal
+#    over 4,300 digits, a 3,000-term `+` a runner is given, a nested `+`, `(`, `&&` or call
+#    thousands deep): each reader is linear or depth-bounded, and a file the extractor still
+#    can't read whole says why (`FileCapabilities.unread`: an error, a tree too deep, the
+#    fold budget `MAX_FOLD_WORK` spent), which Stage 3 reports (`code.unanalysed`); const
+#    aliases are found in one pass, a split's pieces by binary search, `String.fromCharCode`
+#    reads numbers as JavaScript does (legacy octal `0143`, rounding past 2**53).
+# 22 (fix loop F2, 2026-12-24): the walks of code-running calls' arguments (`decoded_payloads`)
+#    and of runner and copy calls' paths (`program_uses`) read what a name holds once per value,
+#    and each has a budget of nodes (`lang.work.Work`: 2 M, or twice the file's bytes); a file
+#    over it says so (`WORK_UNREAD`). `remote_evals` tries all written paths at once at each
+#    load site, and `agent_writes` maps offsets to bytes in one pass. Ordinary files read the
+#    same.
+# 23 (fix loop F3, 2026-12-24): the flows (`remote_evals`, `exfils`) read a call's object and
+#    a sink's receiver by what its name holds (`lang.taint._Names`: a module alias, a request
+#    or socket a network call returned, a destructured or imported network function), count
+#    DNS queries and calls into network modules, take a secret destructured from
+#    `process.env`, follow a secret under an authorization-like key unless it is in a headers
+#    object, skip a DNS query whose whole name is the secret or identity read, and choose the
+#    sources past `MAX_SOURCES` by kind, load and both ends of the file, not by position.
+# 24 (fix loop F4, 2026-12-24): a sink or runner reached other than by its written name
+#    (`lang.callee`: `(0, eval)`, `global["eval"]`, `[].constructor.constructor`, an alias,
+#    a renamed destructured key) counts for `decoded_payloads` and `program_uses`; a sink's
+#    parameter is followed to its function's call sites, and base64 joined from short chunks
+#    (`[...].join("")`, a `+` chain) is read as one literal; `program_uses` reads
+#    `process.cwd()` as the package's directory; `run_commands` gives a variable only the
+#    values of its own scope (`testbud`'s message given to a `t` of another function was read
+#    as a wrapper's command) and follows a method wrapper's calls (`shell.run(cmd)`).
+# 25 (fix loop F5, 2026-12-24): `agent_writes` reads more home expressions
+#    (`require("os").homedir()`, `os.homedir() + "/.claude/..."`, `process.env.HOME + ...`,
+#    a variable given one), a settings name in two pieces (`"settings" + ".json"`), and an
+#    `ANTHROPIC_BASE_URL` set from a variable the file declares with a string; an environment
+#    `ANTHROPIC_BASE_URL` on this machine (`http://127.0.0.1:...`, `localhost`) is not a
+#    target; a write through a function the file defines (an atomic-write helper) runs at
+#    load only when the call that handed it the path does (`lang.flow.Write.entry`).
+# 26 (fix loop F7, 2026-12-24): `local_loads` reads `path.join(__dirname, ...)`,
+#    `path.resolve(__dirname, ...)`, `__dirname + "/x"` and `` `${__dirname}/x` `` as `./x`, and
+#    a `createRequire(...)` result as `require` (`lang.fold.Folder.canonical`); it keeps
+#    `MAX_LOCAL_LOAD_CHARS` of specifiers, not 256, and a file over that is unread
+#    (`LOADS_UNREAD`); past the folded-string caps (256 strings, 64 KiB, 4,096 characters a
+#    value, and the first and last 10,000 roots) the parts of folded values around an
+#    indicator's word (`INDICATOR_ANCHORS`) are kept as excerpts, at most `MAX_FOLDED_EXCERPTS`
+#    (more: `EXCERPTS_UNREAD`); each folded string keeps the source text around it
+#    (`FoldedString.before`, `.after`); and Stage 3 parses more files run as code under another
+#    name (`ecosystems.npm.code_files`: binary-looking content without a binary format,
+#    `node < x`, `cat x | node`, `sh -c`, `.JSON`, `p#1`).
+# 27 (review round 1 of the fix loop, 2026-12-24): a runner's named command keeps the file's
+#    values of its name when its wrapper is handed on (`setTimeout(run, 0, c)`, `.forEach(run)`,
+#    `run.call`, an inline callback; `at_load._Scopes`), and a parameter's default value is one
+#    of its values; a function handed on by name runs when the call it is given runs (and in a
+#    page when it is made a handler), as an inline one did (`at_load._Reach`); a name keeps a
+#    client's value past its first eight and is read through 64 names (`_Bindings`); a secret
+#    sent only as an authorization header is kept as such (`Exfil.header`), a held, spread,
+#    returned or `Object.assign` header object is a header, and a later options object that
+#    may redirect a call starts its `destination` (`lang.taint`); a loopback base URL must end
+#    its authority at the host (`agent_writes.LOOPBACK`); the readers are linear on the
+#    review's crafted inputs (`_Names` memoised, payload walks hold counts, call-site
+#    arguments found once, `_RENAMED` anchored, `_Scopes` grouped).
+# 28 (review round 2 of the fix loop, 2026-12-24): an authorization object is a header by its
+#    uses only, and the options' own keys are summarised in `destination` (`lang.taint`); the
+#    taint word index holds the file's offsets (a file starting with blank lines lost its
+#    flows); a wrapper stored in an object or on a member is followed by its method calls, a
+#    function's mentions are its identifiers, found per name (`at_load._Mentions`), and in a
+#    page any mention that runs reaches it, a wrapping call's not; bindings past the cap are
+#    tested cheaply and a name past it reads as any client; payload walks share held walks;
+#    a loopback base URL is the whole value; `ExportReach` reads a self-load only from a load
+#    built from the file's own name; ELF roles read the entry point.
+# 29 (review round 3 of the fix loop, 2026-12-24): a header object stays a header only while
+#    no use reads a member of it, merges it or puts it anywhere not known to send nothing,
+#    `setHeaders` counts only when the file defines none, and a name or a returning helper is
+#    followed two deep; a call's options are read by its own arguments (a body is never
+#    options, a host key counts only for Node's `request`/`get` and a socket, a named or bound
+#    callback is skipped, `agent: false` is plain), counted from the word index
+#    (`lang.taint`); a wrapping call counts only in a page and from its library, mentions are
+#    found at ASCII word edges, resolved once per name, read lazily past `MAX_MENTIONS`, a
+#    page's function kept in an exported object or name doesn't run, and a method is handed
+#    on only by a read of its own holder (`at_load`); a loopback port must hold a port
+#    (`agent_writes`); `ExportReach` shares one `Folder`, keeps the strings a `const` gives a
+#    load and reads a chosen path by each of its strings.
+# 30 (2026-12-25, regressions the fix loop's measurement found): `??=`, `||=`, `&&=` and the
+#    compound assignments to a member of a header object (or to its name) are read like `=`,
+#    so they keep it a header; the eval sink of a remote-eval flow is the global `eval` only
+#    (`eval`, `(0, eval)`, `globalThis.eval`, `window["eval"]`, a name given one of those),
+#    never a method `eval` of another object, with `Function` and `vm`'s runners by name as
+#    before; a URL's query parameters (`url.searchParams.get(...)`, `new
+#    URLSearchParams(...)`) are no network request (`lang.taint`).
+# 31 (2026-12-25, review of v30): the global `eval` is also read through a name the file gives
+#    the global object (`const g = globalThis`, a function's parameter it is handed), a chain
+#    or choice of its names (`window.top`, `typeof window < "u" ? window : global`) and an
+#    object holding it under the key `eval` (`{ eval }`); what the file itself puts under
+#    `searchParams` or `URLSearchParams` (a client) keeps its network words (`lang.taint`).
+EXTRACTOR_VERSION: Final = 31
 
 
 class Extractor:
@@ -120,11 +227,42 @@ MAX_COMMANDS: Final = 50  # commands run at load kept per file (distinct texts)
 MAX_FOLDED_STRINGS: Final = 256  # folded strings kept per file (distinct values, in order)
 MAX_FOLDED_CHARS: Final = 4096  # of each folded value kept
 MAX_FOLDED_TOTAL: Final = 64 * 1024  # characters of folded values kept per file
-MAX_FOLD_ROOTS: Final = 20_000  # expressions tried as folds per file
-MAX_LOCAL_LOADS: Final = 256  # relative specifiers kept per file (distinct, in source order)
+MAX_FOLD_ROOTS: Final = 20_000  # expressions tried as folds per file (its first and last half)
+# Past the caps above (fix loop F7, review of #6, R6-8): the parts of folded values around a
+# word an indicator needs (`INDICATOR_ANCHORS`), each `EXCERPT_RADIUS` characters either side,
+# at most `MAX_FOLDED_EXCERPTS` a file; past that the file is not read whole
+# (`EXCERPTS_UNREAD`).
+MAX_FOLDED_EXCERPTS: Final = 256
+EXCERPT_RADIUS: Final = 256
+CONTEXT_CHARS: Final = 160  # of the source before and after a folded string kept with it
+# Words without which no indicator `code.folded-indicator` reads can match (`rules.folded`:
+# `static.exfil-endpoint`, `static.webhook-placeholder`, `static.hardcoded-ip`,
+# `static.sensitive-path`, `child_process`); `tests/rules/test_folded_caps.py` checks every
+# pattern's examples against it. Case-insensitive: a superset of each pattern's own case.
+INDICATOR_ANCHORS: Final = re.compile(
+    r"://\d|child_process|discord|slack\.com|telegram|paste(?:bin|\.ee)|hastebin"
+    r"|webhook\.site|requestbin|pipedream|\.oast\.|oastify|burpcollaborator|interact\.sh"
+    r"|ngrok|trycloudflare|serveo|npmrc|\.ssh|aws/credentials|git-credentials|_history"
+    r"|docker/config|kube/config|Login Data|Local State|gcloud|exodus|electrum|Keychains"
+    r"|/etc/shadow",
+    re.IGNORECASE,
+)
+# Characters of relative specifiers kept per file (distinct, in source order). Until fix loop F7
+# (review of #6, R6-9) at most 256 specifiers were kept, so 256 dead `require("./jN")` before
+# the payload's load hid it; a file whose loads are over this is not read whole
+# (`LOADS_UNREAD`): an icon package's index of 10,000 re-exports is about 200 KB of them.
+MAX_LOCAL_LOAD_CHARS: Final = 1024 * 1024
 MAX_PAYLOAD_CHARS: Final = 4096  # of each decoded payload's text kept
 MAX_RUN_COMMANDS: Final = 64  # command texts kept per file (distinct, in source order)
 MAX_PROGRAM_USES: Final = 64  # calls running or copying a named path kept per file
+TOO_DEEP_UNREAD: Final = f"nested deeper than {MAX_QUERY_DEPTH:,} levels"
+FOLD_BUDGET_UNREAD: Final = "its folded strings are over the fold budget"
+WORK_UNREAD: Final = "its calls' arguments are over the reading budget"
+EXCERPTS_UNREAD: Final = (
+    f"over {MAX_FOLDED_EXCERPTS} parts of its folded strings name a service, an IP URL, a"
+    " credential store or child_process"
+)
+LOADS_UNREAD: Final = f"its relative loads are over {MAX_LOCAL_LOAD_CHARS:,} characters"
 
 
 class Capability(StrEnum):
@@ -177,6 +315,13 @@ class FoldedString(Record):
     line: int
     snippet: str
     verbatim: tuple[tuple[int, int], ...] = ()
+    # Fix loop F7 (review of #6): the source text right before and after the expression that
+    # builds it (at most CONTEXT_CHARS each; R6-22: a rule reading the string as if written
+    # plainly sees what is around it), and, for an excerpt of a value past the caps (R6-8),
+    # where in the whole value `value` starts.
+    before: str = ""
+    after: str = ""
+    offset: int = 0
 
 
 class DecodedPayload(Record):
@@ -235,7 +380,10 @@ class Exfil(Record):
     name a credential store; `source_snippet` is the read with what its named path holds),
     the call that sends it (`sink`, with its line and code), what that call is told
     (`destination`: its first argument, folded when it is a constant) and whether the call
-    runs when the file is loaded."""
+    runs when the file is loaded. `header` (review round 1 of the fix loop): the secret
+    reaches the call only as an authorization header (`lang.taint`), which `code.load-exfil`
+    counts only to a destination Stage 2 rates; since then `destination` starts with a later
+    options object that may change where the call goes (`https.request(url, { hostname })`)."""
 
     source: str
     source_line: int
@@ -245,6 +393,7 @@ class Exfil(Record):
     snippet: str
     destination: str
     at_load: bool
+    header: bool = False
 
 
 class AgentWrite(Record):
@@ -274,6 +423,12 @@ class FileCapabilities(Record):
     language: str
     parse_errors: bool
     uses: tuple[Use, ...]
+    # Why the file was not read whole ("" when it was; extractor v21): the analysis raised
+    # (`stages.ast.CapabilityCache`, the error's type and message), the tree nests deeper than
+    # `MAX_QUERY_DEPTH`, or the folds spent their budget (`lang.fold.MAX_FOLD_WORK`). Such a
+    # file also has `parse_errors`. A file over `MAX_SOURCE_BYTES` is not read either and has
+    # only `parse_errors`: Stage 2's `static.oversized-source` reports it.
+    unread: str = ""
     # Each package once, at its most direct load: at module load, else deferred, else guarded.
     packages: tuple[PackageLoad, ...] = ()
     # Calls reading the machine's identity (`os.hostname()`, `os.userInfo()`,
@@ -292,7 +447,7 @@ class FileCapabilities(Record):
     # `import ... from "./x"`, `export ... from "./x"`, through the same folds and `require`
     # aliases as package loads; type-only imports and imports with import attributes (data:
     # `with { type: "text" }`) left out. Each distinct value once, in
-    # source order, at most MAX_LOCAL_LOADS. Stage 3 parses the package files they name
+    # source order, at most MAX_LOCAL_LOAD_CHARS. Stage 3 parses the package files they name
     # whatever their extension (an ecosystem's `CodeFiles`).
     local_loads: tuple[str, ...] = ()
     # Text decoded from a literal and handed to a call that runs it (step 4 W20a), in source
@@ -445,7 +600,7 @@ _QUERY: Final = f"""
 (template_string (escape_sequence)) @fold
 (template_string (template_substitution)) @fold
 (binary_expression left: [(string) (template_string)]) @fold
-(binary_expression right: [(string) (template_string)]) @fold
+(binary_expression) @plus
 ((call_expression function: (member_expression property: (property_identifier) @fold_method))
   @fold
  (#any-of? @fold_method "join" "fromCharCode" "toString"))
@@ -498,20 +653,448 @@ def local_paths(content: bytes, language: str) -> tuple[str, ...]:
     """The package files `content` names to load or run, relative to its own directory
     (`./lib/x.js`, `../y`), in source order, each once. Only constant paths count; a
     `path.join(__dirname, "lib", "x.js")` is `./lib/x.js`."""
+    return tuple(s for s in load_specifiers(content, language) if s.startswith("."))
+
+
+def load_specifiers(content: bytes, language: str) -> tuple[str, ...]:
+    """`local_paths` and the constant bare specifiers `content` loads (`"kx/bin/x.js"`,
+    `"lodash"`; review round 2 of the fix loop: a package loads its own files by its name
+    too, as `node_modules/kx` resolves during its own install)."""
     if len(content) > MAX_SOURCE_BYTES:
         return ()
     parser, _ = _parser(language)
     found: dict[str, None] = {}
-    matches = ts.QueryCursor(_local_query(language)).matches(parser.parse(content).root_node)
+    matches = cursor(_local_query(language)).matches(parsed(parser, content).root_node)
     for _, match in sorted(matches, key=lambda m: _first_byte(m[1])):
         if "join" in match:
             arguments = match["join"][0].child_by_field_name("arguments")
             rest = [fold_string(a) for a in (arguments.named_children[1:] if arguments else [])]
             if rest and all(r is not None for r in rest):
                 found.setdefault("./" + "/".join(r or "" for r in rest), None)
-        elif (value := fold_string(match["arg"][0])) is not None and value.startswith("."):
-            found.setdefault(value, None)
+        elif (value := fold_string(match["arg"][0])) is not None and value:
+            if not value.startswith("/"):
+                found.setdefault(value, None)
     return tuple(found)
+
+
+# Mentions of a function's name that can't call it (`ExportReach`): a comment, or a string's
+# text (a module-scoped function is no global, so only `eval`, which `_self_reaching` rules out,
+# could run a string naming it).
+_INERT_TYPES: Final = frozenset({"comment", "string_fragment", "regex_pattern"})
+_FUNCTION_TYPES: Final = frozenset(
+    {
+        "function_declaration",
+        "generator_function_declaration",
+        "function_expression",
+        "generator_function",
+        "arrow_function",
+        "method_definition",
+    }
+)
+_CLASS_TYPES: Final = frozenset({"class_declaration", "class", "class_body"})
+# `ExportReach`'s bounds, past which every offset is reached (counted, as before K-3): a loaded
+# file over 1 MiB, nested deeper than 1,000 levels (each `Node.parent` walks from the root),
+# or with more than 2,000 mentions of the function's names to read.
+MAX_REACH_BYTES: Final = 1024 * 1024
+MAX_REACH_DEPTH: Final = 1_000
+MAX_REACH_MENTIONS: Final = 2_000
+
+
+class ExportReach:
+    """Which code of a module that install code loads the calls of its exports can reach
+    (fix loop F8, K-3; `npm.install-download`'s `called_into`). Code at an offset is out of
+    reach of the exports `called` only when it is inside a top-level function (a function
+    declaration, a `const` function, `exports.K = function`, a method or value of the
+    `module.exports = {...}` object) that is exported under none of `called` and whose name
+    the rest of the file mentions only where it exports it (`exports.K = f`, `{ f }`,
+    `{ K: f }`, `export { f as K }`): no other code of the file can call it then. Anything
+    else is reached: top-level code (it runs at load), a class, a callback, an IIFE, a
+    file past `MAX_REACH_BYTES`, `MAX_REACH_DEPTH` or `MAX_REACH_MENTIONS`, one not parsed
+    cleanly, and a file that can reach its own exports by a computed name (`eval`,
+    `Function`, `this`, `module`, `exports` read rather than assigned, `require.cache`; since
+    review round 1 of the fix loop also `__filename`, `import.meta` and a `require(...)` or
+    `import(...)` of a path built at run time, any of which may load the file itself).
+    `reached` is memoised by the enclosing top-level function and `called` (every site in
+    one function has one answer; review round 1: 2,000 npx sites rescanned the file each)."""
+
+    def __init__(self, content: bytes, language: str) -> None:
+        self.content = content
+        self.root: ts.Node | None = None
+        self._memo: dict[tuple[int, int, frozenset[str]], bool] = {}
+        # Review round 3 of the fix loop: the strings a `const` gives a load (`const me =
+        # "./x.js"; require(me)`), which the caller resolves as it does literal loads.
+        self.held: list[str] = []
+        if len(content) > MAX_REACH_BYTES:
+            return
+        parser, _ = _parser(language)
+        root = parsed(parser, content).root_node
+        if root.has_error or too_deep(root, MAX_REACH_DEPTH) or _self_reaching(root, self.held):
+            return
+        self.root = root
+
+    def reached(self, offset: int, called: frozenset[str]) -> bool:
+        """Whether the code at byte `offset` may run when the exports `called` are called."""
+        if self.root is None:
+            return True
+        node: ts.Node | None = self.root.descendant_for_byte_range(offset, offset)
+        outer = None
+        while node is not None:  # at most `MAX_REACH_DEPTH` parents
+            if node.type in _CLASS_TYPES:
+                return True
+            if node.type in _FUNCTION_TYPES:
+                outer = node
+            node = node.parent
+        if outer is None:
+            return True
+        key = (outer.start_byte, outer.end_byte, called)
+        if key not in self._memo:
+            self._memo[key] = self._outer_reached(outer, called)
+        return self._memo[key]
+
+    def _outer_reached(self, outer: ts.Node, called: frozenset[str]) -> bool:
+        site = _definition(outer)
+        if site is None or self.root is None:
+            return True
+        names, exported, skip = site
+        seen = 0
+        for name in names:
+            word = re.compile(rb"(?<![\w$])" + re.escape(name.encode()) + rb"(?![\w$])")
+            for match in word.finditer(self.content):
+                if outer.start_byte <= match.start() < outer.end_byte or match.start() in skip:
+                    continue
+                seen += 1
+                if seen > MAX_REACH_MENTIONS:
+                    return True
+                at = self.root.descendant_for_byte_range(match.start(), match.end())
+                if at is not None and at.type in _INERT_TYPES:
+                    continue
+                key = _export_position(at) if at is not None else None
+                if key is None:
+                    return True  # a use that may call it
+                if key:
+                    exported.add(key)
+        return bool(exported & called)
+
+
+def _self_reaching(root: ts.Node, held: list[str] | None = None) -> bool:
+    """Whether the module may call its own code by a name built at run time or hand its
+    exports around: `eval` or `Function` named at all, `this` other than `this.name`, a `with`
+    block, `require.cache`/`require.main`, or `exports` / `module` other than assigned to
+    (`exports =`, `exports.K =`, `module.exports =`, `module.exports.K =`). Walked without
+    recursion, each node's ancestors kept on a stack (`Node.parent` walks from the root)."""
+    walker = root.walk()
+    stack = [root]
+    loads = _Loads(held if held is not None else [])
+    while True:
+        if _reaches_self(stack, loads):
+            return True
+        if walker.goto_first_child():
+            stack.append(walker.node or root)
+            continue
+        while not walker.goto_next_sibling():
+            if not walker.goto_parent():
+                return False
+            stack.pop()
+        stack[-1] = walker.node or root
+
+
+class _Loads:
+    """What `_self_reaching` shares over one file (review round 3 of the fix loop): one
+    `Folder` (round 2 made one per `require(x)`, so each rebuilt the program's declarations:
+    quadratic), and the strings held by names that loads are given (`held`)."""
+
+    def __init__(self, held: list[str]) -> None:
+        self.folder = Folder()
+        self.held = held
+
+
+def _reaches_self(stack: Sequence[ts.Node], loads: _Loads | None = None) -> bool:
+    """`_self_reaching` for the last node of `stack` (its ancestors before it)."""
+    node = stack[-1]
+    parent = stack[-2] if len(stack) > 1 else None
+    if node.type == "with_statement":
+        return True
+    if node.type == "this":
+        return not _member_of(node, parent)
+    if node.type == "import":
+        return (
+            parent is not None
+            and parent.type == "call_expression"
+            and _computed_load(parent, loads or _Loads([]))
+        )
+    if node.type != "identifier":
+        return False
+    if node.text in (b"eval", b"Function"):
+        return True
+    if node.text == b"require":
+        if parent is not None and parent.type == "call_expression":
+            return _computed_load(parent, loads or _Loads([]))
+        return (
+            _member_of(node, parent)
+            and parent is not None
+            and _name_text(parent.child_by_field_name("property")) in ("cache", "main")
+        )
+    if node.text == b"exports":
+        return not _assigned(node, parent, stack[-3] if len(stack) > 2 else None)
+    if node.text == b"module":
+        if not (_member_of(node, parent) and parent is not None and _is_exports(parent)):
+            return True
+        above = stack[-3] if len(stack) > 2 else None
+        return not _assigned(parent, above, stack[-4] if len(stack) > 3 else None)
+    return False
+
+
+# A path that names a data file, not a module (review round 2: `require("./locales/" + l +
+# ".json")` loads no code of the module).
+_DATA_SUFFIX: Final = re.compile(
+    r"\.(?:json|json5|node|css|txt|md|html?|ya?ml|toml|wasm|png|svg|csv)$", re.IGNORECASE
+)
+_OWN_PLACE_NODES: Final = frozenset({"meta_property"})
+# A path chosen among several (review round 3): any choice may name the module itself, so
+# each string must name a data file.
+_CHOICES: Final = frozenset({"array", "ternary_expression", "subscript_expression", "object"})
+_CHOOSING: Final = frozenset({"||", "&&", "??"})
+
+
+def _computed_load(call: ts.Node, loads: _Loads) -> bool:
+    """Whether a `require(...)` or `import(...)` may load the module itself by a path built at
+    run time (review round 1 of the fix loop: `require(path.join(__dirname, name))`). Review
+    round 2: not one string, a template without substitutions, a `const` bound to one, or a
+    path whose last literal piece names a data file (`_DATA_SUFFIX`: the ESM `__dirname`
+    shim's `require(path.join(__dirname, "../package.json"))`, `` require(`./locales/${l}.json`)
+    ``); always a path built from the file's own name (`__filename`, `import.meta`), which no
+    longer counts elsewhere (`path.basename(__filename)`, `fileURLToPath(import.meta.url)`).
+    Review round 3: a `const`'s string is kept in `loads.held` for the caller to resolve as a
+    literal load (`const me = "./x.js"; require(me)` loads the file itself), and a path
+    chosen among several (an array, a ternary, `||`, a subscript) is a data file's only when
+    each of its strings names one (`process.env.CFG || "./cfg.json"`), not by its last piece
+    (`d ? "./x.js" : "./x.json"`)."""
+    arguments = call.child_by_field_name("arguments")
+    given = [c for c in arguments.named_children if c.type != "comment"] if arguments else []
+    if not given:
+        return False
+    first = given[0]
+    if first.type == "identifier":
+        bound = loads.folder.binding(first)
+        if bound is None:
+            return True
+        first = bound
+    if first.type == "string":
+        loads.held.append(_string_value(first))
+        return False
+    if first.type == "template_string" and not first.named_children:
+        return False
+    last = ""
+    choice = False
+    ends: list[str] = []  # each string's or template's last piece
+    stack = [first]
+    for _ in range(MAX_REACH_DEPTH * 4):
+        if not stack:
+            break
+        node = stack.pop()
+        if node.type in _OWN_PLACE_NODES or (
+            node.type == "identifier" and node.text == b"__filename"
+        ):
+            return True
+        if node.type in _CHOICES or (
+            node.type == "binary_expression"
+            and _name_text(node.child_by_field_name("operator")) in _CHOOSING
+        ):
+            choice = True
+        if node.type in ("string", "template_string"):
+            pieces = [c for c in node.named_children if c.type == "string_fragment"]
+            ends.append((pieces[-1].text or b"").decode("utf-8", "replace") if pieces else "")
+        if node.type == "string_fragment":
+            last = (node.text or b"").decode("utf-8", "replace")  # in source order
+        stack.extend(reversed(node.children))
+    else:
+        return True
+    if choice:  # any choice may name the module: every string must name a data file
+        return not ends or not all(_DATA_SUFFIX.search(end) for end in ends)
+    return not _DATA_SUFFIX.search(last)
+
+
+def _string_value(node: ts.Node) -> str:
+    """A string literal's text (its fragments; escapes left as written)."""
+    return "".join(
+        (c.text or b"").decode("utf-8", "replace")
+        for c in node.named_children
+        if c.type in ("string_fragment", "escape_sequence")
+    )
+
+
+def _member_of(node: ts.Node, parent: ts.Node | None) -> bool:
+    return (
+        parent is not None
+        and parent.type == "member_expression"
+        and parent.child_by_field_name("object") == node
+    )
+
+
+def _assigned(node: ts.Node, parent: ts.Node | None, above: ts.Node | None) -> bool:
+    """`node` (`exports`, `module.exports`; `parent`, `above`: its parent and grandparent)
+    assigned to, itself or a property of it."""
+    if parent is not None and _member_of(node, parent):
+        node, parent = parent, above
+    return (
+        parent is not None
+        and parent.type == "assignment_expression"
+        and parent.child_by_field_name("left") == node
+    )
+
+
+def _name_text(node: ts.Node | None) -> str | None:
+    return node.text.decode("utf-8", "replace") if node is not None and node.text else None
+
+
+def _top_statement(node: ts.Node) -> bool:
+    """Whether `node` (an assignment, perhaps chained) is a statement of the program."""
+    parent = node.parent
+    while parent is not None and parent.type == "assignment_expression":
+        parent = parent.parent
+    return (
+        parent is not None
+        and parent.type == "expression_statement"
+        and parent.parent is not None
+        and parent.parent.type == "program"
+    )
+
+
+def _is_exports(node: ts.Node | None) -> bool:
+    """`exports` or `module.exports`."""
+    if node is None:
+        return False
+    if node.type == "identifier":
+        return node.text == b"exports"
+    if node.type == "member_expression":
+        target, prop = node.child_by_field_name("object"), node.child_by_field_name("property")
+        return (
+            target is not None
+            and target.type == "identifier"
+            and target.text == b"module"
+            and prop is not None
+            and prop.text == b"exports"
+        )
+    return False
+
+
+def _exports_key(left: ts.Node | None) -> ts.Node | None:
+    """The `K` of `exports.K` / `module.exports.K`."""
+    if left is None or left.type != "member_expression":
+        return None
+    prop = left.child_by_field_name("property")
+    if not _is_exports(left.child_by_field_name("object")) or prop is None:
+        return None
+    return prop if prop.type == "property_identifier" else None
+
+
+def _exports_object(node: ts.Node | None) -> bool:
+    """Whether `node` is the object of a top-level `module.exports = {...}`."""
+    parent = node.parent if node is not None else None
+    return (
+        node is not None
+        and node.type == "object"
+        and parent is not None
+        and parent.type == "assignment_expression"
+        and parent.child_by_field_name("right") == node
+        and _is_exports(parent.child_by_field_name("left"))
+        and _top_statement(parent)
+    )
+
+
+def _property_key(node: ts.Node | None) -> ts.Node | None:
+    """A pair's or method's key, when it is a plain name."""
+    key = node.child_by_field_name("key" if node.type == "pair" else "name") if node else None
+    return key if key is not None and key.type == "property_identifier" else None
+
+
+def _definition(function: ts.Node) -> tuple[set[str], set[str], set[int]] | None:
+    """A top-level function's names (what the file may call it by), the keys it is exported
+    under, and where its names are defined (offsets `ExportReach` skips); None when it is no
+    top-level function of a shape read here."""
+    parent = function.parent
+    if parent is None:
+        return None
+    top = parent.parent
+    exported = top is not None and top.type == "program" and parent.type == "export_statement"
+    if function.type in ("function_declaration", "generator_function_declaration"):
+        name = function.child_by_field_name("name")
+        text = _name_text(name)
+        if text is None or not (parent.type == "program" or exported) or name is None:
+            return None
+        return {text}, ({text} if exported else set()), {name.start_byte}
+    if parent.type == "variable_declarator" and parent.child_by_field_name("value") == function:
+        name = parent.child_by_field_name("name")
+        declaration = parent.parent
+        outer = declaration.parent if declaration is not None else None
+        text = _name_text(name) if name is not None and name.type == "identifier" else None
+        if text is None or name is None or outer is None:
+            return None
+        on_top = outer.type == "program"
+        export = outer.type == "export_statement" and outer.parent is not None
+        if not on_top and not (
+            export and outer.parent is not None and outer.parent.type == "program"
+        ):
+            return None
+        return {text}, ({text} if export else set()), {name.start_byte}
+    if parent.type == "assignment_expression" and parent.child_by_field_name("right") == function:
+        key = _exports_key(parent.child_by_field_name("left"))
+        text = _name_text(key)
+        if key is None or text is None or not _top_statement(parent):
+            return None
+        return {text}, {text}, {key.start_byte}
+    holder = parent if function.type == "method_definition" else None
+    if parent.type == "pair" and parent.child_by_field_name("value") == function:
+        holder = parent
+    if holder is not None and _exports_object(holder.parent):
+        key = _property_key(holder)
+        text = _name_text(key)
+        if key is None or text is None:
+            return None
+        return {text}, {text}, {key.start_byte}
+    return None
+
+
+def _export_position(node: ts.Node) -> str | None:
+    """What a mention of a function's name (`node`) does: exports it under a key (the key),
+    names an exported key of something else (`""`: no call), or anything else (None: a use
+    that may call it)."""
+    parent = node.parent
+    if parent is None:
+        return None
+    if node.type == "shorthand_property_identifier" and _exports_object(parent):
+        return _name_text(node)
+    if node.type == "identifier" and parent.type == "pair":
+        if parent.child_by_field_name("value") == node and _exports_object(parent.parent):
+            return _name_text(_property_key(parent))
+        return None
+    if node.type == "property_identifier" and parent.type in ("pair", "method_definition"):
+        return "" if _property_key(parent) == node and _exports_object(parent.parent) else None
+    if node.type == "identifier" and parent.type == "assignment_expression":
+        key = _exports_key(parent.child_by_field_name("left"))
+        if parent.child_by_field_name("right") == node and _top_statement(parent):
+            return _name_text(key)
+        return None
+    if node.type == "property_identifier" and parent.type == "member_expression":
+        assignment = parent.parent
+        if (
+            assignment is not None
+            and assignment.type == "assignment_expression"
+            and assignment.child_by_field_name("left") == parent
+            and _exports_key(parent) == node
+            and _top_statement(assignment)
+        ):
+            return ""
+        return None
+    if node.type == "identifier" and parent.type == "export_specifier":
+        clause = parent.parent
+        statement = clause.parent if clause is not None else None
+        if statement is None or statement.child_by_field_name("source") is not None:
+            return None
+        if parent.child_by_field_name("name") == node:
+            return _name_text(parent.child_by_field_name("alias") or node)
+        return None
+    return None
 
 
 def _first_byte(match: dict[str, list[ts.Node]]) -> int:
@@ -556,18 +1139,29 @@ def module_capability(specifier: str) -> Capability | None:
 
 def analyse_source(content: bytes, language: str, *, nested: bool = True) -> FileCapabilities:
     """What the file can do (module docstring). `nested` False: decoded payloads are listed
-    without reading the decoded code itself (`_decoded_payloads` reads it one level deep)."""
+    without reading the decoded code itself (`_decoded_payloads` reads it one level deep).
+    Its readers share what they would each compute again (`lang.memo.file_scope`)."""
+    with file_scope():
+        return _analyse_source(content, language, nested=nested)
+
+
+def _analyse_source(content: bytes, language: str, *, nested: bool) -> FileCapabilities:
     if len(content) > MAX_SOURCE_BYTES:
         return FileCapabilities(language=language, parse_errors=True, uses=())
     parser, query = _parser(language)
     tree = parser.parse(content)
+    if too_deep(tree.root_node):
+        return FileCapabilities(
+            language=language, parse_errors=True, uses=(), unread=TOO_DEEP_UNREAD
+        )
     uses: dict[Capability, list[Use]] = {}
     kept: dict[tuple[Capability, str], int] = {}
     loads: list[tuple[str, ts.Node]] = []
-    folder = Folder()
+    folder = Folder(budget=max(MAX_FOLD_WORK, 2 * len(content)))
     declarators: list[dict[str, list[ts.Node]]] = []
     folds: list[dict[str, list[ts.Node]]] = []
-    found = list(_uses(query, tree.root_node, content, loads, folder, declarators, folds))
+    grammar = _language(language)[0]
+    found = list(_uses(query, grammar, tree.root_node, content, loads, folder, declarators, folds))
     found += _aliases(declarators, content, folder, loads)
     for capability, detail, node in found:
         key = (capability, detail[:80])
@@ -582,29 +1176,49 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
                 )
             )
     ordered = tuple(u for capability in Capability for u in uses.get(capability, ()))
+    folded, excerpts_capped = _folded_strings(folds, content, folder)
+    # The walks of sink and runner arguments (fix loop F2): each its own budget of nodes.
+    payload_work, program_work = Work(len(content)), Work(len(content))
+    decoded = _decoded_payloads(tree.root_node, content, language, nested=nested, work=payload_work)
+    program_uses = _program_uses(tree.root_node, content, language, program_work)
+    local_loads, loads_capped = _local_loads(loads, content)
+    unread = (
+        FOLD_BUDGET_UNREAD
+        if folder.exhausted
+        else WORK_UNREAD
+        if payload_work.exhausted or program_work.exhausted
+        else LOADS_UNREAD
+        if loads_capped
+        else EXCERPTS_UNREAD
+        if excerpts_capped
+        else ""
+    )
     return FileCapabilities(
         language=language,
-        parse_errors=tree.root_node.has_error,
+        parse_errors=tree.root_node.has_error or bool(unread),
         uses=ordered,
+        unread=unread,
         packages=_packages(content, loads),
         identity_at_load=_identity_at_load(tree.root_node, language, content),
         commands_at_load=_commands_at_load(tree.root_node, language, content),
-        folded_strings=_folded_strings(folds, content, folder),
-        local_loads=_local_loads(loads, content),
-        decoded_payloads=_decoded_payloads(tree.root_node, content, language, nested=nested),
+        folded_strings=folded,
+        local_loads=local_loads,
+        decoded_payloads=decoded,
         run_commands=_run_commands(tree.root_node, language, content),
         remote_evals=_remote_evals(tree.root_node, content, language),
         exfils=_exfils(tree.root_node, content, language),
         agent_writes=_agent_writes(tree.root_node, content, language),
-        program_uses=_program_uses(tree.root_node, content, language),
+        program_uses=program_uses,
     )
 
 
-def _program_uses(root: ts.Node, content: bytes, language: str) -> tuple[ProgramUse, ...]:
+def _program_uses(
+    root: ts.Node, content: bytes, language: str, work: Work
+) -> tuple[ProgramUse, ...]:
     from kitsunox.lang.programs import program_uses
 
     out = []
-    for kind, strings, node, at_load in program_uses(root, _language(language)[0]):
+    for kind, strings, node, at_load in program_uses(root, _language(language)[0], work):
         out.append(
             ProgramUse(
                 kind=kind,
@@ -674,6 +1288,7 @@ def _exfils(root: ts.Node, content: bytes, language: str) -> tuple[Exfil, ...]:
             snippet=_snippet(content, flow.sink),
             destination=flow.destination,
             at_load=flow.at_load,
+            header=flow.header,
         )
         for flow in exfils(root, content, language, _language(language)[0])
     )
@@ -693,12 +1308,12 @@ def _run_commands(root: ts.Node, language: str, content: bytes) -> tuple[RunComm
 
 
 def _decoded_payloads(
-    root: ts.Node, content: bytes, language: str, *, nested: bool
+    root: ts.Node, content: bytes, language: str, *, nested: bool, work: Work
 ) -> tuple[DecodedPayload, ...]:
     """`lang.payloads.payloads` as records: decoded code read one level deep (`nested`) for
     the capabilities it uses, a decoded module name for its module's."""
     out = []
-    for found in payloads(root, content, _language(language)[0]):
+    for found in payloads(root, content, _language(language)[0], work):
         capabilities: tuple[Capability, ...] = ()
         if found.reads_as == "code" and nested:
             inner = analyse_source(found.text.encode("utf-8"), "javascript", nested=False)
@@ -722,20 +1337,76 @@ def _decoded_payloads(
     return tuple(out)
 
 
-def _local_loads(loads: list[tuple[str, ts.Node]], content: bytes) -> tuple[str, ...]:
+def _dirname_path(node: ts.Node, folder: Folder) -> str | None:
+    """A package path written from the file's own directory, as a relative specifier (fix
+    loop F7, review of #6, R6-9): `path.join(__dirname, "a", "s.css")` and `path.resolve(...)`
+    as `./a/s.css`, `__dirname + "/s.css"` and `` `${__dirname}/s.css` `` as `./s.css`; None
+    for anything else (a part that doesn't fold, an absolute `resolve` part)."""
+    node = unparenthesized(node) or node
+    if node.type == "call_expression":
+        function = unparenthesized(node.child_by_field_name("function"))
+        name = (
+            function.child_by_field_name("property")
+            if function is not None and function.type == "member_expression"
+            else function
+        )
+        arguments = node.child_by_field_name("arguments")
+        args = [c for c in arguments.named_children if c.type != "comment"] if arguments else []
+        if _text(name) not in ("join", "resolve") or len(args) < 2:
+            return None
+        if args[0].type != "identifier" or _text(args[0]) != "__dirname":
+            return None
+        parts = [folder.value(a) for a in args[1:]]
+        if any(p is None for p in parts):
+            return None
+        if _text(name) == "resolve" and any(p and p.startswith("/") for p in parts):
+            return None
+        joined = "/".join(p for p in parts if p)
+    elif node.type == "binary_expression":
+        left = unparenthesized(node.child_by_field_name("left"))
+        if _text(node.child_by_field_name("operator")) != "+" or left is None:
+            return None
+        if left.type != "identifier" or _text(left) != "__dirname":
+            return None
+        right = folder.value(node.child_by_field_name("right"))
+        if right is None or not right.startswith(("/", "\\")):
+            return None
+        joined = right
+    elif node.type == "template_string":
+        children = node.named_children
+        if not children or children[0].type != "template_substitution":
+            return None
+        inner = [c for c in children[0].named_children if c.type != "comment"]
+        if len(inner) != 1 or inner[0].type != "identifier" or _text(inner[0]) != "__dirname":
+            return None
+        if any(c.type == "template_substitution" for c in children[1:]):
+            return None
+        rest = _text(node)[len(_text(children[0])) + 1 : -1]
+        if not rest.startswith(("/", "\\")):
+            return None
+        joined = rest
+    else:
+        return None
+    normal = posixpath.normpath("./" + joined.replace("\\", "/").lstrip("/"))
+    return normal if normal.startswith("..") else "./" + normal.removeprefix("./")
+
+
+def _local_loads(loads: list[tuple[str, ts.Node]], content: bytes) -> tuple[tuple[str, ...], bool]:
     """The distinct relative specifiers (`./x`, `../x`) of `loads`, in source order, without
     imports that carry import attributes (`with { type: "text" }`, `assert { type: "json" }`):
-    those load the file as data."""
+    those load the file as data; and whether more were left out (`MAX_LOCAL_LOAD_CHARS`)."""
     found: dict[str, None] = {}
+    chars = 0
     for specifier, node in sorted(loads, key=lambda load: load[1].start_byte):
         if not specifier.startswith(("./", "../")) and specifier not in (".", ".."):
             continue
-        if _with_attributes(node, content):
+        if specifier in found or _with_attributes(node, content):
             continue
-        found.setdefault(specifier, None)
-        if len(found) >= MAX_LOCAL_LOADS:
-            break
-    return tuple(found)
+        chars += len(specifier)
+        if chars > MAX_LOCAL_LOAD_CHARS:
+            return tuple(found), True
+        found[specifier] = None
+    return tuple(found), False
 
 
 _ATTRIBUTES: Final = re.compile(rb"\s*(?:with|assert)\s*\{")
@@ -887,6 +1558,7 @@ Found = Iterator[tuple[Capability, str, ts.Node]]
 
 def _uses(
     query: ts.Query,
+    grammar: ts.Language,
     root: ts.Node,
     content: bytes,
     loads: list[tuple[str, ts.Node]],
@@ -899,11 +1571,13 @@ def _uses(
     that may fold to `folds`."""
     accesses: list[ts.Node] = []
     passes_loader = False
-    for _, match in ts.QueryCursor(query).matches(root):
+    for _, match in joint_matches("uses", query, root, grammar):
         if "declarator" in match:
             declarators.append(match)
             continue
-        if "fold" in match or "fold_pair" in match or "const_name" in match:
+        if "plus" in match:
+            folder.note_plus(match["plus"][0])
+        if "fold" in match or "fold_pair" in match or "const_name" in match or "plus" in match:
             folds.append(match)
             continue
         if "passed" in match:
@@ -912,7 +1586,10 @@ def _uses(
         if "import" in match or ("call" in match and _text(match["callee"][0]) in _LOADERS):
             node = match["import" if "import" in match else "call"][0]
             source = match["source"][0] if "source" in match else match.get("arg", [None])[0]
-            if (specifier := folder.value(source)) is not None and not _type_only(node):
+            specifier = folder.value(source)
+            if specifier is None and source is not None and "call" in match:
+                specifier = _dirname_path(source, folder)
+            if specifier is not None and not _type_only(node):
                 loads.append((specifier, node))
         if "ctor_access" in match:
             if _is_constructor_access(match["ctor_access"][0]):
@@ -1170,8 +1847,10 @@ _BINDING_TYPES: Final = frozenset(
 
 def _declares(function: ts.Node, name: str) -> bool:
     """Whether `function` declares `name` itself: as a parameter (also inside a destructuring
-    pattern or a default), or with `let`/`const`/`var` in its own body (not a nested
-    function's)."""
+    pattern or a default), or with `var` anywhere in its own body (not a nested function's),
+    `for (var name ...)` too. Since extractor v20 a `let`, `const` or `class` counts only for
+    its own block (`_block_declares`): v12-v19 counted one in any nested block function-wide,
+    so a dead `if (0) { let F; }` hid every call of an outer `F` in the function."""
     parameters = function.child_by_field_name("parameters") or function.child_by_field_name(
         "parameter"
     )
@@ -1195,10 +1874,14 @@ def _declares(function: ts.Node, name: str) -> bool:
     stack = [body] if body is not None else []
     while stack:
         node = stack.pop()
-        if node.type == "variable_declarator":
+        if node.type == "variable_declarator" and (
+            node.parent is not None and node.parent.type == "variable_declaration"
+        ):
             declared = node.child_by_field_name("name")
             if declared is not None and declared.type == "identifier" and _text(declared) == name:
                 return True
+        if node.type == "for_in_statement" and _for_in_binds(node, name, ("var",)):
+            return True
         stack.extend(c for c in node.named_children if c.type not in _SCOPES)
     return False
 
@@ -1212,26 +1895,55 @@ def _declarator_name(ref: ts.Node) -> bool:
     )
 
 
+# The nodes a `let`, `const` or `class` names a variable of (`_block_declares`).
+_BLOCKS: Final = frozenset({"statement_block", "switch_body", "for_statement", "for_in_statement"})
+
+
+def _for_in_binds(loop: ts.Node, name: str, kinds: tuple[str, ...]) -> bool:
+    """`for (<kind> name of/in ...)`, with `<kind>` one of `kinds`."""
+    kind, left = loop.child_by_field_name("kind"), loop.child_by_field_name("left")
+    return kind is not None and _text(kind) in kinds and left is not None and _text(left) == name
+
+
 def _block_declares(block: ts.Node, name: str) -> bool:
-    """`block` (`{ ... }`) declares `name` with `let` or `const` of its own."""
-    for statement in block.named_children:
+    """`block` declares `name` with a `let`, `const` or `class` of its own: a statement of a
+    `{ ... }` or of a `switch`'s cases, or a `for` loop's own `let`/`const` (`for (let i ...)`,
+    `for (const k of ...)`). `class` and the loops since extractor v20."""
+    if block.type == "for_in_statement":
+        return _for_in_binds(block, name, ("let", "const"))
+    if block.type == "for_statement":
+        statements = [block.child_by_field_name("initializer")]
+    elif block.type == "switch_body":
+        statements = [
+            s for case in block.named_children for s in case.children_by_field_name("body")
+        ]
+    else:
+        statements = list(block.named_children)
+    for statement in statements:
+        if statement is None:
+            continue
         if statement.type == "lexical_declaration":
             for declarator in statement.named_children:
                 declared = declarator.child_by_field_name("name")
                 if declared is not None and _text(declared) == name:
                     return True
+        elif statement.type == "class_declaration":
+            declared = statement.child_by_field_name("name")
+            if declared is not None and _text(declared) == name:
+                return True
     return False
 
 
 def _shadowed(ref: ts.Node, name: str, scope: ts.Node) -> bool:
     """Whether `ref` (a reference to `name` inside `scope`) names another variable: one of a
-    nested function that declares `name` itself (`_declares`), of a nested block's own `let`
-    or `const`, or a nested `catch (name)`."""
+    nested function that declares `name` itself (a parameter or a `var`, `_declares`), of a
+    nested block's own `let`, `const` or `class` (`_block_declares`), or a nested
+    `catch (name)`."""
     node = ref.parent
     while node is not None and node != scope:
         if node.type in _SCOPES and _declares(node, name):
             return True
-        if node.type == "statement_block" and _block_declares(node, name):
+        if node.type in _BLOCKS and _block_declares(node, name):
             return True
         if node.type == "catch_clause":
             parameter = node.child_by_field_name("parameter")
@@ -1334,6 +2046,8 @@ def _reached_uses(
             specifier = folder.value(given[0]) if given else None
             if specifier is not None:
                 loads.append((specifier, parent))
+            elif given and (local := _dirname_path(given[0], folder)) is not None:
+                loads.append((local, parent))
             yield from _loaded("require", parent, specifier)
         return
     if (
@@ -1394,7 +2108,7 @@ def _aliases(
         declaration = match["declarator"][0].parent
         if declaration is not None:
             candidates.append((match["alias_name"][0], match["alias_value"][0], declaration))
-    known = set(CANONICAL_NAMES | NODE_GLOBALS | BROWSER_GLOBALS)
+    known = set(CANONICAL_NAMES | NODE_GLOBALS | BROWSER_GLOBALS) | {"createRequire"}
     out: list[tuple[Capability, str, ts.Node]] = []
     aliases: dict[int, tuple[ts.Node, ts.Node, ts.Node, str]] = {}
     for _ in range(MAX_FOLD_DEPTH):
@@ -1409,23 +2123,73 @@ def _aliases(
                 grew = True
         if not grew:
             break
+    scoped: list[tuple[ts.Node, ts.Node, ts.Node, str]] = []
     for start in sorted(aliases):
         name, value, declaration, what = aliases[start]
         scope = declaration.parent
         if scope is not None and scope.type == "export_statement":
             scope = scope.parent
-        if scope is None or not _IDENTIFIER.fullmatch(_text(name)):
-            continue
-        word = re.compile(rb"(?<![\w$])" + re.escape(name.text or b"") + rb"(?![\w$])")
-        for count, found in enumerate(word.finditer(content, scope.start_byte, scope.end_byte)):
-            if count >= MAX_REFERENCES:
+        if scope is not None and _IDENTIFIER.fullmatch(_text(name)):
+            scoped.append((name, value, scope, what))
+    references = _references({_text(n): s for n, _, s, _ in scoped}, scoped, content)
+    for name, value, scope, what in scoped:
+        refs = references.get(_text(name), [])
+        first = bisect.bisect_left(refs, scope.start_byte, key=lambda r: r.start_byte)
+        for count, ref in enumerate(refs[first:]):
+            if count >= MAX_REFERENCES or ref.start_byte >= scope.end_byte:
                 break
-            ref = scope.descendant_for_byte_range(found.start(), found.end())
-            if ref is None or ref.type != "identifier" or ref.start_byte == name.start_byte:
+            if ref.start_byte == name.start_byte:
                 continue
             bound = folder.binding(ref)
             if bound is not None and bound.start_byte == value.start_byte:
                 out.extend(_reached_uses(ref, what, folder, loads, 1))
+    return out
+
+
+MAX_ALIAS_SCANS: Final = 32  # distinct alias names searched for by text; more: one tree walk
+
+
+def _references(
+    names: dict[str, ts.Node],
+    scoped: list[tuple[ts.Node, ts.Node, ts.Node, str]],
+    content: bytes,
+) -> dict[str, list[ts.Node]]:
+    """The identifiers named as one of the aliases, by name, in source order, within the span
+    of their scopes. Each name's text is searched for once however many aliases have it; with
+    more than `MAX_ALIAS_SCANS` names the tree is walked once instead (review of #6, R6-5: one
+    search of the whole file per `const pN = process` was aliases x file size: 8,000 aliases,
+    167 KB, took 9.8 s)."""
+    out: dict[str, list[ts.Node]] = {}
+    if not scoped:
+        return out
+    low = min(scope.start_byte for _, _, scope, _ in scoped)
+    high = max(scope.end_byte for _, _, scope, _ in scoped)
+    if len(names) <= MAX_ALIAS_SCANS:
+        for text, scope in names.items():
+            word = re.compile(rb"(?<![\w$])" + re.escape(text.encode()) + rb"(?![\w$])")
+            root = scope
+            while root.parent is not None:
+                root = root.parent
+            found = out.setdefault(text, [])
+            for match in word.finditer(content, low, high):
+                ref = root.descendant_for_byte_range(match.start(), match.end())
+                if ref is not None and ref.type == "identifier" and _text(ref) == text:
+                    found.append(ref)
+        return out
+    root = scoped[0][2]
+    while root.parent is not None:
+        root = root.parent
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.end_byte <= low or node.start_byte >= high:
+            continue
+        if node.type == "identifier":
+            text = _text(node)
+            if text in names:
+                out.setdefault(text, []).append(node)
+            continue
+        stack.extend(reversed(node.children))
     return out
 
 
@@ -1447,7 +2211,7 @@ def _root_name(node: ts.Node) -> str:
 
 def _folded_strings(
     folds: list[dict[str, list[ts.Node]]], content: bytes, folder: Folder
-) -> tuple[FoldedString, ...]:
+) -> tuple[tuple[FoldedString, ...], bool]:
     """The strings the file builds that exist only after folding (step 4 W5): outermost
     first, each fold grown through the `+` around it while that still folds. A lone string
     or template counts only with an escape that hides an ordinary character (`\\x63`, not
@@ -1456,7 +2220,14 @@ def _folded_strings(
     constants = {_text(m["const_name"][0]) for m in folds if "const_name" in m}
     nodes = {}
     for match in folds:
-        if "fold" in match:
+        if "plus" in match:
+            node = match["plus"][0]
+            right = node.child_by_field_name("right")
+            if right is None or right.type not in ("string", "template_string"):
+                continue
+            if _text(node.child_by_field_name("operator")) != "+":
+                continue
+        elif "fold" in match:
             node = match["fold"][0]
         elif "fold_pair" in match and constants:
             node = match["fold_pair"][0]
@@ -1467,13 +2238,18 @@ def _folded_strings(
             continue
         nodes[(node.start_byte, -node.end_byte)] = node
     out: dict[str, FoldedString] = {}
+    excerpts: list[FoldedString] = []
+    seen: set[str] = set()
     total = 0
+    capped = False
     covered = -1
-    for tried, key in enumerate(sorted(nodes)):
-        if tried >= MAX_FOLD_ROOTS or len(out) >= MAX_FOLDED_STRINGS:
-            break
+    done: set[tuple[int, int]] = set()
+    keys = sorted(nodes)
+    if len(keys) > MAX_FOLD_ROOTS:  # a payload is often appended: try both ends
+        keys = keys[: MAX_FOLD_ROOTS // 2] + keys[-(MAX_FOLD_ROOTS // 2) :]
+    for key in keys:
         node = nodes[key]
-        if node.start_byte < covered:
+        if node.start_byte < covered or (node.start_byte, node.end_byte) in done:
             continue
         lone = node.type in ("string", "template_string") and not any(
             c.type == "template_substitution" for c in node.named_children
@@ -1481,47 +2257,132 @@ def _folded_strings(
         if lone and not has_hiding_escape(node):
             continue
         folded = folder.fold(node)
-        if folded is None:
-            continue
         top = node
-        while (parent := _plus_parent(top)) is not None:
-            bigger = folder.fold(parent)
-            if bigger is None:
-                break
-            top, folded = parent, bigger
+        if folded is None:
+            # A `+` chain that doesn't fold: its inner roots (the chain's prefixes, which
+            # start at the same byte) are settled here at once, by its longest prefix that
+            # folds, not tried one by one (each try is as long as the chain).
+            prefix = _folding_prefix(node, folder, done)
+            if prefix is None:
+                continue
+            top, folded = prefix
+        top, folded = _grown(top, folded, folder)
         covered = top.end_byte
-        if ((lone and top is node) or folded.hidden) and folded.value not in out:
-            item = _folded_string(folded, top, content)
-            total += len(item.value)
-            if total > MAX_FOLDED_TOTAL:
-                break
-            out[folded.value] = item
-    return tuple(out.values())
+        if not ((lone and top is node) or folded.hidden) or folded.value in seen:
+            continue
+        seen.add(folded.value)
+        read = 0  # how much of the value the kept item holds
+        cut = min(len(folded.value), MAX_FOLDED_CHARS)
+        if len(out) < MAX_FOLDED_STRINGS and total + cut <= MAX_FOLDED_TOTAL:
+            out[folded.value] = _folded_string(folded, top, content)
+            total += cut
+            read = cut
+        if read < len(folded.value) and not capped:
+            for start, end in _anchor_windows(folded.value, read):
+                if len(excerpts) >= MAX_FOLDED_EXCERPTS:
+                    capped = True
+                    break
+                excerpts.append(_folded_string(folded, top, content, (start, end)))
+    return (*out.values(), *excerpts), capped
 
 
-def _plus_parent(node: ts.Node) -> ts.Node | None:
-    """The `+` `node` is an operand of (through parentheses), or None."""
-    parent = node.parent
-    while parent is not None and parent.type == "parenthesized_expression":
-        parent = parent.parent
-    if (
-        parent is not None
-        and parent.type == "binary_expression"
-        and _text(parent.child_by_field_name("operator")) == "+"
+def _anchor_windows(value: str, read: int) -> list[tuple[int, int]]:
+    """The parts of `value` past its first `read` characters (less a margin, so a word cut
+    there is whole) around each `INDICATOR_ANCHORS` word, `EXCERPT_RADIUS` either side, merged
+    where they overlap."""
+    windows: list[tuple[int, int]] = []
+    for match in INDICATOR_ANCHORS.finditer(value, max(0, read - 64)):
+        start = max(0, match.start() - EXCERPT_RADIUS)
+        end = min(len(value), match.end() + EXCERPT_RADIUS)
+        if windows and start <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+        else:
+            windows.append((start, end))
+        if len(windows) > MAX_FOLDED_EXCERPTS:
+            break
+    return windows
+
+
+def _folding_prefix(
+    node: ts.Node, folder: Folder, done: set[tuple[int, int]]
+) -> tuple[ts.Node, Fold] | None:
+    """The longest prefix of the `+` chain `node` (a node of its left spine, with at least
+    two terms) that folds, and its fold; None when none does. Every node of the spine is
+    added to `done`."""
+    spine: list[ts.Node] = []
+    current: ts.Node | None = node
+    while (
+        current is not None
+        and current.type == "binary_expression"
+        and _text(current.child_by_field_name("operator")) == "+"
     ):
-        return parent
-    return None
+        spine.append(current)
+        done.add((current.start_byte, current.end_byte))
+        current = unparenthesized(current.child_by_field_name("left"))
+    if not spine:
+        return None
+    parts, _ = folder.plus_parts(plus_terms(node), 0)
+    if len(parts) < 2:
+        return None
+    top = spine[len(spine) - (len(parts) - 1)]
+    return top, concat(parts)
 
 
-def _folded_string(folded: Fold, node: ts.Node, content: bytes) -> FoldedString:
-    cut = folded.value[:MAX_FOLDED_CHARS]
+def _grown(top: ts.Node, folded: Fold, folder: Folder) -> tuple[ts.Node, Fold]:
+    """A fold grown through the `+` around it while that still folds, one operand at a time,
+    joined once at the end (refolding each bigger `+` whole would be quadratic). The parents
+    come from the query (`Folder.note_plus`): a tree-sitter node's `parent` is a walk from
+    the root, so climbing a long chain with it is quadratic too."""
+    before: list[Fold] = []
+    after: list[Fold] = []
+    length = len(folded.value)
+    while (parent := folder.plus_parent(top)) is not None:
+        right = parent.child_by_field_name("right")
+        if right is not None and top.start_byte >= right.start_byte:  # `x + top`
+            parts, whole = folder.plus_parts(
+                plus_terms(unparenthesized(parent.child_by_field_name("left")) or parent),
+                0,
+                length=length,
+            )
+            if not whole or not parts:
+                break
+            before = parts + before
+        else:  # `top + x`
+            parts, whole = folder.plus_parts(
+                [right] if right is not None else [], 0, after=True, length=length
+            )
+            if not whole or not parts:
+                break
+            after += parts
+        length += sum(len(part.value) for part in parts)
+        top = parent
+    if before or after:
+        folded = concat([*before, folded, *after])
+    return top, folded
+
+
+def _folded_string(
+    folded: Fold, node: ts.Node, content: bytes, window: tuple[int, int] | None = None
+) -> FoldedString:
+    """The folded string kept: its value cut at MAX_FOLDED_CHARS, or the excerpt `window` of
+    it, with the verbatim spans inside it and the source text around `node`."""
+    low, high = window if window is not None else (0, min(len(folded.value), MAX_FOLDED_CHARS))
     return FoldedString(
-        value=cut,
+        value=folded.value[low:high],
         line=node.start_point.row + 1,
         snippet=_snippet(content, node),
         verbatim=tuple(
-            (start, min(end, len(cut))) for start, end in folded.verbatim if start < len(cut)
+            (max(start, low) - low, min(end, high) - low)
+            for start, end in folded.verbatim
+            if start < high and end > low
         ),
+        before=content[max(0, node.start_byte - CONTEXT_CHARS) : node.start_byte].decode(
+            "utf-8", errors="replace"
+        ),
+        after=content[node.end_byte : node.end_byte + CONTEXT_CHARS].decode(
+            "utf-8", errors="replace"
+        ),
+        offset=low,
     )
 
 
@@ -1569,18 +2430,14 @@ def mask_printed_text(content: bytes, language: str) -> bytes | None:
     if len(content) > MAX_SOURCE_BYTES:
         return None
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    root = parsed(parser, content).root_node
     if root.has_error:
         return None
-    spans = []
-    stack = [root]
-    while stack:
-        node = stack.pop()
-        if node.type in ("string_fragment", "escape_sequence"):
-            if _printed(node):
-                spans.append((node.start_byte, node.end_byte))
-            continue
-        stack.extend(node.children)
+    spans = [
+        (node.start_byte, node.end_byte)
+        for node, inside in _walk_messages(root, _printing_call)
+        if inside and node.type in ("string_fragment", "escape_sequence")
+    ]
     out = bytearray()
     position = 0
     for start, end in sorted(spans):
@@ -1609,19 +2466,66 @@ def mask_comments_and_messages(content: bytes, language: str) -> bytes:
     if len(content) > MAX_SOURCE_BYTES:
         return content
     parser, _ = _parser(language)
-    stack = [parser.parse(content).root_node]
     out = bytearray(content)
-    while stack:
-        node = stack.pop()
+    for node, inside in _walk_messages(parsed(parser, content).root_node, _message_call):
         if node.type == "comment" or (
-            node.type in ("string_fragment", "escape_sequence") and _message(node)
+            inside and node.type in ("string_fragment", "escape_sequence")
         ):
             for i in range(node.start_byte, node.end_byte):
                 if out[i] != 0x0A:
                     out[i] = 0x20
-            continue
-        stack.extend(node.children)
     return bytes(out)
+
+
+def _walk_messages(
+    root: ts.Node, takes_message: Callable[[ts.Node], bool]
+) -> Iterator[tuple[ts.Node, bool]]:
+    """Every node under `root`, with whether it is a message's text: inside the `arguments` of
+    a call `takes_message` accepts, through strings, templates, parentheses and `+` only
+    (`console.log("a" + b)`, not `console.log(f("a"))` or `console.log(c ? "a" : "b")`; a
+    template's `${...}` is code). Top-down: a string climbing to its call through
+    tree-sitter's `parent` (a walk from the root each time) was quadratic on a long `+`."""
+    stack: list[tuple[ts.Node, bool]] = [(root, False)]
+    while stack:
+        node, inside = stack.pop()
+        yield node, inside
+        for child in node.children:
+            if child.type == "arguments":
+                stack.append((child, takes_message(node)))
+            elif inside and child.type in _PRINTED_PATH and _plus_only(child):
+                stack.append((child, True))
+            else:
+                stack.append(
+                    (child, inside and child.type in ("string_fragment", "escape_sequence"))
+                )
+
+
+def _plus_only(node: ts.Node) -> bool:
+    return node.type != "binary_expression" or _text(node.child_by_field_name("operator")) == "+"
+
+
+def _printing_call(node: ts.Node) -> bool:
+    """A call whose arguments are printed (`PRINTING_CALLS`)."""
+    return node.type == "call_expression" and (
+        _text(node.child_by_field_name("function")) in PRINTING_CALLS
+    )
+
+
+def _message_call(node: ts.Node) -> bool:
+    """A call or `new` whose arguments are messages: a printing call, a logging method of any
+    object (`MESSAGE_METHODS`) or a new error (`MESSAGE_ERRORS`)."""
+    if node.type == "new_expression":
+        return _text(node.child_by_field_name("constructor")) in MESSAGE_ERRORS
+    if node.type != "call_expression":
+        return False
+    function = node.child_by_field_name("function")
+    if _text(function) in PRINTING_CALLS:
+        return True
+    return (
+        function is not None
+        and function.type == "member_expression"
+        and _text(function.child_by_field_name("property")) in MESSAGE_METHODS
+    )
 
 
 _TEXT_NODES: Final = frozenset({"string", "template_string", "comment", "regex"})
@@ -1651,11 +2555,16 @@ _STATEMENT_PARENTS: Final = frozenset(
 def network_at_load(content: bytes, language: str) -> bool:
     """Whether loading (or running) the file reaches the network: a network call
     (`lang.at_load.network_calls`) or a command (`lang.at_load.commands`) that runs at load
-    (step 4 W13f)."""
+    (step 4 W13f). A file too large to parse, or nested deeper than the queries follow
+    (`too_deep`, fix loop F3, U9-1: it was read as the stand-in tree, so no call), counts as
+    one that does."""
     if len(content) > MAX_SOURCE_BYTES:
         return True  # not parsed: as if it did
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    tree = parser.parse(content)
+    if too_deep(tree.root_node):
+        return True  # not read: as if it did
+    root = tree.root_node
     lang = _language(language)[0]
     if next(network_calls(root, lang), None) is not None:
         return True
@@ -1676,7 +2585,7 @@ def in_comment(content: bytes, language: str, offset: int) -> bool:
     if len(content) > MAX_SOURCE_BYTES:
         return False
     parser, _ = _parser(language)
-    node: ts.Node | None = parser.parse(content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = parsed(parser, content).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     while node is not None:
@@ -1697,8 +2606,7 @@ def shown_not_run(content: bytes, language: str, offset: int) -> bool:
     table value or returned string that the code later passes to `exec` is not followed."""
     if len(content) > MAX_SOURCE_BYTES:
         return False
-    parser, _ = _parser(language)
-    node: ts.Node | None = parser.parse(content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = _runner_tree(content, language).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     while node is not None and node.type not in ("string", "template_string"):
@@ -1755,7 +2663,7 @@ def shown_or_kept(content: bytes, language: str, offset: int) -> bool:
     if len(content) > MAX_SOURCE_BYTES:
         return False
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    root = parsed(parser, content).root_node
     node: ts.Node | None = root.descendant_for_byte_range(offset, offset + 1)
     while node is not None and node.type not in ("string", "template_string"):
         node = node.parent
@@ -1810,6 +2718,14 @@ _TO_RUNNER: Final = frozenset(
 )
 
 
+@lru_cache(maxsize=4)
+def _runner_tree(content: bytes, language: str) -> ts.Tree:
+    """`content` parsed once for all of its sites (`handed_to_runner`; review round 1 of the
+    fix loop: `npm.install-download` asks per command match, and each ask parsed the file)."""
+    parser, _ = _parser(language)
+    return parsed(parser, content)
+
+
 def handed_to_runner(content: bytes, language: str, offset: int) -> bool:
     """Whether the string at byte `offset` is handed to a call that runs it (`exec*`,
     `spawn*`, `execa*`, `run*`, `fork`, `sh`, `shell`, `$`): as an argument, in an argument
@@ -1820,8 +2736,7 @@ def handed_to_runner(content: bytes, language: str, offset: int) -> bool:
     run."""
     if len(content) > MAX_SOURCE_BYTES:
         return False
-    parser, _ = _parser(language)
-    node: ts.Node | None = parser.parse(content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = _runner_tree(content, language).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     while node is not None and node.type not in ("string", "template_string"):
@@ -1861,7 +2776,7 @@ def _variable_run(content: bytes, name: str) -> bool:
 def in_text(content: bytes, language: str, offset: int) -> bool:
     """Whether the byte at `offset` is inside a string, template, regex or comment."""
     parser, _ = _parser(language)
-    node: ts.Node | None = parser.parse(content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = parsed(parser, content).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     while node is not None:
@@ -1886,7 +2801,7 @@ def opt_in_parameter(content: bytes, language: str, offset: int) -> tuple[str, i
     if len(content) > MAX_SOURCE_BYTES:
         return None
     parser, _ = _parser(language)
-    node: ts.Node | None = parser.parse(content).root_node.descendant_for_byte_range(
+    node: ts.Node | None = parsed(parser, content).root_node.descendant_for_byte_range(
         offset, offset + 1
     )
     guards: set[str] = set()
@@ -1912,7 +2827,7 @@ def passes_argument(content: bytes, language: str, name: str, index: int) -> boo
     `...args` at or before it may be), or hands `name` itself to a call (a callback is called
     with arguments the code doesn't show)."""
     parser, _ = _parser(language)
-    stack = [parser.parse(content).root_node]
+    stack = [parsed(parser, content).root_node]
     while stack:
         node = stack.pop()
         stack.extend(node.children)
@@ -1936,21 +2851,24 @@ def passes_argument(content: bytes, language: str, name: str, index: int) -> boo
 
 
 def _conjuncts(condition: ts.Node | None) -> set[str]:
-    """The plain names a condition requires: `(p)`, `(p && q)`."""
-    while condition is not None and condition.type == "parenthesized_expression":
-        condition = condition.named_children[0] if condition.named_children else None
-    if condition is None:
-        return set()
-    if condition.type == "identifier":
-        return {_text(condition)}
-    if (
-        condition.type == "binary_expression"
-        and _text(condition.child_by_field_name("operator")) == "&&"
-    ):
-        return _conjuncts(condition.child_by_field_name("left")) | _conjuncts(
-            condition.child_by_field_name("right")
-        )
-    return set()
+    """The plain names a condition requires: `(p)`, `(p && q)`. Iterative (a long `&&` chain
+    is a deep tree)."""
+    out: set[str] = set()
+    stack = [condition]
+    while stack:
+        current = stack.pop()
+        while current is not None and current.type == "parenthesized_expression":
+            current = current.named_children[0] if current.named_children else None
+        if current is None:
+            continue
+        if current.type == "identifier":
+            out.add(_text(current))
+        elif (
+            current.type == "binary_expression"
+            and _text(current.child_by_field_name("operator")) == "&&"
+        ):
+            stack += (current.child_by_field_name("left"), current.child_by_field_name("right"))
+    return out
 
 
 def _function_name(function: ts.Node) -> str | None:
@@ -1993,48 +2911,6 @@ def _parameters(function: ts.Node) -> list[str | None]:
         )
         out.append(_text(left) if off else None)
     return out
-
-
-def _message(node: ts.Node) -> bool:
-    parent = node.parent
-    while parent is not None and parent.type in _PRINTED_PATH:
-        if (
-            parent.type == "binary_expression"
-            and _text(parent.child_by_field_name("operator")) != "+"
-        ):
-            return False
-        node, parent = parent, parent.parent
-    if parent is None or node.type != "arguments":
-        return False
-    if parent.type == "new_expression":
-        return _text(parent.child_by_field_name("constructor")) in MESSAGE_ERRORS
-    if parent.type != "call_expression":
-        return False
-    function = parent.child_by_field_name("function")
-    if _text(function) in PRINTING_CALLS:
-        return True
-    return (
-        function is not None
-        and function.type == "member_expression"
-        and _text(function.child_by_field_name("property")) in MESSAGE_METHODS
-    )
-
-
-def _printed(node: ts.Node) -> bool:
-    parent = node.parent
-    while parent is not None and parent.type in _PRINTED_PATH:
-        if (
-            parent.type == "binary_expression"
-            and _text(parent.child_by_field_name("operator")) != "+"
-        ):
-            return False
-        node, parent = parent, parent.parent
-    return (
-        parent is not None
-        and parent.type == "call_expression"
-        and node.type == "arguments"
-        and _text(parent.child_by_field_name("function")) in PRINTING_CALLS
-    )
 
 
 def _text(node: ts.Node | None) -> str:

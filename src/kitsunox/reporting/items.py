@@ -38,12 +38,12 @@ from kitsunox.core.models import Finding, Severity
 from kitsunox.core.scoring import REPORT_SEVERITY, at_least
 from kitsunox.ecosystems.npm.packument import normalize_repository_url
 from kitsunox.stages.correlate import FOLLOW_ON
+from kitsunox.stages.funnel import report_count
 
 if TYPE_CHECKING:
     from kitsunox.reporting.report import Report, ReportEntry
 
 VERSION_TEXT: Final = re.compile(r"\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b")
-AUDIT: Final = "audit"  # `StageDecision.via` of a report only an audit draw makes (decision 0030)
 _ORDER: Final = list(Severity)
 
 type Fingerprint = tuple[tuple[str, str, str], ...]
@@ -247,15 +247,18 @@ class Reported:
     (M2). `items`: the items begun in these reports, highest score first; `joined`: releases
     that belong to an item begun before them (follow-ons of an earlier report, and what joins
     them), not counted in `m2`; `audit`: releases only an audit draw reported (decision 0030),
-    counted in neither."""
+    counted in neither; `lost`: the releases of `items` and `joined` that only shadow mode
+    reported (`funnel.report_count` `shadow-loss`: enforce mode's gates would lose them),
+    counted like any other and listed apart too, highest score first."""
 
     items: tuple[ReviewItem, ...]
     joined: tuple[ReviewItem, ...]
     audit: tuple[Sighting, ...]
+    lost: tuple[Sighting, ...] = ()
 
     @property
     def m1(self) -> int:
-        """Releases reported (each once), audit-only draws left out."""
+        """Releases reported (each once), audit-only draws left out (shadow-mode losses in)."""
         return sum(len(i.releases) for i in (*self.items, *self.joined))
 
     @property
@@ -270,19 +273,27 @@ class Reported:
 def reported(reports: Sequence[Report]) -> Reported:
     """Every release `reports` report, once, joined into items. A release reported by several
     runs counts in the first that reported it other than as an audit draw (its day and run
-    order), and is shown at its highest score (the first run on a tie)."""
+    order), and is shown at its highest score (the first run on a tie). It is a shadow-mode
+    loss (`lost`) when no run reported it other than as one (`funnel.report_count`, with each
+    report's funnel mode)."""
     best: dict[str, tuple[ReportEntry, str]] = {}
     first: dict[str, tuple[str, date]] = {}
     audit: set[str] = set()
+    kept: set[str] = set()  # reported other than as an audit draw or a shadow-mode loss
     for report in sorted(reports, key=lambda r: (r.as_of, r.run_id)):
         day = report.as_of.astimezone(UTC).date()
+        mode = report.funnel_mode()
         for entry in report.entries:
             key = f"{entry.name}@{entry.version}"
             if key not in best or entry.score > best[key][0].score:
                 best[key] = (entry, report.run_id)
-            if entry.via == AUDIT:
+            count = report_count(entry.via, entry.entered, mode)
+            if count == "audit-draw":
                 audit.add(key)
-            elif key not in first:
+                continue
+            if count == "reported":
+                kept.add(key)
+            if key not in first:
                 first[key] = (report.run_id, day)
     sightings = {
         key: Sighting(entry=entry, run_id=run_id, release=ItemRelease.of_entry(entry, *first[key]))
@@ -313,6 +324,7 @@ def reported(reports: Sequence[Report]) -> Reported:
                 key=_by_score,
             )
         ),
+        lost=tuple(sorted((sightings[k] for k in first.keys() - kept), key=_by_score)),
     )
 
 

@@ -5,6 +5,7 @@ and nothing here runs anything."""
 import json
 from collections.abc import Mapping
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -24,6 +25,7 @@ from kitsunox.lang.programs import PACKAGE_DIR
 from kitsunox.stages.ast import CapabilityCache, CodeChange, code_change, shipped_programs
 from kitsunox.stages.code import CODE_RULES
 from kitsunox.util.archive import ArtifactTree, OmittedFile
+from kitsunox.util.formats import program_roles
 
 CACHE = CapabilityCache(None)
 RULE = ShippedExeRun()
@@ -141,7 +143,7 @@ def test_platform_directory_is_excluded() -> None:
 
 def test_libraries_are_not_programs() -> None:
     code = 'require("fs").copyFileSync(require("path").join(__dirname, "a.node"), "/tmp/a.node");'
-    tree = {"package.json": "{}", "index.js": code, "a.node": ELF}
+    tree = {"package.json": "{}", "index.js": code, "a.node": SHARED}
     assert RULE.evaluate_code(change(tree)) == ()
 
 
@@ -315,3 +317,97 @@ def test_command_word() -> None:
     assert command_word("exec('C:\\\\Tools\\\\Run.exe /q')") == "run"
     assert command_word("spawn(exe, ['a'])") is None
     assert command_word('exec("chmod +x " + p)') is None
+    # the runner's own argument, not that of the call its callee is reached through (v4)
+    assert command_word('require("child_process").spawn(p)') is None
+    assert command_word('require("child_process").execSync("file x")') == "file"
+
+
+# Fix loop F4 (review of #8, R8-12): a program at the package root run by a relative path,
+# runners reached through an alias or a subscript, and exemptions by name only.
+def elf(kind: int, interpreter: bool) -> bytes:
+    """An inert 64-bit ELF header (`kind`: 2 an executable, 3 a shared object) with one
+    program header, `PT_INTERP` or `PT_LOAD`: nothing could run it."""
+    header = bytearray(b"\x7fELF\x02\x01\x01" + bytes(9))
+    header += kind.to_bytes(2, "little") + bytes(14)  # e_type .. e_entry
+    header += (64).to_bytes(8, "little") + bytes(14)  # e_phoff .. e_ehsize
+    header += (56).to_bytes(2, "little") + (1).to_bytes(2, "little") + bytes(6)
+    return bytes(header) + (3 if interpreter else 1).to_bytes(4, "little") + bytes(52)
+
+
+SHARED = elf(3, interpreter=False)
+EXECUTABLE = elf(2, interpreter=False)
+PIE = elf(3, interpreter=True)
+DLL = (
+    b"MZ" + bytes(0x3A) + (0x40).to_bytes(4, "little") + b"PE\x00\x00" + bytes(18)
+    + (0x2002).to_bytes(2, "little") + bytes(64)
+)  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "execSync('./decryptor &')",
+        "execSync('chmod +x decryptor && ./decryptor')",
+        'cp.spawn(require("path").join(process.cwd(), "decryptor"))',
+    ],
+)
+def test_program_at_the_root_by_a_relative_path(command: str) -> None:
+    code = f'const cp = require("child_process"); const {{ execSync }} = cp;\n{command};\n'
+    manifest = json.dumps({"scripts": {"postinstall": "node install.js"}})
+    tree = {"package.json": manifest, "install.js": code, "decryptor": ELF}
+    (finding,) = RULE.evaluate_code(change(tree))
+    assert "`decryptor`" in finding.explanation
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "const run = cp.spawn; run(__dirname + '/bin/helper')",
+        "cp['spawn'](__dirname + '/bin/helper')",
+        "const { spawn: go } = cp; go(__dirname + '/bin/helper')",
+        "(0, cp.spawn)(__dirname + '/bin/helper')",
+    ],
+)
+def test_runner_through_an_alias_or_a_subscript(command: str) -> None:
+    code = f'const cp = require("child_process");\n{command};\nmodule.exports = 1;\n'
+    tree = {"package.json": "{}", "index.js": code, "bin/helper": ELF}
+    (finding,) = RULE.evaluate_code(change(tree))
+    assert "`bin/helper`" in finding.explanation
+
+
+def test_name_claims_need_the_bytes_to_agree() -> None:
+    def fires(path: str, content: bytes) -> bool:
+        code = f'require("child_process").spawn(__dirname + "/{path}");\nmodule.exports = 1;\n'
+        return bool(
+            RULE.evaluate_code(change({"package.json": "{}", "index.js": code, path: content}))
+        )
+
+    assert fires("svc.exe", ELF) and fires("addon.node", EXECUTABLE) and fires("addon.node", PIE)
+    assert fires("lib/x.so", ELF)  # an ELF header that says nothing: the claim isn't believed
+    assert fires("svc.dll", PE)  # a PE program, not a DLL
+    assert not fires("svc.exe", PE) and not fires("svc.dll", DLL) and not fires("x.node", DLL)
+    assert not fires("addon.node", SHARED) and not fires("lib/libz.so.1", SHARED)
+
+
+def test_program_roles() -> None:
+    assert program_roles(SHARED) == {"library"} and program_roles(EXECUTABLE) == {"program"}
+    assert program_roles(PIE) == {"program"} and program_roles(ELF) == set()
+    assert program_roles(PE) == {"windows", "program"}
+    assert program_roles(DLL) == {"windows", "library"}
+    bundle = b"\xcf\xfa\xed\xfe" + bytes(8) + (8).to_bytes(4, "little") + bytes(16)
+    assert program_roles(bundle) == {"macos", "library"}
+    fat = b"\xca\xfe\xba\xbe" + (1).to_bytes(4, "big") + bytes(8) + (32).to_bytes(4, "big")
+    fat += bytes(8) + bytes(4) + b"\xcf\xfa\xed\xfe" + bytes(8) + (2).to_bytes(4, "little")
+    assert program_roles(fat) == {"macos", "program"}
+    assert program_roles(fat[:30]) == set()  # the slice is past what was read
+
+
+def test_benign_twins_still_quiet() -> None:
+    # a launcher running a program it ships for the platform, a word that is a PATH program
+    code = 'const cp = require("child_process"); const run = cp.spawn; run("decryptor");\n'
+    tree = {"package.json": "{}", "index.js": code, "decryptor": ELF}
+    assert RULE.evaluate_code(change(tree)) == ()
+    tree = {"package.json": "{}", "index.js": LAUNCHER, "vendor/linux-x64/tool": ELF}
+    assert RULE.evaluate_code(change(tree)) == ()
+    check = 'require("child_process").execSync("file ./decryptor && echo ok");\n'
+    assert RULE.evaluate_code(change({**tree, "index.js": check, "decryptor": ELF})) == ()

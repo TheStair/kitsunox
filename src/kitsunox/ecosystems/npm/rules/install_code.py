@@ -42,6 +42,7 @@ from kitsunox.rules.static import Obfuscated
 from kitsunox.stages.ast import CodeChange
 from kitsunox.util.binary import read_as_binary, without_nul
 from kitsunox.util.text import collapse_runs
+from kitsunox.util.volatile import VOLATILE
 
 C = Capability
 RISKY: Final = frozenset({C.NETWORK, C.PROCESS, C.ENV_ALL, C.DYNAMIC_CODE, C.DYNAMIC_REQUIRE})
@@ -70,10 +71,15 @@ class InstallScriptCode(BaseRule):
     process.env } = {}`), the way code takes its environment so tests can pass another.
 
     v5 (step 4 W3, 2026-12-18): `hidden_code` reads a source file with a NUL byte in its first
-    8 KB, its NUL bytes as spaces; until then such a file was binary and had no hidden code."""
+    8 KB, its NUL bytes as spaces; until then such a file was binary and had no hidden code.
+
+    v6 (2026-12-23, ultrareview of #7, re-review of finding 4): a script's comment and message
+    lines are only those that start outside a quoted string (`lang.shell.mask_script_messages`
+    with `string_spans`): a line of a string opened on an earlier line (`X="a` then `# " ; curl
+    ... | sh`) was blanked whole, and the command after the string's closing quote with it."""
 
     id = "npm.install-script-code"
-    version = 5
+    version = 6
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Install script runs risky code"
@@ -257,10 +263,19 @@ class InstallScriptChanged(BaseRule):
     same bytes is no change, the same but for volatile strings is LOW as before. `@malmhq/malm`
     0.4.7-0.4.12 (live, 2026-12-17/18) re-hashed its esbuild chunks each release; the
     postinstall's only change was the names it imports, and each "newly run" chunk was last
-    release's chunk renamed."""
+    release's chunk renamed.
+
+    v9 (2026-12-23, ultrareview of #7, re-review of finding 4): a script's comment and message
+    lines are only those that start outside a quoted string (`lang.shell.mask_script_messages`
+    with `string_spans`): a line of a string opened on an earlier line (`X="a` then `# " ; curl
+    ... | sh`) was blanked whole, and the command after the string's closing quote with it.
+
+    v10 (2026-12-24, fix loop F1): `VOLATILE` is linear (a prerelease or build is masked up to
+    256 characters, a content-hash name at most 64): a line holding `1.2.3-` and a million
+    letters took hours to compare."""
 
     id = "npm.install-script-changed"
-    version = 8
+    version = 10
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Code an install script runs changed"
@@ -603,26 +618,6 @@ def _same(old: bytes | None, new: bytes, old_version: bytes, new_version: bytes)
     )
 
 
-# Strings a generated install script embeds that change with each release while the code stays
-# the same: a version in any form (`1.2.3`, `v1.2.3-canary.4+b5`; not part of a dotted quad, so
-# an IP address is never one), a date or build stamp (`2026-11-04`, `20261104`,
-# `202611041730`), a digest or commit hash (7-12, 32, 40, 64, 96 or 128 hex digits with a
-# letter and a digit), an integrity value (`sha512-...`).
-_HEX: Final = (
-    r"(?:[0-9a-f]{7,12}|[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128})"
-)
-VOLATILE: Final = re.compile(
-    r"sha(?:256|384|512)-[A-Za-z0-9+/]{43,86}={0,2}"
-    r"|(?<![\w.])v?\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z.-]+)?(?![\w.]*\.\d)"
-    r"|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?\b"
-    rf"|\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d){_HEX}\b"
-    r"|\b20\d{6}(?:\d{2,6})?\b"
-    # v8 (step 4 W13i): a bundler's content-hash file name: esbuild's `chunk-7TFTN4FI.js`
-    # (8 upper-case letters and digits), Rollup and Vite's `[name]-[hash].js` (8 or more
-    # letters, digits, `_` or `-` with a letter and a digit, after a hyphen)
-    r"|(?<=[\w-])-(?:(?<=chunk-)[A-Z0-9]{8}|(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9_-]{8,})"
-    r"(?=\.(?:m?js|cjs|css)\b)"
-)
 URL_HOST: Final = re.compile(r"""https?://([^\s"'`)<>\\/:]+)""", re.IGNORECASE)
 MINOR_NOTE: Final = (
     " Only version strings, digests, dates, content-hash file names or printed messages changed,"

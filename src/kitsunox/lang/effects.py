@@ -36,6 +36,7 @@ from typing import Final, NamedTuple
 
 import tree_sitter as ts
 
+from kitsunox.lang.cursor import parsed
 from kitsunox.lang.javascript import MAX_SOURCE_BYTES, _parser, _text, fold_string
 
 CHMOD_CALLS: Final = frozenset({"chmod", "chmodSync", "lchmod", "lchmodSync"})
@@ -46,7 +47,7 @@ def _root(content: bytes, language: str) -> ts.Node | None:
     if len(content) > MAX_SOURCE_BYTES:
         return None
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    root = parsed(parser, content).root_node
     return None if root.has_error else root
 
 
@@ -87,10 +88,10 @@ def _number(node: ts.Node | None) -> int | None:
 def _mode(node: ts.Node | None) -> int | None:
     """A mode argument's constant bits: a number, an octal string (`"755"`), or `x | <number>`
     (the constant part; the other operand keeps bits the file already has)."""
+    while node is not None and node.type == "parenthesized_expression":
+        node = node.named_children[0] if node.named_child_count == 1 else None
     if node is None:
         return None
-    if node.type == "parenthesized_expression" and node.named_child_count == 1:
-        return _mode(node.named_children[0])
     if node.type == "string":
         text = "".join(_text(c) for c in node.named_children if c.type == "string_fragment")
         return int(text, 8) if text and len(text) <= 4 and set(text) <= set("01234567") else None
@@ -246,10 +247,13 @@ def _json_argument(argument: ts.Node, declared: dict[str, list[ts.Node]]) -> boo
     return _json_path(argument)
 
 
-def _json_path(node: ts.Node) -> bool:
+def _json_path(node: ts.Node, depth: int = 0) -> bool:
     """A path expression that ends in a constant `.json`: a string or template ending so, a `+`
     whose right side does, or a call (`join`, `resolve`, `require.resolve`) whose last argument
-    does."""
+    does. Nested calls deeper than `MAX_PATH_DEPTH` are no such path (the file is then not
+    read as loading only JSON: the conservative answer)."""
+    if depth > MAX_PATH_DEPTH:
+        return False
     if node.type == "string":
         return "".join(
             _text(c) for c in node.named_children if c.type == "string_fragment"
@@ -263,15 +267,17 @@ def _json_path(node: ts.Node) -> bool:
         )
     if node.type == "binary_expression" and _text(node.child_by_field_name("operator")) == "+":
         right = node.child_by_field_name("right")
-        return right is not None and _json_path(right)
+        return right is not None and _json_path(right, depth + 1)
     if node.type == "call_expression":
         callee = _text(node.child_by_field_name("function"))
         arguments = _arguments(node)
         if not arguments:
             return False
         if callee == "require.resolve":  # `require.resolve(path, { paths })`
-            return _json_path(arguments[0])
-        return callee.rsplit(".", 1)[-1] in ("join", "resolve") and _json_path(arguments[-1])
+            return _json_path(arguments[0], depth + 1)
+        return callee.rsplit(".", 1)[-1] in ("join", "resolve") and _json_path(
+            arguments[-1], depth + 1
+        )
     return False
 
 
@@ -298,6 +304,8 @@ _CARRYING_EXPRESSIONS: Final = frozenset(
 )  # fmt: skip
 MAX_TAINT_ROUNDS: Final = 8  # rounds of names bound to a read's value (`a = read; b = a`)
 MAX_TAINT_DEPTH: Final = 32  # nesting followed inside one expression
+MAX_PATH_DEPTH: Final = 32  # nested `+` and calls read as one `.json` path (`_json_path`)
+MAX_ENV_CLIMB: Final = 256  # operators climbed from one `process.env` (`_env_value_ok`)
 # Cheap tests before parsing: a `require(` or `import(` whose argument isn't one quoted string,
 # and a file read beside something that builds code. Both only over-approximate.
 _LOAD_HINT: Final = re.compile(rb"\b(?:require|import)\s*\(\s*(?![\"'][^\"'\\\r\n]*[\"']\s*\))")
@@ -348,7 +356,7 @@ def unnamed_load(content: bytes, language: str) -> UnnamedLoad | None:
     if not loads and not builds:
         return None
     parser, _ = _parser(language)
-    root = parser.parse(content).root_node
+    root = parsed(parser, content).root_node
     declared = _assigned_values(root)
     imported: UnnamedLoad | None = None
     if loads:
@@ -494,28 +502,44 @@ def _named_access(node: ts.Node) -> bool:
 
 def _env_value_ok(node: ts.Node, root: ts.Node, functions: dict[str, list[ts.Node]]) -> bool:
     """The environment at `node` (`process.env`, or an expression that may be it) is only
-    accessed by name (`env_read_by_name`)."""
-    parent = node.parent
-    if parent is None:
-        return False
-    if _named_access(node):
-        return True
-    if parent.type == "binary_expression":
-        operator = _text(parent.child_by_field_name("operator"))
-        if operator in _COMPARISONS:
+    accessed by name (`env_read_by_name`). Climbs `||`, `??`, `&&`, ternaries and parentheses
+    in a loop, at most `MAX_ENV_CLIMB` of them (a chain thousands long raised
+    `RecursionError`); past that the environment counts as taken whole."""
+    for _ in range(MAX_ENV_CLIMB):
+        parent = node.parent
+        if parent is None:
+            return False
+        if _named_access(node):
             return True
-        return operator in ("||", "??", "&&") and _env_value_ok(parent, root, functions)
-    if parent.type == "unary_expression":
-        return _text(parent.child_by_field_name("operator")) in ("!", "typeof")
-    if parent.type == "ternary_expression":
-        if parent.child_by_field_name("condition") == node:
-            return True
-        return _env_value_ok(parent, root, functions)
-    if parent.type == "parenthesized_expression":
-        above = parent.parent
-        if above is not None and above.type in ("if_statement", "while_statement"):
-            return above.child_by_field_name("condition") == parent  # only tested
-        return _env_value_ok(parent, root, functions)
+        if parent.type == "binary_expression":
+            operator = _text(parent.child_by_field_name("operator"))
+            if operator in _COMPARISONS:
+                return True
+            if operator not in ("||", "??", "&&"):
+                return False
+            node = parent
+            continue
+        if parent.type == "unary_expression":
+            return _text(parent.child_by_field_name("operator")) in ("!", "typeof")
+        if parent.type == "ternary_expression":
+            if parent.child_by_field_name("condition") == node:
+                return True
+            node = parent
+            continue
+        if parent.type == "parenthesized_expression":
+            above = parent.parent
+            if above is not None and above.type in ("if_statement", "while_statement"):
+                return above.child_by_field_name("condition") == parent  # only tested
+            node = parent
+            continue
+        return _env_settled(node, parent, root, functions)
+    return False
+
+
+def _env_settled(
+    node: ts.Node, parent: ts.Node, root: ts.Node, functions: dict[str, list[ts.Node]]
+) -> bool:
+    """`_env_value_ok` where `node` is bound or passed (its `parent` no operator)."""
     if parent.type == "variable_declarator" and parent.child_by_field_name("value") == node:
         name = parent.child_by_field_name("name")
         if name is None or name.type != "identifier":
@@ -605,12 +629,16 @@ def guard_only(content: bytes, language: str) -> bool:
     and `process.exit(<number>)`; it prints (`GUARD_PRINTS`) only in a branch that then ends
     with `process.exit(<non-zero>)`, so it is silent unless it fails the install. Empty code is
     a guard too. A banner (`console.log(...)` on its own), any other call, assignment, loop or
-    function is not. False if the code doesn't parse cleanly."""
+    function is not. False if the code doesn't parse cleanly, or nests deeper than the reader
+    recurses (a `+` of a few thousand terms; review fix: it raised `RecursionError`)."""
     root = _root(content, language)
     if root is None:
         return False
     names: set[str] = set()
-    return all(_guard_statement(s, names) for s in root.named_children)
+    try:
+        return all(_guard_statement(s, names) for s in root.named_children)
+    except RecursionError:
+        return False
 
 
 def _guard_statement(node: ts.Node, names: set[str]) -> bool:

@@ -14,8 +14,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from functools import partial
 from typing import ClassVar, Final, Protocol
 
+from kitsunox.core.guard import METADATA_UNANALYSED, guarded
 from kitsunox.core.models import (
     Change,
     Evidence,
@@ -78,8 +80,16 @@ class BaseRule:
 
 
 def run_rules(rules: Sequence[Rule], change: Change, ctx: RuleContext) -> tuple[Finding, ...]:
-    """All findings, in rule order (then each rule's own order)."""
-    return tuple(finding for rule in rules for finding in rule.evaluate(change, ctx))
+    """All findings, in rule order (then each rule's own order). A rule that raises on the
+    change gives its `metadata.unanalysed` finding instead (`core.guard`): one package's
+    metadata never fails Stage 1."""
+    return tuple(
+        finding
+        for rule in rules
+        for finding in guarded(
+            METADATA_UNANALYSED, f"Stage 1 rule `{rule.id}`", partial(rule.evaluate, change, ctx)
+        )
+    )
 
 
 class FileMatch(Record):

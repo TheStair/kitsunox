@@ -80,10 +80,15 @@ class DecodedPayload(BaseRule):
 
     MEDIUM, weight 3; HIGH, weight 5, when the call runs at load in a file the install code
     or loading the package runs (`lang.at_load`). Step 4 W20a; measurements in
-    `docs/stages/ast.md`."""
+    `docs/stages/ast.md`.
+
+    v2 (fix loop F4, 2026-12-24, R8-10; extractor v24): a sink reached other than by its name
+    (`(0, eval)`, `global["eval"]`, an alias, `[].constructor.constructor`, a renamed `vm`
+    function), a payload passed in as a parameter, and base64 joined from short chunks
+    count."""
 
     id = "code.decoded-payload"
-    version = 1
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Decodes a payload and runs it"

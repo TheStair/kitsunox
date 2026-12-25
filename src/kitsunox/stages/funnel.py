@@ -39,12 +39,13 @@ is the only ecosystem the tarball stages read.
 
 **One definition of "install code unchanged"** (step 4 W10): `install_fingerprint`, a hash of
 what installing a release runs (its install files' contents, the tarball's hook commands, the
-gyp commands and the registry's hook commands). Gate 2 (`code_diff`) and Stage 3
-(`CodeChange.install_unchanged`) both compare a release's fingerprint with its previous
-release's; the install rules read Stage 3's. Gate 2 finds the install files by their names
-(`install_sources`); Stage 3 also follows files that run as code under another name (step 4
-W8, `code_files`), so on a release whose install code loads such a file the two can differ,
-and Stage 3's is the one that sees the file.
+gyp commands and the registry's hook commands; since v2 the package.json fields and data files
+it names, since v3 also what the install rules read without its naming it). Gate 2
+(`code_diff`) and Stage 3 (`CodeChange.install_unchanged`) both compare a release's
+fingerprint with its previous release's; the install rules read Stage 3's. Gate 2 finds the
+install files by their names (`install_sources`); Stage 3 also follows files that run as code
+under another name (step 4 W8, `code_files`), so on a release whose install code loads such a
+file the two can differ, and Stage 3's is the one that sees the file.
 """
 
 from __future__ import annotations
@@ -52,7 +53,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from collections.abc import Callable, Iterable, Mapping
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol, cast, get_args
 
@@ -68,11 +70,19 @@ from kitsunox.core.models import (
 from kitsunox.core.rules import NOT_EVALUATED
 from kitsunox.core.scoring import at_least, score
 from kitsunox.ecosystems.npm.gitdep import read_manifest
-from kitsunox.ecosystems.npm.install import gyp_commands, install_commands, install_sources
+from kitsunox.ecosystems.npm.install import (
+    BIN_PACKAGES,
+    declared,
+    gyp_commands,
+    install_commands,
+    install_sources,
+)
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.lang.javascript import language_for
 from kitsunox.rules.partial import omitted_files
+from kitsunox.util.binary import read_as_binary
 from kitsunox.util.hashing import sha256_hex
+from kitsunox.util.volatile import MAX_MASKED_BYTES, masked
 
 # The one bar every gate uses (`signal`): a score of 4 is a weak MEDIUM plus a LOW, or LOWs
 # that a single MEDIUM would equal. Measured on the 13 live runs of 2026-12-17, no report is
@@ -146,8 +156,18 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # The gate definitions' version, in the `gates` fingerprint (`gates_fingerprint`): 1 is step 3's
 # shadow funnel (W5); 2 (step 4 W10): gate 2's `install-code:unchanged` is `install_fingerprint`'s,
 # so a release read partially whose install code was read whole can carry it; 3 (step 4 W22):
-# gate 1's `young` route.
-GATES_VERSION: Final = 3
+# gate 1's `young` route; 4 (step 4 review fixes): `install_fingerprint` v2 also covers the
+# package.json fields and data files install code names, so fewer releases are `unchanged`;
+# 5 (ultrareview of #7, 2026-12-23): `install_fingerprint` v3 also covers what the install
+# rules read besides (`_READ_FIELDS`, `_declared_run`, a program named in another case); 6
+# (ultrareview of #7, re-review): `install_fingerprint` v4; 7 (fix loop F1, 2026-12-24):
+# `install_fingerprint` v5, and gate 2 passes a version whose files it couldn't read on its
+# `static.unanalysed` finding (`core.guard`); 8 (fix loop F7, 2026-12-24): `install_fingerprint`
+# v6; 9 (fix loop F8, 2026-12-24): `install_fingerprint` v7; 10 (review round 1 of the fix
+# loop, 2026-12-24): `install_fingerprint` v8; 11 (review round 2 of the fix loop,
+# 2026-12-24): `install_fingerprint` v9; 12 (review round 3 of the fix loop, 2026-12-24):
+# `install_fingerprint` v10.
+GATES_VERSION: Final = 12
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -325,7 +345,428 @@ def _exit_stratum(missing: Missing) -> str:
 # What installing a tree runs, as path -> code (npm: `install_sources`, or Stage 3's
 # `InstallEntries` with the files it runs as code under another name).
 InstallSources = Callable[[Tree], Mapping[str, bytes]]
-FINGERPRINT_VERSION: Final = 1  # hashed into every `install_fingerprint`
+# Hashed into every `install_fingerprint`. 2 (step 4 review fixes): the package.json fields
+# and the shipped data files the install code reads (`install_inputs`). 3 (ultrareview of #7,
+# 2026-12-23): what the install rules read besides that: the fields they read whether the code
+# names them or not (`_READ_FIELDS`), which of the packages install code runs are declared
+# dependencies (`_declared_run`), and a shipped program named in another case. 4 (re-review,
+# 2026-12-23): the scripts a shell script starts (`npm.install.script_started`) are read with
+# only the lines that start outside a quoted string as comments and messages
+# (`lang.shell.mask_script_messages`), so a script named on a line of a string spanning lines
+# is no longer missed. 5 (fix loop F1, 2026-12-24): `util.volatile` masking is linear (a
+# prerelease or build is masked up to 256 characters, a content hash at most 64), and a named
+# data file over `MAX_MASKED_BYTES` (1 MiB) is hashed unmasked. 6 (fix loop F7, 2026-12-24):
+# Stage 3's install files take in more of the files run as code under another name
+# (`code_files`: a binary-looking head, `path.join(__dirname, ...)`, `createRequire`, `node <
+# x`, `cat x | node`, `sh -c 'node x'`, `.JSON`). 7 (fix loop F8, 2026-12-24, U9-6): a string or
+# command names data files by its paths whole and their base names (`_path_names`), no longer
+# by every word: `node dist/postinstall.js` or `node-gyp-build` named the directories `dist` and
+# `build`, so every shipped data file below them was an install input rebuilt each release. 8
+# (review round 1 of the fix loop, 2026-12-24): an install file that lists a directory
+# (`readdirSync`, `opendir`, `glob`) names the data files beside it (`_LISTS`), and string
+# literals joined with `+` name the path they spell (`"pay" + "load.dat"`): a payload swapped
+# into a data file such code reads by a name built at run time read as unchanged. 9 (review
+# round 2 of the fix loop, 2026-12-24): what counts is a file read or loaded by a path built at
+# run time beside the install file (`_built_reads`: `path.join(__dirname, \`pay${x}.dat\`)`,
+# `[...].join("")`, `"pay".concat(...)`, `"pay" + e + ...`), or a listing of the install file's
+# own directory in a file that reads such a path; a listing alone (`readdirSync(bin)` then
+# `chmod`, a bundle's helper, `require("glob")`) no longer counts every data file beside it.
+# 10 (review round 3 of the fix loop, 2026-12-24): a built read's path held in a name the file
+# declares is read through it, the fixed head after its place names the directory whose data
+# files count (`path.join(__dirname, "templates", n)`: `templates/`), a template's
+# `${__dirname}` is fixed, a file read with no place in its path counts the install file's
+# directory when the file names its place anywhere, a relative one the package root's; reads
+# and listings are read one after another, comments left out (`_built_reads`).
+FINGERPRINT_VERSION: Final = 10
+# package.json fields left out of the fingerprint although install code may read them: ones
+# nearly every release changes and that can't name a download source (the version a download
+# URL is built from is the release's own; dependencies are registry packages, other rules'),
+# and `scripts` (the hooks are `install_commands`).
+_VOLATILE_FIELDS: Final = frozenset(
+    {
+        "name",
+        "version",
+        "description",
+        "keywords",
+        "readme",
+        "readmeFilename",
+        "gitHead",
+        "scripts",
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "peerDependenciesMeta",
+        "optionalDependencies",
+        "bundleDependencies",
+        "bundledDependencies",
+    }
+)
+# Fields an install tool reads without the install code naming them: `prebuild-install` builds
+# its download URL from `repository` (or `binary.host`) and reads `config`; `node-pre-gyp` from
+# `binary`.
+_TOOL_FIELDS: Final = (
+    ("prebuild-install", ("repository", "binary", "config")),
+    ("node-pre-gyp", ("binary",)),
+)
+# Fields read whether or not the install code names them (v3): `npm.install-download` takes
+# cargo-dist's `artifactDownloadUrls` as a download whenever the install code reaches the
+# network (`artifactDownloadUrl`: its older, singular form), and `gypfile: false` stops npm's
+# own `node-gyp rebuild` of a `binding.gyp`.
+_READ_FIELDS: Final = frozenset({"artifactDownloadUrl", "artifactDownloadUrls", "gypfile"})
+# A package name in a command or a string (`@scope/name`, `name`), as `npx` or `npm install`
+# would be given it (v3).
+_PACKAGE_NAME: Final = re.compile(r"@[\w.-]+/[\w.-]+|[\w.-]+")
+# A program's suffixes: Windows finds `codex.exe` as `CODEX.EXE` (v3).
+_PROGRAM_SUFFIXES: Final = (".exe", ".msi")
+# Shipped files that are never install input: documentation, source maps, type declarations.
+_NOT_INPUT: Final = re.compile(
+    r"(?:^|/)(?:readme|license|licence|changelog|history|authors|notice)[^/]*$"
+    r"|\.(?:md|markdown|map|d\.ts|d\.mts|d\.cts)$",
+    re.IGNORECASE,
+)
+_WORDS: Final = (re.compile(r"[\w$]+"), re.compile(r"[\w$-]+"), re.compile(r"[\w$.-]+"))
+# A path as a string or a command gives it (v7): no quotes, spaces, `=`, `:`, `*`, braces.
+_PATH_TOKEN: Final = re.compile(r"[\w$.@+~/-]+")
+# A string literal in install code (a path is one; an identifier that happens to match a
+# directory's name is not). Possessive and line-bounded: an unclosed quote costs its line.
+_STRING: Final = re.compile(r""""[^"\n]*+"|'[^'\n]*+'|`[^`]*+`""")
+# Literals joined with `+` (v8): `"pay" + "load.dat"` names `payload.dat`.
+_JOINED: Final = re.compile(
+    r"""(?:"[^"\n]*+"|'[^'\n]*+')(?:\s*+\+\s*+(?:"[^"\n]*+"|'[^'\n]*+')){1,32}+"""
+)
+_PIECE: Final = re.compile(r""""([^"\n]*+)"|'([^'\n]*+)'""")
+# A read or a load of a file by its path (v9, `_built_reads`), and a listing of a directory: the
+# first argument is read up to its end.
+_READS: Final = re.compile(
+    r"(?<![\w$])(?:(?P<load>require|import)|readFile(?:Sync)?|createReadStream"
+    r"|read[Jj](?:son|SON)(?:Sync)?|copyFile(?:Sync)?|cpSync)\s*\("
+)
+_LISTS: Final = re.compile(
+    r"(?<![\w$])(?:readdir|opendir|glob|globSync|readdirSync|opendirSync)\s*\("
+)
+# What a fixed path is made of: literals without substitutions, the file's own place, and the
+# calls that join them (`path.join(__dirname, "a.dat")`).
+_FIXED_PIECE: Final = re.compile(
+    r""""[^"\n]*+"|'[^'\n]*+'|`[^`$]*+`|\b(?:__dirname|__filename|import\s*\.\s*meta\s*\.\s*"""
+    r"""(?:url|dirname|filename)|process\s*\.\s*cwd|(?:path\s*\.\s*)?(?:join|resolve|dirname)"""
+    r"""|fileURLToPath|new\s+URL)\b|[\s(),+]"""
+)
+# The file's own place (`__dirname`, `import.meta`) or npm's working directory, the package's
+# root (`process.cwd()`), as a path starts from it (v10).
+_PLACE: Final = re.compile(
+    r"\b(?:(?P<own>__dirname|__filename|import\s*\.\s*meta(?:\s*\.\s*(?:url|dirname|filename))?)"
+    r"|(?P<root>process\s*\.\s*cwd\s*\(\s*\)))"
+)
+# A substitution of the file's own place in a template is a fixed piece (v10, review round 3:
+# `${__dirname}/index.js` is no path built at run time).
+_PLACE_SUBSTITUTION: Final = re.compile(
+    r"\$\{\s*(?:__dirname|__filename|import\s*\.\s*meta\s*\.\s*(?:url|dirname|filename)"
+    r"|process\s*\.\s*cwd\s*\(\s*\))\s*\}"
+)
+_OWN_DIRECTORY: Final = re.compile(
+    r"""\s*(?:__dirname|["'`]\.?/?["'`]|process\s*\.\s*cwd\s*\(\s*\))\s*[,)]"""
+)
+# A path's fixed head, after its place (`_head`): literals, `,` (a join's `/`) and `+`.
+_HEAD_TOKEN: Final = re.compile(
+    r""""([^"\n]*+)"|'([^'\n]*+)'|`([^`$]*+)(\$\{|`)|(,)|([+\s]+)|(\))"""
+)
+_NAME: Final = re.compile(r"[A-Za-z_$][\w$]*")
+MAX_ARGUMENT_CHARS: Final = 400
+MAX_NAME_HOPS: Final = 2  # names a read's path is followed through to its value (`_value_of`)
+
+
+def _first_argument(text: str, at: int) -> tuple[str, int]:
+    """The text of a call's first argument, from just after its `(` (at most
+    `MAX_ARGUMENT_CHARS` outside comments), and where it ends: up to the comma or
+    parenthesis that ends it, outside strings. Comments are left out (v10: a 400-character
+    comment hid the path after it)."""
+    depth, index, quote, kept = 0, at, "", 0
+    out: list[str] = []
+    while index < len(text) and kept < MAX_ARGUMENT_CHARS:
+        char = text[index]
+        if not quote and text.startswith("/*", index):
+            close = text.find("*/", index + 2)
+            index = len(text) if close < 0 else close + 2
+            continue
+        if not quote and text.startswith("//", index):
+            close = text.find("\n", index)
+            index = len(text) if close < 0 else close
+            continue
+        if quote:
+            if char == "\\":
+                out.append(text[index : index + 2])
+                index, kept = index + 2, kept + 2
+                continue
+            if char == quote:
+                quote = ""
+        elif char in "\"'`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif char == "," and depth == 0:
+            break
+        out.append(char)
+        index, kept = index + 1, kept + 1
+    return "".join(out), index
+
+
+def _value_of(code: str, argument: str) -> str:
+    """A read's path, with a name the file declares followed to its value (v10: `const file =
+    path.join(__dirname, n); readFileSync(file)`), `MAX_NAME_HOPS` deep."""
+    for _ in range(MAX_NAME_HOPS):
+        name = argument.strip()
+        if not _NAME.fullmatch(name):
+            break
+        found = re.search(
+            r"(?<![\w$.])(?:const|let|var)\s+" + re.escape(name) + r"\s*=(?![=>])", code
+        )
+        if found is None:
+            break
+        argument, _ = _first_argument(code, found.end())
+    return argument
+
+
+def _head(argument: str, at: int) -> str:
+    """The directory a path's fixed head names after its place at `at` (`_PLACE`'s end):
+    `path.join(__dirname, "templates", n)` gives `templates`, `` `${__dirname}/../x/${n}` ``
+    `../x`, `__dirname + "/" + n` or `path.join(__dirname, n)` nothing."""
+    head = ""
+    if argument[at:].startswith("}"):
+        at += 1  # a template's `${__dirname}`
+    while (token := _HEAD_TOKEN.match(argument, at)) is not None:
+        double, single, template, opened, comma, _, closing = token.groups()
+        if closing is not None:
+            break
+        if comma is not None:
+            head += "/"
+        elif template is not None:
+            head += template
+            if opened == "${":
+                break
+        elif double is not None or single is not None:
+            head += double if double is not None else (single or "")
+        at = token.end()
+    return head.rsplit("/", 1)[0].strip("/") if "/" in head else ""
+
+
+def _built_reads(code: str) -> set[tuple[str, str]]:
+    """The directories install code reads or loads files in by a path built at run time
+    (v9), as (`own` for the install file's directory or `root` for the package's, a path
+    from there): a read's first argument holds anything but literals and the calls that join
+    them. v9 counted only a path whose own text names its place (`__dirname`, `import.meta`).
+    v10 (review round 3 of the fix loop): a path held in a name the file declares is read
+    through it (`_value_of`); its fixed head after its place names the directory
+    (`path.join(__dirname, "templates", n)`: `templates`, not every file beside it); a
+    template's `${__dirname}` is fixed; a file read with no place in its path is in the
+    install file's directory when the file names its place anywhere (`const here =
+    __dirname`), and a relative one in the package's root, where npm runs install scripts
+    (`` readFileSync(`dist/${n}.dat`) ``). A listing of its own directory (`readdirSync(
+    __dirname)`, `"."`) or of one a name holds in a file that reads any built path counts its
+    own directory. Matches are read one after another (a match inside another's argument,
+    `require(require(...`, is skipped: about 50 steps per byte before)."""
+    out: set[tuple[str, str]] = set()
+    named = _PLACE.search(code) is not None
+    built = False
+    at = 0
+    while (call := _READS.search(code, at)) is not None:
+        raw, at = _first_argument(code, call.end())
+        argument = _PLACE_SUBSTITUTION.sub("", raw)
+        if not _FIXED_PIECE.sub("", argument):
+            continue
+        value = _value_of(code, argument)
+        place = _PLACE.search(value)
+        if place is not None:
+            built = True
+            fixed = _PLACE_SUBSTITUTION.sub("", value)
+            if not _FIXED_PIECE.sub("", fixed):
+                continue  # a name holding a fixed path
+            out.add(("root" if place.group("root") else "own", _head(value, place.end())))
+            continue
+        built = True
+        loads = call.group("load") is not None
+        literal = re.match(r"""\s*[`"']([^`"'$\n]*)""", value)
+        if literal is not None and not literal.group(1).startswith("/"):
+            head = literal.group(1)
+            where = head.rsplit("/", 1)[0] if "/" in head else ""
+            out.add(("own" if loads else "root", where))
+        elif named and not loads:
+            out.add(("own", ""))
+    if not built:
+        return out
+    at = 0
+    while (listing := _LISTS.search(code, at)) is not None:
+        argument, at = _first_argument(code, listing.end())
+        if _OWN_DIRECTORY.match(code, listing.end()) or _FIXED_PIECE.sub("", argument).strip():
+            out.add(("own", ""))
+            break
+    return out
+
+
+def _directory(install: str, base: str, relative: str) -> str | None:
+    """The package path of a directory `_built_reads` gives for the install file `install`,
+    or None outside the package."""
+    start = (install.rsplit("/", 1)[0] if "/" in install else "") if base == "own" else ""
+    parts: list[str] = [p for p in start.split("/") if p]
+    for part in relative.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(part)
+    return "/".join(parts)
+
+
+def install_inputs(
+    tree: Tree, found: Mapping[str, bytes], text: Iterable[str]
+) -> tuple[dict[str, str], dict[str, str]]:
+    """What install code reads besides its own code (fingerprint v2): the package.json fields
+    (from the tarball's `package.json`) that the install code (`found`) or the hook and gyp
+    commands (`text`) name as a word, or that a tool they run reads (`_TOOL_FIELDS`), other
+    than `_VOLATILE_FIELDS`, as field -> JSON; and the shipped data files (not code, not
+    documentation, `_NOT_INPUT`) that a string literal of the install code or a command names
+    (`_STRING`; an identifier is no path) by a path, its base name or a directory named whole
+    (since v7 not a directory a longer path passes through: `_path_names`), as
+    path -> SHA-256 (`_data_hash`; an omitted file's recorded SHA-256). Both are compared with
+    the strings that change with every release masked (`util.volatile`). A cargo-dist
+    installer's `artifactDownloadUrls`, a `binary.host`, a
+    `templates/settings.json` the postinstall copies into the user's home. Since v3 also the
+    fields `npm.install-download` reads whether or not the code names them (`_READ_FIELDS`),
+    and a program's file whose name a command gives in another case (`CODEX.EXE` for
+    `codex.exe`). Since v8-v9 also every data file beside an install file that reads a file
+    there by a path built at run time (`_built_reads`). Known limit: a name built at run time
+    that does not start from the install file's own place (`__dirname`) is not seen."""
+    fields, data, _ = _inputs(tree, found, text)
+    return fields, data
+
+
+def _inputs(
+    tree: Tree, found: Mapping[str, bytes], text: Iterable[str]
+) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    """`install_inputs`' fields and data files, and the package names (`_PACKAGE_NAME`, lower
+    case) that a string of the install code or a command holds, for `_declared_run`."""
+    words: set[str] = set()
+    names: set[str] = set()
+    packages: set[str] = set()
+    code = [content.decode("latin-1") for content in found.values()]
+    commands = list(text)
+    for chunk in code + commands:
+        for pattern in _WORDS:
+            words.update(pattern.findall(chunk))
+    for chunk in [m.group(0) for c in code for m in _STRING.finditer(c)] + commands:
+        names.update(_path_names(chunk))
+        packages.update(name.lower() for name in _PACKAGE_NAME.findall(chunk))
+    for chunk in code:
+        for pieces in _JOINED.finditer(chunk):
+            spelled = "".join(a or b for a, b in _PIECE.findall(pieces.group(0)))
+            names.update(_path_names(spelled))
+    listing = {
+        directory
+        for path, chunk in zip(found, code, strict=True)
+        for base, relative in _built_reads(chunk)
+        if (directory := _directory(path, base, relative)) is not None
+    }
+    programs = {n.lower() for n in names if n.lower().endswith(_PROGRAM_SUFFIXES)}
+    texts = code + commands
+    manifest = read_manifest(tree.get("package.json")) or {}
+    joined = "\n".join(texts)
+    tools = {f for tool, fields in _TOOL_FIELDS if tool in joined for f in fields}
+    fields = {
+        key: masked(json.dumps(value, sort_keys=True, ensure_ascii=True, default=str))
+        for key, value in manifest.items()
+        if key not in _VOLATILE_FIELDS
+        and not key.startswith("_")
+        and (key in words or key in tools or key in _READ_FIELDS)
+    }
+    data = {
+        path: _data_hash(path, content)
+        for path, content in tree.items()
+        if _named_data(path, found, names, programs, listing)
+    }
+    data.update(
+        (o.path, o.sha256)
+        for o in omitted_files(tree)
+        if _named_data(o.path, found, names, programs, listing)
+    )
+    return dict(sorted(fields.items())), dict(sorted(data.items())), packages
+
+
+def _path_names(chunk: str) -> set[str]:
+    """The names a string or a command gives files by (v7): each path in it (`_PATH_TOKEN`,
+    `\\` read as `/`, without `.`/`..` parts and empty ones) whole and its base name.
+    `dist/postinstall.js` names `dist/postinstall.js` and `postinstall.js`, not the directory
+    `dist` (U9-6: v2-v6 took every word, so a path's directories named every data file below
+    them); a directory named alone (`"templates"`, `"./assets/"`, `"lib/tpl"`) still names
+    the files below it."""
+    out: set[str] = set()
+    for token in _PATH_TOKEN.findall(chunk.replace("\\", "/")):
+        parts = [p for p in token.split("/") if p not in ("", ".", "..")]
+        if parts:
+            out.add("/".join(parts))
+            out.add(parts[-1])
+    return out
+
+
+def _declared_run(manifest: Mapping[str, Any], packages: set[str]) -> list[str]:
+    """Which of the packages the install code or a command names (`packages`, also through a
+    bin name: `tsc` is `typescript`) are dependencies the registry's metadata declares
+    (`install.declared`), sorted (v3). `npm.install-download` reads `npx <name>` and `npm
+    install <name>` as a download only when `<name>` is not declared: a release that drops
+    the dependency its unchanged hook runs makes npx fetch it. The other dependencies and
+    every version range are left out."""
+    named = packages | {BIN_PACKAGES[p] for p in packages if p in BIN_PACKAGES}
+    return sorted(declared(manifest) & named)
+
+
+def _data_hash(path: str, content: bytes) -> str:
+    """A named data file's SHA-256: of its bytes when it is read as binary, otherwise of its
+    text with the strings that change with every release masked (`util.volatile`: versions,
+    dates and build stamps, digests, integrity values), as `npm.install-script-changed`
+    compares install code. A `checksums.json` or `VERSION` file that only follows the
+    release's version is the same input. A file over `MAX_MASKED_BYTES` (fingerprint v5) is
+    hashed as it is, unmasked: masking up to 16 MB for every version in two stages cost more
+    than it saves, and a big data file read as changed only keeps the install code "changed"
+    (ultrareview of #7, finding 7)."""
+    if read_as_binary(path, content) or len(content) > MAX_MASKED_BYTES:
+        return sha256_hex(content)
+    return sha256_hex(masked(content.decode("utf-8", "replace")).encode())
+
+
+def _named_data(
+    path: str,
+    found: Mapping[str, bytes],
+    names: set[str],
+    programs: set[str],
+    listing: set[str],
+) -> bool:
+    """Whether a shipped file is a data file a string or command names (`_path_names`): one
+    of its directories or its base name, or (v7) consecutive parts of its path
+    (`assets/tpl/a.txt` for `assets/tpl`), or (v3) a program's name in any case (`programs`,
+    the `.exe`/`.msi` names, lower case), as `npm.install-download`'s `[exe]` finds it
+    (`exe_runs`), or (v8) a file in the directory of an install file that reads a path built
+    at run time there (`listing`; v9, `_built_reads`)."""
+    if path == "package.json" or path in found or language_for(path) is not None:
+        return False
+    if path.lower().endswith(GYP_SUFFIXES) or _NOT_INPUT.search(path):
+        return False
+    if (path.rsplit("/", 1)[0] if "/" in path else "") in listing:
+        return True
+    parts = path.split("/")
+    if any(part in names or part.lower() in programs for part in parts):
+        return True
+    lengths = {n.count("/") + 1 for n in names if "/" in n}
+    return any(
+        "/".join(parts[i : i + length]) in names
+        for length in lengths
+        if length <= len(parts)
+        for i in range(len(parts) - length + 1)
+    )
 
 
 def install_fingerprint(
@@ -338,15 +779,26 @@ def install_fingerprint(
     file `install_entries` gives for `tree` (its install sources, inline hook code included),
     the hook commands of the tarball's `package.json` (`install_commands`), the commands
     `binding.gyp` runs (`gyp_commands`), and the install hooks of `manifest`, the registry's
-    metadata for the release (`_registry_hooks`). Two releases whose fingerprints are equal
-    install the same code; "install code unchanged" means exactly that.
+    metadata for the release (`_registry_hooks`), and (v2) what the install code reads besides
+    its code: the package.json fields and shipped data files it names (`install_inputs`;
+    since v3 the registry's hook commands name them too), and (v3) which of the packages it
+    runs are declared dependencies (`_declared_run`). Two releases whose fingerprints are
+    equal install the same code with the same inputs it names, and the install rules
+    (`npm.install-download`, `npm.install-persistence`) read the same things in both;
+    "install code unchanged" means that. Version 1 left the inputs out, so a release that only
+    moved `artifactDownloadUrls` or `binary.host` to another host, or changed a template the
+    postinstall copies, read as unchanged and the W11/W12 rules skipped it. Version 2 still
+    left out what the rules read without the code naming it: `artifactDownloadUrls` read
+    through a computed key, a dependency dropped so that the hook's `npx` downloads it, a
+    `CODEX.EXE` shipped for a hook's `codex.exe`, `gypfile`.
 
     `sources`: `install_entries(tree)`, when the caller has it. None: the install code can't be
     known whole. That is a partial read (decision 0021) whose install code may sit in a file it
     didn't keep: one of the omitted files is a gyp file, or the install sources differ when the
     omitted files are put back as empty files (an omitted file is named by a hook, or loaded or
     started by install code). A partial read whose install code was all kept has a
-    fingerprint."""
+    fingerprint; an omitted data file the install code names counts by the SHA-256 the read
+    recorded for it."""
     found = install_entries(tree) if sources is None else sources
     if omitted := omitted_files(tree):
         paths = [o.path for o in omitted]
@@ -355,11 +807,18 @@ def install_fingerprint(
         restored = dict(tree) | {p: b"" for p in paths if p not in tree}
         if install_entries(restored).keys() != found.keys():
             return None
+    commands = install_commands(tree)
+    gyp = tuple(gyp_commands(tree))
+    registry = _registry_hooks(manifest)
+    fields, data, packages = _inputs(tree, found, [*commands.values(), *gyp, *registry.values()])
     return _fingerprint(
         {path: sha256_hex(content) for path, content in found.items()},
-        install_commands(tree),
-        tuple(gyp_commands(tree)),
-        _registry_hooks(manifest),
+        commands,
+        gyp,
+        registry,
+        fields,
+        data,
+        _declared_run(manifest, packages),
     )
 
 
@@ -368,6 +827,9 @@ def _fingerprint(
     commands: Mapping[str, str],
     gyp: tuple[str, ...],
     registry: Mapping[str, str],
+    fields: Mapping[str, str],
+    data: Mapping[str, str],
+    dependencies: Sequence[str],
 ) -> str:
     parts = {
         "version": FINGERPRINT_VERSION,
@@ -375,6 +837,9 @@ def _fingerprint(
         "commands": dict(sorted(commands.items())),
         "gyp": list(gyp),
         "registry": dict(sorted(registry.items())),
+        "fields": dict(sorted(fields.items())),
+        "data": dict(sorted(data.items())),
+        "dependencies": list(dependencies),
     }
     return sha256_hex(json.dumps(parts, sort_keys=True, ensure_ascii=True).encode())
 
@@ -662,6 +1127,43 @@ def report_via(entered: Entered | None, *, follow_on_audit: bool = False) -> Via
     if entered == "follow-on":
         return "follow-on"
     return "audit"
+
+
+# How a report counts in M1 and M2 (`report_count`, decisions 0030 and 0036).
+ReportCount = Literal["reported", "shadow-loss", "audit-draw"]
+
+
+def report_count(via: Via | None, entered: Entered | None, mode: object) -> ReportCount:
+    """How a report counts as a release (M1) and in a review item (M2), from its `via`, its
+    `entered` and its run's funnel `mode` (`funnel_mode`):
+
+    - `audit-draw`: enforce mode reaches it only because the version's audit draw came up:
+      counted apart, in neither M1 nor M2 (decision 0036). In enforce mode every `via` audit
+      is one (a dropped version no draw carried on is never correlated there); in shadow mode
+      only a version that `entered` by an audit draw;
+    - `shadow-loss`: shadow mode reported it and enforce mode would not: `via` audit on any
+      other entry (the gates drop it and no draw carries it on, or the report rests on a
+      repository comparison enforce wouldn't make). The report is real, so it counts in M1
+      and M2 like any other, and is listed as a loss of the gates: the losses shadow mode
+      exists to show (Ultrareview of #7). A follow-on chained on a `via` audit release
+      counts here too, whether that release was a draw or a loss (the chain doesn't say), and
+      so does every `via` audit of a report written before `ReportEntry.entered`;
+    - `reported`: any other (`via` funnel or follow-on, or none: before the funnel).
+
+    A `mode` other than `enforce` (None: not recorded) reads as shadow, the deployment's
+    default: a report it can't place is counted rather than set apart."""
+    if via != "audit":
+        return "reported"
+    if mode == "enforce" or entered == "audit":
+        return "audit-draw"
+    return "shadow-loss"
+
+
+def funnel_mode(info: Mapping[str, object]) -> str | None:
+    """The funnel mode a run's `correlate.json` (`info`) records (`funnel.mode`), or None."""
+    block = info.get("funnel")
+    mode = block.get("mode") if isinstance(block, Mapping) else None
+    return mode if isinstance(mode, str) else None
 
 
 def gates_fingerprint(salt: bytes, mode: FunnelMode) -> dict[str, object]:

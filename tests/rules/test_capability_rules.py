@@ -23,6 +23,7 @@ from kitsunox.ecosystems.npm.rules.install_code import (
 )
 from kitsunox.rules.capabilities import CapabilityGained, FunctionConstructor
 from kitsunox.stages.ast import CapabilityCache, CodeChange, code_change
+from kitsunox.util.volatile import VOLATILE
 
 CACHE = CapabilityCache(None)
 SNAP = VersionSnapshot(
@@ -237,7 +238,7 @@ def test_an_install_file_changing_only_volatile_strings_is_low() -> None:
     ],
 )
 def test_volatile_strings(text: str, volatile: bool) -> None:
-    assert (install_code.VOLATILE.fullmatch(text) is not None) is volatile
+    assert (VOLATILE.fullmatch(text) is not None) is volatile
 
 
 def test_anything_but_volatile_strings_keeps_the_medium() -> None:
@@ -884,7 +885,7 @@ def test_a_nul_byte_in_install_code_reads_like_its_twin(prefix: bytes) -> None:
     (found,) = InstallScriptCode().evaluate_code(change(padded, clean))
     (expected,) = InstallScriptCode().evaluate_code(change(twin, clean))
     assert found.explanation == expected.explanation and found.severity is Severity.MEDIUM
-    assert InstallScriptCode.version == 5 and InstallScriptChanged.version == 8
+    assert InstallScriptCode.version == 6 and InstallScriptChanged.version == 10
     hidden = install_code.hidden_code("p.js", prefix + b"\n" + _PADDED)
     assert hidden == install_code.hidden_code("p.js", b" " * len(prefix) + b"\n" + _PADDED)
     # A change to such a file is read, not "binary code": an inert one stays LOW.
@@ -926,7 +927,7 @@ def _malm(a: str, b: str, body: bytes = b"") -> dict[str, bytes]:
 def test_rehashed_chunk_names_are_volatile_and_renamed_chunks_moved() -> None:
     """Step 4 W13i (`npm.install-script-changed` v8)."""
     for name in ("APGTRACK", "7TFTN4FI", "5ZX5NOZO", "UR2ZPZAV"):
-        assert install_code.VOLATILE.search(f'"./chunk-{name}.js"')
+        assert VOLATILE.search(f'"./chunk-{name}.js"')
     old, new = _malm("APGTRACK", "IGMR36EO"), _malm("5ZX5NOZO", "UR2ZPZAV")
     (found,) = InstallScriptChanged().evaluate_code(change(new, old))
     assert (found.severity, found.weight) == (Severity.LOW, 1.0)
@@ -934,8 +935,8 @@ def test_rehashed_chunk_names_are_volatile_and_renamed_chunks_moved() -> None:
     assert "newly run" not in found.explanation
     assert "chunks/" not in found.explanation  # the renamed chunks are last release's
     # Rollup and Vite's `[name]-[hash].js`
-    assert install_code.VOLATILE.search('import "./index-BxK3a9Zq.js"')
-    assert not install_code.VOLATILE.search('import "./install-helper.js"')
+    assert VOLATILE.search('import "./index-BxK3a9Zq.js"')
+    assert not VOLATILE.search('import "./install-helper.js"')
 
 
 def test_a_renamed_chunk_with_new_code_keeps_the_medium() -> None:

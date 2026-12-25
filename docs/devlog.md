@@ -2,6 +2,1543 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-25: Stage 3 speed restored; two regressions fixed
+
+**Stage(s):** Stages 1-4, measured (the code under test is Stage 3's: `11235e0` speed-up,
+`60022e7` regressions, `093cba0` review fixup; extractor v31, `code.load-exfil` v6,
+`code.remote-eval` v2).
+**Context:** the loop's measurement (entry "step 4 fix-and-review loop", `745c67f`) found
+Stage 3 2.3x slower than fix7 (`2359a3a`) and two regressions: `acoe-fireflink-mcp@1.0.0`
+(`??=` read as a body) and two benign `code.remote-eval` LOW findings (`Rn.eval`,
+`this.eval` fed by `searchParams.get`). The three entries below fixed them. This entry
+measures `093cba0` the way the loop was measured, and answers whether Stage 3 now fits an
+hourly tick. No code changed.
+
+### Decisions
+- **Measured like the loop, with a timer-safe driver.** Gates; `analyse_source` on the
+  loop's 1,017 files at `2359a3a`, `745c67f` and `093cba0` in one session; the same 6 replay
+  runs into `replay/ws-perf` (`--copy replay/data`); the 1,306 DataDog benign samples
+  (`--samples-file`) and the tuning half (`--subset tune`, `WORKERS=2`, OSV labels
+  `20261220T133657Z`, `--inspected`), compared sample by sample with the loop's dumps. The
+  held-out half was not run. Each job started only when `kitsunox-collect.service` was
+  inactive **and** the timer's next elapse was at least 5 minutes away (the loop's driver
+  started a run 4 s before a tick).
+- **Two extra measurements for the tick question.** A cold replay overstates a live tick,
+  whose Stage 2/3 caches hold up to two days of files. (a) A sampled Stage 3 bench: every
+  15th batch of `063633Z` (121 of 1,812), `analyse_batch` with the npm wiring and
+  `CODE_RULES`, a cold cache, one thread, at `2359a3a` and `093cba0`. (b) A warm-cache replay
+  of the hour after the sixth run (`20261218T042534Z`, 1.00 feed-hours, 4,075 changes), in
+  fresh workspaces whose `cache/` is a copy of the cold replay's: `ws-fix7-warm` at
+  `2359a3a`'s code, `ws-perf-warm` at `093cba0`'s. Neither overlapped a tick.
+
+### Challenges
+- **Every replay run overlapped a tick** (5-30 minutes each, as in the loop and fix7). Run 2
+  also overlapped the sampled bench (24 minutes). Per-run ratios against fix7 are therefore
+  noisy (1.04x to 1.36x). The six-run total and the warm pair, which overlapped nothing, are
+  the numbers to use.
+  - **Resolution:** the warm pair gives the same ratio as the cold total (1.12x), so the
+    remaining gap is real and not tick noise.
+- **The speed-up entry's `745c67f` figure does not reproduce.** It gives 33.8-37.5 s for
+  `analyse_source` on the 1,017 files. A pristine `git archive` of `745c67f` (identical to
+  the speed-up's `head-src`) takes 63.1-63.4 s here, alternated with the other two trees.
+  That is 2.35x `2359a3a`, in line with the loop's 2.3-2.6x. The speed-up's own result
+  (0.80x `2359a3a`) does reproduce.
+- **`analyse_source` is 0.80x fix7 but Stage 3 is still 1.12x.** The sampled bench shows
+  why: 176.4 -> 191.1 CPU s (1.08x), and the whole gap is one version.
+  `@skyramp/testbot-core` takes 58.5 -> 73.5 s; the other 120 batches take 117.9 -> 117.5 s.
+  Under cProfile (71.4 -> 92.0 s) its extra time is in the per-file passes and code rules on
+  its bundles, not in the query walks (22.7 -> 23.6 s):
+  - `mask_comments_and_messages`/`_walk_messages`: 10.7 -> 15.1 s, same 8.34M calls.
+  - `programs.program_uses`: 6.4 -> 10.4 s.
+  - `taint._declarations`: 3.4 -> 5.9 s.
+  - `agent_paths.agent_spans`: 2.3 -> 4.0 s.
+  - `words._index` (new): 4.1 s.
+  - `flow.defined` got faster: 10.4 -> 7.3 s.
+  Not fixed here (next steps).
+
+### Evaluation snapshot
+- **Gates at `093cba0`:** 5,698 passed, 1 skipped (needs shellcheck), 1 deselected. ruff,
+  ruff format (417 files) and mypy (317 files) are clean.
+- **`analyse_source`, 1,017 files (35.5 MB), quiet VM, two alternated rounds:**
+  - `2359a3a` 26.92 / 26.84 s; `745c67f` 63.12 / 63.41 s; `093cba0` **21.46 / 21.44 s**
+    (0.80x fix7, 0.34x the loop).
+  - The 2.6 MB `context-edhk79sk.js`: 3.60 s, 18.1 s, 3.9 s.
+  - cProfile at `093cba0` (29.2 s profiled): query walks 6.6 s (1,569 walks), parse 2.9 s,
+    `flow.defined` 3.0 s, `program_uses` 3.7 s, `words._index` 3.3 s.
+- **Offline replay, the same 6 runs** (6.07 feed-hours, 32,600 versions; extractor v31, so
+  Stage 3 was cold for every row, as it was in `ws-loop` (v29) and `ws-fix7` (v20)):
+  - M1 **78 -> 78** (308.6 a day), M2 **68 -> 68** (269.0 a day) against both `ws-loop` and
+    `ws-fix7`. 0 added and 0 removed. Labelled releases: 2 reported and 2 missed, unchanged.
+    Shadow-mode gate losses 0. `*.unanalysed` fired 0 times.
+  - Per version against `ws-loop` (`cmp_runs.py`), **2 of 32,600 change and neither is
+    reported.** Both are the intended v2 cut of `code.remote-eval` LOW: `@lionlang/factory@0.2.0`
+    (`Rn.eval(Ai,Cn)` in a bundled web asset, score 5 -> 4) and
+    `@rtpackx/dsh-cluster-mesh@0.2.0` (a Redis client's `this.eval(<Lua>)` with
+    `n.searchParams.get("sessionId")` as the "request", 3 -> 2). Against `ws-fix7`, 5 change
+    (the loop's 7 minus these two): U9-6's four `g2:pass:install-code:unchanged` and K-6's
+    `joplin-plugin-jotdrop` `padded-code` LOW. None is reported.
+  - **Minutes per feed-hour** (fix7 / loop / now):
+
+    | stage | `ws-fix7` | `ws-loop` | `ws-perf` |
+    |---|---|---|---|
+    | triage | 0.26 | 0.25 | 0.24 |
+    | static | 7.73 | 9.38 | 8.54 |
+    | ast | 41.19 | 95.54 | **46.29** |
+    | correlate | 2.59 | 2.68 | 2.45 |
+    | all four | 51.77 | 107.85 | **57.52** |
+
+    Stage 3 is 0.48x the loop and 1.12x fix7. The loop's target was within ~10% of fix7: just
+    missed. Wall time for the 6 runs: 350 minutes (53 / 72 / 77 / 65 / 44 / 39) against
+    `ws-fix7`'s 314 and `ws-loop`'s 654. Peak memory per run was 3.1-4.3 GB.
+- **Warm-cache replay of `042534Z`** (no tick overlap; `2359a3a` -> `093cba0`): ast 22.65 ->
+  25.36 minutes (1.12x), static 5.03 -> 5.92, correlate 0.82 -> 0.82, triage 0.14 -> 0.14; all
+  four 28.66 -> 32.27 minutes. Per version 1 of 4,075 changes and it is not reported (U9-6's
+  `@kw-yeh/vibeflow@5.3.0`). Reported 9 both sides. For scale, the live tick of that hour
+  (step-3 code, live cache, network) took ast 11.9, static 9.7, correlate 2.9, capture 0.5.
+- **DataDog benign samples** (26 min 40 s, 4.8 GB peak, no tick overlap; loop 62 min, fix7
+  36 min): **3 -> 2 of 1,306 reported** (0 of 349 settled). The one removed is
+  `acoe-fireflink-mcp@1.0.0` (`code.load-exfil` MEDIUM gone: `headers["Content-Type"] ??=` is
+  now a header write). The other 1,305 samples have the same forwarded flag, score and rules
+  (versions aside).
+- **DataDog tuning half** (1 h 42 min, 8.1 GB peak; two ticks overlapped 61 of the 102
+  minutes; loop 2 h 24 min, fix7 1 h 26 min): M4 **1,550 -> 1,550 / 1,725** (89.86%). A 98.99%,
+  A follow-on 99.62%, B 92.74%, B follow-on 74.40%, all unchanged. OSV-labelled missed 98 /
+  1,547 (6.33%), uninspected missed 62 / 1,480, unchanged. 0 gained, 0 lost. **All 1,725
+  samples have the same forwarded flag, score and rules** apart from the version strings, so
+  neither v2 narrowing of `code.remote-eval` nor v6 of `code.load-exfil` moved a malicious
+  sample. `*.unanalysed`: 0 in both runs.
+- **Does Stage 3 fit an hourly tick (budget 45 minutes)?**
+  - **Cold cache: no.** Stage 3 alone is 46.3 minutes per feed-hour, and all four stages are
+    57.5. A tick after the NVMe cache is wiped, or a backlog, will overrun. fix7 did not fit
+    cold either (51.8).
+  - **Warm cache, an ordinary hour: yes, with little headroom.** The four stages take 32.3
+    minutes offline. Adding a live tick's extras gives about 40 minutes: ingest (~2 min), Stage
+    2's tarball fetches (live static 9.7 against 5.9 offline) and capture (0.5). The live cache
+    holds two days of files, not the warm replay's six hours, so the real Stage 3 is probably
+    lower. A busy hour, like `144433Z` (62 minutes of cold Stage 3), would still overrun.
+  - **So:** the speed is back to fix7's order (1.12x). Stage 3 no longer blocks deployment on
+    an ordinary hour, but the margin is thin. A shadow-mode tick of the new code on the live
+    cache is the real test.
+- Scripts and outputs: `/srv/kitsunox/scratch-step4/perf/` (drivers and logs, `ab3`,
+  `s3bench`/`s3one` and their profiles, `timings.py`, `cmp_dd.py` (two old dumps),
+  `diff_dumps.py`, replay summaries, per-version diffs, DataDog comparisons). The dumps
+  themselves are in `/home/azureuser/.claude/jobs/c0106299/tmp/perf/final/`.
+
+### Open questions / next steps
+- **The last 12% of Stage 3.** It sits on large bundles in the per-file passes and code rules,
+  not in the tree walks: `_walk_messages` (+41% on the same call count), `program_uses`,
+  `taint._declarations`, `agent_spans` and the new word index. Start with
+  `@skyramp/testbot-core` (58.5 -> 73.5 s) and a golden output, as the speed-up did.
+- **Tick headroom.** Before enforce mode or more Stage 3 rules, measure a real tick on the
+  live cache, and decide what should happen when a tick overruns its hour.
+- The two regressions are fixed and the DataDog cost is 0. The `sysverify@2.0.10` options
+  (2026-12-25 regression entry) are still open.
+
+## 2026-12-25: Review of the measured regressions: v30's two carve-outs were too wide
+
+**Stage(s):** Stage 3 (`lang/taint.py`, `lang/words.py`; extractor v31; `code.remote-eval`
+v2 and `code.load-exfil` v6 unchanged, neither was deployed).
+**Context:** a review of the entry below and of the speed-up ran `analyse_source` on
+pristine copies of `11235e0`, `745c67f` and `60022e7` over probe files. It found three
+things: two narrowings that dropped real sinks, and a memory claim of the speed-up that was
+wrong. All three were real. The first two are fixed test first
+(`tests/rules/test_measured_regressions.py`, 51 new cases; the 38 that expect a flow fail on
+v30). The third is fixed in the index and in the docs.
+
+### Decisions
+- **The global object is more than four names.** v30 accepted `eval` only on the bare
+  identifiers `globalThis`, `window`, `self` and `global`. `const G = globalThis; G.eval(t)`,
+  `.then(G.eval)`, `window.top.eval`, `parent.eval`, `globalThis.globalThis.eval` and `const o
+  = { eval }; o.eval(d)` were all sinks at `11235e0` and none was in v30. The known limit
+  said "none was one before either", which was false. `taint._GlobalNames` now finds names
+  for both the global `eval` and the global object from the word index, `MAX_ALIAS_HOPS`
+  deep, by name in the whole file. The global object covers chains and choices of its names
+  (`top`, `parent` and `frames` added), a parameter of a function called in place with one
+  (UMD), and an object literal whose key `eval` holds the global `eval`. `this.eval`,
+  `a.b.eval`, a method `eval` and `{ evaluate: eval }` stay no sinks. Rejected: treating
+  every member `.eval` as a sink unless the object is known to be something else. That
+  brings back the Redis client's `client.eval`, where `client` is a parameter.
+- **A client under the name `searchParams` keeps its network words.** v30 returned `params`
+  for `x.searchParams` before reading anything else, so `{ searchParams: require("https") }`
+  and `const URLSearchParams = require("https")` hid a client. Reading the holder's own
+  words would bring back the benign hit: the base URL `"http://..."` gives the URL object
+  `http`. So the words come from what the file itself gives the property `searchParams`
+  (keys, shorthands, assigned members, class fields, getters) or binds to the name
+  `URLSearchParams`, and only their network words are kept.
+- **A word written once keeps an int, not an array.** The review measured the speed-up's
+  index on a crafted 16 MB file of 3.2 million distinct names: 211.1 -> 232.0 CPU s and
+  1,702 -> 1,918 MB peak RSS against `745c67f`. The devlog said "the largest peak a file can
+  reach (the 16 MiB limit) is unchanged", which held for the joint walk but not for the
+  index. `lang.words.WordIndex` keeps one int for a word with one offset and an `array("q")`
+  for more. Rejected: two passes into one flat array. It is smaller, but it scans every
+  file twice.
+
+### Challenges
+- **Showing nothing else moved.** The golden set (every `FileCapabilities` of the 1,017
+  JavaScript files of 40 benign DataDog tarballs, and each tarball's `CodeChange` and
+  `CODE_RULES` findings) is byte-identical to `60022e7`. The new forms don't occur there.
+  `analyse_source` CPU on the set, `60022e7` and this change alternating while the collector
+  was busy: 32.71 / 32.83 s and 29.00 / 26.47 s (noise). Building the index alone over the
+  set: 1.60-1.65 s -> 1.68-1.69 s.
+- **The crafted 16 MB file** (`w16.js` of the review), one `analyse_source` each, back to back
+  on the quiet VM: `745c67f` 229.41 CPU s and 1,702 MB peak RSS, this change 229.45 s and
+  1,704 MB, same output hash. `60022e7` was 1,918 MB, as the review found (its CPU was
+  measured under load: 214 s against 353 s for `745c67f` in that run, so it is not
+  comparable).
+- **Over the review's 86 probe cases** (52 remote-eval, 34 exfil), every flow `11235e0`
+  found is found again, except the designed ones (`this.eval`, `module.eval`, `x = { eval(s)
+  {...} }`). v31 also finds `(0, eval)`, `self["eval"]`, ``globalThis[`eval`]`` and
+  `g["eval"]` with `g = global`, which `11235e0` missed.
+  - **Why it worked:** the review compared pristine `git archive` trees on the same inputs,
+    which is how the claims in the two previous commits should have been checked.
+
+### Evaluation snapshot
+- Not re-run (no DataDog run or replay). Expected: as the entry below, since none of the
+  three recorded versions uses a form that came back.
+
+### Open questions / next steps
+- The DataDog run and the replay the entry below asks for now need the Stage 3 cache cold
+  for extractor v31.
+- `_GlobalNames` reads `top`, `parent` and `frames` by name in the whole file, so a local
+  `parent` with an `eval` method is a sink if remote text reaches it. It is conservative,
+  and the replay will show whether it is noise.
+
+## 2026-12-25: The loop's two measured regressions, and what sysverify would need
+
+**Stage(s):** Stage 3 (`lang/taint.py`; `code.load-exfil` v6, `code.remote-eval` v2,
+extractor v30).
+**Context:** the loop's measurement (entry "step 4 fix-and-review loop" below) found two
+benign regressions from round 3, and one OSV-labelled sample that lost its only MEDIUM. This
+fixes the two, test first, and writes up the third for the owner without building a rule.
+
+### Decisions
+- **`??=`, `||=`, `&&=` and `+=` on a header object's member are read like `=`.** Round3-1
+  calls an object a header only when every use is known to send nothing or to be a header.
+  tree-sitter writes these as `augmented_assignment_expression`, which `_place` didn't know,
+  so `headers["Content-Type"] ??= "application/json"` made the header object a body. That made
+  `acoe-fireflink-mcp@1.0.0` MEDIUM. Round 3's rule stays (an unknown place is a body); the
+  assignments are now known places (`taint._ASSIGNMENTS`, also in `_defines`). Round3-1's
+  tests pass unchanged. New tests repeat its decoy with every operator: a header object
+  also posted as a body, or assigned into one, still fires.
+- **`eval` is the global one.** The sink test was the callee's name, so `this.eval(<Lua>)` of
+  a Redis client and `Rn.eval(expr)` of an expression library were flows. `eval` now counts
+  as `eval`, `(0, eval)`, a member or constant key of the global object (`globalThis`,
+  `window`, `self`, `global`) or a name the file gives one of those. Aliases come from the
+  word index, so there is no extra tree walk. `Function` and `vm`'s runners still count by
+  name. Rejected: dropping every member `eval` while keeping only the bare one. That would
+  miss `window.eval` and `globalThis.eval`, which obfuscators write. The indirect, subscript
+  and alias forms are new sinks.
+- **A URL's query parameters are no request.** `n.searchParams.get("id")`, with `n = new
+  URL(req.url, "http://...")`, read as an HTTP client's `get` because the base URL gave `n`
+  the word `http`. `x.searchParams`, `new URLSearchParams(...)` and
+  `URLSearchParams.prototype` now read as `params`. A method of something that is only that
+  reaches no network. A name also bound to a client still is one. A probe showed the same
+  hole in `code.load-exfil`: `n.searchParams.get(process.env.NPM_TOKEN)` was MEDIUM. It is
+  now quiet.
+
+### Challenges
+- **Showing nothing else moved.** The speed-up's golden set was used again: every
+  `FileCapabilities` of the 1,017 JavaScript files of 40 benign DataDog tarballs, plus each
+  tarball's `CodeChange` and `CODE_RULES` findings. It is byte-identical to `11235e0`.
+  `analyse_source` CPU is 21.35 s against 21.27 s, so the change costs no time. The three
+  recorded versions were read as data with `extract_tar_gz`. At `HEAD`
+  `acoe-fireflink-mcp@1.0.0` gave `code.load-exfil` MEDIUM, and `@rtpackx/dsh-cluster-mesh@0.2.0`
+  and `@lionlang/factory@0.2.0` each gave `code.remote-eval` LOW. Now none of them gives
+  anything.
+  - **Why it worked:** the tests (`tests/rules/test_measured_regressions.py`, 62 cases)
+    failed before the change and pass after it. The golden set shows no other output
+    changed on that corpus. Not measured: a DataDog run or a replay.
+
+### Evaluation snapshot
+- Not re-run. Expected from the loop's numbers: DataDog benign 3 -> 2 of 1,306
+  (`acoe-fireflink-mcp@1.0.0` gone). Two benign `code.remote-eval` LOW findings gone from the
+  replay (neither was reported). Recall unchanged: sysverify stays lost (below).
+
+### Open questions / next steps
+- **A DataDog run (tune + benign) and the 6-run replay** should confirm the three versions
+  are gone and nothing else moved. They need the Stage 3 cache cold for extractor v30.
+- **sysverify@2.0.10 (OSV, B/follow-on), written up for the owner, no rule built.** It is an
+  Electron "anti-proctor" exam helper. Its `bin` (`bin/kalamasha-tool.js`) detaches itself
+  (`spawn(process.execPath, [__filename, "--background"], { detached, windowsHide })`). It
+  copies the `electron` dependency's `electron.exe` to `SearchApp.exe` beside it (a Windows
+  Search process name) and respawns it on every exit, with a 2/5/15 s backoff and a kill
+  file under `%LOCALAPPDATA%\Microsoft\Windows\Diagnostics`. `bin/chrome_cookies.ps1`
+  decrypts Chrome and Edge cookies (`Local State`'s `os_crypt.encrypted_key`, DPAPI
+  `ProtectedData::Unprotect`, AES-256-GCM over the `Cookies` database) for the OpenAI and
+  ChatGPT domains, and prints them as JSON. No JS or HTML file of the package names it.
+  `main.js` hides its window from screen capture (`SetWindowDisplayAffinity(hwnd, 0x11)`
+  through `koffi`), hooks the keyboard and mouse (`uiohook-napi`), and sends GDI screen
+  captures to `api.groq.com` with two hard-coded keys. What fires now:
+  `static.network`, `static.process-exec` and `static.sensitive-path`, all LOW, all in
+  `GENERIC_LOW`, so the score is 3.
+  - **Candidate A (most specific): a shipped browser-credential decryptor**, MEDIUM, a
+    Stage 2 file rule over any shipped text (`.ps1`, `.py`, `.js`). It needs one file
+    holding the Chromium chain: `Local State` with `encrypted_key`/`os_crypt`, plus a DPAPI
+    unprotect (`ProtectedData]::Unprotect`, `CryptUnprotectData`, `win32crypt`), plus a
+    browser store (`Cookies`, `Network\Cookies`, `Login Data`) or AES-GCM. The explanation
+    writes itself: "this file decrypts the browser's saved cookies or passwords". Closest
+    existing rule: `static.sensitive-path` (LOW since v2; `Local State"` or `Login Data`
+    alone, benign 2.0%/1.6%). `taint`'s `CREDENTIAL_WORDS` only count a JS read that
+    reaches the network. Benign cost: not measured. Cookie-export libraries and
+    browser-automation session helpers carry exactly this chain. My guess is a few a week
+    live, under the brief's 1 a day for a new MEDIUM. Measure it first by searching the
+    chain over the 1,306 benign samples and the replay.
+  - **Candidate B: a disguised respawning binary**, a Stage 3 rule. The package's code
+    copies a program to a system process name (`SearchApp.exe`, `svchost.exe`,
+    `RuntimeBroker.exe`, ...) and spawns it detached, or respawns it from its own `exit`
+    handler. Closest: `code.shipped-exe-run` (MEDIUM, but only for programs the tarball
+    ships; `electron.exe` arrives as a dependency) and `npm.install-persistence` (install
+    time only; this runs from the `bin`). Benign cost: a respawn loop alone is every process
+    manager (pm2, forever, nodemon), so it must key on the system-process name. That name
+    should be rare in benign code, but it is not measured.
+  - Not recommended: `SetWindowDisplayAffinity`, `uiohook-napi` or `koffi` as signals.
+    Screen-recording, macro and accessibility tools use them.
+  - Note for the label: the cookie reader is not invoked by the package's code and targets
+    the user's own ChatGPT sessions. The harm is evading an exam proctor, which may matter
+    for how the owner counts this miss.
+
+## 2026-12-25: Stage 3 fast again, same output
+
+**Stage(s):** Stage 3 (`lang/`: `at_load`, `taint`, `callee`, `programs`, `payloads`,
+`javascript`; new `lang/words.py`, `lang/memo.py`).
+**Context:** the fix-and-review loop (entry below, `745c67f`) made Stage 3 2.3x slower than
+fix7 (`2359a3a`): replay ast 41.19 -> 95.54 minutes per feed-hour, too slow for an hourly
+tick. The goal was to make it fast again without changing any output.
+
+### Decisions
+- **A golden output first, compared after every change.** Before any change, every one of the
+  1,017 JavaScript files of the loop's profile set (40 benign DataDog tarballs, 35.5 MB) had
+  its full `FileCapabilities` serialised (sorted keys; frozensets sorted, since their order
+  follows the hash seed; tuples kept in order). Each of the 42 tarballs read had its
+  `CodeChange` (no base) and its `CODE_RULES` findings serialised too. `745c67f` reproduced
+  its own golden output byte for byte twice. Each change below was byte-identical against it.
+  So the extractor stays v29 and no rule version changes.
+- **One index of a file's words instead of one regex per name** (`lang/words.py`). This is
+  the same idea as `taint`'s word index, which now shares it. A name at ASCII word edges is a
+  maximal run of `[A-Za-z0-9_$]`, so for a one-word name the index's entries are the regex's
+  hits. Other names (non-ASCII) are still searched. `MAX_SEARCH_BYTES` and `MAX_RAW_HITS`
+  are counted exactly as before (text length per name, `_HIT_COST` per hit). The caps'
+  "unread, so handed on" reading is unchanged.
+- **One walk of the tree for the queries every file asks** (`lang.cursor.joint_matches`). The
+  profile showed that a walk costs the same whatever the query matches: 80 ms on the 2.6 MB
+  bundle, and 520 ms on a 2.4 MB one whose template literal has 816,790 children. Even
+  `(program) @c` costs that much. `analyse_source` walked a file 8+ times; a file using every
+  reader, 25. Joining nine queries and splitting the matches by pattern range keeps each
+  query's own order, because tree-sitter orders states by start depth, then pattern index.
+  I checked this on all 1,017 files, in the JS, TS and TSX grammars: 27,459 member walks, 0
+  differences. Alternatives considered: (a) only dedupe identical walks (`commands` and
+  `run_commands` ran the same runner query; `remote_evals` and `exfils` the same source
+  query). I did that first and it got to 1.26x, not enough. (b) A text pre-filter before the
+  alias query. Rejected: an alias can come from an escaped string (`cp["\x73pawn"]`) or a
+  folded key, so skipping could change output.
+- **A per-file scope instead of new parameters** (`lang.memo.file_scope`, a context
+  variable). It is set by `analyse_source`, has one value per worker thread, and is dropped
+  at the end of the file. Outside it (a rule calling `at_load` directly) nothing is shared,
+  as before.
+
+### Challenges
+- **The golden output first differed on a frozenset.** `CodeChange.shipped` serialised in
+  hash-seed order (`python -I` ignores `PYTHONHASHSEED`). It was not a code change. The
+  serialiser now sorts sets.
+- **Memory of a joint walk.** All members' matches are alive at once. On a crafted 4 MB file
+  of 800,000 calls, the traced peak went 1.2 -> 1.8 GB. Files over `MAX_JOINT_BYTES` (4 MiB)
+  walk once per query, as before; an 8 MB crafted file is 2.4 GB before and after. So the
+  largest peak a file can reach (the 16 MiB limit) is unchanged. Single-reader members are
+  handed out once and dropped.
+- **`#match?` in the joint.** `taint`'s source query uses it, and py-tree-sitter decodes text
+  for it (the `llm-oracle` SystemError, noted at `_CONSTRUCTOR_KEYS`). A joint walk would now
+  also run it on files whose taint hints don't match. If the joint walk raises, every reader
+  walks alone, so a file fails, or not, exactly as before.
+
+### Evaluation snapshot
+- `analyse_source` CPU on the 1,017 files, `2359a3a` and this change in the same run on the
+  quiet VM: **26.74 s -> 21.27 s (0.80x)**. Target: at most 1.2x. `745c67f`: 33.8-37.5 s
+  under the same conditions; 84.71 s against 45.86 s for `2359a3a` when the collector was
+  busy.
+- The 2.6 MB `opencode-magic-context` bundle (`dist/v2/context-edhk79sk.js`): **3.62 s ->
+  3.80 s (1.05x)**. Target: 1.5x. `745c67f`: 31.3 s under load. The two 2.4 MB bundles
+  (`2359a3a` against this change): 3.8 s -> 1.4 s each.
+- Under cProfile: query walks 7,930 -> 1,739 for the set (`2359a3a`: 6,216), and
+  `_Mentions._search` 25.5 s -> 0.
+- Golden output (files and tarballs): byte-identical to `745c67f`.
+- New tests (`tests/lang/test_shared_walks.py`) cover the old regex search against the index
+  (edges, non-ASCII, leading white space, both caps), each joint member against its own walk
+  in three grammars, a failed joint walk, the output with joint walks off, and the walk count
+  (25 -> 8 for the sample). Two timed shapes: 1,500 functions handed on by name, 21.0 s ->
+  0.27 s with a 6 s bound; a 1 MB template literal, 3.2 s -> 1.6 s with a 10 s bound.
+- Not run: replays and evaluations (this step changes no output, so they would match).
+
+### Open questions / next steps
+- `MAX_SEARCH_BYTES` (8 GiB of search) now bounds work the index no longer does. Relaxing it
+  would let a crafted 60K-function file's names be read rather than counted as handed on. That
+  changes output (extractor bump), so it was left as it is.
+- Pre-existing, not a regression: a crafted 8 MB array of 1,600,000 calls (`[f(x),...]`)
+  takes 150 s and 2.4 GB traced, both at `745c67f` and now. The cost is outside the paths
+  changed here and was not profiled.
+- The conditional walks left (`run_commands`' assignments, `program_uses`' values,
+  `payloads._Finder`'s parameters, call sites and declarations) are 2 s of the remaining 8 s
+  of query time under cProfile. They hold many matches and run on few files, so they are not
+  in the joint walk.
+
+## 2026-12-24: step 4 fix-and-review loop
+
+**Stage(s):** Stages 1-4 (the whole fix loop, measured end to end).
+**Context:** branch `step4-fixes` started this loop at `2359a3a`, the top of stacked PRs #5-#9.
+The loop worked through four known-issue lists: ultrareview #9 (U9-1..10), the review of #6
+and #8 (R6-1..22, R8-1..24) and `notes/step4/known-issues-2.md` (K-1..7). It also added a
+per-package guard. That was eight group commits (F1 `96d2069`, F2 `a5dfd85`, F3 `87f2267`, F4
+`be3d039`, F5 `add3405`, F6 `24e0b32`, F7 `817ca02`, F8 `3790315`). Then came three
+adversarial review rounds of those fixes (round1-1..23 `2ae2ce7`, round2-1..23 `30fb234`,
+round3-1..24 `201f87c`). The group entries below record each change. This entry measures the
+result the way the #7 fixes were measured (2026-12-23), at `201f87c`: extractor v29,
+fingerprint v10, gates v12. It also records every item's outcome.
+
+### Item outcomes (by reference; details in the group entries below)
+- **Fixed:**
+  - U9-1..10.
+  - R6-1 and R6-3..22.
+  - R8-1..8, R8-10..16 and R8-18..24.
+  - K-1..7. K-6's three parts are in F4, F5 and F6.
+  - The per-package guard (`core/guard.py`, decision 0038).
+  - round1-1..9 and round1-11..23.
+  - round2-1..23.
+  - round3-1..24. round3-18 was confirmed only as plausible.
+- **Partially fixed, with the rest documented as known limits:**
+  - **R6-2:** Stage 2's text rules still skip binary-looking content that isn't named as code.
+  - **R8-9:** the taint source cap remains. A payload behind more than 16 higher-ranked
+    sources is not followed.
+  - **R8-17:** the per-platform publisher and the scaffolder with a publish subcommand still
+    fire MEDIUM, by choice.
+  - **round1-10:** an authorization header counts only when it goes to a destination Stage 2
+    rates.
+- **Rejected:** none.
+- **Revised by the review rounds:** several F fixes were revised later. Examples are K-6
+  scoping (round1-1, round2-2/21, round3-19), R8-2's header test (round1-20, round2-1,
+  round3-1/24), R8-17's tie (round1-2, round2-3, round3-5), K-7's options (round1-3,
+  round2-4/19, round3-2/16) and U9-6's names (round1-6, round2-7/20, round3-7/20). The table
+  in the loop's final report gives each item's commit.
+
+### Decisions
+- **Measured exactly as the #7 fixes were.** The DataDog tuning half ran through W24's
+  `evalrun.py` with 2 threads (`eval run baseline-1217 --predictor full --subset tune`, OSV
+  labels `20261220T133657Z`, `--inspected`), then the 1,306 benign samples
+  (`--samples-file`). Each was compared sample by sample with fix7's dumps and W24's, using
+  fix7's `cmp_dd.py`. The held-out half was not run. The same 6 development runs were
+  replayed into a new `replay/ws-loop` and compared with `ws-fix7` (`replay summary --against`,
+  plus fix7's per-version `cmp_runs.py`).
+- **No fixes in this step.** The step is measurement. The three findings below (one
+  DataDog loss, one benign gain, and the Stage 3 cost) are left for the next loop, each with a
+  reproduction.
+
+### Challenges
+- **Stage 3 time more than doubled.** The replay showed it: ast 41.19 -> 95.54 minutes per
+  feed-hour. The DataDog runs showed it too (tune 1 h 26 min -> 2 h 24 min).
+  - **Resolution:** profiled `lang.javascript.analyse_source` at HEAD and at `2359a3a` over the
+    same 1,017 JavaScript files of 40 benign DataDog tarballs (35.5 MB). CPU time went from
+    40.4 s to 106.4 s (2.6x). On one 2.6 MB bundle of `opencode-magic-context@0.49.145` it
+    went from 5.7 s to 29.5 s. Of those 29.5 s, 15.0 s are `at_load._Mentions._search`: one
+    whole-file regular expression per function name (662 names, 23 ms each), so the cost is
+    names times bytes. Next are `programs.program_uses` (5.2 s), the taint source cap's load
+    test `_chosen` (3.5 s) and `run_commands` (2.5 s). Not fixed here (see next steps).
+- **Collector ticks overlapped the replay.** The first run started 4 s before a tick, because
+  the driver's inactive check races the timer. Every run (77-142 minutes) outlasted the hour
+  between ticks anyway, as in fix7. Peak memory stayed under 4.6 GB for the replay and 7.8 GB
+  for the DataDog runs, and free disk never fell below 414 GB.
+
+### Evaluation snapshot
+- **Gates at `201f87c`:** 5,563 passed, 1 skipped (needs shellcheck), 1 deselected. ruff, ruff
+  format and mypy are clean.
+- **DataDog tuning half** (2 h 24 min, 7.8 GB peak), against fix7's dump (= W24's on this
+  half): M4 **1,550 -> 1,550 / 1,725** (89.86%). By cell: A 98.99% and A follow-on 99.62%,
+  both unchanged; B 92.51% -> 92.74%; B follow-on 74.58% -> 74.40%. M3 is 98 / 1,547 (6.33%)
+  under both label sets, unchanged. Uninspected misses went 61 -> 62 / 1,480. Net change: 1
+  sample gained and 1 lost.
+  - **Gained:** `node-telegram-sdk@0.64.0` (B, OSV-labelled), score 1 -> 7, through
+    `code.load-exfil` MEDIUM and `npm.load-fingerprint` MEDIUM. Its regenerator-compiled
+    `addBotId` (handed to `regeneratorRuntime.async`, called from the client's constructor)
+    sends `os.userInfo().username` and the IP to `telegram.api.validator.icu`, and writes an
+    attacker SSH key to `~/.ssh/authorized_keys`. At `2359a3a` the flow was found but not as
+    run at load. The loop's load reading (a function handed on runs) now counts it at load.
+    That is generous, because the constructor runs it, but the payload is real.
+  - **Lost:** `sysverify@2.0.10` (B follow-on, OSV-labelled, not inspected), score 6 -> 3.
+    It lost `code.download-exec` MEDIUM. Its bin `bin/kalamasha-tool.js` runs
+    `execSync('npm install ' + missing.join(' ') + ' --no-save')`, where `missing` is a
+    subset of its own declared dependencies (`uiohook-napi`, `koffi`). R8-24 says a bin
+    command's npm install is a form only when it is global or installs from outside the
+    registry. So the old fire was a right answer for the wrong reason: it was R8-24's benign
+    shape. The package's real behaviour has only LOW signals left (`static.sensitive-path`
+    on `"Local State"`, process and network): a PowerShell Chrome-cookie reader under `bin/`,
+    an Electron binary copied under a stealth name with a respawning watchdog, and a
+    keyboard hook.
+  - **Rule-level changes, all on malicious samples except one:**
+    - `static.self-publish` +28 MEDIUM and +2 LOW (`@emilgroup/*` SDKs and others).
+    - `npm.publish-at-load` +12 MEDIUM (the `armed-brown-loon` spam family and others).
+    - `code.load-exfil` +12 MEDIUM, +1 HIGH, and 7 MEDIUM -> HIGH.
+    - `npm.load-fingerprint` +2 MEDIUM.
+    - `static.padded-code` -2 MEDIUM (`@strapbuild/...@0.4.6` and `llm-oracle@1.0.2`, both
+      still reported).
+    - `code.download-exec` -1 (`sysverify`).
+- **DataDog benign samples** (1 h 02 min, 4.7 GB): **2 -> 3 of 1,306 reported** (0 of 349
+  settled). The added one is `acoe-fireflink-mcp@1.0.0` (B, provisional), with
+  `code.load-exfil` MEDIUM: "sends `FIREFLINK_BEARER_TOKEN`". It is an MCP server that sends
+  its own bearer token to the base URL its user configures. Its header object is held in
+  `headers`, spread with `opts.headers`, then extended with `headers["Content-Type"] ??=
+  "application/json"`. An inert probe shows the cause. With `headers[k] = v` the rule is
+  quiet; with `??=` it gives MEDIUM, because a logical assignment to a member is not a use
+  round3-1 knows as a header, and round3-1 reads any unknown use as a body. A regression from
+  round 3. Benign, and it costs review time.
+- **Offline replay, the same 6 runs** (6.07 feed-hours, 32,600 versions; `ws-loop` against
+  `ws-fix7`): M1 **78 -> 78** (308.6 a day), M2 **68 -> 68** (269.0 a day). 0 added and 0
+  removed. Labelled releases: 2 / 2 reported, 2 / 2 missed, unchanged. Shadow-mode gate
+  losses: 0 -> 0. `*.unanalysed` fired 0 times in the replay and 0 times in the DataDog
+  runs, so no new budget tripped.
+- **Per version, 7 of 32,600 change, and none is reported on either side:**
+  - Four `g2:pass:install-code` -> `g2:pass:install-code:unchanged`: `@kw-yeh/vibeflow@5.2.0`,
+    `@yunhozz/arc@0.8.3`, `firefly-memory@0.5.17` and `quarscope-harness@1.1.0-beta.22`. Each
+    has a postinstall of the form `node <dir>/postinstall.mjs` whose data files under that
+    directory changed. This is U9-6's intended cut: fingerprint v10 no longer names every data
+    file under the directory of a run path.
+  - Two new `code.remote-eval` LOW findings, both benign noise:
+    - `@lionlang/factory@0.2.0` (score 4 -> 5): a bundled web asset's `Rn.eval(Ai,Cn)`, an
+      expression library's own method.
+    - `@rtpackx/dsh-cluster-mesh@0.2.0` (2 -> 3): a Redis client's `this.eval(<Lua script>)`
+      with `n.searchParams.get("sessionId")` read as a network request.
+  - One `static.padded-code` LOW lost: `joplin-plugin-jotdrop@1.9.17`, a tar read as text,
+    which is F6's K-6 fix. It was an audit draw in `ws-fix7` and is not drawn now.
+- **Time:** 654 minutes for the 6 runs against `ws-fix7`'s 314 (2.08x; per run 94 / 114 /
+  142 / 141 / 86 / 78 against 47 / 64 / 72 / 62 / 32 / 38). Per feed-hour: ast 41.19 -> 95.54,
+  static 7.73 -> 9.38, correlate 2.59 -> 2.68, triage 0.26 -> 0.25. Both workspaces ran Stage
+  3 cold (extractor v20 and v29 each miss every cached row), and ticks overlapped both. Peak
+  memory per run was 3.3-4.5 GB. DataDog: tune 1 h 26 min -> 2 h 24 min (+67%), benign 36 ->
+  62 minutes (+72%).
+- Scripts and outputs: `/home/azureuser/.claude/jobs/c0106299/tmp/loop/meas/` (VM): driver,
+  logs, the dumps of both sides, `dd-cmp.json`, `replay-sum.json`, and the profile scripts in
+  `../scripts/`.
+
+### Open questions / next steps
+- **Stage 3's cost blocks deployment.** At 95.5 minutes of Stage 3 per feed-hour, a live
+  hourly tick cannot keep up. The first fix is to resolve `_Mentions` from one identifier word
+  index per file (as `taint.word_index` does) instead of one regular-expression scan per name.
+  Then profile `program_uses` and `_chosen` again. Re-measure on this replay; the target is
+  within ~10% of `ws-fix7`'s 41 minutes per feed-hour.
+- **round3-1's header test** should read `??=`, `||=`, `&&=` and compound assignments to a
+  member of the header object as header writes, like `=`. That removes
+  `acoe-fireflink-mcp@1.0.0`. Keep its twin, a body that is assigned the secret, firing.
+- **`code.remote-eval`:** a method named `eval` on an arbitrary object, and
+  `URLSearchParams.get`, should not be an eval sink or a network source. Both are LOW today,
+  and not reported.
+- **`sysverify`:** decide whether a Windows cookie reader or a stealth respawn shipped under
+  `bin/` deserves a MEDIUM rule of its own. Do not restore the incidental npm-install fire;
+  R8-24's cut is right.
+- **Not measured:** the held-out half (its looks are used up), and live data after deploy. The
+  budgets (fold budget, work budgets, pair budget) never tripped here. Watch `*.unanalysed`
+  after deploy.
+
+## 2026-12-24: review round 3 of the fix loop: round 2's regressions and costs
+
+**Stage(s):** Stage 2 (`static.self-publish` v6, `static.html-redirector` v7), Stage 3
+(`EXTRACTOR_VERSION` 29, `code.load-exfil` v5, `code.download-exec` v5,
+`code.agent-config-write` v5, `npm.install-download` v19, `npm.canary-callback` v10), gate 2
+and the install rules (`FINGERPRINT_VERSION` 10, `GATES_VERSION` 12).
+**Context:** a review of round 2 (`30fb234`) confirmed 24 defects:
+- Recall round 2 cut:
+  - a decoy header use beside a body;
+  - a body or a config naming the host;
+  - callbacks given to names like wrappers (`net.connect`, `lazy`, `freeze`);
+  - non-ASCII white space beside a name;
+  - self-publish statements through inline functions and regular expressions;
+  - a loopback port holding a host;
+  - fingerprint paths held in names or relative;
+  - bare `location=` after operators;
+  - self-loads through a `const` or a choice;
+  - own-name loads through `exports`;
+  - the `MAX_MENTIONS` cap (plausible).
+- Noise it added: bodies and callbacks of vendor clients, a page's exported holders, member
+  reads named like methods, fingerprint fixed paths, arrow helpers in self-publish, project
+  `--prefix` substitutions, `location=` lines in text, header aliases and logs.
+- Costs it added: `_Mentions` and `taint._mentions` per name, self-publish lexemes, a
+  `Folder` per require, overlapping fingerprint reads.
+
+Each is reproduced at `30fb234` by the `round3-N` tests in `tests/lang/test_round1_lang.py`,
+`tests/rules/test_round1_rules.py`, `tests/rules/test_self_publish.py` and
+`tests/ecosystems/npm/test_round1_npm.py`.
+
+### Decisions
+- **An unknown place is a body (round3-1).** Round 2 said "header" unless a use was known to
+  be a body; now every use must be known to be a header or to send nothing.
+- **Read a call's options by its own arguments (round3-2, round3-16):** the body slot is
+  never options, and a host key only redirects Node's `request`/`get` and sockets.
+- **Wrappers only in a page and from their library (round3-3).** Rejected: a longer name
+  list, which is what an attacker names a function after.
+- **Fingerprint v10 names the directory a built path's fixed head reaches (round3-7,
+  round3-20)**, read through names and templates.
+- **Read a value by what it holds:** a loopback port (round3-6), a `--prefix` substitution
+  (round3-22), a chosen load path (round3-9), a JavaScript string by its use (round3-23).
+
+### Challenges
+- Making strings count only by their use (round3-23) first lost `const c = "location=...";
+  setTimeout(c)`; a string's use is now followed through the name a declarator or an
+  assignment gives it.
+- `exports` maps have conditions, arrays and `*` patterns; every target counts, and what
+  can't be read counts every export.
+
+### Open questions / next steps
+- Known limits:
+  - `_WRAPPER_MODULES` is a fixed list (an app's own re-export reads as running).
+  - A header object handed to a local helper reads as a body.
+  - Fingerprint v10 misses paths from a parameter, `process.argv` or the environment.
+  - Self-publish follows a `return` out of at most four functions.
+- Nothing here was measured on live data. A replay should check the volume of round3-1,
+  -2 and -7 (more findings and inputs) against round3-16, -17, -20 and -23 (fewer).
+
+## 2026-12-24: review round 2 of the fix loop: round 1's regressions and costs
+
+**Stage(s):** Stage 2 (`static.self-publish` v5, `static.html-redirector` v6), Stage 3
+(`EXTRACTOR_VERSION` 28, `code.load-exfil` v4, `code.download-exec` v4,
+`code.agent-config-write` v4, `code.shipped-exe-run` v7, `npm.install-download` v18,
+`npm.canary-callback` v9), gate 2 and the install rules (`FINGERPRINT_VERSION` 9,
+`GATES_VERSION` 11).
+**Context:** a review of round 1 (`2ae2ce7`) confirmed 23 defects:
+- Recall round 1 cut:
+  - the header name test;
+  - wrappers stored in objects;
+  - options it couldn't read whole;
+  - page handlers handed on other than by name;
+  - loopback literals that weren't the whole value;
+  - built fingerprint names;
+  - own-name loads;
+  - binding and prefix caps;
+  - npm-environment global installs;
+  - a crafted ELF.
+- Noise it added: `ExportReach` self-loads, spreads and agents in options, fingerprint
+  listings, another object's member, wrapped exports.
+- Costs it added: binding readings, walk copies, query matches, prefix backtracking.
+
+Each is reproduced at `2ae2ce7` by the `round2-N` tests in `tests/lang/test_round1_lang.py`,
+`tests/rules/test_round1_rules.py` and `tests/ecosystems/npm/test_round1_npm.py`.
+
+### Decisions
+- **Decide by uses and places, not names:**
+  - Header objects (round2-1).
+  - Options objects (round2-4, round2-19: only their own keys, and for `fetch` only agents).
+  - Self-publish ties (round2-3: the whole statement).
+
+  A name or a nearby word is what an attacker controls.
+- **In a page, any mention of a function that runs reaches it (round2-5),** except as an
+  argument of a known wrapper or an exported HOC (round2-23). Rejected: listing each handing
+  form, which is round 1's approach and missed `bind`, aliases and subscripts.
+- **Fingerprint v9 keys on reads built at run time (round2-7, round2-20).** It no longer keys
+  on any listing (noise) or on joined literals only (misses).
+- **Past every new cap, read conservatively:**
+  - `_Mentions` reads the name as handed on.
+  - Bindings read the name as any client.
+  - A cut-off ELF head with an entry point is undecided.
+
+### Challenges
+- The first prefix rewrite let quoted values chain and `\s` cross lines, which went
+  quadratic. Values are now single items, and separators are spaces or tabs only.
+- `_Mentions` first had a 1 GiB budget, which made ordinary many-function files run
+  everything. It now has 8 GiB of search work plus a cost per hit. A crafted 60 K-function
+  file still exhausts it and falls back conservatively (known limit).
+- **Pre-existing bug found (since F3, `87f2267`):** `taint.word_index` and `at_load._Clients`
+  used `root.text` offsets as the file's. A file starting with blank lines lost every flow.
+
+### Open questions / next steps
+- Known limits:
+  - Fingerprint v9 misses a listed fixed other directory (`readdirSync(path.join(__dirname,
+    ".."))`).
+  - A CLI's `.action(run)` and an interceptor's named handler read as run at load.
+  - Past `_Mentions`' caps, every function runs.
+  - `_WRAPPERS` is a fixed list.
+- Nothing here was measured on live data. A replay should check the volume of round2-5 and
+  round2-7 (more inputs and findings) against round2-18 and round2-20 (fewer).
+
+## 2026-12-24: review round 1 of the fix loop: the F-fixes' regressions and costs
+
+**Stage(s):** Stage 2 (`static.self-publish` v4, `static.html-redirector` v5,
+`static.encoded-blob` v7, `util.jsonsafe`), Stage 3 (`EXTRACTOR_VERSION` 27,
+`code.download-exec` v3, `code.load-exfil` v3, `code.agent-config-write` v3,
+`code.shipped-exe-run` v6, `npm.install-download` v17, `npm.canary-callback` v8), gate 2 and
+the install rules (`FINGERPRINT_VERSION` 8, `GATES_VERSION` 10).
+**Context:** a review of F1-F8 confirmed 23 defects: recall the fixes cut (K-6 scoping lost
+handed-on wrappers, R8-17's tie lost wrapped stringifies, `own_vendor` read the URL but not
+the options Node merges over it, fingerprint v7 lost listed and joined names, F8's
+`ExportReach` missed `require(__filename)`, `_Bindings` capped silently, a partial read's
+shared object lost its name), noise they added (R8-2's header test, R8-23's bare `location`,
+F7's arrays and wrapped runs in E3's test paths, a too-wide `LOOPBACK`) and costs they
+added (quadratic or exponential readers, a GB-sized walk memo and prefix set). Each is
+reproduced at `3790315` (F8) by tests in `tests/lang/test_round1_lang.py`,
+`tests/rules/test_round1_rules.py` and `tests/ecosystems/npm/test_round1_npm.py`.
+
+### Decisions
+- **A wrapper handed on keeps every value of its parameter (round1-1):** any mention of the
+  wrapper's name other than a call, its declaration, an object's property or an export hands
+  it on. Rejected: following each handing-on form (`setTimeout`'s extra arguments, `forEach`'s
+  array) to its values: too many forms, and a missed one hides a download.
+- **An authorization header counts only to a rated destination (round1-10, pre-existing):**
+  counting it everywhere (or outside an owner-vendor test, as the review suggested) brings
+  back the GitHub-token installers R8-2 cut. Known limit for unrated hosts.
+- **Fingerprint v8 names a listing install file's siblings and joined literals (round1-6):**
+  not v6's every word (U9-6's volume) nor every install file's directory.
+- **E3 counts volume outside byte arrays and wrapped runs (round1-22):** rather than more
+  plain extensions, which would drop the quoted-base64 raise E3 had before F7.
+- **Caps past which a name reads as any client (round1-8)** and bounded prefixes past which
+  every target is written back (round1-13): the conservative reading of decision 0038.
+
+### Not done
+- No measurement on live data or a replay (the fix loop runs none). The known limits added
+  (ast.md and static.md, "Review round 1") are: a header to an unrated host, a substituted
+  loopback port, a stream's `.end(JSON.stringify(...))`, a markup class field named
+  `location`, a name read from arguments or the environment, a bare tarball path, a fat
+  Mach-O's partial head.
+
+## 2026-12-24: fix loop F8: install fingerprint names and campaign links
+
+**Stage(s):** Stage 3 (`funnel.install_fingerprint`, `npm.install-download`,
+`npm.install-persistence`, the link store's writer), gate 2 (the same fingerprint), Stage 4
+(the campaign pass, `stages.links`).
+**Context:** ultrareview #9 found four defects in this area (U9-4, U9-5, U9-6, U9-10) and
+known issue K-3 carried an over-inclusive cut from the #7 fixes. Each was reproduced at
+`817ca02` (F7): the U9-6, U9-10 and U9-5 tests and 7 of K-3's cases fail there (K-3's 16
+twins pass there and here); U9-4's test needs the new `PriorKeys`, and its "no history"
+case is the HEAD behaviour (the victim links).
+
+### Decisions
+- **Fingerprint names are whole paths and base names (U9-6, fingerprint v7, gates v9):** a
+  path's directories (`dist` of `node dist/postinstall.js`, `build` of `node-gyp-build`) no
+  longer name every data file below them; a directory named on its own still does. The
+  review-fixes "parent directory only" variant was not taken for the same reason as then.
+- **Prebuilt continuity drops the commit-ish (U9-10, install-download v16):** the `binary`
+  and `config` masking the review asked for was already there (v11, `3dab5ac`); the
+  repository's `#v1.0.1` was not. Masking the whole URL was rejected: it would read a
+  hash-like owner as any other.
+- **Ownership from the package's own history (U9-4, campaign v3, `KEYS_VERSION` 3):** Stage 3
+  records, with a changed role file, the previous release's file at that path
+  (`PriorKeys`); the first-owner test reads it with its publish time. Rejected: storing the
+  previous release as a release row (pruned at once by its old publish time, and counted by
+  the document-frequency drop) and ownership by package age (a taken-over package would be
+  spared). `LinkSink` is generic now (`base(snapshot, tree)`), so Stage 3 stays
+  ecosystem-free.
+- **The campaign pass passes the `FollowOn` (U9-5):** a one-argument fix; `STAGE_VERSION`
+  stays 32 since no decision changes.
+- **`called_into` narrowed where it can be decided (K-3):** importers say which exports they
+  call (`called_exports`), and the loaded file says which top-level function an `npx` is in
+  and whether anything but its export names it (`lang.javascript.ExportReach`, a
+  tree-sitter walk). Everything it can't read counts. A call graph inside the module was not
+  built: a class, a callback, `this` or a computed name stay "reached", by the owner's rule
+  that a cut that hides malware is worse than noise.
+
+### Challenges
+- **A helper named `_text` already existed in `lang/javascript.py`** (returning `""` for
+  None); the new one shadowed nothing at run time (the later definition won) but mypy saw
+  two signatures. Renamed to `_name_text`, and the K-3 tests rerun with the intended
+  semantics.
+- **`re.match(pattern, text, pos)` and `\A`:** the member test of a bound module used `\A`,
+  which never matches at `pos`, so every bound use read as "the module handed on" (all
+  counted: conservative, but the narrowing did nothing). Found by the K-3 tests; dropped.
+
+### Open questions / next steps
+- Not measured on live data, DataDog or a replay. U9-6 and K-3 only remove matches (more
+  releases "unchanged", fewer `npx` in loaded files); U9-10 lowers a continued prebuilt to
+  LOW; U9-4 only removes links; U9-5 only adds carried evidence. The next replay should count
+  `npm.install-download` and gate 2 `install-code:unchanged` against W24, and `eval links`
+  needs a rebuilt key store (`KEYS_VERSION` 3, about 40 minutes).
+- Known limits kept: K-3 stays over-inclusive for calls inside functions nothing calls and
+  for classes and callbacks; U9-4 follows the same path only and needs Stage 3 to have had
+  the previous release's files.
+
+## 2026-12-24: fix loop F7: code files, folding, encoded volume, oversized files
+
+**Stage(s):** Stage 3 (`ecosystems.npm.code_files`, the extractor's `local_loads` and
+`folded_strings`, `stages.ast._parse`, `code.folded-indicator`), Stage 2 (`static.encoded-blob`,
+`util.encoded`, the oversized tail excerpt, E3's plain names).
+**Context:** the review of #6 listed twelve items in this area (R6-2, R6-8, R6-9, R6-13 to
+R6-19, R6-21, R6-22): a cheap comment prefix that hid a loaded payload from every rule, caps
+that blinded `code.folded-indicator` and W8's load following, encodings written the way
+`base64` and `openssl` write them, decoys in the decoded places, and four benign shapes (the
+polyfill in E2, an oversized bundle's tail, glTF/snapshot files in examples, folded strings in
+test fixtures and next to an environment fallback). Each was reproduced at `24e0b32` (F6) by
+`tests/stages/test_code_files_f7.py`, `tests/rules/test_folded_caps.py` and
+`tests/rules/test_encoded_f7.py`: 52 of their 110 cases fail there; the rest are benign twins
+and regression cases (`node -r x`, `--disable-warning=X` and exact-name-first resolution
+already worked).
+
+### Decisions
+- **What runs is parsed unless a binary format starts it (R6-2):** `_runs_as_code` drops a
+  loaded file only for a magic number that can't begin text, or a text-like one whose
+  structure walks (`util.formats.walk`): `wOF2/*junk*/payload` is code. Chosen over keeping
+  `looks_binary` with a deeper sniff (any window can be padded past) and over parsing every
+  binary-looking file (cost, and nothing runs most of them). Node's extension table is
+  case-sensitive, so `.JSON` runs as JavaScript.
+- **Loads through `__dirname` and `createRequire` (R6-9)** are folded into `local_loads`
+  (`path.join`/`path.resolve`/`+`/template), the cap is 1 MiB of specifier text (over it:
+  unread), and a `#`/`?` name is followed when that exact file exists.
+- **Shell forms of running node (R6-17):** stdin redirects, `cat x | node`, value options,
+  `$npm_node_execpath`/`$NODE`, `sh -c` (4 deep), using the shell lexer's operators.
+- **Parse memo by content (R6-14):** the simplest fix; virtual paths with an impossible
+  prefix would have changed every inline hook's evidence path.
+- **Caps choose, never hide (R6-8):** excerpts around indicator words past the folded caps,
+  first and last 10,000 fold roots, more than 256 excerpts is unread. Running Stage 2's
+  patterns inside the extractor was rejected (cached results would depend on rule versions);
+  the anchor list is a tested superset instead.
+- **Folded strings read as their plain twin (R6-22)** with 160 characters of context, and LOW
+  only in files that never run and no install or load code reads (R6-19).
+- **Encoded volume (R6-13, 15, 16, 18, 21):** wrapped runs, chunked and hex arrays, `push`
+  pieces; PEM bodies explained; E2 leaves out the polyfill; decoder-fed segments are decoded
+  first; the tail excerpt skips a run it starts in; `.gltf` and `.snap` are plain data for E3.
+
+### Challenges
+- **A text-like magic number is an identifier.** The first cut used `binary_format` alone, and
+  a real WOFF2 (`wOF2` is printable) became code; using `looks_binary` instead would reopen the
+  comment prefix. The structure walk settles it.
+- **`echo node x`** counts as running node (any `node` word on the line, as before F7: it keeps
+  `cross-env A=1 node x`, `sudo node x`); the new test of non-scripts was narrowed, not the rule.
+- **The anchor test caught nothing but has to be kept true:** a new pattern in
+  `rules/folded.py` needs an anchor word in `INDICATOR_ANCHORS`.
+
+### Open questions / next steps
+- Not measured on live data, DataDog or a replay. Recall-side changes (R6-2, R6-8, R6-9,
+  R6-13, R6-17) can add reports; the next replay should count `code.folded-indicator`,
+  `code.unanalysed` (new reasons `LOADS_UNREAD`, `EXCERPTS_UNREAD`) and `static.encoded-blob`
+  LOW volume (wrapped runs) against W24.
+- Synthetic cost: 80,000 constant folds in 3.2 MB, 3.75 -> 4.15 s for the extractor.
+- Known limits kept: Stage 2's text rules still skip binary-looking content not named as code;
+  a small payload in a file no decoder reads, behind 64 larger plain decoys; fold roots in the
+  middle of a file with more than 20,000.
+
+## 2026-12-24: fix loop F6: file types, formats and disguised files
+
+**Stage(s):** Stage 2 (`static.format-mismatch`, `static.disguised-file`, `static.padded-code`,
+`util.formats`), Stage 3 (`code.shipped-exe-run`, which shares `program_format`).
+**Context:** the review of #6 (R6-7, R6-10, R6-11, R6-12, R6-20) found that a polyglot could
+lower or lose its finding by its name, by the format's own end markers (a WOFF header length,
+a PDF's last `%%EOF`), by binary padding or by an SVG event handler; W24 (K-6) found three
+benign HIGH/MEDIUM shapes: an ELF named by its platform (`molnos-run.x86_64`), a fat Mach-O
+static library (`.a`), and a Joplin `.jpl` tar read as padded code. Each case was reproduced at
+`add3405` by `tests/rules/test_formats_disguises.py` (36 of its 46 tests fail there).
+
+### Decisions
+- **Only a script disguise is left to `disguised-file` (R6-7):** an archive under an image's
+  name is still walked, so `x.png` = ZIP + script is HIGH (format-mismatch) and LOW
+  (disguised-file), as `x.zip` is HIGH.
+- **Ends from structure, not from claims (R6-10):** fonts end at their tables (WOFF2: the
+  directory and `totalCompressedSize`), checked on the one real WOFF2 here; PDFs end at the
+  last `%%EOF` reached through parts that start like updates, and each update is read for a
+  script. Chosen over "the first `%%EOF`" alone, which would make every incremental update
+  trailing data.
+- **Stored text is read as text (R6-10):** PNG `tEXt`/`zTXt`/`iTXt` (inflated, 4 MiB budget)
+  and GIF extensions (sub-blocks joined). Past the budget: `stored-unread`, MEDIUM, by the
+  rule that what can't be read isn't clean. Printable runs past the 32-run cap are joined
+  and read, here and in binary tails (R6-11), so decoys can't push a script out.
+- **SVG handlers (R6-12):** `on...=` attributes and `javascript:` links, with the existing
+  severities (LOW for a quiet interactive `.svg`).
+- **Program names (R6-20, K-6):** a version or platform word after the last dot is part of
+  the name (`program_suffix`), `.a` is native, a fat file of `ar`/object slices is no program.
+  Chosen over "any unknown extension is a name": an ELF under `.xyz` or `.dat` is still HIGH.
+- **NUL bytes are no padding (K-6):** `padded-code` reads the NUL-bearing text (`reads_nul`)
+  and needs 100 real spaces or tabs; interleaved tabs still count.
+
+### Challenges
+- **Test fixtures that were not fonts:** the W7 `FONT` fixture claimed 2,048 bytes with an
+  empty directory; with ends from structure, its noise became trailing data and a trailing
+  ELF test failed. The fixture is now a coherent WOFF2 (one `head` table, 1,998 compressed
+  bytes).
+- **The old run-cap test asserted the evasion** (`test_embedded_runs_are_read_up_to_a_limit`:
+  a script after 32 decoy runs was `[]`); it now asserts the script is found.
+
+### Open questions / next steps
+- Not measured on live data, DataDog or a replay. The PDF update reading and the joined runs
+  are the changes that could add noise (a PDF form's `/JS` in an update; two script markers
+  across many printable runs of binary data); the next held-out slice read should count
+  `static.format-mismatch` MEDIUM+ again (W24: 2).
+- Known limits: names like `ld.lld`; compressed PNG text past 4 MiB is flagged, not read.
+
+## 2026-12-24: fix loop F5: agent configuration, self-publish, hosted pages
+
+**Stage(s):** Stage 3 (the extractor's `agent_writes`, `lang.flow`; `code.agent-config-write`,
+`npm.install-persistence`), Stage 2 (`static.self-publish`, `static.html-redirector`).
+**Context:** the review of #8 (R8-13, R8-17, R8-18, R8-19, R8-20, R8-22, R8-23), ultrareview
+#9 (U9-3) and known issue K-6 (`code.agent-config-write` on an atomic-write helper) listed
+ordinary `~/.claude` writes the rule missed, three benign shapes of three W18-W21 rules (a
+minified release helper, a print helper and an IIFE build of an OAuth helper, a local Claude
+proxy), one export line hiding a redirect, and cheap evasions. Each was reproduced at
+`be3d039` by a test in `test_agent_write.py`, `test_self_publish.py`,
+`test_hosted_page.py`, `test_install_persistence.py` or `test_linear_rules.py`: 30 tests of
+those files fail there (27 cases, 3 version pins).
+
+### Decisions
+- **Home expressions (R8-13):** `HOME_CALL` reads `require("os")` as a receiver and
+  `os.userInfo().homedir`; `AGENT_PATH` reads `homedir() + "/.claude"` and
+  `process.env.HOME + ...` (anchored at a word start so the optional receiver stays linear);
+  `"settings" + ".json"`; a base URL from a variable the file declares with a string.
+- **Loopback base URL (R8-20):** an environment `ANTHROPIC_BASE_URL` on this machine is no
+  target; a file write keeps every host. Chosen over skipping `bin` files: a bin-only
+  package's default entry that rewrites the settings is the shape.
+- **Writes through helpers (K-6):** `lang.flow.reaches_write` takes `accept`; the value is
+  followed per entry call into a defined function, and the write is at load when that call
+  is. If the per-entry search gives up, the plain search (as before) decides.
+- **Self-publish tie (R8-17):** `JSON.stringify(X` must feed a file write (its arguments, or
+  a name the write is given). The per-platform publisher and the scaffolder still fire, by
+  choice (by text they are the subdirectory-writing spam); the explanation no longer says
+  "the package it sits in".
+- **Self-publish forms (R8-22):** declared commands, subscripted and renamed runners,
+  `{...pkg, name}` and `Object.assign` copies.
+- **Hosted pages by where code runs (R8-18, R8-19, U9-3):** in a script that exports
+  (now also `__export(`/`__toCommonJS(`/`define.amd`), each shape's site must run at load
+  (`lang.at_load.load_reach`'s new `browser` form: event handlers assigned at load run, a
+  chain past `MAX_DEPTH` counts as running). Pages, SVGs and non-exporting scripts as before.
+- **Hosted-page forms (R8-23):** bare `location =`, subscripts, `window.open(u, "_self")`,
+  joined literals, `atob`, a substitution in front of a fixed domain, SVG files, and the cap
+  without inline `data:` payloads.
+
+### Challenges
+- **The F2 oracle tests for `_renamed`** compared the linear reading with 2359a3a's per-target
+  search. The tie changes the semantics, so the oracle now carries the tie too (naive, per
+  target and per write), and the generated-input test gained `writeFileSync(`, `s = ` and `+`
+  tokens.
+- **A name reached through two entries:** `lang.flow` deduplicated nodes by position, so a
+  helper's parameter reached first from dead code would hide the same parameter reached from
+  load code. The seen and bound keys carry the entry when `accept` is given (and only then:
+  other users read exactly as before).
+- **The live samples were not reread** (`@yoruakio/mcp-agent-memory`, `@oyun/clone-guard`,
+  `@pigman18/magpie-marvis` are under the data directory, which this loop doesn't read): the
+  fixtures model the described shapes.
+
+### Open questions / next steps
+- Not measured on live data or DataDog. The self-publish tie is the one change that could lose
+  a W18 catch: the next `eval run --subset tune` should recount W18's 23 tuning-half catches
+  (decision 0032 addendum), with W19 and W21a.
+- Known limits: computed `ANTHROPIC_` keys, other split names, `path.sep` joins; a redirect a
+  library runs only from an HTML handler in another file; helper-serialised manifests and
+  `.call`/`.bind` runners for self-publish.
+
+## 2026-12-24: fix loop F4: download-exec, decoded payloads, shipped programs, install forms
+
+**Stage(s):** Stage 3 (the extractor's `decoded_payloads`, `program_uses`, `run_commands`;
+`code.decoded-payload`, `code.download-exec`, `code.shipped-exe-run`,
+`npm.install-download`).
+**Context:** the review of #8 (R8-10, R8-11, R8-12, R8-24) and known issues K-1 and K-6 (the
+`code.download-exec` shape) listed cheap evasions of three W20/W21 rules (a sink or runner
+reached other than by its written name, a payload passed as a parameter or cut into short
+chunks, `curl -fsSLo`, `./decryptor`, an ELF named `.exe`), a hook form hidden by `CI=1`
+before the tool, and two benign shapes (a scaffolder's `npm install -D` in a `bin`, `testbud`'s
+warning message). Each was reproduced at `87f2267` by a test: 70 tests of the four test files
+fail there (45 new cases, the `bin` evidence label, 24 version pins).
+
+### Decisions
+- **One callee reader** (`lang/callee.py`) for the payload sinks and the program runners:
+  `(0, f)`, a constant subscript (a folded key only on the global object), `constructor`
+  twice, and aliases by name over the file (three deep, renamed destructured keys). Chosen
+  over scoped alias resolution: an alias only adds a candidate call, which the readers still
+  have to decode or match to a shipped program, so file-wide is cheap and noise-safe.
+- **Parameters followed to call sites, long literals first** (cap 8), and the enclosing
+  function found by byte ranges in an index of parameters: the first version climbed
+  `parent` links and took 48 s on 3,000 nested `eval(` (`test_linear_readers`); now 2.6 s
+  (2.0 s at the base).
+- **Short chunks:** a `join` or the outermost `+` in a sink's argument is folded and read as
+  one literal (Stage 2's decoder decides). Inner `+` operands are not refolded.
+- **Output flags:** a short-flag cluster ending in `o`/`O`, `-o` with a path attached, `>`
+  with no space (not `2>` or `&>`), `| env sh`, backtick substitution.
+- **`bin` installs (R8-24):** for a command only in a `bin` file the `npm` form needs `-g` or a
+  spec from outside the registry; install and load code keep the plain test.
+- **Scoped command values (K-6):** a runner's named command takes only its own variable's
+  values. To keep what the file-wide reading caught by accident, method wrappers'
+  callers (`shell.run(cmd)`) are now followed too.
+- **Names vs bytes (R8-12, decision 0033 addendum):** a library's, `.exe` or `.app/` name
+  exempts a program only when `program_roles` agrees (ELF `ET_DYN` without `PT_INTERP`, Mach-O
+  dylib/bundle, PE DLL flag; any PE; any Mach-O); a header too short to tell believes no
+  claim.
+- **K-1:** `_START` reads up to 8 assignments, `env` and `cross-env` before the tool.
+
+### Challenges
+- **`require("child_process").spawn(p)` read as handing `p` to `child_process`.**
+  `shipped_exe._COMMAND` took the first parenthesis of the snippet, the `require`'s, so its
+  string was "the program" and the shipped program its data. Found while testing the `.exe`
+  case. **Resolution:** the callee's own calls are skipped (possessively); a test pins it.
+- **`function` is not a node type of this grammar:** the parameter index query built from
+  `FUNCTION_NODES` failed to compile; only kinds the language knows are queried.
+- **The `testbud` tarball was not reread** (it is under the data directory, which this loop
+  doesn't read): the scope fix is the reading of its evidence (a message as a runner's
+  first-argument text) that a test models, not a confirmed cause.
+
+### Open questions / next steps
+- Not measured on live data. The next replay should count `code.download-exec` v2 (R8-24 and
+  K-6 should each remove one W24 benign shape) and `npm.install-download` v15 (K-1 adds forms
+  only on changed install code).
+- Known limits (`docs/stages/ast.md`): aliases by name, no `.call`/`.apply` or object-property
+  sinks, parameters only of functions called by name; `run_commands` still climbs `parent`
+  links (F2's known limit: runner calls nested hundreds deep are slow, the scope climb adds
+  about 20%); `code.download-exec`'s runner query does not read aliased runners (only
+  `program_uses` and the payload sinks do).
+
+## 2026-12-24: fix loop F3: network sinks and canary
+
+**Stage(s):** Stage 3 (the extractor's flows, `lang/taint.py`; `code.load-exfil`), Stage 2
+(`npm.canary-callback`'s reader, `lang/at_load.py`).
+**Context:** ultrareview #9 (U9-1, U9-2), the review of #8 (R8-2, R8-3, R8-4, R8-9, R8-21) and
+known issues K-2 and K-7 listed ways a load-time network call or a secret's flow was missed
+because a name was read by how it is spelled (`r.write(...)`, `h.request(...)`, a destructured
+`NPM_TOKEN`), because a key happened to look like a header (`{ token: ... }` in a body),
+because a limit read as "nothing" (a file too deep, the first 16 sources by position), and
+one benign shape that kept `code.load-exfil` over budget. Every case was reproduced at
+`2359a3a` by a test (`tests/lang/test_network_sinks.py`, `tests/rules/test_load_exfil.py`,
+`tests/ecosystems/npm/test_canary.py`): 43 of those files' tests fail there (two of them
+the version pins) and all pass now.
+
+### Decisions
+- **Resolve names lazily through the word index** (`lang.taint._Names`): what a name is
+  bound to is found from its occurrences when first asked (8 values, 4 names deep), not by
+  `at_load`'s alias query, which is a full tree traversal (seconds on a large bundle) and
+  would run twice per file. Objects are read as HTTP client / DNS / socket / network module by
+  text or by what they hold; `write`/`end`/`send` receivers by what a network call returned.
+- **DNS bare names are not exfiltration** (R8-21): only the query's name is sent; the whole
+  name being the hostname or secret means the local resolver, unless the file sets servers.
+  Narrower than dropping DNS: `os.hostname() + ".x"` and templates still count.
+- **Headers only** for the authorization-key exemption (R8-2), as its docstring always said.
+- **The cap chooses** (R8-9, decision 0038 addendum F3): kind, then load, then both ends.
+- **Own-vendor keys** (K-7, `code.load-exfil` v2, decision 0032 addendum): token match of
+  the variable's vendor words against the host's registered label, a five-entry table, and a
+  `NEVER_OWN` list for publish tokens and content hosts. Chosen over a vendor table alone,
+  which matches none of the W24 cases.
+- **canary v7:** too deep counts as calling (U9-1); `_Bindings` keeps every binding, reads
+  names through names and the name itself (U9-2).
+
+### Challenges
+- **Cost on bundles:** the first version doubled the flows' time on a synthetic 3 MB bundle
+  with 18,000 sources (0.55 -> 2.05 s): every `x = y.get(z)` was an alias candidate and every
+  source was asked whether it runs at load. **Resolution:** the alias hint skips call results
+  (`(?!\s*\()`), the load test is asked of a pool of 64, words are memoised by name.
+  **Result:** 1.16 / 1.10 s against 0.55 / 0.61 s; files with at most 16 sources pay only
+  for the names asked about.
+- **A quadratic hint:** `_ALIAS_HINT`'s bounded gap still rescanned from every `=` (2 MB of
+  `a=a=...`: 5.2 s). The gap now stops at `=` (0.14 s; a test bounds it).
+
+### Open questions / next steps
+- Not measured on live data: the next replay should count `code.load-exfil` with v2's cut and
+  the new sinks together, and `code.remote-eval` (LOW) with the new sources.
+- Known limits in `docs/stages/ast.md`: names file-wide, not by scope; a payload behind more
+  than 16 higher-ranked sources from both ends; `process.env` destructured from `process`.
+
+## 2026-12-24: fix loop F2: rule time and memory
+
+**Stage(s):** Stage 2 (`static.html-redirector`, `static.self-publish`,
+`npm.canary-callback`'s reader), Stage 3 (the extractor's `program_uses`, `decoded_payloads`,
+`agent_writes`, `remote_evals`; `code.shipped-exe-run`).
+**Context:** the review of #8 (R8-5 to R8-8, R8-14 to R8-16) and ultrareview #9 (U9-9) listed
+readers whose cost was the product of two counts: sites x declarations (118 s for 27 KB),
+assignments x file (13 s for 189 KB), seeds x prefix (22 s for 640 KB once one character
+isn't ASCII), calls x what their names hold (11.5 s, 18 s), writes x file (10 s for 3 MB),
+uses x programs (14.6 s, 153 s), nesting x size (47 MB held for a 45 KB file, ~10 GB for
+1.2 MB). Each was reproduced at `2359a3a` with a test that now passes; the same tests'
+behavioural cases pass at `2359a3a` too, which is the check that outputs didn't move.
+
+### Decisions
+- **Index or memoise the repeated part, keep the answers**: `hosted_page.Values` (declarations
+  in one pass, heads memoised per name and hops), `self_publish.written_back` (the set of
+  targets written back, read once), `agent_writes._ByteOffsets`, `programs._strings` and
+  `payloads._Finder._walk` (a value read once per value and hop count, its first 32 distinct
+  strings / its walk), `_RemoteEval.loaded` (one ordered alternation at the load sites found
+  once per file), `shipped_exe._Programs` (an index of the names naming each program),
+  `at_load._Bindings` (readings, not texts). Where the reading is exact the old one is kept
+  in the tests as an oracle over generated inputs (`value_head`, `_renamed`, byte offsets).
+  No version change for the two exact Stage 2 rules (`static.html-redirector` v3,
+  `static.self-publish` v2): their findings can't change.
+- **Budgets that read conservatively where nesting still repeats work** (decision 0038,
+  addendum F2): an argument walk over its node budget leaves the file unread
+  (`code.unanalysed`); past 100,000 compared pairs `code.shipped-exe-run` counts the pair it
+  stopped at. Extractor 22, `code.shipped-exe-run` v3, `npm.canary-callback` v6 (a value over
+  4 KiB is searched for client words in the file's bytes: ASCII word and case rules there).
+- **Not the review's "return once the decode budget is spent"** in `payloads`: a later
+  `eval(atob(...))` is still read by its fold today, and a crafted file could spend the
+  budget on junk first. The spent budget stops the literal loop only; the walks are cheap.
+
+### Challenges
+- **A nested-runner test ran for over 10 minutes.** `cp.exec(` nested 3,000 deep: not
+  `program_uses` (its budget stopped it in 0.1 s) but `at_load`'s `_enclosing_function`,
+  which climbs `parent` links tree-sitter computes from the root (cubic in the depth; 400
+  deep: 2.4 s). Out of this group's items: the test uses nested copies instead, and the
+  limit is in `docs/stages/ast.md`'s known limits, open for the next loop.
+- **The pair budget's fallback had to be a finding.** Stopping early with no finding would
+  be exactly the quiet cut the owner ranks worst; the pair it stopped at is counted
+  unchecked and the explanation says why.
+
+### Evaluation snapshot
+- Not measured (the fix loop runs no evaluation). Ordinary files read the same; the budgets
+  are 2 M nodes (or twice the file) and 100,000 pairs.
+
+### Open questions / next steps
+- `at_load`'s parent climbs on deep nesting (above).
+
+## 2026-12-24: fix loop F1: stage crashes and hangs
+
+**Stage(s):** Stages 1-4 (per-package guards), Stage 2 (script and source markers,
+`util.volatile`, JSON readers), Stage 3 (the extractor's folding, aliases and recursive
+readers).
+**Context:** the reviews of #6 and #8, ultrareview #9 and two known issues listed inputs a
+few kilobytes long that raised out of a stage or ran for minutes to hours: R6-1 (`int()` on
+a 5,000-digit char code), R8-1 (`_literal` recursion on a 3,000-term `+` chain), R6-4
+(`Fold.part` scanned every verbatim span: 9 s for 4 splits), R6-5 (one regex per alias: 2.4 s
+for 4,000), R6-6/U9-8 (the fold cache held ~5 GB for a 440 KB file), R6-3 (Stage 2 markers:
+93 s for a PNG magic and 50,000 newlines), U9-7 (`VOLATILE`: hours), K-4 (every other
+recursive reader) and K-5 (`json.loads` `RecursionError`). A raise failed the stage for the
+whole run, and the tick retried it every hour. Each item was reproduced at `2359a3a` with an
+inert probe before it was fixed.
+
+### Decisions
+- **Fix each at its root**: iterative readers (`literal_text`, `fold_string`, `_conjuncts`,
+  `_env_opt_in`, `_mode`, `_export_targets`, `npm.obfuscation-only`'s walk), bounded ones
+  where depth is the attack and the bound reads conservatively (`_json_path` 32: not "only
+  JSON"; `_env_value_ok` 256: the whole environment; `_network_value` 32 wrappers: a network
+  function), a binary search in `visible`, one pass for all aliases, a fold budget (16 M
+  characters or twice the file), possessive bounded regexes, JSON read past the parser's
+  depth with deep containers cut (`util.jsonsafe`). K-4's search: every self-calling
+  function in `lang/`, `util/` and the npm readers, then a probe per hit (seven raised at `2359a3a`).
+- **And guard every runner per package** ([decision 0038](decisions/0038-per-package-guards.md)):
+  a fix per reader can't prove there is no next one. An exception is the version's
+  `<stage>.unanalysed` finding, MEDIUM 3, so the gates pass it and the reviewer sees it;
+  rejected: dropping the package as failed (exactly what an attacker wants) and fixes only.
+  `DiskSpaceError` and `FetchError` still propagate (decisions 0027, 0009).
+- **A file not read whole is a finding, not clean**: Stage 3's `code.unanalysed` rule is
+  MEDIUM for an unread file the release shipped new or changed, LOW when the previous
+  release shipped the same bytes (the guard cannot tell noise from intent there, and a
+  file the base had is not news).
+- Versions: `EXTRACTOR_VERSION` 21, install fingerprint 5, `GATES_VERSION` 7,
+  `static.format-mismatch` v3, `static.disguised-file` v5, `static.encoded-blob` v5,
+  `npm.install-persistence` v12, `npm.install-script-changed` v10, `npm.install-download`
+  v14, `code.unanalysed` v1. The Stage 2 content cache and the Stage 3 capability cache are
+  keyed by these (the rules fingerprint; `v{EXTRACTOR_VERSION}`).
+
+### Challenges
+- **`HttpResponse.json` left as it was.** Reading registry responses through the new loader
+  changed the error Stage 1's dependency lookups record for a too-deep packument
+  (`test_a_deeply_nested_packument_is_malformed_not_a_crash`), which was already handled;
+  only package content goes through `util.jsonsafe`, and `Packument.snapshot` caps what a
+  record stores.
+- **A `static.unanalysed` match was lowered as "in the previous version"**: its fixed text
+  matched the base's failure on another file. File rules read only new content, so it is
+  now in `ALWAYS_NEW` (found by `tests/core/test_guard.py`).
+
+### Evaluation snapshot
+- Not measured (the fix loop runs no evaluation). Every change keeps what was read below
+  the bounds and can only add findings; the probes take 0.1-0.3 s where they took seconds to
+  hours. Tests: `tests/lang/test_robustness.py`, `tests/rules/test_linear_markers.py`,
+  `tests/util/test_jsonsafe.py`, `tests/core/test_guard.py`.
+
+### Open questions / next steps
+- How often `*.unanalysed` fires on live data, and whether the fold budget ever trips on a
+  benign bundle: watch the daily summaries after deploy.
+- Known limits: an `exports` target nested over 128 levels deep is no entry point; a
+  prerelease over 256 characters is masked in part.
+
+## 2026-12-23: ultrareview of #7: fixes
+
+**Stage(s):** Stage 1 (dependency placeholders), Stage 2 (`static.exfil-endpoint`,
+`npm.canary-callback`), Stage 3 (the extractor, the install rules and their continuity, the
+install fingerprint and gate 2, `agent.hostile-instructions`), the report (review items).
+**Context:** an ultrareview of PR #7 (step 4 part 3: install-code-unchanged, the noise cuts,
+review items, placeholder dependencies) raised 10 findings (`/srv/kitsunox/notes/ultrareview-7.md`
+on the VM). The review read #7's own diff, so each finding was first reproduced at the top of
+the stack (`227cf3b`, after the review fixes `36ce583`) with a failing inert test; where HEAD
+already handled it, a regression test went in instead. The owner's rule for every change: a
+cut that quietly hides malware is worse than a little noise, so each fix restores recall as
+narrowly as it can without reopening the noise the cut removed. Seven group commits on branch
+`step4-fixes` (`3dab5ac`, `7d00b63`, `4fdf373`, `14f942e`, `827cb0f`, `c08fd84`, `e9c3e65`); the
+last is an adversarial re-review of the first six.
+
+### Decisions
+- **Install fingerprint v3, then v4 (findings 1, and 4's follow-up)** (`3dab5ac`, `e9c3e65`):
+  v2 already counted the review's own example (prebuilt-tool fields moved under a fallback).
+  Three inputs the install rules read were still outside it: `artifactDownloadUrls` (read
+  whenever install code reaches the network), the names of declared dependencies an install
+  command runs (a release that drops `kx-helper` under an unchanged `npx kx-helper setup`
+  made npx download it, yet counted as unchanged), and shipped `.exe`/`.msi` names in another
+  case. Only dependency *names* are hashed, never ranges, so bumps still count as unchanged.
+  `FINGERPRINT_VERSION` 2 -> 4, `GATES_VERSION` 4 -> 6. Rejected: `os`/`cpu`, `homepage` and
+  the rest of `repository` (no install rule gated on unchanged reads them as a trigger).
+  Decision 0035 addendum.
+- **Continuity v11-v13 (finding 2)** (`3dab5ac`, `e9c3e65`): a package-tool argument held in a
+  JavaScript constant, a re-pointed host that kept the form (`--download <url>`,
+  `--<module>_binary_host_mirror`, `PLAYWRIGHT_DOWNLOAD_HOST`) and a prebuilt's `config` no
+  longer continue at LOW. The re-review showed the host check alone let a move from
+  `github.com/kxorg` to `github.com/evil` continue, so on hosts that serve anyone's files
+  (GitHub, GitLab, Bitbucket, Codeberg) the key is host plus account.
+- **`#`-comment masking (finding 4) and npx in called helpers (finding 5)** (`7d00b63`,
+  `e9c3e65`): v10 had already fixed the review's exact example. In JavaScript a `#` is now a
+  comment only on a line of a multi-line string (the YAML/TOML/shell document v8 was written
+  for); in scripts and hooks a `#` inside shell quotes is no comment, and the re-review's
+  multi-line string case is read from the script's start (`lang.shell.string_spans`), which
+  also stops `mask_script_messages` blanking lines inside a string (so every rule that reads
+  scripts was bumped). An npx in a loaded-only file counts again when install code *calls
+  into* it; W13d's "only loaded" cut stays for a bare `require("./x")` or unused bindings.
+- **`static.exfil-endpoint` v14-v15 (finding 3)** (`4fdf373`, `e9c3e65`): an escaped template
+  holding an exfil URL stays LOW only when nothing in the file can run code it is handed;
+  a file that can (eval in any form, the Function constructor as a value, `.constructor(`,
+  vm, child processes, Worker, `_compile`, `data:` imports, a computed global call) is MEDIUM,
+  weight 3, and the old tied shapes stay HIGH. MEDIUM, not HIGH, because a regex can't follow
+  the text through returned values and objects; MEDIUM already reports alone. The live case
+  (`@eggysh/cli`, `@eggysh/core` 0.0.1) stays LOW. Decision 0028 addendum.
+- **Extractor v20 (finding 6)** (`14f942e`): a `let`/`const`/`class` shadows a name only in its
+  own block, so a dead `if (0) { let F; }` no longer hides `F(payload)()`.
+- **`npm.canary-callback` v4-v5 (finding 7)** (`14f942e`, `e9c3e65`): DNS (`resolve*`,
+  `reverse`, `Resolver`, `dns/promises`), dgram `send`, ES imports, and any call at load of a
+  network-module name (configuration and server calls excluded); `promisify(dns.x)(h)`.
+- **`agent.hostile-instructions` v3-v4 (finding 8)** (`827cb0f`, `e9c3e65`): a concealment next
+  to running or installing code (the sentence before or after it), after a fenced code block,
+  or in a file that pipes a download into a shell is HIDE (MEDIUM). Widening the window or
+  counting any command in the file was rejected: W13e's live files name commands. Words like
+  "script" and "command" make a concealment harmful on purpose (documented, pinned by a test).
+  Decision 0015 addendum.
+- **Only npm's own `0.0.1-security` is a placeholder (finding 9)** (`827cb0f`):
+  `npm.dependency.fresh-foreign` and `.missing` v6. A stranger's `0.0.1-security` with a
+  postinstall is a release. Decision 0005 addendum.
+- **Shadow-mode `via=audit` (finding 10)** (`c08fd84`): in shadow mode a report whose `via` is
+  `audit` but that did not enter by an audit draw is a gate loss, and it now counts in M1, M2,
+  the notify counts and the replay summary (`shadow_lost`), listed apart from audit draws.
+  Where draw and loss can't be told apart, it counts as a loss. Decisions 0036 and 0030
+  addenda.
+
+### Challenges
+- **Most findings were half-fixed already.** The review fixes (`36ce583`) had covered the
+  examples of findings 1, 2, 4 and 7. Reproducing at HEAD first kept us from re-fixing them and
+  found what was still open around each example.
+  - **Resolution:** a regression test for each covered example, a failing test for each gap.
+- **The first fixes had holes of their own.** The re-review of `3dab5ac..c08fd84` found six:
+  continuity by host alone, a fenced command and one filler sentence around a concealment,
+  sinks `_CAN_RUN` did not know, a shell string spanning lines, and `promisify`.
+  - **Resolution:** `e9c3e65`. Why it worked: each probe is now a test and passes.
+- **`exfil-endpoint` v14's first regex was 4-8x slower than v13** on large files.
+  - **Resolution:** every alternative starts with a word, and the template-run result is
+    computed once per template; about v13's speed.
+
+### Evaluation snapshot
+- **Tests:** at `e9c3e65` 4,770 passed, 1 skipped (needs shellcheck); ruff, ruff format and
+  mypy clean. Each finding's failing tests are named in its commit message.
+- **DataDog `baseline-1217`, tuning half** (`eval run --predictor full --subset tune`, at
+  `e9c3e65`, 2 evaluation threads as in W24: 1 h 26 min, 7.6 GB peak), compared sample by
+  sample with W24's `full` dump (`36ce583`): **unchanged**. Tune M4 1,550 / 1,725 (89.86%;
+  A 98.99%, A follow-on 99.62%, B 92.51%, B follow-on 74.58%), M3 98 / 1,547 (6.33%) under
+  both label sets, uninspected 61 / 1,480 (4.12%); **0 samples gained, 0 lost**, and no
+  finding changed severity on any tuning sample (only rule versions moved: e.g. 588
+  `static.exfil-endpoint` HIGH and 26 LOW stay as they were; 446 `npm.install-download` MEDIUM
+  stay MEDIUM). The held-out half was not run (its looks are used up).
+- **DataDog benign samples** (all 1,306, which are in neither half; `--samples-file`, 36 min,
+  4.2 GB): **2 of 1,306 reported before and after**, the same 2 provisional shape-A samples
+  (0 of 349 settled); no benign finding changed severity.
+- So the fixes neither gain nor lose a DataDog sample: the shapes they restore (escaped
+  templates next to a sink, a concealment next to a command, a stranger's `0.0.1-security`,
+  DNS-only beacons, a block-scoped shadow) do not occur in the tuning half in a way that
+  changes a finding. Their recall rests on the tests that reproduce each finding.
+- **Offline replay, 6 of the 27 copied development runs** (`063633Z`, `104033Z`, `144433Z`,
+  `182208Z`, `222333Z` on 2026-12-17 and `032433Z` on 12-18; 6.07 feed-hours; 32,600
+  versions), `replay run --to replay/ws-fix7` against `replay/ws-final` (`36ce583`), `replay
+  summary --run ...`, both sides over these 6 runs only, so per-run counts can differ from
+  W24's 27-run table): M1 **73 -> 78** (288.8 -> 308.6 a day), M2 **65 -> 68** (257.1 -> 269.0);
+  per day 2026-12-17 M1 322.2 -> 345.9, M2 284.3 -> 298.5; 2026-12-18 119.6 -> 119.6 (both).
+  Labelled reported 2 / 2 (`create-shopnex-app@3.56.5`, `tailwind-animated-css-plugin@3.2.9`),
+  missed 2 / 2, unchanged. 0 removed.
+- **All 5 added reports are a sampling artefact, not the fixes**, and all look benign:
+  `@phnx-labs/agents-cli@1.23.105`, `@agentgates/cli@0.197.0` and `@0.200.0`,
+  `teamclaude-cloud@1.23.3`, `peer-bridge@0.11.8`. Each carries only a new
+  `correlate.follow-on` (MEDIUM 3) whose parent was reported by the live tick of a run this
+  sample did not replay (`093933Z`, `134333Z`, `192213Z`, `124233Z`); `ws-final`, which
+  replayed every run, did not report any of those parents (scores 1-3), so with the full chain
+  there is no follow-on. They are AI-agent CLIs whose postinstall installs skills or agent
+  settings user-wide (`npm.install-agent-user-wide` INFO), the install-persistence shape step 4
+  cut as noise (W12's cut removed `peer-bridge` x6 and `@phnx-labs/agents-cli` x4). Each names
+  its own GitHub repository, and three of the five were published by GitHub Actions with
+  trusted publishing; none has a download, exfiltration or obfuscation finding (only LOW
+  process, network, sensitive-path and encoded-volume matches). Two already-reported
+  releases (`@phnx-labs/agents-cli@1.23.106`, `@dev-anywhere/proxy@0.19.2`) gain the same
+  artefact follow-on (score 6 -> 9), which also moves one review item between runs.
+- **Per version, the code changes one thing in 32,600 versions:** `boxtape@0.0.19`'s gate-2
+  code goes `g2:pass:install-code:unchanged` -> `g2:pass:install-code` (fingerprint v4 hashes
+  the name of the dependency its `postinstall: patch-package` runs, and `patch-package` moved
+  from devDependencies to dependencies). It passes the gate either way and is not reported.
+  Every other finding, severity, score and gate code is identical
+  (a per-version diff of each run's `correlate.jsonl`). Without the artefact, M1 and M2 are
+  unchanged. Scripts and outputs: `/srv/kitsunox/scratch-step4/fix7/` (VM).
+- **Time:** 314 min for the 6 runs against `ws-final`'s 260 (+21%; Stage 3 +34%), 3.1-4.5 GB
+  peak. Not a controlled measure: `ws-fix7` ran cold (extractor v20 misses every Stage 3
+  cache row), `ws-final`'s caches were seeded from the held-out workspace, and ticks
+  overlapped both. Part of it may be continuity's extra parses (G1 open issue).
+
+### Open questions / next steps
+- Hook commands with an environment assignment before the tool
+  (`PLAYWRIGHT_DOWNLOAD_HOST=<url> npx playwright install`) are no download form at all
+  (`_START`): a detection gap outside continuity, in ast.md's known limits.
+- `lang.taint.network_call` still has no DNS or dgram sink: a secret sent as
+  `dns.resolve(secret + '.x.y')` may be missed by `code.load-exfil` (needs an extractor bump).
+- `called_into` (finding 5) is over-inclusive: install code calling any export of a loaded file
+  makes every npx in it count.
+- The neighbours of the W13e concealment sentences (`@plannotator/opencode`, `amicus`) are not
+  in the replay copy, so hostile-instructions v3/v4 is unmeasured on them.
+- Shadow-mode M1/M2 now include gate losses (finding 10): compare them with step 4's W16/W24
+  numbers with that in mind. Old reports without `entered` count `via=audit` as a loss.
+- Extractor v20 makes the next live tick's Stage 3 cold (about 55 minutes for 1,178 releases
+  in the review fixes' measure).
+
+## 2026-12-21: hotfix: a tar entry name with invalid UTF-8 failed a whole run's Stage 2
+
+**Stage(s):** Stage 2 (archive extraction), the finding models, every stage's JSONL writer.
+**Context:** From 15:58Z, run `20261221T154233Z-npm` failed in Stage 2 on every tick with
+`PydanticSerializationError: ... '\\udcff' ... surrogates not allowed` while writing
+`static.jsonl`. The catch-up retried it each hour; after 48 h it would have been given up,
+leaving its ~4,000 releases unanalysed. One package in the run had a tar entry whose name
+holds the byte 0xff. Python's tarfile decodes invalid UTF-8 in names with `surrogateescape`,
+so the path became a string with a lone surrogate, which JSON (and so Pydantic) can't encode.
+Any publisher can do this, so it was also a way to blind the pipeline to a whole hour of
+releases.
+
+### Decisions
+- **Scrub lone surrogates where untrusted text enters, plus a net at the writer**:
+  `util.text.scrub_surrogates` writes each one out as `<U+DCFF>` (no backslash or slash, so an
+  archive path stays a safe path: a first try with `\\udcff` made the path "unsafe" and
+  skipped the file). It runs in `safe_relative_path` and on skipped-entry names, and as a
+  validator on `Evidence` (path, snippet, before, after) and `Finding` (title, explanation),
+  which also covers a lone `\\ud800` escape in a package's own package.json read with
+  `json.loads`. `stages.ingest.record_json` writes any other record that still holds one with
+  the surrogates scrubbed instead of failing the stage. Alternatives: dropping such files
+  (hides the very file an attacker named oddly) or `errors="strict"` in tarfile (fails the
+  tarball, the same blind spot).
+
+### Evaluation snapshot
+- Tests: `test_an_invalid_utf8_name_is_kept_with_its_byte_written_out`,
+  `test_an_unsafe_invalid_utf8_name_is_skipped_encodable`,
+  `test_scrub_surrogates_writes_lone_surrogates_out`,
+  `test_a_record_holding_a_lone_surrogate_is_written_not_failed`. Full suite 3,463 passed.
+
+### Open questions / next steps
+- The same fix goes into the step 4 branch, which forked before it.
+
+## 2026-12-21: step 4 W24: final evaluation
+
+**Stage(s):** none changed (evaluation only, code frozen at `36ce583`).
+**Context:** the brief's last item: DataDog `full` and the held-out half against step 3, the
+offline replay of the copied live runs (M1, M2, rule marginals, added reports read and
+labelled), every live OSV-labelled miss through `funnel replay`, and the owner levers not
+pulled. Notes: `/srv/kitsunox/notes/step4/README.md` (VM); scripts and raw outputs in
+`/srv/kitsunox/scratch-step4/w24/`.
+
+### Decisions
+- **Nothing was tuned after a look.** Held-out look 3 (the DataDog run) came first; every later
+  read of it, the held-out replay and the live misses is logged in `heldout-looks.md`, and the
+  code stayed at `36ce583`.
+- **The owner levers stay unpulled** (the brief: write them down with their costs, don't
+  switch them). Measured costs (W14, W16, the brief's cut table): **J** (every LOW-only rule
+  shares the cap of 3, reverting decision 0028) removes 41 releases on top of v3 in the 24-run
+  window (52 on W13's base), 0 OSV-labelled, and loses 4 DataDog samples (16 vs 12 in the
+  brief's cut table, the extra 4 `esoftplay` follow-ons); **K2** (LOW-only reports need two
+  account signals) removes 22, 0 OSV-labelled; **W** (`install-script-changed` in
+  `WEAK_ALONE`) costs 2 more DataDog samples on top of F + P + J (18 in all, none
+  OSV-labelled). On W24's replays (51 runs, 50.5 feed-hours, re-deciding each run's
+  Stage 4 findings) they would remove **J** 29.5 releases a day (about 26 items), **K2** 18.5
+  (17), **W** 7.1 (5), none OSV-labelled; on step 4's DataDog dump J and K2 cost 0 samples (the
+  `esoftplay` follow-ons J cost are already gone with W11) and W 2 held-out samples (not
+  OSV-labelled). Even J + W leave M2 near 150 a day.
+- **The DataDog run used 2 evaluation threads,** not 8: the first run was killed by the
+  kernel's OOM killer at 12.8 GB (see Challenges). Only `workers` changed (a wrapper script),
+  so the results are the same; the run took 2 h 26 min.
+- **The held-out replay is one UTC day (2026-12-20, 24 runs),** not the brief's 7 days after
+  checkpoint 2: checkpoints 1 and 2 never ran and copy-out stopped after the first 27 runs,
+  so only that day was copied after the rules froze. It was replayed once.
+- **Development caches were seeded for the dev replay** from the held-out workspace's caches
+  (content-keyed results of the same code: outcomes unchanged, timing not comparable); the
+  held-out replay ran cold and gives the tick time.
+
+### Challenges
+- **The DataDog evaluation ran out of memory.** Eight threads read cold samples at once;
+  consecutive `@pilllesss/yorn` versions (8.8 MB declared) each peak about 1.4 GB above the
+  baseline while read cold, `@posthog/agent@1.24.1` 3.3 GB.
+  - **Resolution:** two threads (peak 8.1 GB). The live Stage 2/3 also use 8 workers under
+    `MemoryMax=13G`; a burst of such releases in one tick is a risk not measured here (open).
+- **The machine has 2 CPUs,** so each replay run that overlaps a tick takes about twice as
+  long; the 51 replay runs took about 32 hours, one at a time at `nice -n 15`.
+- **The live collector failed one tick's stages** (2026-12-21 15:42Z run: a lone surrogate
+  `\udcff` that Pydantic could not serialise, again in the 16:42Z catch-up; the 17:43Z tick's
+  catch-up succeeded). That is step 3's deployed code, observed only; step 4 was not checked
+  against that run.
+
+### Evaluation snapshot
+- **DataDog `full`: 3,034 / 3,444 (88.1%; step 3 83.1%).** Cells A 99.3%, A follow-on 98.1%,
+  B 88.8%, B follow-on 73.2%. `funnel` 3,038 (four `esoftplay` follow-ons it reports and
+  `full` doesn't: the funnel compares a gate-3 survivor's repository, `full` only after a
+  MEDIUM). Gate loss 0 at every gate. Benign pass-through 0.19% (2 provisional releases).
+- **Held-out half: 1,484 / 1,719 (86.3%; step 3 79.1%), OSV-labelled miss rate 9.18%** (16.93%;
+  target 12%, bar 15%); uninspected 1,443 / 1,617 and 7.16%. W18's 94 held-out gains are
+  contaminated (designed from both halves): without them 14.84%. Tuning half 89.9% and 6.33%.
+  No cell in either half fell.
+- **Lost: 18** (14 `esoftplay` follow-ons, W11; 2 `securegate-cli-tool`, W12; **2 OSV-labelled
+  `trex-proxy-browser-extension-sdk` releases, W13b**: step 3 caught them only through a
+  benign git dependency's `postinstall`; the brief's "0 OSV-labelled lost by Part 3" is missed).
+- Alone-marginals (tune / held): `static.self-publish` 23 / 94, `code.download-exec` 8 / 4,
+  `static.html-redirector` 4 / 6, `static.encoded-blob` 3 / 1, `code.decoded-payload` 0 / 2,
+  `code.load-exfil` 0 / 1, `folded-indicator`, `invisible-unicode`, `shipped-exe-run` 1 / 0
+  each; the rest 0. `campaign.*` on top: +7 (5 / 2).
+- **Replay, final commit:** **M2 173.5 review items a day, M1 223.1 releases a day** on
+  the full replay of the 27 copied runs (live step 3: 371.8 and 979.4); the held-out day
+  (2026-12-20, 24 runs, replayed once) 193.4 and 238.8 (live 323.6 and 528.9). The four step-3
+  runs the brief's items measured on stay at 131.1. No OSV-labelled release live reported is
+  lost; the replay adds `tailwind-animated-css-plugin@3.2.9`. The 87 added reports, each read:
+  2 malicious (the Tailwind campaign), 3 unwanted (plus a Baileys fork near it), 3 unclear,
+  the rest benign; 33 of the 57 on the full replay are LOW-only (score ≥ 6). Benign items a
+  day per new MEDIUM rule (budget 3): `code.load-exfil` 4.8 (over); `static.encoded-blob` 2.9
+  (3.8 counting the unclear); the rest ≤ 1.9. W7 costs 1.0 a day, W9 2.9. Tick time: 21
+  replay runs no tick overlapped averaged 20.0 min for about an hour of feed (at most 32.8;
+  bar 45).
+- **Live OSV (step 3 shadow, 107 runs to 2026-12-21 14:42Z): 69 of 83 reported, M3-live 16.9%
+  (Wilson 10.3%-26.3%).** The 14 misses: 6 rule-caused (`tailwind-animated-css-plugin@3.2.9`
+  (fixed by W17's `npm.dependency.missing` v5, reported on the replay); `terafactory` alpha.5; 4 `velo-dep-test` updates whose non-registry host
+  the previous release already used), 5 gate-caused (gate 1 dropped them with no or only LOW
+  metadata signal), 3 operational (Stage 2's size cap), 0 no-payload. With step 4: 13 of 83
+  (15.7%, 9.4%-25.0%).
+- **Slices:** held-out `% 16 == 7` (4 of 8 parts, 11,628 tarballs read as new packages): no
+  malware; `code.load-exfil` 14 (12 per 10k), the rest 0-4; `static.disguised-file` HIGH on a
+  fat Mach-O static library.
+
+- **Acceptance (13 items):** met 1-4, 6, 10, 11, 12, 13; missed **5** (2 OSV-labelled lost),
+  **7** (M2), **9** (`code.load-exfil`); 8 reported.
+
+### Open questions / next steps
+- **M2 is about 175-195 a day, not ≤ 100.** The levers above are the owner's call; the
+  replay's added reports point at `code.load-exfil` (benign clients sending their own keys to
+  their own service) and `static.encoded-blob` E2 on obfuscated bundles as the next cuts.
+- **Deferred (the brief):** Stage 3's reachable-only scope, enforce mode, link seeds from OSV.
+- `static.disguised-file` false positives: ELF files named by architecture (`.x86_64`) and
+  fat static libraries; `static.padded-code` on a tar archive (`.jpl`); `poi-plugin-drizzle-pad`
+  and `@captify/desktop-mcp-setup` (packed code decoded and run) and `cloudex-cli` (runs a
+  remote PowerShell script) want a human look.
+- Memory: the live Stage 2/3 worker count against `MemoryMax`; the stage failure on a lone
+  surrogate in the live tick.
+- The four held-out slice parts not run, and the encoded v4 / disguised v4 development-slice
+  re-measure the review left open.
+
+## 2026-12-21: step 4 review fixes
+
+**Stage(s):** Stage 2 (file and artifact rules, `util/formats.py`, `util/sketch.py`), Stage 3
+(extractor v19, install rules, `funnel.install_fingerprint` v2), gate 2 (`GATES_VERSION` 4),
+Stage 1 (`npm.publisher.unfamiliar` v4), Stage 4 (`campaign.*` v2), evaluation (`eval links`).
+**Context:** a review of the step 4 branch confirmed 27 defects: quadratic scans, false
+positives with a clear cause, recall holes in W11-W15's narrowing, an evaluation cache and
+split leak, tests that didn't reach the code they named, and wrong numbers in the docs. Each
+fix has a test that fails without it; each rule whose findings change has a new version.
+Notes: `/srv/kitsunox/notes/step4/review-fixes.md` (VM).
+
+### Decisions
+- **Install fingerprint v2.** "Install code unchanged" also needs the package.json fields the
+  install code names (or that `prebuild-install` and `node-pre-gyp` read) and the shipped data
+  files it names; version, name, description, scripts and dependency lists are left out.
+  [Decision 0035](decisions/0035-install-code-change-not-state.md)'s addendum.
+- **Continuity (W15) compares what is fetched,** not only the tool's word: a package tool's
+  arguments and a prebuilt's source (`npm.install-download` v10).
+- **Trusted publishing is familiar only from the same repository** (`npm.publisher.unfamiliar`
+  v4): the registry ties provenance to the declared `repository`, so that is compared with
+  the previous release's.
+- **A seed that copied a package never links that package** (`campaign.*` v2, decision
+  0037's addendum).
+- **The SVG namespace fix ships though it costs W7's two SVG catches** (decision 0033's
+  addendum): the catches rested on the false positive.
+- **Deep trees are parse errors** past 60,000 levels (`lang/cursor.py`): tree-sitter's queries
+  are quadratic past 65,535.
+
+### Challenges
+- **The fold was quadratic in four places at once.** Fixing the join left the time
+  quadratic; then a query pattern with a `right:` field, `Node.parent` (O(depth) in
+  tree-sitter), and re-folding each prefix each showed up in turn, and last tree-sitter's 16-bit
+  start depth on a 70,000-term chain.
+  - **Resolution:** one join, a fold cache and a parent map in `Folder`, a plain
+    `(binary_expression)` capture folded once per chain, top-down masking, and a depth limit.
+- **The sketch regex stayed quadratic after the first fix:** a trailing backslash at the end
+  of the input stopped the possessive match. **Resolution:** `\\?\Z` as an end.
+- **`guard_only` raised `RecursionError` at about 1,000 terms;** nothing catches that per
+  version. **Resolution:** caught there; other recursive helpers are a known limit.
+- **Fingerprint v2's first version changed 240 of the 1,045 releases v1 called unchanged.**
+  Most were a `checksums.json`, `VERSION` or versioned URL that follows the release, or a
+  directory that an identifier happened to match (`app`, `install`).
+  - **Resolution:** names come only from string literals and commands; data and fields are
+    compared with `util.volatile` masking (moved out of `install_code`); an omitted file counts
+    by its recorded SHA-256. That leaves 123, mostly real input (shipped binaries, templates,
+    build ids). Not narrowed further.
+
+### Measurements
+- **W11 (-719 +/- 5%): missed, -661** (372 reported, 384.0 a day). **W12 (about 256 a day):
+  missed, 337.5 a day.** This is the price of fingerprint v2; DataDog can only gain.
+- **W7 ("3layerdipstackuew4bh and opiumbest caught"): missed.** Both rested on the SVG
+  namespace false positive (`static.format-mismatch` v2).
+- W14: J -52 and K2 -22 unchanged (met); `publisher.unfamiliar` v4's own cut -11 -> -7.
+- W18: DataDog 117/117, development slices 0, live window 0 (met). W19: DataDog tune 4, held 7,
+  development slices 0, live window 0 (met). Newer live runs add 1 W18 and 4 W19 fires (not
+  caused by these changes: v2/v3 only remove findings).
+
+### Open questions / next steps
+- Not re-measured: `eval links` (campaign v2, held-out seeds, rebuilt cache), encoded v4 and
+  disguised v4 on the slices, canary v3 and exfil v13 live, the extractor v19 replay.
+- Recall work for the two lost SVG samples needs a reading of what an SVG script builds.
+- Other recursive helpers may raise `RecursionError`; the tick estimate (~42) is near the cap.
+- W19's newer live fires include `westmere-moonstone@1.0.0`, which looks like a real redirector.
+
+## 2026-12-21: step 4 W23: campaign links (link store, `campaign.*`, same-run pass)
+
+**Stage(s):** Stage 1 (writes releases and accounts), Stage 3 (writes role files), Stage 4
+(the campaign pass, `STAGE_VERSION` 32), `collect` (retention), evaluation (`eval links`).
+**Context:** analysis 4 found that releases we catch share an account, a role file or an
+endpoint with many DataDog samples we miss. The brief's W23: a link store fed by the stages,
+seeded only by our own `malicious` verdicts (owner question 4, decision 0016 intact), and
+three MEDIUM/LOW rules naming the seed. [Decision 0037](decisions/0037-campaign-links.md).
+
+### Decisions
+- **One SQLite store, two writers, one reader.** Stage 1 writes every triaged release and its
+  normalised account keys; Stage 3 hands each version it reads to a sink that keeps new or
+  changed role files (hashes, identifier-normalised hash, MinHash bands) and strong endpoints;
+  Stage 4 syncs seeds from the verdict log and runs a campaign pass after the follow-on pass.
+  A store error costs links, never a stage.
+- **One-permutation MinHash instead of bottom-64** (the brief's): bands cut from two bottom-k
+  lists don't line up position by position. 64 bins, 16 bands of 4, the same size.
+- **Account links only from new-like seeds** (a first release, or a package at most 30 days
+  old), 0-90 days after the seed. `NEW_PACKAGE_DAYS` 30 was chosen on the tuning half: 90 and
+  365 days gain nothing; "any package" adds 10 samples without an OSV record.
+- **Document frequency for code and endpoints only;** OSV-labelled releases don't count as
+  "unlabelled" (read only when there are seeds). For accounts the new-like rule does the job:
+  under "not a seed" an attacker's uncaught packages would make the attacker's own account
+  generic.
+- **`campaign.code` ships LOW 1** (the brief), `campaign.account` and `campaign.endpoint`
+  MEDIUM 3.
+- **Registry placeholders are not recorded** (found on the replay's stress proxy: a staged
+  package's `0.0.0-stage` placeholder linked to its siblings).
+
+### Challenges
+- **The evaluation was slow.** Reading the keys of 4,750 samples (zips and tarballs) takes
+  ~31 min, and the first replay built a lookup per sample over ~1,500 seeds and recomputed a
+  global "shares a key" set after each new seed (GBs of SQLite temp writes).
+  - **Resolution:** the key store is cached per dataset (`keyed_store`), the lookup is a
+    reusable `Linker` (seeds read once, `as_of` applied per lookup, document-frequency matches
+    cached), and the "shares a key" set grows per seed. A run now takes ~45 s.
+- **The gain is far below the brief's.** See below; the tuning-half diagnosis says why.
+
+### Evaluation snapshot
+- DataDog `baseline-1217` (against step 3's dump; held-out looks 6 and 7, aggregates only):
+  strict (shipped) +11 (9 OSV-labelled): tune +2, held +9; with the same-run pass +15 (12):
+  tune +5, held +10. 0 benign samples linked, 0 dropped. **Brief: >= +37 (+47): missed.**
+  `campaign.code` MEDIUM would give tune +10 (+13 with the pass).
+- Why (tuning half): of 222 misses, 102 share a key with some seed; 53 of them only with a seed
+  that came later (a look-back list, not built), 15 only by an account whose seed was not
+  new-like, 8 only within their own package (the follow-on pass's job); 10 link, 8 of them by
+  code only (LOW). The document-frequency drop blocks none.
+- Live replay (four step-3 runs, ws-w23 against ws-w22): M1 160.9 -> 160.9, M2 131.1 -> 131.1
+  a day, **0 `campaign.*` fires** (no verdicts, so no seeds: `/srv/kitsunox/data/verdicts/`
+  does not exist). Stress proxy (every report of a run taken as a malicious verdict an hour
+  later): 13 / 11 / 9 releases linked in the next three runs, all one porting organisation's
+  new packages by account (~264 a day if every report were confirmed); with the
+  OSV-labelled reports as seeds: 0. Store: 9.6 MB for 4.03 feed-hours (~57 MB a day,
+  ~5 GB at 90 days). Stage 3's sink: +14 s a run (A/B on one run with warm caches, 87.6 ->
+  101.7 s); the replay's own timings doubled for Stage 2 as well, which W23 doesn't touch (a
+  cold page cache after the evaluation).
+
+### Open questions / next steps
+- Live seeding waits for recorded verdicts; until then the store fills and links nothing.
+- A look-back list (earlier releases linked to a new seed) would reach the 53 "seed came
+  later" tuning-half misses: analysis 4's question 4 for the owner.
+- `campaign.code` to MEDIUM after a week of live data, if its fires stay rare.
+
 ## 2026-12-20: step 4 W22: gate 1 reads updates of young packages
 
 **Stage(s):** Stage 1 (gate 1, `stages/triage.py`, `stages/funnel.py`).
@@ -342,7 +1879,7 @@ unlabelled twin `tailwind-animated-css@3.2.7` had the same shape and was still `
   gain can't be measured there (the design said so).
 
 ### Open questions / next steps
-- The window figure is 2.08 items a day against a budget of 2, carried by the campaign itself;
+- The window figure is 2.06 items a day (2.08 before the step 4 review's feed-hour correction) against a budget of 2, carried by the campaign itself;
   one more benign placeholder edge a day would cost a report. Watch it after deploy.
 - Notes: `/srv/kitsunox/notes/step4/w17.md` (VM).
 

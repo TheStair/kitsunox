@@ -45,6 +45,7 @@ from kitsunox.core.rules import FileMatch
 from kitsunox.util.binary import looks_binary, without_nul
 from kitsunox.util.encoded import (
     MAX_DECODED_BYTES,
+    PEM_MIME,
     PREFIX_BYTES,
     Decoded,
     Segment,
@@ -78,33 +79,37 @@ MEDIA: Final = frozenset(
 # Source in a language Node and the shells don't run: embedded crate sources, C headers, Go
 # templates. Their `let x =`, `=>`, `spawn(` read as JavaScript (step 4 W9: `purust@1.0.0`'s
 # Rust sources in base64, in the replay). Text with more of one language's markers than of
-# the script language's is that language's source, not a script.
+# the script language's is that language's source, not a script. A bracketed part is at most
+# 200 characters: unbounded, `int a(` repeated with no `)` scanned to the end of the text from
+# every start (quadratic: 480 KB of decoded text took 10.6 s; review fix). A line-start
+# marker's indent is `[ \t]*` (v5, review of #6, R6-3): `^\s*` ran across every blank line
+# that follows, from each line start.
 SOURCE_MARKERS: Final[dict[str, tuple[re.Pattern[str], ...]]] = {
     "Rust": (
-        re.compile(r"^\s*use\s+(?:std|core|alloc|crate|super|self)::", re.MULTILINE),
+        re.compile(r"^[ \t]*use\s+(?:std|core|alloc|crate|super|self)::", re.MULTILINE),
         re.compile(r"\bfn\s+\w+\s*[<(]"),
-        re.compile(r"\bimpl\b(?:\s*<[^>]*>)?\s+[\w:]+"),
+        re.compile(r"\bimpl\b(?:\s*<[^>]{0,200}>)?\s+[\w:]+"),
         re.compile(r"#!?\[(?:derive|cfg|inline|test|allow|repr)\b"),
         re.compile(r"\bpub(?:\(crate\))?\s+(?:fn|struct|enum|mod|trait|type|use)\b"),
         re.compile(r"\blet\s+mut\s+\w"),
     ),
     "Go": (
         re.compile(r"^package\s+\w+\s*$", re.MULTILINE),
-        re.compile(r"\bfunc\s+(?:\([^)]*\)\s*)?\w+\s*\("),
+        re.compile(r"\bfunc\s+(?:\([^)]{0,200}\)\s*)?\w+\s*\("),
         re.compile(r"\w\s*:=\s*"),
         re.compile(r"\bfmt\.(?:Println|Printf|Sprintf|Errorf)\("),
     ),
     "C or C++": (
-        re.compile(r"^\s*#\s*include\s*[<\"]", re.MULTILINE),
-        re.compile(r"^\s*#\s*(?:define|ifndef|ifdef|endif|pragma)\b", re.MULTILINE),
+        re.compile(r"^[ \t]*#\s*include\s*[<\"]", re.MULTILINE),
+        re.compile(r"^[ \t]*#\s*(?:define|ifndef|ifdef|endif|pragma)\b", re.MULTILINE),
         re.compile(r"\bint\s+main\s*\(|\bstd::\w+|\b(?:size_t|uint\d+_t|unsigned\s+int)\b"),
-        re.compile(r"\b(?:void|int|char|static)\s+\**\w+\s*\([^)]*\)\s*\{"),
+        re.compile(r"\b(?:void|int|char|static)\s+\**\w+\s*\([^)]{0,200}\)\s*\{"),
     ),
     "Java or C#": (
         re.compile(r"\bpublic\s+(?:static\s+)?(?:final\s+)?(?:class|void|interface)\b"),
-        re.compile(r"^\s*(?:using\s+System|import\s+java\.)", re.MULTILINE),
+        re.compile(r"^[ \t]*(?:using\s+System|import\s+java\.)", re.MULTILINE),
         re.compile(r"\bSystem\.(?:out\.println|Console)|\bConsole\.WriteLine\("),
-        re.compile(r"\b(?:private|protected)\s+(?:static\s+)?\w+(?:<[^>]*>)?\s+\w+\s*[;=(]"),
+        re.compile(r"\b(?:private|protected)\s+(?:static\s+)?\w+(?:<[^>]{0,200}>)?\s+\w+\s*[;=(]"),
     ),
 }
 _EXPLAINING_MIME: Final = re.compile(
@@ -114,6 +119,12 @@ _EXPLAINING_MIME: Final = re.compile(
 DECODE_CALL: Final = re.compile(
     r"""Buffer\s*\.\s*from\s*\([^)]{0,200}["'`](?:base64|hex)["'`]|(?<![\w$])atob\s*\("""
     r"|base64[-_]?decode|fromCharCode"
+)
+# A decoding call a segment is handed (`_decoded_first`): the text right before it.
+_FED: Final = re.compile(
+    r"""(?:\batob|Buffer\s*+\.\s*+from|base64[-_]?decode\w*|\bunescape|fromCharCode"""
+    r"""(?:\s*+\.\s*+apply)?|Uint8Array\s*+\.\s*+from|decode\w*)\s*+\(\s*+(?:null\s*+,\s*+)?"""
+    r"""["'`]?\Z"""
 )
 RUN_CALL: Final = re.compile(
     r"(?<![\w.$])eval\s*\(|new\s+Function\s*\(|(?<![\w$.])Function\s*\(|vm\.runIn\w*Context"
@@ -134,9 +145,13 @@ _KINDS: Final = {
     "chain": "a chain of strings",
     "bare": "a run",
     "array": "an array",
+    "wrapped": "a wrapped run",
 }
 _ZLIB_HEADS: Final = (b"\x1f\x8b", b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda")
 _VOLUME: Final = re.compile(r"\A([\d,]+) encoded characters")
+# The part of a volume in byte arrays and wrapped runs (v7), which E3 doesn't count.
+_LISTED: Final = re.compile(r"; ([\d,]+) of them are in byte arrays or wrapped runs")
+LISTED_KINDS: Final = frozenset({"array", "wrapped"})
 
 
 @dataclass(frozen=True)
@@ -184,6 +199,8 @@ def classify(data: bytes, mime: str = "", *, truncated: bool = False) -> Content
     if fmt in ARCHIVES:
         return Content("archive", f"{fmt} archive")
     if looks_binary(data):
+        if mime == PEM_MIME:
+            return Content("explained", "a PEM certificate or key")
         return Content("binary", "binary data")
     text = without_nul(data).decode("utf-8", errors="replace")
     if text.count("\ufffd") > max(8, len(text) // 100):
@@ -238,6 +255,7 @@ class Survey:
     read: tuple[_Read, ...]
     unexplained: int
     explained: int
+    listed: int = 0  # of `unexplained`, in arrays and wrapped runs (`LISTED_KINDS`, v7)
 
     @property
     def largest_unexplained(self) -> _Read | None:
@@ -275,24 +293,42 @@ def _needs_whole(head: bytes) -> bool:
     return head[:2] in _ZLIB_HEADS or not looks_binary(head[:PREFIX_BYTES])
 
 
+def _decoded_first(text: str, ordered: list[Segment]) -> list[Segment]:
+    """The `MAX_DECODED_SEGMENTS` segments decoded, from `ordered` (largest first): fix loop
+    F7 (review of #6, R6-16), so that explained decoys larger than a payload (64 image `data:`
+    URIs) don't take every place, first those a decoding call is handed (`atob("...")`,
+    `Buffer.from("...", "base64")`: `_FED`), then the largest, and as many places for the
+    largest whose `data:` media type doesn't explain them."""
+    fed = [s for s in ordered if _FED.search(text, max(0, s.start - 80), s.start)]
+    plain = [s for s in ordered if not _explaining_mime(s.mime)]
+    third = MAX_DECODED_SEGMENTS // 3
+    chosen = dict.fromkeys([*fed[:third], *ordered[:third], *plain[:third]])
+    for segment in ordered:
+        if len(chosen) >= MAX_DECODED_SEGMENTS:
+            break
+        chosen.setdefault(segment)
+    return list(chosen)[:MAX_DECODED_SEGMENTS]
+
+
 def survey(text: str) -> Survey:
-    """`text`'s encoded segments read: the `MAX_DECODED_SEGMENTS` largest decoded (at most
-    `MAX_DECODED_BYTES` in all) and classified, for the escalations. The volume counts the
-    segments of at least `MIN_COUNTED` characters: those decoded by what they are, the rest as
-    unexplained unless their `data:` media type explains them."""
+    """`text`'s encoded segments read: `MAX_DECODED_SEGMENTS` of them decoded (at most
+    `MAX_DECODED_BYTES` in all; `_decoded_first` chooses) and classified, for the escalations.
+    The volume counts the segments of at least `MIN_COUNTED` characters: those decoded by what
+    they are, the rest as unexplained unless their `data:` media type explains them."""
     ordered = sorted(segments(text), key=lambda s: (-s.chars, s.start))
+    decoded = set(_decoded_first(text, ordered))
     budget = MAX_DECODED_BYTES
     read: list[_Read] = []
-    unexplained = explained = 0
-    for rank, segment in enumerate(ordered):
+    unexplained = explained = listed = 0
+    for segment in ordered:
         counted = segment.chars >= MIN_COUNTED
-        if rank < MAX_DECODED_SEGMENTS:
+        if segment in decoded:
             reading, spent = _read(segment, budget)
             budget -= spent
         elif counted:
             reading = _Read(segment, None)
         else:
-            break  # the rest are shorter still: neither decoded nor counted
+            continue  # neither decoded nor counted
         read.append(reading)
         if not counted:
             continue
@@ -304,7 +340,21 @@ def survey(text: str) -> Survey:
             explained += segment.chars
         else:
             unexplained += segment.chars
-    return Survey(tuple(read), unexplained, explained)
+            if segment.kind in LISTED_KINDS and (
+                reading.content is None or not reading.content.escalates
+            ):
+                listed += segment.chars
+    return Survey(tuple(read), unexplained, explained, listed)
+
+
+def runs_code(text: str) -> bool:
+    """E2's run test: a `RUN_CALL` match that isn't `Function("return this")`, the global
+    object lookup of bundlers' runtimes (fix loop F7, review of #6, R6-15: v4 exempted it for
+    E1 only, as `static.dynamic-code` does)."""
+    return any(not _POLYFILL.match(text, m.start()) for m in RUN_CALL.finditer(text))
+
+
+_POLYFILL: Final = re.compile(r"(?:new\s+)?Function\s*\(\s*[\"']return this[\"']\s*\)")
 
 
 def _line_and_snippet(text: str, start: int, end: int) -> tuple[int, str]:
@@ -318,9 +368,22 @@ class EncodedBlob:
 
     # v2: MEDIUM -> LOW. 2026-10-27, A/B first releases: benign 2.2%/2.6%, malicious 6.0%/2.7%.
     # v3 (step 4 W9, decision 0034): volume tiers, explained data subtracted, escalations.
+    # v4 (step 4 review fixes): `Function("return this")`, the global-object lookup of
+    # bundlers' runtimes, is no "dynamic code" in decoded JavaScript (`static.dynamic-code`
+    # exempts it; a Vite inline worker with webpack's runtime was MEDIUM by E1), and the
+    # compiled-language markers are bounded (they were quadratic without a closing bracket).
+    # v5 (fix loop F1, review of #6, R6-3): the script and source markers are linear: a
+    # line-start marker indents with `[ \t]*`, and `import ... from` reads at most 64 words
+    # (one base64 literal of `import ` repeated took 21 s for 187 KB).
+    # v6 (fix loop F7, review of #6): segments wrapped at one width, arrays in chunks and of
+    # hex numbers, and literals added with `push` (R6-13; a wrapped run after a PEM header is
+    # explained); E2's run test leaves out `Function("return this")` as E1's does (R6-15);
+    # the segments a decoding call is handed are decoded first (R6-16).
+    # v7 (review round 1 of the fix loop): E3 counts the volume outside byte arrays and wrapped
+    # runs (`placed_volume`): v6's new kinds raised test vectors and mail fixtures to MEDIUM.
 
     id: ClassVar[str] = "static.encoded-blob"
-    version: ClassVar[int] = 3
+    version: ClassVar[int] = 7
     severity: ClassVar[Severity] = Severity.LOW
     weight: ClassVar[float] = 1.0
     escalated_weight: ClassVar[float] = 3.0
@@ -344,7 +407,7 @@ class EncodedBlob:
         largest = found.largest_unexplained
         if largest is None or found.unexplained < VOLUME_TIERS[0]:
             return out
-        if found.unexplained >= RUN_VOLUME and DECODE_CALL.search(text) and RUN_CALL.search(text):
+        if found.unexplained >= RUN_VOLUME and DECODE_CALL.search(text) and runs_code(text):
             out.append(self._runs(text, largest, found.unexplained))
         out.append(self._volume(text, largest, found))
         return out
@@ -378,13 +441,19 @@ class EncodedBlob:
             else ""
         )
         segment = largest.segment
+        listed = (
+            f"; {found.listed:,} of them are in byte arrays or wrapped runs (test vectors, mail"
+            " attachments), which don't count for where the file is"
+            if found.listed
+            else ""
+        )
         return self._match(
             text,
             segment,
             Severity.LOW,
             weight,
-            f"{found.unexplained:,} encoded characters that nothing explains{explained}; the"
-            f" largest is {_KINDS[segment.kind]} of {segment.chars:,}"
+            f"{found.unexplained:,} encoded characters that nothing explains{explained}{listed};"
+            f" the largest is {_KINDS[segment.kind]} of {segment.chars:,}"
             f"{_what(largest)}. Volume alone is LOW (weight 1 from 10k, 2 from 100k, 3 from 1M).",
         )
 
@@ -433,6 +502,19 @@ class EncodedBlob:
             return None
         found = _VOLUME.match(match.explanation)
         return int(found.group(1).replace(",", "")) if found else None
+
+    @classmethod
+    def placed_volume(cls, match: FileMatch) -> int | None:
+        """`volume` without what byte arrays and wrapped runs hold (v7, review round 1 of the
+        fix loop): E3's count. A test vector written as `0x..` bytes in `test/vectors.py`, or
+        a mail fixture's wrapped attachment, is how such data is written, not data placed
+        where nothing should need it; v6's new array and wrapped kinds raised them to MEDIUM.
+        An array that decodes to code or a program escalates by E1 and counts here too."""
+        volume = cls.volume(match)
+        if volume is None:
+            return None
+        listed = _LISTED.search(match.explanation)
+        return volume - (int(listed.group(1).replace(",", "")) if listed else 0)
 
     @classmethod
     def code(cls, match: FileMatch) -> bool:

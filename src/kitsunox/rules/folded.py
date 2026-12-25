@@ -12,7 +12,7 @@ plainly. Ecosystem-agnostic.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
@@ -30,6 +30,7 @@ from kitsunox.rules.static import (
     WebhookPlaceholder,
 )
 from kitsunox.stages.ast import CodeChange, PathFolded, Profile
+from kitsunox.util.shipped import non_executing
 
 # Stage 2's patterns at MEDIUM or above (a match a rule keeps at its own severity, not one it
 # lowers), plus `sensitive-path` (LOW in Stage 2: a path anyone may write, but not one code
@@ -49,16 +50,37 @@ FILE_CONTEXT_NOTES: Final = frozenset({TELEGRAM_NOTE, WEBHOOK_SITE_NOTE, TUNNEL_
 CHILD_PROCESS: Final = re.compile(r"(?<![\w$])(?:node:)?child_process(?![\w$])")
 CHILD_PROCESS_ID: Final = "child_process"
 MAX_SHOWN: Final = 3
+NON_EXECUTING_NOTE: Final = (
+    " Only in documentation, test or example files that neither installing nor loading the"
+    " package reads: LOW, as Stage 2 lowers the same string written plainly there."
+)
 VALUE_CHARS: Final = 120  # of the folded value shown in the evidence
 
 
 def indicators(folded: FoldedString) -> Iterator[tuple[str, str]]:
     """(what matched: a Stage 2 rule id or `child_process`, the matched text) for each
-    match in `folded.value` that crosses out of the verbatim spans (`lang.fold.visible`)."""
+    match in `folded.value` that crosses out of the verbatim spans (`lang.fold.visible`).
+
+    v2 (fix loop F7, review of #6, R6-22): the value is read as its plain twin would be, a
+    string literal in its place in the source (`folded.before`, `"`, the value, `"`,
+    `folded.after`), so that a rule's lowerings that read around a match (an environment
+    variable's fallback, a comparison, an option's default, an `example` field) apply as they
+    do to the string written plainly. Without context (a decoded payload's text) the value is
+    read alone, as before."""
     value = folded.value
+    if folded.before or folded.after:
+        head = folded.before + '"'
+        text = head + value + '"' + folded.after
+    else:
+        head, text = "", value
+    low, high = len(head), len(head) + len(value)
     for rule in PATTERNS:
-        for match in rule.pattern.finditer(value):
-            if visible(folded.verbatim, match.start(), match.end()):
+        for match in rule.pattern.finditer(text, low):
+            if match.start() >= high:
+                break
+            if match.end() > high:
+                continue
+            if visible(folded.verbatim, match.start() - low, match.end() - low):
                 continue
             if not rule.accept(match):
                 continue
@@ -71,13 +93,21 @@ def indicators(folded: FoldedString) -> Iterator[tuple[str, str]]:
             yield CHILD_PROCESS_ID, match.group(0)
 
 
-def found(profile: Profile) -> dict[tuple[str, str], PathFolded]:
-    """Each (what matched, matched text) in `profile`'s folded strings, at its first place."""
+def found(
+    profile: Profile, runs: Callable[[str], bool] = lambda path: True
+) -> dict[tuple[str, str], PathFolded]:
+    """Each (what matched, matched text) in `profile`'s folded strings, at its first place
+    in a file that `runs` (by path), else at its first place."""
     out: dict[tuple[str, str], PathFolded] = {}
     for item in profile.folded_strings:
         for key in indicators(item.folded):
-            out.setdefault(key, item)
+            if key not in out or (not runs(out[key].path) and runs(item.path)):
+                out[key] = item
     return out
+
+
+def _paths(*profiles: Profile | None) -> frozenset[str]:
+    return frozenset(f.path for p in profiles if p is not None for f in p.folded_strings)
 
 
 class FoldedIndicator(BaseRule):
@@ -89,16 +119,30 @@ class FoldedIndicator(BaseRule):
     indicator the previous version's code didn't build. MEDIUM, weight 3."""
 
     id = "code.folded-indicator"
-    version = 1
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Builds a flagged string from pieces"
 
     def evaluate_code(self, change: CodeChange) -> Sequence[Finding]:
+        """v2 (fix loop F7, review of #6): matches read in their source context (R6-22,
+        `indicators`), excerpts of folded values past the extractor's caps (R6-8, extractor
+        v26), and LOW, weight 1, when every new indicator is only in files that never run
+        (documentation, tests, examples: `util.shipped.non_executing`) and that neither the
+        install code nor loading the package reads (R6-19), as Stage 2 lowers the same
+        string written plainly there."""
+        running = _paths(change.install, change.load)
+
+        def runs(path: str) -> bool:
+            return not non_executing(path) or path in running
+
         before = found(change.before) if change.before is not None else {}
-        new = {k: v for k, v in found(change.after).items() if k not in before}
+        new = {k: v for k, v in found(change.after, runs).items() if k not in before}
         if not new:
             return ()
+        ran = {k: v for k, v in new.items() if runs(v.path)}
+        low = not ran
+        new = new if low else ran
         shown = sorted(new.items(), key=lambda item: (item[1].path, item[1].folded.line))
         names = sorted({f"`{text[:80]}`" for (_, text) in new})
         return (
@@ -108,7 +152,7 @@ class FoldedIndicator(BaseRule):
                 + (f" and {len(names) - MAX_SHOWN} more" if len(names) > MAX_SHOWN else "")
                 + " from pieces (concatenation, escapes, `join`, character codes, base64 or"
                 " hex), so the text appears in no literal of the file: a search of the file,"
-                " Stage 2's included, can't find it.",
+                " Stage 2's included, can't find it." + (NON_EXECUTING_NOTE if low else ""),
                 *(
                     Evidence(
                         kind=EvidenceKind.FILE_SPAN,
@@ -120,6 +164,8 @@ class FoldedIndicator(BaseRule):
                     )
                     for (what, _), item in shown[:MAX_SHOWN]
                 ),
+                severity=Severity.LOW if low else None,
+                weight=1.0 if low else None,
             ),
         )
 

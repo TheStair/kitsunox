@@ -291,7 +291,7 @@ def test_a_stub_only_dependency_is_missing_end_to_end(tmp_path: Path, router: Ro
     assert (info["found"], info["missing"]) == (1, 0)
     (result,) = recorded
     (found,) = (f for f in result.findings if f.rule_id == "npm.dependency.missing")
-    assert found.severity is Severity.MEDIUM and found.rule_version == 5
+    assert found.severity is Severity.MEDIUM and found.rule_version == 6
     assert "`payload-dep` (only registry placeholders: 0.0.0-stage)" in found.explanation
     assert not any(f.rule_id == "npm.dependency.fresh-foreign" for f in result.findings)
     assert result.history[-1].forwarded

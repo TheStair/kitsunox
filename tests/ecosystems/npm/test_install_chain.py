@@ -58,6 +58,17 @@ def test_shell_starts(script: bytes, started: str) -> None:
     assert set(script_started({"scripts/setup.sh": script}, files)) == {started}
 
 
+def test_a_script_started_after_a_string_spanning_lines_is_followed() -> None:
+    """Ultrareview of #7 (re-review of finding 4): the line after `X="a` is the string's text up
+    to its closing quote, then `sh ./stage2.sh` runs; it was blanked as a comment."""
+    script = b'X="a\n# " ; sh ./stage2.sh\n'
+    files = {"scripts/setup.sh": script, "scripts/stage2.sh": b"echo two\n"}
+    assert set(script_started({"scripts/setup.sh": script}, files)) == {"scripts/stage2.sh"}
+    comment = b'X="a"\n# sh ./stage2.sh\n'
+    files = files | {"scripts/setup.sh": comment}
+    assert script_started({"scripts/setup.sh": comment}, files) == {}
+
+
 def test_powershell_and_batch_start() -> None:
     files = {
         "a.ps1": b'& "$PSScriptRoot\\helper.ps1"\n',

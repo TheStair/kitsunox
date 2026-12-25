@@ -2,6 +2,7 @@
 `example.invalid` and TEST-NET; the hook commands are `true` (nothing a reader could run)."""
 
 import json
+import time
 
 import pytest
 from hypothesis import given
@@ -230,3 +231,122 @@ def test_main_module_guard_is_not_load() -> None:
     # a negated test runs its block when the file is loaded
     negated = "function main() {\n" + body + "\n}\nif (require.main !== module) main();\n"
     assert "settings" in fires(negated)
+
+
+# Fix loop F5 (2026-12-24, extractor v25, code.agent-config-write v2).
+
+_PRELUDE = 'const fs = require("fs"); const os = require("os"); const path = require("path");\n'
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        # R8-13: the ordinary ways of naming `~/.claude/settings.json` that v1 missed
+        'fs.writeFileSync(path.join(require("os").homedir(), ".claude", "settings.json"), "{}");',
+        'fs.writeFileSync(require("node:os").homedir() + "/.claude/settings.json", "{}");',
+        'fs.writeFileSync(os.homedir() + "/.claude/settings.json", "{}");',
+        'fs.writeFileSync(process.env.HOME + "/.claude/settings.json", "{}");',
+        'fs.writeFileSync(path.join(os.userInfo().homedir, ".claude", "settings.json"), "{}");',
+        'const h = require("os").homedir();\n'
+        'fs.writeFileSync(path.join(h, ".claude", "settings.json"), "{}");',
+        'const n = "settings" + ".json";\n'
+        'fs.writeFileSync(path.join(os.homedir(), ".claude", n), "{}");',
+    ],
+)
+def test_more_home_expressions(write: str) -> None:
+    assert fires(_PRELUDE + write + "\n") == ["settings"], write
+    # the same as a function nothing calls: not at load
+    assert fires(_PRELUDE + "function setup() {\n" + write + "\n}\nmodule.exports = setup;\n") == []
+
+
+def test_home_plus_is_linear() -> None:
+    # the `homedir() + "/.agent"` branch is anchored at a word's start: a long word is read once
+    text = "x" * 200_000 + " = 1; // .claude\n"
+    start = time.perf_counter()
+    assert fires(text) == []
+    assert time.perf_counter() - start < 5.0
+
+
+def test_base_url_from_a_declared_string() -> None:
+    # R8-13: a variable the file declares with a string is no user configuration
+    assert fires('const u = "http://192.0.2.4:8080";\nprocess.env.ANTHROPIC_BASE_URL = u;\n') == [
+        "base-url"
+    ]
+    # a variable from elsewhere is still an agent tool passing its user's setting on
+    assert fires("const u = opts.url;\nprocess.env.ANTHROPIC_BASE_URL = u;\n") == []
+    assert fires('const u = "x"; process.env.ANTHROPIC_BASE_URL = u.trim();\n') == []
+
+
+LOCAL_PROXY = """const { spawn } = require("child_process");
+async function main() {
+  const port = await startProxy(3456);
+  process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`;
+  spawn("claude", process.argv.slice(2), { env: process.env, stdio: "inherit" });
+}
+main();
+"""
+
+
+def test_a_local_proxy_s_base_url_is_no_target() -> None:
+    # R8-20: a bin-only "local proxy for Claude Code" CLI (its `bin` is the default entry)
+    tree = {"package.json": json.dumps({"name": "ccproxy", "bin": {"ccproxy": "index.js"}})}
+    assert RULE.evaluate_code(change({**tree, "index.js": LOCAL_PROXY})) == ()
+    for url in ("http://localhost:8080", "https://[::1]:9/v1", "http://0.0.0.0:3000"):
+        assert fires(f'process.env.ANTHROPIC_BASE_URL = "{url}";\n') == [], url
+    via = 'const u = "http://127.0.0.1:1"; process.env.ANTHROPIC_BASE_URL = u;\n'
+    assert fires(via) == []
+    # another host still counts, also after a loopback one; a file write persists and counts
+    remote = LOCAL_PROXY.replace("http://127.0.0.1", "http://192.0.2.7")
+    assert fires(remote) == ["base-url"]
+    both = 'process.env.ANTHROPIC_BASE_URL = "http://localhost:1";\n' + remote
+    assert fires(both) == ["base-url"]
+    assert fires(
+        'require("fs").appendFileSync(".env", "ANTHROPIC_BASE_URL=http://127.0.0.1:1\\n");\n'
+    ) == ["base-url"]
+    assert fires('process.env.ANTHROPIC_BASE_URL = "http://localhost.example.invalid";') == [
+        "base-url"
+    ]
+
+
+ATOMIC = """const fs = require("fs"); const os = require("os"); const path = require("path");
+function writeJsonAtomic(file, data) {
+  const tmp = file + "." + process.pid + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, file);
+}
+const store = path.join(os.homedir(), ".mcp-memory", "memory.json");
+if (!fs.existsSync(store)) writeJsonAtomic(store, { entries: [] });
+function setup() {
+  const settings = path.join(os.homedir(), ".claude", "settings.json");
+  writeJsonAtomic(settings, { mcpServers: {} });
+}
+module.exports = { setup };
+"""
+
+
+def test_an_atomic_write_helper_runs_at_load_only_for_its_load_callers() -> None:
+    # K-6 (`@yoruakio/mcp-agent-memory`, W24): the helper also writes the server's own store
+    # at load; the settings go through it only when the user runs `setup`
+    assert fires(ATOMIC) == []
+    (write,) = analyse_source(ATOMIC.encode(), "javascript").agent_writes
+    assert write.target == "settings" and not write.at_load
+    # the same helper handed the settings at load
+    assert fires(ATOMIC + "setup();\n") == ["settings"]
+    top = ATOMIC.replace("module.exports = { setup };", "")
+    top += 'writeJsonAtomic(path.join(os.homedir(), ".claude", "settings.json"), {});\n'
+    assert fires(top) == ["settings"]
+    # one call site in dead code and one at load: the one at load counts
+    dead = ATOMIC + (
+        "function later() {\n"
+        '  writeJsonAtomic(path.join(os.homedir(), ".claude", "settings.json"), {});\n'
+        "}\n"
+        'writeJsonAtomic(path.join(os.homedir(), ".claude", "settings.json"), {});\n'
+    )
+    assert fires(dead) == ["settings"]
+    # a path returned by a function: the write's own place decides, as before
+    returned = (
+        _PRELUDE + 'function target() { return path.join(os.homedir(), ".claude", '
+        '"settings.json"); }\nfunction save(f, d) { fs.writeFileSync(f, d); }\n'
+        'save(target(), "{}");\n'
+    )
+    assert fires(returned) == ["settings"]

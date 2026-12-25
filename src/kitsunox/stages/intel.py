@@ -36,6 +36,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import sqlite3
 import threading
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -50,6 +51,7 @@ from kitsunox.core.models import Candidate, PackageBatch, Window
 from kitsunox.core.rules import RuleContext, rules_fingerprint
 from kitsunox.core.run import TRIAGE_SNAPSHOT, DataDir, RunManifest
 from kitsunox.core.watchlist import Watchlist
+from kitsunox.ecosystems.npm.links import release_keys
 from kitsunox.ecosystems.npm.packument import (
     SECURITY_HOLDER_VERSION,
     Packument,
@@ -74,6 +76,7 @@ from kitsunox.stages.correlate import (
     unevaluated,
 )
 from kitsunox.stages.funnel import FunnelMode
+from kitsunox.stages.links import LinkStore
 from kitsunox.stages.repo import NetworkRequests
 from kitsunox.stages.triage import recorded_first_releases, triage_run
 from kitsunox.util.files import atomic_write
@@ -377,8 +380,11 @@ def dependency_record(packument: Packument) -> DependencyRecord:
     """Every version with a publish time, oldest first, with the accounts its manifest names
     (none for a version the registry no longer lists) and whether it is a registry placeholder
     (`DependencyVersion.placeholder`, step 4 W17: `registry_placeholder`, the test of
-    `is_registry_placeholder`, or any `0.0.1-security`, listed or not), and when the whole
-    package was unpublished, if it was."""
+    `is_registry_placeholder`; or a `0.0.1-security` the registry no longer lists, whose
+    publisher it can't show), and when the whole package was unpublished, if it was. A listed
+    `0.0.1-security` is a placeholder only when npm's own account published it, as
+    `registry_placeholder` has it: anyone can publish that version string, and one of the
+    package's own is a release npm installs (ultrareview of #7, finding 9)."""
     versions = []
     for version, moment in packument.version_times.items():
         manifest = packument.versions.get(version)
@@ -387,7 +393,7 @@ def dependency_record(packument: Packument) -> DependencyRecord:
         if manifest is not None:
             info = publish_info(manifest, moment)
             accounts = tuple(sorted({*info.maintainers, *filter(None, [info.publisher])}))
-            placeholder = placeholder or registry_placeholder(version, info.publisher, manifest)
+            placeholder = registry_placeholder(version, info.publisher, manifest)
         versions.append(
             DependencyVersion(
                 version=version, published_at=moment, accounts=accounts, placeholder=placeholder
@@ -427,6 +433,30 @@ def run_watchlist(data: DataDir, manifest: RunManifest) -> Watchlist | None:
     )
 
 
+def record_links(
+    data: DataDir, manifest: RunManifest, run_id: str, candidates: Iterable[Candidate]
+) -> dict[str, object]:
+    """Every triaged release and its account keys into the link store (step 4 W23,
+    `stages/links.py`): Stage 1's part. `new_like` is set here only for a first release;
+    Stage 4's campaign pass sets it for the releases it reports, from the run's packuments.
+    Returns `triage.json`'s `links` counts (or the store's `error`: a store that can't be
+    written loses this run's keys, never the stage)."""
+    rows = [
+        keys
+        for c in candidates
+        if (
+            keys := release_keys(
+                c.change, seen_at=manifest.as_of, run_id=run_id, first_release=None
+            )
+        )
+    ]
+    try:
+        with LinkStore(data.links_db) as store:
+            return {"releases": store.add_releases(rows), "error": None}
+    except sqlite3.Error as exc:
+        return {"releases": 0, "error": f"{type(exc).__name__}: {exc}"[:300]}
+
+
 def run_labels(data: DataDir, manifest: RunManifest) -> LabelSet | None:
     """The newest OSV label set synced by the run's `as_of`, if any: a re-run with a later
     label set doesn't change an old run's answers."""
@@ -462,7 +492,9 @@ def run_triage_stage(
     `funnel`: the funnel's mode (enforce: Stage 2 also reads the audited gate-1 drops). Gate
     1's `young` route (step 4 W22) reads each package's first release from the packuments of
     the run's Stage 0 snapshot (`triage.recorded_first_releases`), and `triage.json` records
-    how many it looked up (`young`). The caller holds the lock."""
+    how many it looked up (`young`). Every triaged release and its account keys go to the link
+    store (`record_links`, step 4 W23), counted in `triage.json` (`links`). The caller holds
+    the lock."""
     run_dir = data.run_dir(run_id)
     manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
     snapshot = seed if seed is not None else Snapshot()
@@ -487,6 +519,7 @@ def run_triage_stage(
     def step(candidates: Sequence[Candidate]) -> Sequence[Candidate]:
         out, info = intel(candidates, ctx, INTEL_RULES, workers=workers)
         info["young"] = first_release.stats() if first_release is not None else None
+        info["links"] = record_links(data, manifest, run_id, out)
         atomic_write(run_dir / TRIAGE_INFO, json.dumps(info, indent=2).encode())
         snapshot.save(run_dir / TRIAGE_SNAPSHOT)
         return out

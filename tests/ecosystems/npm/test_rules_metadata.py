@@ -637,6 +637,9 @@ def test_unfamiliar_publisher() -> None:
     assert UnfamiliarPublisher().evaluate(change(snap("2", publisher="eve"), no_list), CTX) == []
 
 
+REPO: dict[str, Any] = {"repository": {"type": "git", "url": "https://github.com/kxorg/kx"}}
+
+
 @pytest.mark.parametrize(
     "before",
     [
@@ -650,9 +653,10 @@ def test_unfamiliar_publisher() -> None:
 def test_trusted_publishing_with_provenance_is_familiar(before: dict[str, Any]) -> None:
     """v3 (step 4 W14): the registry records trusted publishing and provenance; moving to CI
     through OIDC is the opposite of a takeover, whoever published the previous release."""
-    old = snap("0.6.3-katca1.3", maintainers=("lunachan12",), **before)
+    old = snap("0.6.3-katca1.3", REPO, maintainers=("lunachan12",), **before)
     new = snap(
         "0.6.3-katca1.4",
+        {"repository": "git+https://github.com/KxOrg/kx.git"},
         publisher="GitHub Actions",
         trusted_publisher="github",
         has_provenance=True,
@@ -680,7 +684,35 @@ def test_a_new_publisher_without_trusted_publishing_and_provenance_fires(
     new = snap("1.0.1", publisher="GitHub Actions", maintainers=("alice",), **publish)
     assert not trusted_ci(new.publish)
     (finding,) = UnfamiliarPublisher().evaluate(change(new, old), CTX)
-    assert (finding.severity, finding.weight, finding.rule_version) == (Severity.LOW, 1.0, 3)
+    assert (finding.severity, finding.weight, finding.rule_version) == (Severity.LOW, 1.0, 4)
+
+
+@pytest.mark.parametrize(
+    "repository",
+    [
+        {"repository": "https://github.com/attacker-x/kx"},  # moved to the attacker's own
+        {},  # declares none
+    ],
+)
+def test_trusted_publishing_from_another_repository_fires(repository: dict[str, Any]) -> None:
+    """Review fix (v4): a stolen token can set up trusted publishing from the attacker's own
+    repository; v3 was silent for any trusted publishing with provenance."""
+    old = snap("1.0.0", REPO, publisher="alice", maintainers=("alice",))
+    new = snap(
+        "1.0.1",
+        repository,
+        publisher="GitHub Actions",
+        trusted_publisher="github",
+        has_provenance=True,
+        maintainers=("alice",),
+    )
+    (finding,) = UnfamiliarPublisher().evaluate(change(new, old), CTX)
+    assert finding.rule_version == 4
+    # A previous release that declared no repository can't vouch for any.
+    bare = snap("1.0.0", publisher="alice", maintainers=("alice",))
+    assert UnfamiliarPublisher().evaluate(
+        change(new.model_copy(update={"manifest": REPO}), bare), CTX
+    )
 
 
 def test_the_takeover_shape_still_has_an_unfamiliar_publisher() -> None:

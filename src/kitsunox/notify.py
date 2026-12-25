@@ -684,11 +684,14 @@ def _flagged(title: str, found: Reported) -> Embed:
 
 
 def _items_text(found: Reported) -> str:
-    """`3 review items (5 releases)`: M2, then M1 (and audit-only draws, counted in neither)."""
+    """`3 review items (5 releases)`: M2, then M1 (of them the shadow-mode gate losses,
+    counted in both; and audit-only draws, counted in neither)."""
+    lost = len(found.lost)
+    losses = f", {lost:,} shadow gate {'loss' if lost == 1 else 'losses'}" if lost else ""
     audit = f", {len(found.audit):,} audit-only" if found.audit else ""
     return (
         f"{found.m2:,} review {_plural(found.m2, 'item')} "
-        f"({found.m1:,} {_plural(found.m1, 'release')}{audit})"
+        f"({found.m1:,} {_plural(found.m1, 'release')}{losses}{audit})"
     )
 
 

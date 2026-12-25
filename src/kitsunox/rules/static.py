@@ -8,10 +8,10 @@ behind each are in `docs/stages/static.md`.
 from __future__ import annotations
 
 import base64
+import bisect
 import functools
 import ipaddress
 import itertools
-import json
 import re
 from collections.abc import Iterator, Sequence
 from typing import ClassVar, Final
@@ -23,9 +23,11 @@ from kitsunox.rules.invisible import InvisibleUnicode
 from kitsunox.rules.padding import PaddedCode
 from kitsunox.rules.self_publish import SelfPublish
 from kitsunox.rules.signatures import KnownSignature, decoded_strings
+from kitsunox.util import jsonsafe
 
 MAX_MATCHES_PER_RULE: Final = 3
 SNIPPET_RADIUS: Final = 60
+_ABOVE_MEDIUM: Final = frozenset({Severity.HIGH, Severity.CRITICAL})
 
 
 def _line_and_snippet(text: str, start: int, end: int) -> tuple[int, str]:
@@ -59,27 +61,39 @@ class RegexRule:
         None to keep the rule's severity."""
         return None
 
+    def capped(self, match: re.Match[str]) -> str | None:
+        """Why an accepted match that `lowered` keeps is at most MEDIUM (weight at most 3), as
+        a note for its explanation; None to keep the rule's severity. Still reported: for a
+        match that may be what the rule is about but was not shown to be."""
+        return None
+
     def explain(self, match: re.Match[str]) -> str:
         return f"Found `{match.group(0)[:80]}`."
 
     def evaluate_text(self, text: str) -> Sequence[FileMatch]:
         """At most `MAX_MATCHES_PER_RULE` matches at the rule's severity, and as many LOW
-        (`lowered`) ones: a file's first matches being placeholders never hides a real one."""
+        (`lowered`) ones and as many MEDIUM (`capped`) ones: a file's first matches being
+        placeholders (or not shown to be real) never hides a real one."""
         out: list[FileMatch] = []
-        kept = low = 0
+        kept = 0
+        demoted = {Severity.LOW: 0, Severity.MEDIUM: 0}
         for match in self.pattern.finditer(text):
             if not self.accept(match):
                 continue
-            note = self.lowered(match)
-            if note is not None and low >= MAX_MATCHES_PER_RULE:
+            severity, weight = self.severity, self.weight
+            if (note := self.lowered(match)) is not None:
+                severity, weight = Severity.LOW, min(self.weight, 1.0)
+            elif self.severity in _ABOVE_MEDIUM and (note := self.capped(match)) is not None:
+                severity, weight = Severity.MEDIUM, min(self.weight, 3.0)
+            if note is not None and demoted[severity] >= MAX_MATCHES_PER_RULE:
                 continue
             line, snippet = _line_and_snippet(text, match.start(), match.end())
             out.append(
                 FileMatch(
                     rule_id=self.id,
                     rule_version=self.version,
-                    severity=self.severity if note is None else Severity.LOW,
-                    weight=self.weight if note is None else min(self.weight, 1.0),
+                    severity=severity,
+                    weight=weight,
                     title=self.title,
                     explanation=self.explain(match) + (note or ""),
                     line=line,
@@ -87,7 +101,7 @@ class RegexRule:
                 )
             )
             if note is not None:
-                low += 1
+                demoted[severity] += 1
                 continue
             kept += 1
             if kept >= MAX_MATCHES_PER_RULE:
@@ -186,9 +200,29 @@ class ExfilEndpoint(RegexRule):
     # blueprint of a script it generates), not a call it makes. `@eggysh/cli` and
     # `@eggysh/core` 0.0.1 (live, 2026-12-18) were HIGH for four such lines. An unescaped
     # template (`\`…/bot${token}/send\``) is unchanged.
+    # v13 (step 4 review fixes): not when the outer template is run (`_template_runs`: handed
+    # to `eval`, `Function`, `vm` or a child process, directly or by name, or written to a file
+    # that is then loaded or run): a blueprint handed to `eval` makes the call. Written out
+    # only, it stays LOW.
+    # v14 (ultrareview of #7, finding 3, 2026-12-23): v13's tie from the template to what runs
+    # it is a few written shapes, and every other shape fell back to LOW: `(0, eval)(…)`,
+    # `eval(pre + s)`, a template returned by a function or held in an object, `node -e` with
+    # the text quoted, a file written to `path.join(…)` and run, a template over 20,000
+    # characters. v14 keeps LOW only for a file that can run nothing (`_can_run`, outside the
+    # template's own text: no `eval`, `Function`, `vm`, child process, worker, `_compile`, nor
+    # a non-literal `require`/`import` in a file that writes files). In a file that can, the
+    # match is MEDIUM, weight 3 (`capped`, `RUN_NOTE`): still reported, not HIGH, because the
+    # template was not shown to be what runs. v13's shapes, widened to indirect `eval`,
+    # `String.raw`, `+` joins, `setTimeout`, `Worker` and `_compile`, stay HIGH.
+    # v15 (re-review of finding 3, 2026-12-23): v14's `_can_run` knew `Function` only when
+    # called by that name and needed a file write beside a non-literal `import`, so a blueprint
+    # run by `Reflect.construct(Function, [s])`, `Function.apply`, a function's own constructor
+    # (`(() => {}).constructor(s)`, the `AsyncFunction` constructor), `globalThis[k](s)` or
+    # `import("data:text/javascript," + s)` stayed LOW. They count now (`_CAN_RUN`); what only
+    # names `Function` (`Function.prototype`, `instanceof Function`) still doesn't.
 
     id = "static.exfil-endpoint"
-    version = 12
+    version = 15
     severity = Severity.HIGH
     weight = 5.0
     title = "Known exfiltration endpoint"
@@ -250,6 +284,11 @@ class ExfilEndpoint(RegexRule):
             if _catalog(match.string):
                 return CATALOG_NOTE
         return _sends_nothing(match)
+
+    def capped(self, match: re.Match[str]) -> str | None:
+        if not _on_hook_line(match) and _escaped_template(match, may_run=True):
+            return RUN_NOTE
+        return None
 
 
 # A placeholder written as a tunnel host's own label, ending right before `.ngrok.io`,
@@ -683,22 +722,181 @@ def _example_value(match: re.Match[str], at: int) -> bool:
 _ESCAPED_OPENER: Final = re.compile(r"\\`(?:[^`\n\\]|\\[^`])*$")
 _ESCAPED_REST: Final = re.compile(r"(?:[^`\n\\]|\\[^`$])*\\\$\{")
 TEMPLATE_NOTE: Final = (
-    " In an escaped template (`\\`…\\${…}\\``): the text of code this package writes out,"
-    " not a call it makes."
+    " In an escaped template (`\\`…\\${…}\\``), in a file with nothing that runs code it is"
+    " handed: the text of code this package writes out, not a call it makes."
+)
+RUN_NOTE: Final = (
+    " In an escaped template (`\\`…\\${…}\\``), the text of code, in a file that can also run"
+    " code (`eval`, `Function`, `vm`, a child process, a written file loaded): not shown to"
+    " run this text, so MEDIUM, not HIGH."
 )
 
 
-def _escaped_template(match: re.Match[str]) -> bool:
+def _escaped_template(match: re.Match[str], *, may_run: bool = False) -> bool:
     """Whether the match's URL sits in an escaped template on its line: an escaped backtick
     opens it (at most 200 characters before, no unescaped backtick between) and an escaped
-    `\\${` follows it before any backtick."""
+    `\\${` follows it before any backtick; that the template that holds it is not run
+    (`_template_runs`, v13); and (v14) that the file can run no code outside that template
+    (`_can_run`), or with `may_run`, that it can."""
     text = match.string
     at = _host_span(match)[0]
     lo = max(text.rfind("\n", 0, at) + 1, at - 200)
     return (
         _ESCAPED_OPENER.search(text, lo, at) is not None
         and _ESCAPED_REST.match(text, match.end(), match.end() + 400) is not None
+        and not _template_runs(text, at)
+        and _can_run(text, at) == may_run
     )
+
+
+# v13 (review fix): code held in a template is still run when the template is handed to
+# something that runs code (`eval`, `Function`, `vm`, a child process: `node -e`), directly or
+# through the name it is assigned to, or written to a file that is then loaded or run. v14
+# (ultrareview of #7): indirect `eval` (`(0, eval)(…)`, `global["eval"](…)`), a string timer,
+# a `Worker` (`eval: true`), `module._compile`, a `String.raw` tag, and a name joined with
+# `+` into the argument (`eval(pre + s)`).
+# Every form starts with a word, so the search skips ahead on it: `(0, eval)(` and
+# `x["eval"](` from `eval` on.
+_RUNS_CODE: Final = (
+    r"(?:\beval(?:\s*\)|[\"'`]\s*\])?|\bFunction"
+    r"|\bvm\s*\.\s*[\w$]+|\brunIn(?:New|This)?Context|\bScript|\bset(?:Timeout|Interval)"
+    r"|\bWorker|\b_compile|\b(?:exec|execFile|spawn|fork)(?:Sync)?|\bexeca\w*)"
+)
+_RUN_ARGUMENT: Final = r"\s*\(\s*(?:[^()`;]{0,80}[,+]\s*)?"
+_TAG: Final = r"(?:String\s*\.\s*raw\s*)?"
+_RUN_OPEN: Final = re.compile(_RUNS_CODE + _RUN_ARGUMENT + _TAG + r"$")
+_WRITE_OPEN: Final = re.compile(r"\bwriteFile\w*\s*\(\s*([^,()`;]{1,80}?)\s*,\s*" + _TAG + r"$")
+_NAMED: Final = re.compile(
+    r"(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^()]*\)\s*=>\s*|[\w$]+\s*=>\s*)?"
+    + _TAG
+    + r"$"
+)
+_TEMPLATE_SCAN: Final = 20_000
+
+
+def _outer_backtick(text: str, at: int) -> int | None:
+    """The unescaped backtick nearest before `at` (within `_TEMPLATE_SCAN` characters): the
+    opening of the template an escaped template is written in."""
+    i = at
+    while (i := text.rfind("`", max(0, at - _TEMPLATE_SCAN), i)) > 0:
+        if text[i - 1] != "\\":
+            return i
+    return 0 if text.startswith("`") else None
+
+
+def _closing_backtick(text: str, at: int) -> int | None:
+    """The unescaped backtick nearest after `at` (within `_TEMPLATE_SCAN` characters)."""
+    i = at
+    while (i := text.find("`", i, at + _TEMPLATE_SCAN)) != -1:
+        if text[i - 1] != "\\":
+            return i
+        i += 1
+    return None
+
+
+def _template_runs(text: str, at: int) -> bool:
+    r"""Whether the template holding `at` is run: handed to `_RUNS_CODE` as an argument, or
+    assigned to a name (`const s = \`…`, `const s = (env) => \`…`) that is, or written to a
+    file (`writeFile*(path, …)`) that is then loaded or run (`require(path)`, `import(path)`,
+    a child process naming `path`). Written only, it stays the text of a script."""
+    outer = _outer_backtick(text, at)
+    return outer is not None and _outer_runs(text, outer)
+
+
+@functools.lru_cache(maxsize=64)
+def _outer_runs(text: str, outer: int) -> bool:
+    """`_template_runs` for the template opened at `outer`: once per template, however many
+    matches it holds and whether `lowered` or `capped` asks (a string's hash is kept)."""
+    before = text[max(0, outer - 120) : outer]
+    if _RUN_OPEN.search(before):
+        return True
+    if (write := _WRITE_OPEN.search(before)) is not None:
+        return _file_runs(text, write.group(1))
+    if (named := _NAMED.search(before)) is None:
+        return False
+    name = re.escape(named.group(1))
+    if re.search(_RUNS_CODE + _RUN_ARGUMENT + name + r"(?![\w$])", text):
+        return True
+    return any(
+        _file_runs(text, write.group(1))
+        for write in re.finditer(
+            r"\bwriteFile\w*\s*\(\s*([^,()`;]{1,80}?)\s*,\s*" + name + r"(?![\w$])", text
+        )
+    )
+
+
+def _file_runs(text: str, path: str) -> bool:
+    """Whether the file written to `path` (its argument's text) is loaded or run."""
+    target = re.escape(path.strip())
+    return (
+        re.search(r"\b(?:require|import)\s*\(\s*" + target + r"\s*\)", text) is not None
+        or re.search(_RUNS_CODE + r"\s*\([^;\n]{0,160}?" + target + r"(?![\w$])", text) is not None
+    )
+
+
+# v14 (ultrareview of #7, finding 3): anything in a file that runs code it is handed: `eval`
+# in any form, the `Function` constructor (not the `Function("return this")` polyfill), `vm`,
+# `child_process` / `worker_threads` named as a module or a child process started by name,
+# `execa`, `module._compile`, `new Worker`; and in a file that writes files, a `require` or
+# `import` of anything but a plain string literal (a file it wrote, loaded). v13's precise
+# shapes miss any other way of handing the template over, so such a file is MEDIUM, not LOW.
+# v15 (re-review of finding 3, 2026-12-23): also the `Function` constructor used as a value
+# (`Reflect.construct(Function, [s])`, `Function.apply(null, [s])`, `const F = Function`; not
+# `Function.prototype`, `instanceof Function` or `=== Function`), a function's own constructor
+# (`(() => {}).constructor(s)`, `Object.getPrototypeOf(async function () {}).constructor`), a
+# call of a computed member of the global object (`globalThis[k](s)`), and a `data:` URL of
+# JavaScript or an `import("data:...")`, which runs code without writing a file.
+_CAN_RUN: Final = re.compile(
+    r"(?<![\w$])eval\s*\(|\(\s*0\s*,\s*eval\s*\)|\[\s*[\"'`]eval[\"'`]\s*\]"
+    r"|(?<![\w$.])Function\s*\((?!\s*[\"']return this[\"']\s*\))"
+    r"|(?<![\w$.])(?<!instanceof )(?<!=== )(?<!== )(?<!===)(?<!==)Function(?![\w$])"
+    r"(?!\s*(?:\(|\.\s*(?:prototype|name|length)\b|===?|!==?|\)\s*\{))"
+    r"|(?<!this)\.\s*constructor\s*\("
+    r"|(?:function\s*\*?\s*[\w$]*\s*\([^()]*\)|=>)\s*\{\s*\}\s*\)\s*\.\s*constructor\b"
+    r"|(?<![\w$.])(?:globalThis|global|window|self)\s*\[(?!\s*([\"'`])[^\"'`\n]*\1\s*\])"
+    r"[^\n;]{1,80}?\]\s*\("
+    r"|\bimport\s*\(\s*[\"'`]data:|[\"'`]data:(?:text|application)/(?:x-)?(?:java|ecma)script\b"
+    r"|\bvm\s*\.\s*[\w$]+\s*\(|\brunIn(?:New|This)?Context\s*\(|\bnew\s+(?:vm\s*\.\s*)?Script\s*\("
+    r"|[\"'`](?:node:)?(?:child_process|vm|worker_threads)[\"'`]|\bexeca\b"
+    r"|(?<![\w$])(?:execSync|execFileSync|execFile|spawnSync|spawn|fork)\s*\("
+    r"|\._compile\s*\(|\bnew\s+Worker\s*\("
+)
+_WRITES: Final = re.compile(r"\b(?:writeFile\w*|appendFile\w*|createWriteStream)\s*\(")
+_LOADS_VARIABLE: Final = re.compile(
+    r"(?<![\w$.])(?:require|import)\s*\((?!\s*([\"'])[^\"'`$\n]*\1\s*\))"
+)
+# An unescaped substitution in the template's text: code of this file, not text it holds.
+_SUBSTITUTION: Final = re.compile(r"(?<!\\)\$\{[^{}`]*\}")
+
+
+def _can_run(text: str, at: int) -> bool:
+    """Whether the file can run code outside the text of the template holding `at` (its
+    substitutions count as code): `_CAN_RUN`, or `_LOADS_VARIABLE` with `_WRITES`. A template
+    whose ends aren't found leaves the whole file to search."""
+    runs, loads, writes = _sinks(text)
+    outer, close = _outer_backtick(text, at), _closing_backtick(text, at)
+    if outer is None or close is None:
+        return bool(runs) or (bool(loads) and bool(writes))
+
+    def code(found: tuple[int, ...]) -> bool:
+        lo, hi = bisect.bisect_left(found, outer), bisect.bisect_right(found, close)
+        if lo > 0 or hi < len(found):
+            return True  # one outside the template
+        held = [m.span() for m in _SUBSTITUTION.finditer(text, outer, close)]
+        return any(a <= f < b for f in found[lo:hi] for a, b in held)
+
+    return code(runs) or (code(loads) and code(writes))
+
+
+@functools.lru_cache(maxsize=2)
+def _sinks(text: str) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    """Where `_CAN_RUN`, `_LOADS_VARIABLE` and `_WRITES` match in `text`: searched once per
+    file, however many matches and templates it holds (a string's hash is kept)."""
+
+    def starts(pattern: re.Pattern[str]) -> tuple[int, ...]:
+        return tuple(m.start() for m in pattern.finditer(text))
+
+    return starts(_CAN_RUN), starts(_LOADS_VARIABLE), starts(_WRITES)
 
 
 # Round 7 (X3; `exfil-endpoint` v11, `hardcoded-ip` v8): a URL anywhere inside the value of an
@@ -1160,7 +1358,7 @@ def _catalog(text: str) -> bool:
     else:
         return False
     try:
-        json.loads(text)
+        jsonsafe.loads(text)
     except ValueError:
         return False
     return True
@@ -1484,6 +1682,8 @@ class NulInSource:
     severity: ClassVar[Severity] = Severity.LOW
     weight: ClassVar[float] = 1.0
     title: ClassVar[str] = "NUL byte in a source file"
+    # Stage 2 gives it the text with its NUL bytes (`stages.static.analyse`).
+    reads_nul: ClassVar[bool] = True
     # The head, in characters: at least the first 8 KB (`util.binary.SNIFF_BYTES`) of bytes.
     head_chars: ClassVar[int] = 8192
 

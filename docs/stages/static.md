@@ -157,7 +157,12 @@ input also holds the audited gate-1 drops, in batches of their own
 install_entries)`: the SHA-256 of a canonical JSON of the SHA-256 of every install source (the
 files the hooks name, inline `node -e` code, the files those load and the scripts they start),
 the tarball's hook commands (`install_commands`), the commands `binding.gyp` runs
-(`gyp_commands`) and the registry's install hooks for the release. Gate 2's `CodeDiff` and
+(`gyp_commands`) and the registry's install hooks for the release; since v2 the package.json
+fields and shipped data files the install code names, since v3 (ultrareview of #7,
+2026-12-23) also what the install rules read without the code naming them
+(`artifactDownloadUrls`, `gypfile`, which of the packages the install code runs are declared
+dependencies, a shipped program named in another case; decision 0035's addenda,
+[ast.md](ast.md#ultrareview-of-7-2026-12-23)). Gate 2's `CodeDiff` and
 Stage 3's `CodeChange.install_unchanged` both compare the fingerprint of a version with its
 `change.previous`'s, and are None when there is nothing to compare: a new package, a previous
 release whose files are unavailable (or read partially for a version read whole, decision
@@ -259,7 +264,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 
 | Rule | Looks for | Severity |
 |---|---|---|
-| `static.exfil-endpoint` (v12) | Discord webhooks with a 17-20-digit id, Slack webhooks with `T…/B…` ids (not placeholders such as `123/abc`, `xxx/xxx` or `T00000000`), Telegram bot API, pastebins, request bins, OAST and tunnelling hosts; not a written Telegram placeholder (v4) or a deny list of 3+ services (v5); LOW (weight 1) for a tunnel host with a placeholder label or a host in a list of domains (v6), and for core-js's cited paste `pastebin.com/N21QzeQA`, a host pattern `*.host`, an entry of a newline/tab/comma-separated domain list and an OAST host with a placeholder label (v7); in a file that collects nothing to send (no machine identity, environment dump, directory walk or upload, process, credential store or token literal), also for a Telegram bot API URL with a handed token (`bot${config.token}`), a `webhook.site` mention with no bin id near it and a tunnel's bare suffix or `api.trycloudflare.com` (v8); a `trycloudflare.com` host that is not a quick tunnel's name (`demo.`, `api.`, `a.b.`, `abc-def.`), `pastebin.com/` with no paste or API after it, an ellipsis label, a `/bot,` list entry, a list of three services' names, and a URL written as a UI placeholder or example (`placeholder:`, `example:`, `e.g.`), anywhere (v9); a bare tunnel suffix in a host check or allowed-hosts setting (`endsWith(".trycloudflare.com")`, `allowedHosts: [".ngrok.app"]`), a service named in a parenthesised prose list (`collectors (webhook.site, interact.sh)`) and a host in a JSON catalog with URLs on 20+ hosts, anywhere (v10); a host inside an `example(s)` field's value, anywhere, and the Telegram API prefix assigned to a name on its own in a file that collects nothing (v11); a URL in an escaped template with an escaped substitution after it, `\`…\${…}\``, anywhere (v12) | HIGH |
+| `static.exfil-endpoint` (v15; v13, step 4 review: the escaped-template LOW path only when the template holding it is not run; v14, ultrareview of #7: LOW only in a file with nothing that runs code, MEDIUM in one that can; v15, its re-review: `Function` as a value, a function's own constructor, `globalThis[k](...)` and `data:` URLs of JavaScript can run code too; below) | Discord webhooks with a 17-20-digit id, Slack webhooks with `T…/B…` ids (not placeholders such as `123/abc`, `xxx/xxx` or `T00000000`), Telegram bot API, pastebins, request bins, OAST and tunnelling hosts; not a written Telegram placeholder (v4) or a deny list of 3+ services (v5); LOW (weight 1) for a tunnel host with a placeholder label or a host in a list of domains (v6), and for core-js's cited paste `pastebin.com/N21QzeQA`, a host pattern `*.host`, an entry of a newline/tab/comma-separated domain list and an OAST host with a placeholder label (v7); in a file that collects nothing to send (no machine identity, environment dump, directory walk or upload, process, credential store or token literal), also for a Telegram bot API URL with a handed token (`bot${config.token}`), a `webhook.site` mention with no bin id near it and a tunnel's bare suffix or `api.trycloudflare.com` (v8); a `trycloudflare.com` host that is not a quick tunnel's name (`demo.`, `api.`, `a.b.`, `abc-def.`), `pastebin.com/` with no paste or API after it, an ellipsis label, a `/bot,` list entry, a list of three services' names, and a URL written as a UI placeholder or example (`placeholder:`, `example:`, `e.g.`), anywhere (v9); a bare tunnel suffix in a host check or allowed-hosts setting (`endsWith(".trycloudflare.com")`, `allowedHosts: [".ngrok.app"]`), a service named in a parenthesised prose list (`collectors (webhook.site, interact.sh)`) and a host in a JSON catalog with URLs on 20+ hosts, anywhere (v10); a host inside an `example(s)` field's value, anywhere, and the Telegram API prefix assigned to a name on its own in a file that collects nothing (v11); a URL in an escaped template with an escaped substitution after it, `\`…\${…}\``, anywhere, in a file with nothing that runs code it is handed (v12, v14); MEDIUM (weight 3) for that template in a file that can run code but is not shown to run it (v14) | HIGH |
 | `static.webhook-placeholder` | Discord/Slack webhook URLs whose id is a placeholder (`/services/xxx/xxx`, `/webhooks/123/abc`, `T00000000`): what v2 matched and v3 doesn't call an endpoint | MEDIUM (weight 3) |
 | `static.encoded-url` | a whole string literal that is an `http(s)://` or `ws(s)://` URL in base64 (standard or URL-safe) or hex, e.g. `"aHR0cHM6Ly9..."`; the finding shows the decoded URL | MEDIUM (weight 3) |
 | `static.function-require` (v2) | a function compiled from a string with `require` as its first parameter: `new Function("require", body)`, also via `Function.constructor`; LOW (weight 1) for a module wrapper (`"require", "module", "exports", code`) in a file that neither fetches nor decodes anything (v2) | MEDIUM (weight 3) |
@@ -267,16 +272,16 @@ source file is skipped before the cache is asked, so the same bytes are still re
 | `static.sensitive-path` | `.npmrc`, `.ssh/id_*`, `.aws/credentials`, `.git-credentials`, shell history, browser credential stores, crypto wallets | LOW (v2; was MEDIUM) |
 | `static.env-harvest` | the whole of `process.env` serialised or enumerated | LOW (v2; was MEDIUM) |
 | `static.hardcoded-ip` (v8) | URLs with a public IPv4 literal, other than well-known public DNS resolvers (`1.1.1.1`, `8.8.8.8`, ...: connectivity checks; 29 of 56 live MEDIUM findings, none of 159 malicious); LOW in markup, tables, lockfiles, notices and `*.test.js` files and in `package.json`'s own repository/homepage/bugs URLs (v3); AliDNS, DNSPod and 114DNS count as resolvers, and example addresses (`1.2.3.4`, `123.45.67.89`, `93.184.216.34`, ...) are LOW (v4); LOW on a comment line (`//`, `# `, a block comment, `<!--`; v5); LOW as a UI placeholder or example value (`placeholder: '…'`, `# e.g. http://…`; v6); LOW as an environment variable's fallback (`process.env.X || 'http://…'`), a literal compared or hashed (`=== 'http://…'`, `[…].includes(`, `.update(`) and in a JSON catalog with URLs on 20+ hosts (v7); LOW inside an `example(s)` field's value, as a declared option's default (`{ name, type, default: '…' }`, `.default('…')`), as a constant used only as an environment fallback, and in a set only asked `.has(` (v8) | MEDIUM |
-| `static.encoded-blob` (v3, step 4 W9, `rules/encoded.py`) | encoded volume a file holds that nothing explains (base64 and hex literals, chains of literals, bare runs, byte arrays; decoded up to three layers; source maps, `data:application/json`, images, fonts, WebAssembly and markup subtracted; nothing in lockfiles, `.tsbuildinfo`, SBOMs and `.map` files): LOW weight 1 from 10k characters, 2 from 100k, 3 from 1M. MEDIUM 3 when a segment decodes to JavaScript, shell, PowerShell or batch that runs commands, reads credentials or builds code, or to a program (E1); for code encoded in `package.json`; for 1M+ characters in a file that also decodes and runs code (E2); for 10k+ in a documentation or test path under a name that is neither code nor plain data (E3, never lowered as documentation); [below](#encoded-volume-staticencoded-blob-v3-step-4-w9-2026-12-19) | LOW (weight 1-3, in `GENERIC_LOW`); MEDIUM (weight 3) on an escalation |
+| `static.encoded-blob` (v5, step 4 W9, `rules/encoded.py`; v5, fix loop F1: linear script and source markers, [below](#fix-loop-f1-2026-12-24); v4, step 4 review: the source markers' brackets are bounded and the polyfill's global-object lookup is no dynamic code, below) | encoded volume a file holds that nothing explains (base64 and hex literals, chains of literals, bare runs, byte arrays; decoded up to three layers; source maps, `data:application/json`, images, fonts, WebAssembly and markup subtracted; nothing in lockfiles, `.tsbuildinfo`, SBOMs and `.map` files): LOW weight 1 from 10k characters, 2 from 100k, 3 from 1M. MEDIUM 3 when a segment decodes to JavaScript, shell, PowerShell or batch that runs commands, reads credentials or builds code, or to a program (E1); for code encoded in `package.json`; for 1M+ characters in a file that also decodes and runs code (E2); for 10k+ in a documentation or test path under a name that is neither code nor plain data (E3, never lowered as documentation); [below](#encoded-volume-staticencoded-blob-v3-step-4-w9-2026-12-19) | LOW (weight 1-3, in `GENERIC_LOW`); MEDIUM (weight 3) on an escalation |
 | `static.dynamic-code` | `eval(`, `new Function(`, `vm.runIn*` (excluding the common `Function("return this")` polyfill) | LOW (v2; was MEDIUM) |
 | `static.obfuscated` (v2) | many `_0x`-style identifiers (javascript-obfuscator output); LOW (weight 1) in Emscripten glue with fewer than 100 such names and no obfuscator string array (v2) | MEDIUM |
 | `static.npm-publish` | npm token use or `npm publish` from code (worm behaviour). Stage 3's `npm.publish-at-load` (MEDIUM) reports the command when it runs at load or install | LOW (v2; was MEDIUM) |
-| `static.self-publish` (step 4 W18, `rules/self_publish.py`) | in one JavaScript or TypeScript file: a command runner (`exec`, `execSync`, `spawn`, `spawnSync`, `execFile(Sync)`, `execa`, `execaSync`, `execaCommand(Sync)`) whose first argument publishes (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`, as a command string or a program with `publish` first in its argument array), a `package.json` write (`writeFile*`, `writeJson*`, `outputFile*`, `outputJson*` and the string), and a package's `.name =` set, or `.version =` set with a random value (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`) and a timer or endless loop; whether anything loads the file or not. One match per file; [below](#self-publishing-code-staticself-publish-step-4-w18-2026-12-19) | MEDIUM (weight 3) |
+| `static.self-publish` (v2, step 4 W18, `rules/self_publish.py`; v2, step 4 review: a renamed package needs a value that is not fixed or the old name, on an object written back; v3, fix loop F5: the write-back must feed a file write, copies with a new name, commands in variables and aliased runners count; v4, review round 1 of the fix loop: a stringify anywhere in the value of a name the write is given, below) | in one JavaScript or TypeScript file: a command runner (`exec`, `execSync`, `spawn`, `spawnSync`, `execFile(Sync)`, `execa`, `execaSync`, `execaCommand(Sync)`) whose first argument publishes (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`, as a command string or a program with `publish` first in its argument array), a `package.json` write (`writeFile*`, `writeJson*`, `outputFile*`, `outputJson*` and the string), and a package's `.name =` set, or `.version =` set with a random value (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`) and a timer or endless loop; whether anything loads the file or not. One match per file; [below](#self-publishing-code-staticself-publish-step-4-w18-2026-12-19) | MEDIUM (weight 3) |
 | `static.process-exec` | `child_process` | LOW |
 | `static.nul-in-source` (step 4 W3) | a NUL byte in a source or script file's first 8 KB (the file is read anyway, NUL bytes as spaces); kept only for a source file; [below](#binary-or-text-and-nul-bytes-staticnul-in-source-step-4-w3-2026-12-18) | LOW (weight 1, in `GENERIC_LOW`) |
 | `static.network` | `http`, `https`, `net`, `dns`, `dgram` modules | LOW |
 | `static.shell-startup` (2026-11-08) | writes to shell start-up files (`~/.bashrc`, `~/.zshrc`, `~/.profile`, fish's `config.fish`, the PowerShell profile). Forms: `hook` (an install hook in `package.json` appends to one), `inject` (code that writes files holds a line sourcing a file under `$HOME`, or a prompt that runs a command: `setopt prompt_subst`, `PROMPT="$(...)"`), `shell` (a shell command elsewhere appends to one), `code` (a start-up file's name, a file write within 1,000 characters and a home-directory reference). v2 (2026-11-13): `inject` is never demoted as "not new" (`ALWAYS_NEW_FORMS`) and is carried to unchanged follow-ons; [below](#shell-start-up-files-staticshell-startup-2026-11-08) | MEDIUM (weight 3) for `hook` and `inject`; LOW for `shell` and `code` |
-| `static.padded-code` (v2, 2026-11-10, `rules/padding.py`) | code pushed off screen: on one line, a run of 100+ spaces or tabs, then 200+ characters of code (not a comment, table cell or markup, not inside a string, with code punctuation, or shell code: a chained command or a pipe into a shell, v2); a run that is the line's indentation counts only when it is 100+ deeper than the line before's. One finding per file; [below](#code-hidden-behind-whitespace-staticpadded-code-2026-11-10) | MEDIUM (weight 3) |
+| `static.padded-code` (v3, fix loop F6: NUL bytes are no padding, [below](#fix-loop-f6-2026-12-24); v2, 2026-11-10, `rules/padding.py`) | code pushed off screen: on one line, a run of 100+ spaces or tabs (NUL bytes among them not counted, v3), then 200+ characters of code (not a comment, table cell or markup, not inside a string, with code punctuation, or shell code: a chained command or a pipe into a shell, v2); a run that is the line's indentation counts only when it is 100+ deeper than the line before's. One finding per file; [below](#code-hidden-behind-whitespace-staticpadded-code-2026-11-10) | MEDIUM (weight 3) |
 | `static.channel-follow` (2026-11-08) | a WhatsApp library (Baileys fork) following channels with the user's account: a FOLLOW query or `newsletterFollow(...)` call outside the library's own follow method, in a file that also names channels (`...@newsletter`, `0029V...` invite codes, also in base64 or char codes), fetches them, or calls it an auto-follow/auto-join; not behind an `if (... === true)` opt-in. Never demoted as "not new" | MEDIUM (weight 3), "unwanted" |
 | `static.channel-tagging` (2026-11-09) | a WhatsApp library (Baileys fork) tagging the user's messages with a channel: a fixed `...@newsletter` JID written as `newsletterJid` in a file that builds the forwarded-newsletter context (`forwardedNewsletterMessageInfo`). Never demoted as "not new"; [below](#whatsapp-channel-tagging-staticchannel-tagging-2026-11-09) | MEDIUM (weight 3), "unwanted" |
 
@@ -614,12 +619,12 @@ These rules see a version's registry metadata and its whole extracted tarball (t
 | `npm.artifact.install-target-missing` (2026-11-11) | every install hook is `node <file>` (optionally `\|\| true` / `\|\| exit 0`) and the tarball has no such file: not the path, nor the path with a suffix, nor a directory of that name, compared without case (Node finds `x` as `x.js`; macOS and Windows ignore case). Only on the whole package: the tarball's hooks are the registry's, no `binding.gyp` (npm adds `node-gyp rebuild`), nothing skipped (links, unsafe paths), no tar anomaly or duplicate, and the files add up to the declared unpacked size (a sample set's zip with files missing does not); no backslash in the line (Windows runs `node lib\\index.js`); and not a broken attack (no JavaScript at all, a declared `main` missing too, or a JavaScript file named like an install script at the root or beside the target: the next release fixes the hook). Round 6, [Q1](../proposals/precision-round6-Q.md). An explanation for Stage 4 (`correlate.EXPLAINED`): `npm.install-hook` becomes LOW | INFO |
 | `npm.artifact.install-stub` (2026-11-12) | a dependency-confusion placeholder: every install hook in the tarball is exactly `node <file>` (no `\|\| true`, option or chain), each file is JavaScript (`.js`, `.cjs`, `.mjs`; Node's `<path>.js` tried) whose whole text is one `throw` of a constant (`throw new Error("...")`, `throw Error(...)`, `throw "..."`; string literals and `${}`-free templates joined with `+`; comments, a `#!` line and `"use strict"` allowed; any other identifier, call or statement is not a stub), and the package ships nothing else but `package.json` and text (README, licence, changelog, notice, `.md`, `.txt`). Only on the whole package (as above). `npm install` stops at the hook with that error and there is no other code to load. JetBrains' `kotlinconf@999.9.9` and nine more (2026-11-12: `preinstall: node fail.js`, "This is stub package to mitigate risks of Dependency Confusion attacks", a hook the metadata doesn't show). Round 9, [S1](../proposals/precision-round9-S.md). An explanation for Stage 4: `npm.artifact.hidden-install-script`, `npm.install-hook` and `npm.version.suspicious` become LOW | INFO |
 
-| `static.disguised-file` (2026-11-11; v3 step 4 W7, ecosystem-agnostic, `rules/disguised.py`) | a native program (ELF, PE with its `PE\0\0` header, Mach-O; not a Java `.class`) under **any** name that isn't a program's (`.node`, `.so(.N)`, `.dylib`, `.dll`, `.exe`, `.elf`, `.bare`, `.wasm`, no extension, or any non-format, non-source name in a platform package); and, under a name that claims a binary format (font, image, audio/video, `.wasm`, native module or program, archive, PDF, `.bin`/`.dat`), a script (JavaScript, shell, PowerShell, Python, batch; also base64-encoded) or an archive under a font/image/media name. Since v3 a magic number clears text only when the format walks to an end. Every file of every version, so a follow-on that still ships the file is flagged; [below](#files-disguised-as-a-binary-format-staticdisguised-file-2026-11-11) | HIGH for a script that uses process execution, the network, credentials or dynamic code, and for a program; MEDIUM for a script a code file names; LOW otherwise and for an archive; INFO for a launcher script under a program name (`.exe`, `.dll`, `.so`, `.dylib`) |
-| `static.format-mismatch` (v1, step 4 W7, ecosystem-agnostic, `rules/format_mismatch.py`; decision 0033) | a real PNG, GIF, JPEG, RIFF, WOFF/WOFF2, sfnt font, ICO, BMP, ZIP, gzip, PDF or WebAssembly file (walked to its real end, `util/formats.py`) with a script, a program or an archive after its end, a broken structure whose bytes are a script, or a script embedded in an image or font; and an SVG document with a `<script>`. Every file of every version, cached by content hash; [below](#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18) | HIGH 5 for a trailing or broken-structure script with capabilities, a trailing program, and an SVG script under a non-markup name; MEDIUM 3 for such a script without capabilities, a trailing archive, a script embedded in an image or font, and an SVG script with capabilities under a markup name; LOW 1 for an SVG script without; INFO for other trailing bytes |
-| `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
+| `static.disguised-file` (2026-11-11; v6, fix loop F6: a version or platform after a program's last dot and `.a` are programs' names, a fat static library is no program, [below](#fix-loop-f6-2026-12-24); v5, fix loop F1: linear script markers, JSON past the parser's depth, [below](#fix-loop-f1-2026-12-24); v3 step 4 W7, ecosystem-agnostic, `rules/disguised.py`; v4, step 4 review: object files and core dumps are no programs, `.pyd`, `.out`, `.debug` and `.bundle` are programs' names, below) | a native program (ELF, PE with its `PE\0\0` header, Mach-O; not a Java `.class`) under **any** name that isn't a program's (`.node`, `.so(.N)`, `.dylib`, `.dll`, `.exe`, `.elf`, `.bare`, `.wasm`, no extension, or any non-format, non-source name in a platform package); and, under a name that claims a binary format (font, image, audio/video, `.wasm`, native module or program, archive, PDF, `.bin`/`.dat`), a script (JavaScript, shell, PowerShell, Python, batch; also base64-encoded) or an archive under a font/image/media name. Since v3 a magic number clears text only when the format walks to an end. Every file of every version, so a follow-on that still ships the file is flagged; [below](#files-disguised-as-a-binary-format-staticdisguised-file-2026-11-11) | HIGH for a script that uses process execution, the network, credentials or dynamic code, and for a program; MEDIUM for a script a code file names; LOW otherwise and for an archive; INFO for a launcher script under a program name (`.exe`, `.dll`, `.so`, `.dylib`) |
+| `static.format-mismatch` (v4, fix loop F6: archives under image names inspected, fonts end at their tables, PDF parts must be PDF, PNG/GIF stored text, binary tails, SVG event handlers, [below](#fix-loop-f6-2026-12-24); v3, fix loop F1: linear script markers, [below](#fix-loop-f1-2026-12-24); ecosystem-agnostic, `rules/format_mismatch.py`; decision 0033; v2, step 4 review: an SVG's namespace URLs are no network use, below) | a real PNG, GIF, JPEG, RIFF, WOFF/WOFF2, sfnt font, ICO, BMP, ZIP, gzip, PDF or WebAssembly file (walked to its real end, `util/formats.py`) with a script, a program or an archive after its end, a broken structure whose bytes are a script, or a script embedded in an image or font; and an SVG document with a `<script>`. Every file of every version, cached by content hash; [below](#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18) | HIGH 5 for a trailing or broken-structure script with capabilities, a trailing program, and an SVG script under a non-markup name; MEDIUM 3 for such a script without capabilities, a trailing archive, a script embedded in an image or font, and an SVG script with capabilities under a markup name; LOW 1 for an SVG script without; INFO for other trailing bytes |
+| `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment; v3, step 4 review: through a local name or a method called at load; v4, ultrareview of #7: any call into a network module, DNS queries, `dns/promises`; v5, its re-review: a call of what a call handed a network function returns, `promisify(dns.resolveTxt)(h)`; v6, fix loop F2: bound values read without copies, [below](#fix-loop-f2-2026-12-24); v7, fix loop F3: a file nested past the query depth counts as calling, and a name is read as every value it holds, [below](#fix-loop-f3-2026-12-24); below) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
 | `static.channel-follow-on-connect` (2026-11-11, ecosystem-agnostic, `rules/channels.py`) | a WhatsApp library (Baileys fork) that passes a **hardcoded** `\d{15,22}@newsletter` id (a literal, or a variable bound to one in the same file: a constant, an environment default, an array iterated with `for ... of`/`forEach`) as the first argument of `newsletterFollow(...)`, `followNewsletter(...)` or a query call given `.FOLLOW`, inside a `connection.update` listener, a `setTimeout`/`setInterval` or `ev.process` (within 1,200 characters before the call), not behind an `if (... follow ... === true)` opt-in; comments and messages blanked, tests/examples/docs skipped. Every file of every version, so a follow-on that ships the follow unchanged is flagged; [below](#whatsapp-follows-in-unchanged-files-staticchannel-follow-on-connect-2026-11-11) | MEDIUM (weight 3), "unwanted" |
 | `static.host-ip-identity` (2026-11-13, ecosystem-agnostic, `rules/host_ip.py`) | a JSON file (not a lockfile, `tsconfig`, or under tests, examples, docs or `node_modules/`) that sets a host-like key (`host`, `hostname`, `server`, `ip`, `address`, `addr`, `endpoint`, `domain`) to a **bare** public IPv4 address (an optional port, no scheme; not a public resolver or an example address), and one JavaScript/TypeScript file of the package that both builds a URL from a scheme held in a variable (`${scheme}://`, `scheme + "://"`) and reads who runs it (`USER`/`LOGNAME`/`USERNAME`, `os.userInfo()`, `os.hostname()`), comments and messages blanked. Every file of every version; [below](#a-bare-ip-built-into-an-identity-url-statichost-ip-identity-2026-11-13) | MEDIUM (weight 3) |
-| `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`; v2 step 4 W19) | the registry used as web hosting. **v1** (kept as it was): the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`). **v2**: the package has at most 8 files besides `package.json` that aren't documentation, tests or examples (`util.shipped.non_executing`), and one HTML/JavaScript file of at most 64 KiB among them navigates to an external URL (a literal, or a variable whose declaration holds one, at most 2 declarations away, or a meta refresh), holds a password field and a send step, or `document.write`s a whole page; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
+| `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`; v2 step 4 W19; v3, step 4 review: a script that exports something is a library, not a hosted page; v4, fix loop F5: in a library only what runs at load counts, more navigation forms, SVG, `data:` payloads not counted towards the cap; v5, review round 1 of the fix loop: named handlers run, a bare `location =` only as an assignment, below) | the registry used as web hosting. **v1** (kept as it was): the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`). **v2**: the package has at most 8 files besides `package.json` that aren't documentation, tests or examples (`util.shipped.non_executing`), and one HTML/JavaScript file of at most 64 KiB among them navigates to an external URL (a literal, or a variable whose declaration holds one, at most 2 declarations away, or a meta refresh), holds a password field and a send step, or `document.write`s a whole page; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
 | `static.silent-native-load` (v2, 2026-11-13, npm, `ecosystems/npm/rules/native_load.py`; v2, step 4 W5: escapes decoded) | a file that loading or installing the package runs (`load_sources`, `install_sources`) requires a shipped `.node` addon by a relative path, as a statement of its own (its exports unused), inside a `try` whose `catch` is empty (comments only; tree-sitter, so nesting and `if`/`else` inside the `try` are fine), and the package has no `binding.gyp`, no `prebuilds/`, no `gypfile` or `binary` field and no prebuilt-binary loader dependency (`node-gyp-build`, `prebuild-install`, `node-pre-gyp`, `bindings`, ...); [below](#a-bundled-addon-loaded-silently-staticsilent-native-load-2026-11-13) | MEDIUM (weight 3) |
 
 On 1,069 live versions (run `20261028T004851Z-npm`), declared and real size matched exactly
@@ -1029,32 +1034,34 @@ first bytes are a known format to where the format really ends (`util/formats.py
 | PNG | chunk lengths to `IEND` (chunk types must be four letters) |
 | GIF | header, colour tables, extension and image blocks (sub-block chains) to the `0x3B` trailer |
 | JPEG | segment lengths, then entropy data (`bytes.find` for the next marker that isn't `0xFF00` or a restart) to `EOI` |
-| WOFF, WOFF2 | the header's total length |
+| WOFF, WOFF2 | the end of its tables (WOFF's directory; WOFF2's directory, then its compressed data), metadata and private data, padded to 4; the header's total length must cover them, and what it claims past them is trailing (v4) |
 | sfnt (TrueType, OpenType, collections) | the furthest table, `max(offset + length)`, padded to 4 bytes |
 | RIFF (WebP, WAV, AVI) | its size field (an odd size may lack the pad byte) |
 | ICO, BMP | the image directory; the file size field (a weak magic that isn't such a file is not walked) |
 | ZIP | end of central directory plus its comment |
 | gzip | each member's deflate stream (at most 64 MiB inflated, else not judged) |
-| PDF | the last `%%EOF` and its line end |
+| PDF | the last `%%EOF` (and its line end) reached through parts that each start like an incremental update (an object, `xref`, `trailer`, `startxref` or a `%` comment; v4) |
 | WebAssembly | sections in the specification's order, a custom section's name UTF-8, a code section's bodies filling it; the module ends at the first section that doesn't hold together (it never "breaks") |
 
 Which files: every file of every version (an artifact rule, like `disguised-file`) whose first
 bytes are one of these formats and that claims a binary format by its name or reads as binary
 (`looks_binary`): a text file under a text name that starts with `GIF8` or `true` is text.
 Files over 16 MiB aren't walked; a partial read's omitted files have only their heads, so they
-aren't either. A file `disguised-file` reports is left to it. Results are cached by content
-SHA-256 (16,384 entries per process).
+aren't either. A file `disguised-file` reports as a script is left to it (since v4 an archive
+it reports under an image's or a font's name, LOW there, is still inspected here). Results are
+cached by content SHA-256 (16,384 entries per process).
 
 | Shape | Severity |
 |---|---|
-| a script after the end that uses process execution, the network, credentials or dynamic code (`disguised-file`'s patterns); a program after the end; a broken structure whose bytes after the magic number, or whose printable run of 64+ characters that ends the file, are such a script | HIGH 5 |
-| the same script without those capabilities; an archive after the end; a script embedded in an image or a font (a printable run of 256+ characters that reads as one, the first 32 runs) | MEDIUM 3 |
-| an SVG document (its root element, after any XML declaration, comments and doctype, is `<svg>`) with a `<script>` under a name that isn't markup's (`logo.png`, `a.js`, no extension) | HIGH 5 |
+| a script after the end that uses process execution, the network, credentials or dynamic code (`disguised-file`'s patterns; a tail that reads as binary is read by its printable runs of 64+, v4); a script in place of a PDF's incremental update (v4); a program after the end; a broken structure whose bytes after the magic number, or whose printable run of 64+ characters that ends the file, are such a script | HIGH 5 |
+| the same script without those capabilities; an archive after the end; a script embedded in an image or a font (a printable run of 256+ characters that reads as one: the first 32 runs one by one, the rest joined, v4; the text of a PNG's `tEXt`, `zTXt` and `iTXt` chunks, inflated, and of a GIF's comment, plain-text and application extensions, sub-blocks joined, v4); a PNG whose compressed text inflates past 4 MiB (`stored-unread`, v4: not read whole, so not clean) | MEDIUM 3 |
+| an SVG document (its root element, after any XML declaration, comments and doctype, is `<svg>`) that runs a script (a `<script>`; since v4 an event-handler attribute, `onload=`, `onerror=`, `onclick=`..., or a `javascript:` link, judged by its value) under a name that isn't markup's (`logo.png`, `a.js`, no extension) | HIGH 5 |
 | the same under a markup name (`.svg`, `.html`, `.htm`, `.xhtml`, `.xml`, `.vue`, `.svelte`, `.astro`, `.ejs`, `.hbs`, `.njk`) | MEDIUM 3 with capabilities, LOW 1 without |
 | any other bytes after the end (NUL bytes and whitespace aside) | INFO |
 
-Script text inside WebAssembly (wasm-bindgen's glue is in every Rust module), PDFs and
-archives is not looked for; a script after their end is. The brief had "HIGH under any
+Script text inside WebAssembly (wasm-bindgen's glue is in every Rust module), a PDF's first
+part and archives is not looked for; a script after their end is, and (v4) one in place of a
+PDF's incremental update. The brief had "HIGH under any
 non-SVG name" for SVG scripts; an SVG saved as `.html` or `.xml` is a page, so markup names
 get the `.svg` severities.
 
@@ -1088,9 +1095,14 @@ decodes and runs it.
 
 **Segments** (`util/encoded.py`, shared with Stage 3's decoded payloads): a string literal of
 64+ base64 or hex characters; a chain of literals joined by `+` or `,` (2+ pieces of 16+, or
-8+ of 4+); an unquoted run of 200+ (a `data:` URI's body, with its media type); an array of
-256+ integers 0-255. Base64 must mix upper case, lower case and digits. The 64 largest
-segments of a file are decoded (base64, hex or bytes, then gzip, zlib or nested base64/hex:
+8+ of 4+; since v6 also literals added with `push`); an unquoted run of 200+ (a `data:`
+URI's body, with its media type); since v6 a run of base64 or hex lines of one width (40+,
+200+ in all: `base64`'s 76 columns, `openssl`'s 64, `xxd -p`'s 60; after a PEM header it is
+explained when it decodes to binary data); an array of 256+ integers 0-255 (since v6 also hex
+numbers, and arrays of 16+ values at most 48 characters apart counted as one). Base64 must mix
+upper case, lower case and digits. 64 segments of a file are decoded (since v6 first those a
+decoding call is handed, then the largest, with places kept for the largest whose `data:` type
+doesn't explain them; until v6 the 64 largest) (base64, hex or bytes, then gzip, zlib or nested base64/hex:
 three layers at most, 4 MiB decoded a file; a binary format is told from its first 64 KiB).
 
 **Explained, and subtracted:** source maps and `data:application/json` URIs; images, fonts,
@@ -1176,6 +1188,16 @@ file, all three of the conjunction the design measured (`scratch-step4/design/r1
 3. it sets a package's `.name` (or `["name"]`), or it sets `.version` and also draws a random
    value (`Math.random`, `crypto.random*`, `randomBytes`, `randomUUID`, `randomInt`) and runs
    on a timer or in an endless loop (`setInterval`, `setTimeout`, `while (true)`, `for (;;)`).
+
+v3 (fix loop F5): the runner may be subscripted (`cp["execSync"](`) or called through a name
+given one (`const run = require("child_process").execSync`, `const { execSync: run } = ...`),
+and its first argument may be a name the file declares with a publish command (`const cmd =
+"npm publish"; execSync(cmd)`). A renamed object counts only when it is written back to a
+file: its `JSON.stringify(X` is in a file write's arguments (to the first `;`, at most 300
+characters) or held in a name the write is given, or `X` is in a `writeJson`-style call;
+a copy written back with a computed `name` key counts the same way (`{...pkg, name}`,
+`Object.assign(pkg, {name: n})`, `Object.assign({}, pkg, {name})`). The explanation says the
+code publishes a package it rewrote, not "the package it sits in".
 
 Release scripts publish too, but they publish the version they are given (argv, CI) once. The
 one live file the design found with the first two parts and a version write
@@ -1398,6 +1420,45 @@ phishing page inside a real application is not this rule's shape); a password fo
 send step is in another file isn't put together; `document.write` of an escaped page
 (`unescape('%3C...')`) isn't decoded; a service-worker proxy (`opiumbest`) is not this shape.
 
+#### Version 4 (fix loop F5, 2026-12-24)
+
+**A library counts at load.** v3 dropped the navigation of any JavaScript file that exports
+something (`MODULE_EXPORTS`), and only the navigation: a "print this element" helper that
+`document.write`s a page into the window it opens was still MEDIUM (R8-18), esbuild's and
+tsup's IIFE builds (`__export(src_exports, ...)`, `return __toCommonJS(src_exports)`) were
+not read as exporting (R8-19: a cjs+esm+iife OAuth helper fired on its `index.global.js`),
+and one UMD export line hid a redirect at the top level of the same file (U9-3). v4 reads a
+library (a script that exports, now also with `__export(`/`__toCommonJS(` or an AMD
+`define.amd` prologue) by where each site is: a navigation, a whole-page write or a password
+form's send step counts only if it runs when the page loads the script (`hosted_page.AtLoad`:
+`lang.at_load.load_reach` over the text parsed as JavaScript, in its `browser` form: top-level
+code, functions called from it or handed to a call such as `setTimeout` or
+`addEventListener`, and functions assigned to an event handler there, `window.onload = ...`).
+A chain of functions past `lang.at_load.MAX_DEPTH`, or a file nested past
+`lang.cursor.MAX_QUERY_DEPTH`, counts as running (decision 0038). A page (`.html`, `.htm`,
+`.xhtml`), an SVG and a script that exports nothing are read as before: every site counts.
+
+**More forms (R8-23).** Navigations: a bare `location = ...` (not a declaration of a variable
+of that name), `location["href"] =`, `window["location"] =`, and `window.open(url, "_self")`
+(or `_top`, `_parent`; not `_blank`). URLs: literals joined with `+` (`"ht" + "tps://..."`) are
+read as one, `atob("<base64>")` is decoded, and a host with a substitution in front of a fixed
+domain (`https://${campaign}.example.net/`) is that domain; a host built whole (`${host}`)
+still isn't one. SVG files are read (a browser runs an SVG's script). The 64 KiB cap counts
+the file without the payloads of inline `data:...;base64,` URLs (256 characters and longer),
+for files up to 2 MiB: a phishing page inlines its logos and passes 64 KiB with no intent to
+evade, while a bundle is still code past the cap.
+
+Not measured (the fix loop runs no replay). Expected effect: R8-18 and R8-19 remove the two
+library shapes the review reproduced (the live `@oyun/clone-guard` page writer may be one; not
+re-measured); U9-3 and R8-23 can only add fires, on small packages of at most 8 files.
+
+**Limits (v4):** a navigation in a library that runs from a handler the page's HTML names
+(`<body onload="go()">` in another file) is not at load, so an exporting script whose redirect
+only runs from there is missed; a non-exporting script still counts everywhere. A function
+kept in an object and called by a method, or called from another file, is not followed (as
+`lang.at_load` reads everywhere). URLs decoded by anything but a literal `atob`, joined from
+more than literals, or with a whole-host substitution are not read.
+
 ### Code handed `require` after decoding (`static.decoded-function`, 2026-11-13)
 
 `mock-data-sdk@1.0.1` (OSV-labelled, 2026-11-10) joins the `mark` fields of ten
@@ -1538,6 +1599,50 @@ Volcano Engine API gateway host (`<id>.apigateway-cn-beijing.volceapi.com`) as a
 lines and shell scripts run at install, as before. Known limit: a call reached only through
 another file's call to this file's function is not seen (`lang.at_load` matches names within
 a file).
+
+**v4: every network module `NETWORK_USE` accepts** (ultrareview of #7, finding 7,
+2026-12-23). `NETWORK_USE` lets a file through on `http`, `https`, `http2`, `net`, `tls`,
+`dns` or `dgram`, but the at-load test knew network calls by a list of names (`lookup`,
+`resolve4`, `resolve6`, `resolveTxt`, `resolveAny`, `resolveCname`, `connect`, an HTTP
+client's `get`/`request`, ...), so a probe that called its host with plain `dns.resolve(...)`
+(or `resolveMx`, `resolveSrv`, `reverse`), sent a UDP packet
+(`dgram.createSocket("udp4").send(...)`) or called an ES-imported `get` counted as calling
+nothing at load and gave no finding. The review's third case (`const { get } =
+require("https")`) was already fixed by v3; a regression test holds it. v4 (in
+`lang.at_load.network_calls`) also counts:
+
+- a DNS query (`resolve*`, `lookup*`, `reverse`) on something named like DNS (`dns`,
+  `dns.promises`, a `Resolver`), read as a method only, so `Promise.resolve` and
+  `path.resolve` stay out;
+- the reviewer's fallback: **any call into a network module the file binds or requires**
+  (`_module_names`: `const dns = require("dns")`, `require("node:dns").promises`, a
+  destructured `{ resolve }`, `import * as`, `import { get as g }`, `await import("dns")`;
+  `_module_call`: the bound name called, a method of it at any depth, or
+  `require("dgram").createSocket(...)` directly), except calls that only configure, describe
+  or serve (`NOT_NETWORK`: `createServer`, `setDefaultResultOrder`, `setServers`, `isIP`,
+  `createSecureContext`, ...). `new https.Agent()` and `new net.Socket()` are no calls (the
+  socket's `connect` is).
+
+`NETWORK_USE` also accepts `dns/promises` (`"node:dns/promises"` matched no module before, so
+a DNS-only probe written that way was dropped before the at-load test). Still nothing: an SDK
+that only configures a network module at load or calls it inside its exported functions
+(`magpie-volcano-gateway`'s shape, tests in `tests/ecosystems/npm/test_canary.py`). Not
+measured: v4 only adds calls, so it can add findings, not lose one; it can fire on a tiny
+package with a random-id host that makes some other module call at load (`dgram`'s
+`createSocket` alone, `http.globalAgent.destroy()`). `lang.taint`'s network sinks are
+unchanged (they share only the name lists, which v4 doesn't touch), so the extractor's
+output is not affected.
+
+**v5: a wrapped network function** (re-review of the ultrareview of #7, 2026-12-23). v4's
+`_module_call` read a call's callee as a name or a member, so Node's usual promise idiom,
+`util.promisify(dns.resolveTxt)(host)` (the callee is itself a call, the module member its
+argument), was no network call, and a DNS-only probe written that way gave no finding. v5
+(`lang.at_load._wraps`) counts a call of what a call handed a network function returns, as
+any argument (`promisify(dns.lookup)(h)`, `callbackify(fetch)(u, cb)`, `retry(3, g)(u)` with
+`g = https.get`), and a name bound to such a call (`const q = promisify(dns.resolve4);
+q(h)`). No wrapper name is required: a wrapper is the code's own to name. Wrapping a function
+that reaches no network (`promisify(fs.readFile)`) counts nothing, and a wrapped call inside
+an exported function still doesn't run at load. Not measured: v5 only adds calls.
 
 ### `exfil-endpoint` v3 and the placeholder rule (2026-10-30, `vm-day1`)
 
@@ -1851,7 +1956,75 @@ call in an unescaped template, an escaped template with a literal token and no s
 and a plain string holding `\${` stay HIGH (`tests/rules/test_static_rules.py`). `@eggysh/core`
 still has its two `static.webhook-placeholder` matches (MEDIUM), which this does not touch.
 Known limit: a package that writes such a script and then runs it (`node -e`, a hook) is
-LOW here; the running is what Stage 3's install and load rules see.
+LOW here; the running is what Stage 3's install and load rules see. (v13 and v14 close most
+of this within one file: [Step 4 review fixes](#step-4-review-fixes-2026-12-21) and below.)
+
+### `exfil-endpoint` v14: escaped templates in a file that can run code (ultrareview of #7, 2026-12-23)
+
+Finding 3 of the ultrareview of #7: v12 made a known exfiltration URL in an escaped template
+LOW without asking whether the text is run. The step 4 review fixes (v13) had added that
+question, but answered it with a few written shapes: the template handed straight to `eval`,
+`Function`, `vm` or a child process, assigned with `const`/`let`/`var` to a name handed to
+one, or written with `writeFile*(path, …)` to a `path` later `require`d or named in a child
+process call. Any other shape was LOW: of 34 variants that run the text, 20 were, among them
+`(0, eval)(…)`, `global["eval"](…)`, `eval(String.raw\`…\`)`, `eval(pre + s)`, a template
+returned by a function or held in an object, `execSync("node -e " + JSON.stringify(s))`, a
+file written to `path.join(…)` and run, `require(path.resolve(out))`, an escaped template in a
+plain string handed to `eval`, a template longer than 20,000 characters, `setTimeout`,
+`new Worker(…, { eval: true })` and `module._compile`.
+
+v14 makes the LOW path ask about the whole file, which a regular expression can answer
+reliably, rather than about the path from the template to the sink, which it can't:
+
+- **HIGH** as in v13 when the template is tied to a sink, with the shapes widened to indirect
+  `eval` (`(0, eval)(…)`, `x["eval"](…)`), a `String.raw` tag, a name joined with `+` into the
+  argument, `setTimeout`/`setInterval`, `Worker` and `_compile`.
+- **MEDIUM, weight 3** (`RegexRule.capped`, `RUN_NOTE`) when the file can run code (`_can_run`)
+  but nothing ties that to this template: `eval` in any form, the `Function` constructor (not
+  the `Function("return this")` polyfill), `vm`, `child_process`/`worker_threads`/`vm` named as
+  a module, `execa`, a child process started by name (`execSync(`, `spawn(`, `fork(`, …),
+  `_compile`, `new Worker`, or a `require`/`import` of anything but a plain string literal in a
+  file that writes files. This is searched outside the template's own text (its `${…}`
+  substitutions count as code), so a blueprint whose script runs `execSync` is not its file
+  running it. A template whose ends aren't found leaves the whole file to search.
+- **LOW** only in a file with none of that (`TEMPLATE_NOTE`).
+
+MEDIUM, not HIGH, for the fallback: it reports the version on its own (`REPORT_SEVERITY`;
+the rule is not `WEAK_ALONE`), which is what a missed `eval` would cost, and it doesn't claim
+a call that the rule never tied to the text. Following every way of handing a string over (a
+returned value, an object, a quoted argument, a path built in code) to earn HIGH would be the
+same chase v13 lost. `capped` matches have their own `MAX_MATCHES_PER_RULE` beside the HIGH
+and LOW ones, so a file's first blueprints never use up the matches a real call after them
+needs.
+
+Measured: the live case, `@eggysh/cli@0.0.1` and `@eggysh/core@0.0.1` (offline replay of
+`20261218T032433Z-npm` from the step-4 replay copy), keeps all eight matches LOW: their
+`dist/blueprints/*.js` files have no sink outside the blueprint text. cli stays unreported,
+and core stays reported on `static.webhook-placeholder` only, as after W13h. Not measured on
+the 24-run window or DataDog: v14 only raises (v13's LOW to MEDIUM or HIGH) and never lowers,
+so it can add reports and cannot lose one. Known limits: a file that writes the script and
+leaves the running to another file or to an install hook (`postinstall: node out.js`) is LOW
+here (Stage 3's install rules read the hook); a sink inside another escaped template of the
+same file counts as the file's own (MEDIUM, the safe side).
+
+**v15: more ways of running a string** (re-review of the ultrareview of #7, 2026-12-23). v14
+promised LOW only where nothing in the file can run code it is handed, but `_CAN_RUN` knew
+the `Function` constructor only when called by that name (`Function(`), and a non-literal
+`import(` counted only beside a file write. So a blueprint run by
+`Reflect.construct(Function, [s])()`, `Function.apply(null, [s])()`, `const F = Function`,
+the `AsyncFunction` constructor (`Object.getPrototypeOf(async function () {}).constructor`),
+`(() => {}).constructor(s)`, `globalThis[["ev", "al"].join("")](s)` or
+`import("data:text/javascript," + encodeURIComponent(s))` (which runs code without writing a
+file) stayed LOW, weight 1. v15 adds: `Function` used as a value (not `Function(`,
+`Function.prototype`, `.name`, `.length`, `instanceof Function`, `=== Function` or a
+TypeScript `: Function)` parameter type), a call of any `.constructor(` but `this`'s, a
+function literal's `.constructor`, a call of a computed member of the global object with a
+non-literal key, `import("data:...")` and a `data:` URL string of JavaScript anywhere in the
+file. These make the match MEDIUM, as any other sink outside the template does; HIGH still
+needs a tie from the template to the sink. What only names `Function` or reads a
+constructor (`Function.prototype.call.bind`, `Object.getPrototypeOf(o).constructor.name`,
+`new this.constructor()`, `window[name] = cb`) leaves it LOW (test). Not measured: v15 only
+raises LOW to MEDIUM; W13h's `@eggysh` blueprints, as their test models them, stay LOW.
 
 ### `exfil-endpoint` forms checked against the first live day (2026-10-30; no change)
 
@@ -1978,8 +2151,440 @@ the same way (decision 0021). The
 immutable index is a fetch cache only: an entry whose blob no run references is deleted with
 the blob. Evaluation tarballs live in their own store and are not pruned.
 
+## Step 4 review fixes (2026-12-21)
+
+A review of step 4 confirmed these defects in Stage 2; each fix has a test that fails
+without it, and each rule whose findings change has a new version.
+
+- **Quadratic scans.** `util/sketch.py`'s tokeniser read an unclosed comment, string or
+  template once from every start (a 90 KB file with an unclosed `/*` took 119 s): comments
+  and strings now match possessively and end at the input's end (`(?:\*/|\Z)`), so each is
+  read once. Closed ones tokenise as before; an unclosed one now becomes one token to the end
+  of its line (strings) or file (comments, templates), so a malformed file's sketch, and its
+  link keys, can differ from what the deployed code stored. `static.encoded-blob`'s source
+  markers (a Rust `impl`, a Go `func`, a C function, Java's `private`/`protected`) bound their
+  bracket runs at 200 characters (v4).
+- **Fonts and gzip.** A font collection (`ttcf`) whose table directories share bytes or
+  overlap is broken (`_Broken`), not a font whose end is the last directory's; each
+  collection's directories are read in offset order. A gzip file of many members is
+  decompressed in pieces (64 bytes, doubling to 1 MiB), so a member's cost is its own length:
+  100,000 one-byte members no longer cost 100,000 decompressor starts on the whole rest.
+- **Programs that don't run.** `util/formats.program_format` reads an ELF object file
+  (`ET_REL`) or core dump (`ET_CORE`) and a Mach-O object, core or dSYM companion as no
+  program: node-gyp's `.o` leftovers were HIGH `static.disguised-file` findings.
+  `static.disguised-file` v4 takes `.pyd`, `.out`, `.debug` and `.bundle` as programs' names;
+  `code.shipped-exe-run` v2 reads the same test.
+- **The global-object lookup.** `Function("return this")()`, the polyfill every bundler
+  ships to find the global object, is no dynamic code: `static.disguised-file` v4 and
+  `static.encoded-blob` v4 apply `DynamicCode`'s exemption, as `static.dynamic-code` does
+  (for E1 only until v6: E2's run test still counted it; fix loop F7).
+- **SVG namespaces.** `static.format-mismatch` v2 removes `www.w3.org` namespace URLs from an
+  SVG's script before it looks for network use: every interactive SVG names its namespace.
+- **Self-publishing.** `static.self-publish` v2 counts a renamed package only when the value
+  is not a fixed string (a GitHub Packages scope, a name typed in) and is not the old name with
+  something added, on an object the file writes back (`JSON.stringify(target`, `writeJson`).
+  An error class's `this.name = ...` is no rename.
+- **Hosted pages.** `static.html-redirector` v3: a script that exports something
+  (`module.exports`, `export ...`) is a library that navigates when its caller asks, not a
+  hosted page: a three-file OAuth helper that sends the user to GitHub's authorize URL was
+  MEDIUM on every release.
+- **Escaped templates that run.** `static.exfil-endpoint` v13 keeps v12's LOW for a URL in
+  an escaped template only when the template holding it is not run: handed to `eval`,
+  `Function`, `vm` or a child process (directly or through the name it is assigned to), or
+  written to a file that is then loaded or run, it stays HIGH. Written out only, it is LOW.
+  v14 (ultrareview of #7, 2026-12-23) keeps that LOW only in a file with nothing that runs
+  code, and makes it MEDIUM in a file that can
+  ([above](#exfil-endpoint-v14-escaped-templates-in-a-file-that-can-run-code-ultrareview-of-7-2026-12-23)).
+- **Canary calls through a name.** `npm.canary-callback` v3: `lang.at_load.network_calls`
+  follows a local name for a network function (`const g = https.get`, `const { get } =
+  require("https")`, `axios.post.bind(axios)`, an object's name read as what it holds) and a
+  method called at load (`o.run()`, a class's method on `new C().run()`). v4 (ultrareview of
+  #7, 2026-12-23) counts any call into a network module and DNS queries
+  ([above](#callback-canaries-npmcanary-callback-2026-11-13)).
+- **Install fingerprint v2.** `funnel.install_fingerprint` also hashes the package.json fields
+  the install code (or a tool it runs: `prebuild-install`, `node-pre-gyp`) reads and the
+  shipped data files it names (decision 0035's addendum). Gate 2's `install-code:unchanged`
+  stratum reads it (`GATES_VERSION` 4). Fingerprint v3 (ultrareview of #7, 2026-12-23) adds
+  what the install rules read without the code naming it (`GATES_VERSION` 5,
+  [ast.md](ast.md#ultrareview-of-7-2026-12-23)).
+- **Deep trees.** tree-sitter keeps a query's start depth in 16 bits, so on a tree deeper than
+  65,535 every query is quadratic. Files whose parse tree is deeper than `MAX_QUERY_DEPTH`
+  (60,000) are read as a parse error (`lang/cursor.py`), and every query cursor is limited to
+  that depth.
+
+## Fix loop F1 (2026-12-24)
+
+Stage 2's markers ran in quadratic time on crafted text (review of #6, R6-3; ultrareview #9,
+U9-7), a JSON file could raise `RecursionError` (K-5), and every rule now runs under a
+per-package guard ([decision 0038](../decisions/0038-per-package-guards.md)).
+
+- **Linear script and source markers (R6-3).** `script_in`, `script_language` and
+  `classify` read attacker text (a format's tail, an embedded run, a decoded blob). Every
+  line-start marker (shell `export`/`if`, Python `import`/`from`/`def`, batch, Rust `use`, C
+  `#include`, Java/C# `using`/`import`) indented with `^\s*`, which ran across every blank
+  line from each line start: a PNG's magic and 50,000 newlines took 93 s. They indent with
+  `[ \t]*` now. The JavaScript `import ... from` marker reads at most 64 possessive words
+  (`import ` repeated took 10-21 s for 140-190 KB). `static.format-mismatch` v3,
+  `static.disguised-file` v5, `static.encoded-blob` v5 ([decision 0033, addendum
+  2026-12-24](../decisions/0033-file-type-vs-contents.md)).
+- **JSON nested past the parser (K-5).** `json.loads` raised `RecursionError` on `[` x
+  100,000 under a claimed binary name (`static.disguised-file`) and on a `package.json`
+  nested that deep (every reader of it). `util.jsonsafe.loads` reads them with containers
+  past 128 levels cut to `null` (malformed JSON still raises `ValueError`), and so do the
+  `package.json` readers of Stages 2-4 (`entry`, `install`, `repo`, `links`, `gitdep`,
+  `hosted_page`, `artifact`, `native_load`, `agent_config`, `rules/static`). A manifest a
+  record stores (`Packument.snapshot`) is cut the same way: pydantic refuses a value nested
+  ~200 deep, so the stage that wrote such a snapshot failed.
+- **`VOLATILE` is linear (U9-7)**, and a named data file over 1 MiB is hashed unmasked:
+  install fingerprint 5, `GATES_VERSION` 7 ([decision 0035, addendum
+  2026-12-24](../decisions/0035-install-code-change-not-state.md)).
+- **Guards.** Each file rule (`_matches`), each artifact rule, gate 2's reading of a version
+  (`_facts`, `LoadedFiles`, the code diff) and each new content's matching run under
+  `core.guard`: an exception is a **`static.unanalysed`** match or finding, MEDIUM 3, never
+  lowered as documentation, a test file or "in the previous version" (file rules read only
+  new content), and never cached. A failed gate 2 reading leaves the version without code
+  facts (`no_base` "files not read"), so it can't be `install-code:unchanged`.
+
+Tests: `tests/rules/test_linear_markers.py`, `tests/util/test_jsonsafe.py`,
+`tests/core/test_guard.py`.
+
+## Fix loop F2 (2026-12-24)
+
+Two Stage 2 rules took time in the product of two counts in one file (review of #8: R8-5,
+R8-8), and a reader `npm.canary-callback` uses kept memory in the product of nesting depth and
+file size (ultrareview #9: U9-9). Stage 2 has no time limit per file, so one crafted file
+stalled the tick. See also [decision 0038, addendum
+2026-12-24 (F2)](../decisions/0038-per-package-guards.md#addendum-2026-12-24-fix-loop-f2-budgets-that-read-conservatively).
+
+- **`static.html-redirector`: declarations indexed once (R8-5).** `value_head`, which follows a
+  navigation's, send's or `document.write`'s value to the declarations of the name it starts
+  with (two hops), compiled a regex per name and scanned the whole file per declaration
+  found, from every site: 20 sites and 3,000 `var a=b` (27 KB) took 118 s, and the 64 KB cap
+  allows about 2,000 x 2,000. `hosted_page.Values` finds every declaration in one pass (name
+  -> where each value starts, in order: the same starts one search per name found) and
+  memoises each name's head per hop count; the three shapes share it. 10 sites x 2,000: 6.7 s
+  -> under 0.01 s. Same heads (a generated-input test against the old reading), so **no
+  version change** (v3).
+- **`static.self-publish`: what is written back, read once (R8-8).** `_renamed` searched the
+  whole file for `JSON.stringify(X` or a `writeJson`-style call with `X` for each
+  `X.name = <computed>` it met: 5,000 minified `e.name=t` (189 KB) took 13 s, and a bundled
+  release tool of a few MB tens of minutes. `self_publish.written_back` reads the set of
+  targets written back in one pass (the same rules: `X` not followed by a member, `\b` after
+  it, within 200 characters of the call's `(`), and each assignment is a set lookup:
+  under 0.01 s. Same matches (a generated-input test against the old reading), so **no
+  version change** (v2).
+- **`npm.canary-callback` v6: no copies of bound values (U9-9).** `lang.at_load.
+  _network_aliases` kept the text of each name's first value (and decoded every value's text
+  on the way), and a value holds every declaration nested in it: 2,000 nested functions
+  (45 KB) peaked at 47 MB holding 45 M characters, a 1.2 MB file about 10 GB, inside a tick
+  capped at 13 GB. `_Bindings` keeps each name's value node and reads it once, as its readers
+  need it: a network module reference's text (`require("https").request`, taken apart by
+  `_module_names`), else only whether it names an HTTP client (`_HTTP_CLIENT`) or DNS
+  (`_DNS_CLIENT`), the only searches made of it. A value over `MAX_VALUE_TEXT` (4 KiB) is not
+  decoded: the file's bytes are searched for those words once, and a value holds one when a
+  match lies inside it (ASCII case and word rules instead of Unicode's: the only
+  difference). 2.3 MB peak for the 45 KB file.
+
+## Fix loop F3 (2026-12-24)
+
+`npm.canary-callback` v7, from ultrareview #9 (U9-1, U9-2); the Stage 3 flows' network sinks
+changed in the same fix loop ([ast.md](ast.md#fix-loop-f3-2026-12-24)).
+
+- **A file too deep to read counts as calling (U9-1).** `network_at_load` parsed through
+  `lang.cursor.parsed`, which gives a file nested deeper than `MAX_QUERY_DEPTH` (a 61,000-term
+  `"a"+"a"+...` chain, about 250 KB) as a stand-in tree with no calls: "no network call at
+  load", so the canary was dropped, while a file too large to parse counted as calling. Such
+  a file now counts as reaching the network too (decision 0038: what can't be read is never
+  "clean"); the host must still be a canary host outside a comment.
+- **Every binding of a name, and the name itself (U9-2).** v3-v6 read a method's object as
+  the text of its name's first binding only (`_Bindings`), so `let https = null; try { https
+  = require("https") } catch {}` (first binding `null`) or `const lib = require("https");
+  const https = lib` (first binding a name) and then `https.get(...)` was no network call,
+  where v2 read the object by its own name. `_Bindings` now keeps a name's first
+  `MAX_BINDINGS` (8) values, reads names bound to names `MAX_ALIAS_HOPS` (4) deep (a cycle
+  reads as the name alone), and adds the name's own text, as v2 did; `_module_names` takes a
+  network module from any of them (`let d; d = require("dns"); d.resolve(h)`). A name bound
+  only to stores (`new Map()`, `store`) is still no client.
+
+Tests: `tests/lang/test_network_sinks.py` (U9-1, U9-2), `tests/ecosystems/npm/test_canary.py`
+(a beacon in a file too deep to read fires).
+
+## Fix loop F5 (2026-12-24)
+
+`static.self-publish` v3 and `static.html-redirector` v4 (review of #8: R8-17, R8-18, R8-19,
+R8-22, R8-23; ultrareview #9: U9-3); the agent-configuration flows changed in the same loop
+([ast.md](ast.md#fix-loop-f5-2026-12-24)). See [decision 0038, addendum 2026-12-24
+(F5)](../decisions/0038-per-package-guards.md#addendum-2026-12-24-fix-loop-f5-static-rules-read-where-code-runs).
+Each case was reproduced at `be3d039` (this loop's F4) by a test in
+`tests/rules/test_self_publish.py` or `tests/ecosystems/npm/test_hosted_page.py`; the benign
+twins pass there and here.
+
+- **The written-back object must feed a write (R8-17).** v2's `_renamed` needed `X.name =
+  <computed>` and a `JSON.stringify(X` anywhere in the file: in a minified release helper,
+  `function a(e,t){e.name=t}` and `function b(e){return JSON.stringify(e,null,2)}` share the
+  name `e`, and a script that publishes the version it is given was MEDIUM. v3 ties the
+  stringify to a file write (above). `self_publish.written_back` still reads the file once:
+  the writes' argument windows are merged and searched by bisection, the names given values
+  (`x = `) and the names writes are given are each one pass. The per-platform publisher and
+  the scaffolder with a `publish` subcommand still fire (known limits): skipping writes into
+  subdirectories would skip the spam that writes its copies there, and requiring the rename
+  and the publish in one function would skip a spammer that splits them; the explanation no
+  longer claims the republished package is the file's own.
+- **Commands, runners and copies (R8-22).** Above. Each reader is one pass over the text:
+  the declared commands on the first runner call, aliases once, and calls of an alias by a
+  set lookup; a spread or `Object.assign` copy's object is read to its next brace.
+- **Hosted pages (R8-18, R8-19, U9-3, R8-23).** [Version 4](#version-4-fix-loop-f5-2026-12-24):
+  a library's sites count only where they run at load, IIFE and AMD builds are libraries, more
+  navigation forms, joined, decoded and partly built URLs, SVG pages, and the size cap without
+  inline `data:` payloads. The at-load test parses a library's script once (it is at most 64
+  KiB) and is asked only of sites that matched; nested functions past `MAX_DEPTH` count as
+  running.
+
+Not measured on live data (the fix loop runs no replay). Expected effect: R8-17, R8-18 and
+R8-19 each remove a benign shape the review reproduced (`@pigman18/magpie-marvis` and
+`@oyun/clone-guard` were live fires near these kinds; whether v3 and v4 drop them is not
+measured); R8-22, U9-3 and R8-23 are recall-side.
+
+## Fix loop F6 (2026-12-24)
+
+File types, formats and disguised files: the review of #6 (R6-7, R6-10, R6-11, R6-12, R6-20)
+and three false-positive shapes W24 found (K-6). Tests: `tests/rules/test_formats_disguises.py`
+(each case failed before the fix, at `add3405`).
+[Decision 0033, addendum 2026-12-24 (F6)](../decisions/0033-file-type-vs-contents.md).
+
+- **`static.format-mismatch` v4.**
+  - *Archives under image names (R6-7).* `check` left every file `disguised-file` reports to
+    it, archives too: a ZIP with a capable script after its end was HIGH as `x.zip` and LOW
+    (an archive under an image's name) as `x.png`. Only a script disguise is left now; an
+    archive is still inspected, so both rules report it.
+  - *Walkers that trusted the attacker (R6-10).* A WOFF or WOFF2 ends where its tables,
+    metadata and private data end (WOFF2: its table directory, a collection's directory,
+    then `totalCompressedSize` bytes), not at the header's length, which an attacker can
+    stretch over an appended script; a length short of the tables is a broken structure. A
+    PDF ends at a `%%EOF` only when every part after the first starts like an incremental
+    update (`util.formats.pdf_ends`), so `PDF + script + //%%EOF` has the script trailing,
+    and each update between two `%%EOF`s is read for a script (one dressed as an update with
+    a `%` comment line is HIGH too). A PNG's `tEXt`, `zTXt` and `iTXt` chunks (inflated, at
+    most 4 MiB in all; past that `stored-unread`, MEDIUM) and a GIF's comment, plain-text and
+    application extensions (sub-blocks joined: no run of one was longer than 255 bytes, so
+    `EMBEDDED_MIN` 256 never read them) are read as text (`util.formats.stored_text`).
+    Printable runs past the first 32 are read joined, not dropped, and so are PDF updates
+    and stored texts past the first 32 (bounded work: 200,000 `%%EOF`s or 100,000 GIF
+    comments read in well under a second, and decoys can't push a script out). An SVG
+    handler value whose quote never closes runs to the end of the file once. Checked on the one real
+    WOFF2 on this machine: its tables end at its header's length (18,096 bytes).
+  - *Binary padding before a trailing script (R6-11).* A tail whose first 8 KB read as
+    binary was `trailing-data` INFO whatever followed; it is now read by its printable runs
+    of 64+ characters (the first 32 one by one, the rest joined), like `_broken`.
+  - *SVG event handlers (R6-12).* An `on...=` attribute or an `href`/`xlink:href` to
+    `javascript:`, after whitespace, a quote or `/` (`data-onload=` and `button=` are none),
+    runs a script as a `<script>` does, judged by its value with JavaScript's forms. An
+    interactive `.svg` with `onclick='toggle(evt)'` is LOW 1; with `fetch(` or a URL, MEDIUM.
+- **`static.disguised-file` v6 (R6-20, K-6).** A program's own name may end in a version or a
+  platform after its last dot (`program_suffix`: each `-`-separated part a number, `x` or a
+  platform word): Prisma's `query-engine-debian-openssl-3.0.x`, `bin/python3.12`,
+  `molnos-run.x86_64` (W24's replay), `esbuild.linux-x64` are no longer HIGH. `.a` is a native
+  name, and a fat Mach-O whose slices are all `ar` archives or Mach-O object, core or dSYM
+  files is no program (`util.formats.program_format`; `@bipopush/react-native`'s fat `.a`,
+  W24's held-out slice). A slice past the bytes read (a partial read's head) or one that is
+  anything else counts as a program, as before. An ELF named `.js`, `.txt`, `.dat` or any
+  other extension is still HIGH. `code.shipped-exe-run` v5 reads the same test.
+- **`static.padded-code` v3 (K-6).** Stage 2 gives the rule the text with its NUL bytes
+  (`reads_nul`, as `static.nul-in-source`), and a run needs 100 spaces or tabs not counting
+  NUL bytes. A Joplin plugin (`.jpl`, a tar archive that reads as text) was MEDIUM: the
+  header's NUL-filled fields, read as spaces, then the next file's code. A NUL byte takes no
+  room on screen, so it pushes nothing out of sight; tabs interleaved with NUL bytes still
+  count.
+- **Limits.** A PNG's compressed text past 4 MiB is reported as unread, not read. A
+  real incremental PDF update whose objects hold JavaScript (a form's `/JS` action) would
+  read as a script in place of an update; none was seen. `ld.lld` and other program names
+  whose last dot is followed by a word that is neither a version nor a platform are still
+  read as an extension (rare; not measured). Not measured on live data or a replay.
+
+## Fix loop F7 (2026-12-24)
+
+Encoded volume and an oversized file's tail (review of #6: R6-13, R6-15, R6-16, R6-18, R6-21);
+the Stage 3 items of the same loop are in [ast.md](ast.md#fix-loop-f7-2026-12-24). Tests:
+`tests/rules/test_encoded_f7.py` (13 of its 19 cases fail at `24e0b32`; the rest are benign
+twins). [Decision 0034, addendum 2026-12-24 (F7)](../decisions/0034-encoded-volume.md).
+
+- **`static.encoded-blob` v6.**
+  - *Encodings the way tools write them (R6-13).* Segments came only from unbroken runs, so
+    base64 wrapped at 76 or 64 columns (the default of `base64` and `openssl`) in a template
+    literal gave nothing: 1.6M wrapped characters and `eval(Buffer.from(p,"base64"))` were
+    `unexplained = 0`, a wrapped zlib payload no E1. `util.encoded` now reads a **wrapped** run
+    (lines of one width, 40 or more, the first and last no longer; indentation allowed; 200+
+    characters in all), arrays **in chunks** (`[...],[...]`, `a.push([...])`: arrays of 16+
+    values 0-255 at most 48 characters apart, 256+ values in all) and of **hex numbers**
+    (`0x4d`), and literals added with **`push`** (8+ pieces of 4+ characters, read as a
+    chain). A wrapped run after a `-----BEGIN ...-----` header (a certificate bundle, a key)
+    has the media type `application/x-pem-file` and is explained when it decodes to binary
+    data (DER), so CA bundles shipped as `.pem` or in JavaScript add no volume.
+  - *The polyfill in E2 (R6-15).* E2's run test (`RUN_CALL`) still counted
+    `Function("return this")`, so 1M+ characters of model weights in a bundle with core-js's
+    global lookup and `String.fromCharCode.apply` were MEDIUM "decoded and run". The run test
+    (`runs_code`) now leaves out the polyfill, as E1 and `static.dynamic-code` do. Bare
+    `fromCharCode` stays a decoding call: E2 needs a real `eval`, `new Function(code)`, `vm`,
+    `_compile`, `execSync`, `spawn` or `child_process` besides.
+  - *Decoys in the decoded places (R6-16).* 64 image `data:` URIs larger than a payload took
+    every decoded place, and a 332-character `eval(Buffer.from("...","base64"))` dropper was
+    never decoded. The places go first to segments a decoding call is handed (`atob(`,
+    `Buffer.from(`, `fromCharCode(`, `decode...(` right before the literal; at most a third),
+    then to the largest (a third) and to the largest whose `data:` type doesn't explain them (a
+    third), the rest by size. A payload under an image type that is among the largest is still
+    decoded. Known limit: in a file no decoding call reads (a data file another file loads), 64
+    larger plain decoys still push a small payload out; it then counts in the volume.
+- **`static.text-reading` v4 (R6-18).** The last 2 MiB excerpt of a file over 16 MiB usually
+  started inside a base64 run (an Emscripten bundle's WebAssembly `data:` URI), misaligned and
+  without its `data:` head, so ~2M characters were "binary data nothing explains" (LOW 3) where
+  the same text read whole had none. The excerpt now starts after the rest of a run that crosses
+  its start (`stages.static._run_end`): that run continues from the unread middle. The file is
+  `static.oversized-source` all the same (MEDIUM when its install or entry code loads it), the
+  signal that it was not read whole.
+- **`static.file-demotion` v6 (R6-21).** glTF models (`.gltf`: JSON whose buffers are
+  embedded `data:application/octet-stream` URIs of vertex data) and Jest snapshots (`.snap`)
+  are plain data for E3: `examples/models/Duck.gltf` and `test/__snapshots__/*.snap` were
+  MEDIUM 3 "encoded data nothing explains, where nothing should need it". Their volume is
+  still LOW 1-3 like the same file under `assets/`.
+- **Not measured** on live data or a replay. R6-13 can only add segments (more LOW volume, and
+  E1 on payloads it hides); the PEM exemption and R6-15, R6-18, R6-21 can only remove
+  findings; R6-16 changes which 64 segments are decoded only in files with more than 64.
+
+## Review round 1 of the fix loop (2026-12-24)
+
+The Stage 2 items of a review of the F1-F8 fixes; the Stage 3 items are in
+[ast.md](ast.md#review-round-1-of-the-fix-loop-2026-12-24). Tests:
+`tests/rules/test_round1_rules.py`, `tests/ecosystems/npm/test_round1_npm.py`; each
+reproduction fails at `3790315` (F8), the twins pass there and here. [Decision 0038, addendum
+2026-12-24 (round 1)](../decisions/0038-per-package-guards.md), [decision 0034, addendum
+2026-12-24 (round 1)](../decisions/0034-encoded-volume.md).
+
+- **`static.self-publish` v4 (round1-2, round1-13).** v3's tie (R8-17) counted a
+  `JSON.stringify(X` inside the write's arguments, or one that was exactly the value of a name
+  the write is given, so `Buffer.from(JSON.stringify(pkg))`, a template, `"" +
+  JSON.stringify(pkg)` and `{ body: JSON.stringify(pkg) }` written as `out.body` silenced the
+  spam family's republisher. A stringify now feeds the write when it is anywhere in the value
+  of the nearest assignment before it (no `;` between, at most 300 characters) to a name the
+  write is given, members included. A stringify in another statement (R8-17's minified
+  helpers) still feeds nothing. And `written_back` kept every prefix of a target path at a
+  word/`$` boundary: `a$a$...` held L^2/2 characters (770 MB for a 40 KB file, past any guard).
+  Each stringify now adds at most 8 boundaries within its first 256 characters, and past 1 MiB
+  of targets every target counts as written back (conservative). A stream's `.end(
+  JSON.stringify(...))` is still no write (it wasn't in v2 either).
+- **`static.encoded-blob` v7 (round1-22).** E3 raises a volume in a documentation or test path
+  under a name that is neither code nor plain data; v6's new segments (byte arrays, wrapped
+  runs) made test vectors in `test/vectors.py` and wrapped attachments in `.eml`/`.vcf`
+  fixtures MEDIUM 3. E3 now counts the volume outside byte arrays and wrapped runs
+  (`EncodedBlob.placed_volume`; the volume's explanation says how much of it they hold); an
+  array or wrapped run that decodes to code or a program escalates by E1 and counts. A quoted
+  base64 literal in `test/x.py` is still raised, as before v6.
+- **`static.html-redirector` v5 (round1-5, round1-21).** See ast.md: a function handed on by
+  name (`addEventListener("submit", send)`, `setTimeout(go)`, `window.onload = go`) runs as an
+  inline one does in a library's page script, and a bare `location = ...` counts only as an
+  assignment (in JavaScript by the tree; in markup after a statement's end, a brace, a
+  parenthesis or `>`).
+- **`util.jsonsafe` (round1-17).** After a prefix deep enough to make `json.loads` raise
+  `RecursionError`, `_shallow`'s string token failed at every later unescaped `"` of an
+  unterminated string and rescanned to the end: `\"` x 40,000 took 7.6 s. An unterminated
+  string now runs to the end once. Every manifest and JSON-looking reader goes through it.
+- **Not measured** on live data or a replay. round1-2 and round1-5 can only add findings;
+  round1-21 and round1-22 only remove; round1-13 and round1-17 change no output on the tests.
+
+## Review round 2 of the fix loop (2026-12-24)
+
+This section has the Stage 2 items of the second review, which covered round 1's own changes.
+The Stage 3 items (including `static.html-redirector`'s handlers and wrappers, round2-5 and
+round2-23) are in [ast.md](ast.md#review-round-2-of-the-fix-loop-2026-12-24). Tests are in
+`tests/rules/test_round1_rules.py` and `tests/ecosystems/npm/test_round1_npm.py` (the
+`round2-N` comments). Each reproduction fails at `2ae2ce7` (round 1), and the twins pass both
+there and here. See [decision 0038, addendum 2026-12-24 (round 2)](../decisions/0038-per-package-guards.md).
+
+- **`static.self-publish` v5 (round2-3).** v4's tie between a stringify and the write was
+  fragile. It counted a `JSON.stringify(` only in the nearest `name =` before it, with no `;`
+  anywhere in the raw text between, within 300 characters. These rewrites of the W18
+  republisher all cut it:
+  - `data += JSON.stringify(p)`.
+  - A `;` inside a string (`'/*;*/' + JSON.stringify(p)`).
+  - 310 spaces of padding.
+  - A nested assignment (`(s = 1, JSON.stringify(p))`).
+  - A default parameter.
+  - An array later joined (`fs.writeFileSync("package.json", parts.join(""))`).
+
+  The stringify's whole statement now ties it. That is any `name =` or compound `name +=` to
+  a name the write is given, from the statement's start to the stringify. Statements are
+  ended by a `;` or a block's `{` outside strings, templates and comments (`_statements`), at
+  most `MAX_STATEMENT` (4,096) characters back. A name handed to the write as a call
+  (`parts.join("")`) is given. A stringify in another statement (R8-17's minified helpers)
+  still feeds nothing.
+- **`static.html-redirector` v6, bare `location=` (round2-17).** v5's markup rule required a
+  statement's end right before the name. These forms all slipped past it:
+  - `location=` after a new line or a block comment.
+  - `location=` after a comma, after `else` or `do`.
+  - `location=` inside an event attribute's quote (`onerror="location=..."`) or after
+    `javascript:`.
+  - The same markup or code held in a JavaScript string or template (`innerHTML = '<img
+    onerror="location=...">'`, `setTimeout("location=...")`).
+
+  `_statement_start` now reads back over spaces, new lines and comments to one of these
+  ends. Inside a JavaScript string or template, the markup rule applies from the string's
+  start. A `location=` in a query string, an attribute's text or prose still navigates
+  nowhere (twins).
+- **Not measured** on live data or a replay. Both can only add findings.
+
+## Review round 3 of the fix loop (2026-12-24)
+
+This section has the Stage 2 items of the third review, which covered round 2's own changes.
+The Stage 3 items (including `static.html-redirector`'s page reach, round3-3 and round3-17)
+are in [ast.md](ast.md#review-round-3-of-the-fix-loop-2026-12-24). Tests are in
+`tests/rules/test_round1_rules.py`, `tests/rules/test_self_publish.py` and
+`tests/ecosystems/npm/test_round1_npm.py` (the `round3-N` comments). Each reproduction fails
+at `30fb234` (round 2), and the twins pass both there and here. See
+[decision 0038, addendum 2026-12-24 (round 3)](../decisions/0038-per-package-guards.md).
+
+- **`static.self-publish` v6.**
+  - Statements (round3-5): v5 ended a stringify's statement at the nearest `{` and read a
+    regular expression's `;` or `) {` as code. A stringify returned from an inline function
+    in the written name's value (`(() => { return JSON.stringify(p); })()`, `[0].map(() => {
+    return ... }).join("")`) and one after `.replace(/;/g, "")` were cut. `_statements` now
+    keeps a stack of frames (parentheses, blocks, objects) and a regular expression is one
+    lexeme; a `return` statement is followed out to the statement that holds its function,
+    up to `MAX_RETURNS` (4) functions and `MAX_NESTING` (512) open brackets (deeper ones are
+    counted only).
+  - Cost (round3-13): the lexeme pattern read an unterminated string again from each escaped
+    quote (quadratic: 100,000 took minutes). It is possessive now: a string ends at its
+    line's end, a template or comment at the file's; 100,000 escaped quotes take well under
+    3 s.
+  - Noise (round3-21): a minifier's helper bound to a name (`const b=e=>JSON.stringify(e)`,
+    `var b=function(e){...}`) fed every write given `b`. A declarator of a function value is
+    no longer a name the stringify feeds.
+- **`static.html-redirector` v7, bare `location=`.**
+  - Recall (round3-8): v6 required a statement end before `location=`, so `top==self&&
+    location=...`, `x||location=`, `c?location=...:0`, `void location=` and `await` hid a
+    redirect. In code a page runs, a bare `location=` now counts after anything but a
+    member's `.`, a name or a declaration (`_code_site`).
+  - Noise (round3-23): v6 read a `location=` at a line's start in any text a page held: a
+    help text, a config template, a docs string or prose. It now counts only in a `<script>`
+    body, an event attribute, a `javascript:` URL, or a JavaScript string that is code (given
+    to `setTimeout`, `eval`, `Function`, directly or through the name a declarator or an
+    assignment gives it) or markup (written into a page, or holding a `<script>` or an
+    `on*=` handler). Script bodies are indexed once per file (`_Markup`).
+  - Cost: each site looks back at most `MAX_TAG_LOOKBACK` (4,096) characters for its tag,
+    and a string's use is read once.
+- **Not measured** on live data or a replay. round3-5 and -8 can only add findings; round3-21
+  and -23 only remove them.
+
 ## Known limits
 
+- Review round 3 (2026-12-24): `static.self-publish` follows a `return` out of at most four
+  functions and reads a stringify handed through a helper's parameter (`write(n, d)`) only
+  by the name the call gives it. `static.html-redirector` reads a JavaScript string as code
+  or markup only by the call or property it is given to (directly or through one name), so
+  a string handed through an object or a function's parameter navigates nowhere.
+- Review round 1 (2026-12-24): `static.html-redirector`'s bare `location = ...` in a page's
+  markup is read by the character before it, so a class field after `;` or `}` in an inline
+  script still counts. `static.self-publish` v4 ties a stringify to a write only through a
+  name the write is given or its own arguments: a stream opened on `package.json` and written
+  later (`s.end(JSON.stringify(pkg))`) is not a write.
 - `dist.unpackedSize` is declared by the publisher, so an attacker can understate growth to
   skip routing, or overstate size to skip the download. A rule comparing declared and real size
   after download is a candidate.
@@ -2003,19 +2608,30 @@ the blob. Evaluation tarballs live in their own store and are not pruned.
   `\x89PNG` or 3 KB of invalid bytes in a comment, in a file a loader `require`s under another
   name (`lib/x.dat`), is skipped by the file rules (step 4 W3). One NUL byte no longer does
   that. Stage 3's parse of loaded files whatever their extension (W8) and the format checks
-  (W7) are meant to close it. Text in a legacy 8-bit encoding (KOI8-R, ISO-8859-8 and GBK test
+  (W7) are meant to close it; since fix loop F7 W8 parses a loaded or hook-run file that only
+  looks binary (no binary format starts it, or a text-like magic number with no structure
+  behind it), so its capabilities are Stage 3's, while Stage 2's text rules still skip it. Text in a legacy 8-bit encoding (KOI8-R, ISO-8859-8 and GBK test
   files in `kiokuko-dsh`'s partial reads) reads under 70% printable and is skipped too, unless
   named as code. On the development slices 9 files that were read became binary (PDF.js
   cmaps, Kotlin build caches, signatures), none of them with a finding.
 - `static.self-publish` reads one file with regular expressions: a publisher split over two
   files (the runner in one, the `package.json` rewrite in another), a command built from
-  pieces (`"npm " + "publish"`, a variable), a registry `PUT` or `libnpmpublish`, or a name
-  set by `Object.assign` is not seen. A release script that republishes the package under a
-  fixed second name fires (live: `@glittering0717/*`' legacy alias, step 4 W18).
+  pieces (`"npm " + "publish"`, a template filled at run time), a runner reached through
+  `.call`/`.bind` or an object property, a registry `PUT` or `libnpmpublish`, or a manifest
+  serialised by a helper (`fs.writeFileSync(f, toJson(pkg))`) is not seen (v3 reads a command
+  in a declared variable, a subscripted or renamed runner, `{...pkg, name}` and
+  `Object.assign`). A release script that republishes the package under a fixed second name
+  fires (live: `@glittering0717/*`' legacy alias, step 4 W18), and so do a per-platform
+  publisher (`pkg.name = `@tool/cli-${os}-${cpu}``, each written to `npm/<platform>/`) and a
+  scaffolder whose `init` names the new project while a `publish` subcommand runs `npm
+  publish` (R8-17 (b) and (c), kept: by text they are the spam that writes copies under
+  made-up names; development slices showed none).
 - `static.invisible-unicode` (step 4 W21b) counts variation selectors only, in JavaScript and
   TypeScript files: a payload in other invisible code points (tags U+E0000-U+E007F,
   zero-width spaces and joiners, Hangul fillers), in runs shorter than 16, in a `.json` or
   `.md` file the code reads, or decoded by code in another file is not seen.
+- `static.html-redirector` v4 reads a library's sites by `lang.at_load`'s reach (above):
+  a redirect an exporting script runs only from a handler its HTML names is missed.
 - File rules see one file: an opt-in set in another file (`lexzymods-baileys`) or a start-up
   file named in one file and written in another (`@atedone` 0.0.13 on) isn't put together.
 - Regular expressions don't understand code: a URL in a comment and one in a `fetch` look the

@@ -452,3 +452,26 @@ def test_the_line_passes_over_stubs_platform_builds_and_partial_publishes() -> N
 )
 def test_commit_line(version: str, line: tuple[tuple[int, int, int], str] | None) -> None:
     assert commit_line(version) == line
+
+
+def test_a_manifest_nested_past_what_a_record_holds_is_capped() -> None:
+    """Fix loop F1 (K-5): pydantic refuses a value nested ~200 deep, and a stage that wrote
+    such a snapshot failed. The snapshot keeps the manifest with its deep part cut."""
+    from kitsunox.util.jsonsafe import MAX_JSON_DEPTH
+
+    deep: object = "x"
+    for _ in range(400):
+        deep = {"a": deep}
+    doc = {
+        "name": "kx",
+        "versions": {"1.0.0": {"name": "kx", "version": "1.0.0", "deep": deep}},
+        "time": {"1.0.0": "2026-12-24T00:00:00Z"},
+    }
+    snap = Packument(doc, expected_name="kx").snapshot("1.0.0")
+    assert snap.manifest["version"] == "1.0.0"
+    text = snap.model_dump_json()  # raised "Circular reference detected" before
+    assert VersionSnapshot.model_validate_json(text).manifest["version"] == "1.0.0"
+    depth, value = 0, snap.manifest["deep"]
+    while isinstance(value, dict):
+        depth, value = depth + 1, value["a"]
+    assert value is None and depth == MAX_JSON_DEPTH - 1

@@ -4,6 +4,7 @@ publishes it again. The fixtures are inert text, never run: the "worm" calls a r
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -87,7 +88,8 @@ CHANGELOG = """\
 # A changelog quoting the whole shape as code: the rule matches the text, Stage 2's path step
 # drops it (not a JavaScript or TypeScript file).
 CHANGELOG_CODE = CHANGELOG + (
-    '- `pkg.name = "x"; fs.writeFileSync("package.json", s); exec("npm publish")` was a bug.\n'
+    '- `pkg.name = n + "-x"; fs.writeFileSync("package.json", JSON.stringify(pkg)); '
+    'exec("npm publish")` was a bug.\n'
 )
 
 
@@ -256,3 +258,177 @@ def test_stage2_reports_an_auto_js_nothing_loads(tmp_path: Path) -> None:
     assert finding.evidence[0].path == "auto.js" and finding.evidence[0].line_start == 11
     assert read.history[-1].flagged
     assert decide(read.findings).forwarded
+
+
+RELEASE_WITH_ERROR_CLASS = """\
+const fs = require("fs");
+const { execSync } = require("child_process");
+class ReleaseError extends Error {
+  constructor(m) { super(m); this.name = "ReleaseError"; }
+}
+function step(fn) { fn.name = fn.name || "step"; return fn; }
+const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+pkg.version = process.argv[2];
+if (!pkg.version) throw new ReleaseError("no version");
+fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2));
+execSync("npm publish --access public");
+"""
+
+
+def test_an_error_class_s_name_is_no_rename() -> None:
+    # Review fix: any `.name =` counted, so this release script (the version it is given,
+    # published once) was MEDIUM "sets a package's `name` (line 4)".
+    assert ids(RELEASE_WITH_ERROR_CLASS) == []
+    renamed = RELEASE_WITH_ERROR_CLASS.replace(
+        "pkg.version = process.argv[2];", "pkg.name = `${process.argv[2]}-x`;"
+    )
+    assert ids(renamed) == [SelfPublish.id]
+
+
+def test_a_github_packages_scope_and_a_fixed_name_are_no_rename() -> None:
+    scoped = RELEASE_WITH_ERROR_CLASS.replace(
+        "pkg.version = process.argv[2];", 'pkg.name = "@owner/" + pkg.name;'
+    ).replace("npm publish --access public", "npm publish --registry https://npm.example.invalid")
+    assert ids(scoped) == []
+    fixed = RELEASE_WITH_ERROR_CLASS.replace(
+        "pkg.version = process.argv[2];", 'pkg.name = "kx-beta";'
+    )
+    assert ids(fixed) == []
+
+
+def test_a_name_set_on_an_object_never_written_is_no_rename() -> None:
+    other = AUTO_JS.replace("packageData.name =", "const meta = {}; meta.name =")
+    assert ids(other) == []
+
+
+# Fix loop F5 (2026-12-24): static.self-publish v3.
+
+MINIFIED_RELEASE = (
+    'const fs=require("fs");const{execSync}=require("child_process");'
+    "function a(e,t){e.name=t;return e}function b(e){return JSON.stringify(e,null,2)}"
+    'function c(r){const o=JSON.parse(fs.readFileSync("package.json"));o.version=r;'
+    'fs.writeFileSync("package.json",b(o));execSync("npm publish")}module.exports={a,c};'
+)
+
+
+def test_a_name_set_on_an_object_that_feeds_no_write_is_no_rename() -> None:
+    # R8-17: v2 tied `e.name = t` in one minified helper to `JSON.stringify(e` in another
+    assert SelfPublish.version >= 3
+    assert ids(MINIFIED_RELEASE) == []
+    # the stringify must feed the write: printed, or kept in a name no write is given
+    printed = AUTO_JS.replace(
+        "fs.writeFileSync('package.json', JSON.stringify(packageData, null, 2));",
+        "console.log(JSON.stringify(packageData));\n  fs.writeFileSync('package.json', '{}');",
+    )
+    assert ids(printed) == []
+    # ...and does through a name the write is given
+    held = AUTO_JS.replace(
+        "fs.writeFileSync('package.json', JSON.stringify(packageData, null, 2));",
+        "const data = JSON.stringify(packageData, null, 2);\n"
+        "  fs.writeFileSync('package.json', data + '\\n');",
+    )
+    assert ids(held) == [SelfPublish.id]
+    # the same helpers, where the renamed object is the one written: fires
+    tied = MINIFIED_RELEASE.replace(
+        'fs.writeFileSync("package.json",b(o))',
+        'a(o,r+"-x");fs.writeFileSync("package.json",JSON.stringify(o))',
+    ).replace("function a(e,t){e.name=t;return e}", "function a(e,t){return e}")
+    tied = tied.replace("o.version=r;", "o.name=r+Math.random();")
+    assert ids(tied) == [SelfPublish.id]
+
+
+def test_per_platform_publisher_still_fires_and_is_described_truly() -> None:
+    # R8-17 (b): a script that publishes per-platform packages under derived names fires: by
+    # its text it is the spam that writes copies under made-up names into subdirectories.
+    # The explanation no longer claims the package republished is the file's own.
+    script = """const fs = require('fs'); const { execSync } = require('child_process');
+for (const [os, cpu] of [['linux', 'x64'], ['darwin', 'arm64']]) {
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+  pkg.name = `@kx/cli-${os}-${cpu}`;
+  fs.writeFileSync(`npm/${os}-${cpu}/package.json`, JSON.stringify(pkg, null, 2));
+  execSync('npm publish --access public', { cwd: `npm/${os}-${cpu}` });
+}
+"""
+    (match,) = RULE.evaluate_text(script)
+    assert "publishes a package it rewrote" in match.explanation
+    assert "the package it sits in" not in match.explanation
+
+
+def test_more_publish_and_rename_forms() -> None:
+    # R8-22: the command in a variable, a subscripted or renamed runner
+    for text in (
+        AUTO_JS.replace(
+            "exec('npm publish --access public',",
+            "const cmd = 'npm publish --access public';\n  exec(cmd,",
+        ),
+        AUTO_JS.replace("exec('npm publish", "require('child_process')['execSync']('npm publish"),
+        AUTO_JS.replace("exec('npm publish", "run('npm publish").replace(
+            "const calls = [];", "const run = require('child_process').execSync;"
+        ),
+        AUTO_JS.replace("exec('npm publish", "run('npm publish").replace(
+            "const calls = [];", "const { execSync: run } = require('child_process');"
+        ),
+    ):
+        assert ids(text) == [SelfPublish.id], text
+    # a variable holding another command, and a name never given a runner
+    other = AUTO_JS.replace(
+        "exec('npm publish --access public',", "const cmd = 'npm pack';\n  exec(cmd,"
+    )
+    assert ids(other) == []
+    assert ids(AUTO_JS.replace("exec('npm publish", "run('npm publish")) == []
+    # R8-22: the new name in a copy written back
+    unnamed = AUTO_JS.replace("packageData.name = `${randomName}-example`;\n", "")
+    stringify = "JSON.stringify(packageData, null, 2)"
+    for copy in (
+        "JSON.stringify({ ...packageData, name: `${randomName}-x` }, null, 2)",
+        "JSON.stringify({ ...packageData, version: '1.0.0', name })",
+        "JSON.stringify(Object.assign({}, packageData, { name: randomName }))",
+    ):
+        assert ids(unnamed.replace(stringify, copy)) == [SelfPublish.id], copy
+    assigned = unnamed.replace(
+        "fs.writeFileSync",
+        "Object.assign(packageData, { name: randomName + '-x' });\n  fs.writeFileSync",
+    )
+    assert ids(assigned) == [SelfPublish.id]
+    spread_kept = unnamed.replace(
+        "fs.writeFileSync",
+        "const out = { ...packageData, name: randomName };\n  fs.writeFileSync",
+    ).replace(stringify, "JSON.stringify(out)")
+    assert ids(spread_kept) == [SelfPublish.id]
+    # a fixed name, the old name, a copy never written, a `name` value, not key: no rename
+    for copy in (
+        "JSON.stringify({ ...packageData, name: 'kx-fixed' })",
+        "JSON.stringify({ ...packageData, name: '@o/' + packageData.name })",
+        "JSON.stringify({ ...packageData, version: name })",
+    ):
+        assert ids(unnamed.replace(stringify, copy)) == [], copy
+    never = unnamed.replace(
+        "fs.writeFileSync", "log({ ...packageData, name: randomName });\n  fs.writeFileSync"
+    )
+    assert ids(never) == []
+
+
+def test_v3_forms_stay_linear() -> None:
+    # aliases, declared commands, assignments and spread copies are each read in one pass
+    gates = (
+        "const fs = require('fs'); const run = require('child_process').execSync;\n"
+        "fs.writeFileSync('package.json', s);\n"
+    )
+    body = "run(c);\n" * 20_000 + "a = b;\n" * 20_000 + "x({...p, q: 1, name: n});\n" * 20_000
+    body += "const c = 'npm pack';\n" * 5_000 + "{...p," + " y" * 50_000
+    text = gates + body + "\nrun('npm publish');\n"
+    start = time.perf_counter()
+    assert ids(text) == []
+    assert time.perf_counter() - start < 5.0
+
+
+# Review round 3 of the fix loop (round3-21): a minifier's arrow or function-expression
+# helper holds a function, not a stringify of the written package.
+def test_a_helper_bound_to_a_name_feeds_no_write() -> None:
+    helper = "function b(e){return JSON.stringify(e,null,2)}"
+    for form in (
+        "const b=e=>JSON.stringify(e,null,2);",
+        "var b=function(e){return JSON.stringify(e,null,2)};",
+        "const b=async(e)=>JSON.stringify(e,null,2);",
+    ):
+        assert ids(MINIFIED_RELEASE.replace(helper, form)) == []

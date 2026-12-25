@@ -64,6 +64,7 @@ import json
 import os
 import pathlib
 import shutil
+import sqlite3
 import time
 import traceback
 from collections.abc import Callable
@@ -128,6 +129,7 @@ from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.correlate import CORRELATE_INFO, repo_network_failures, repo_over_budget
 from kitsunox.stages.funnel import FunnelMode
 from kitsunox.stages.intel import TRIAGE_INFO, registry_records, run_triage_stage
+from kitsunox.stages.links import KEY_DAYS, LinkStore
 from kitsunox.stages.review import run_correlate_stage
 from kitsunox.stages.static import WILL_RETRY, needs_retry, record_static
 from kitsunox.util.disk import GIB, DiskSpaceError, free_bytes, gib
@@ -708,7 +710,20 @@ def _prune(data: DataDir, now: datetime, policy: RetentionPolicy) -> str:
     path = data.root / "state" / "prune.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"last": now.isoformat()}) + "\n")
-    return f"{report.describe()}; {hold}"
+    return f"{report.describe()}; {hold}; {_prune_links(data, now)}"
+
+
+def _prune_links(data: DataDir, now: datetime) -> str:
+    """The link store's retention (step 4 W23): releases first seen more than `KEY_DAYS` ago,
+    except seeds'. A store that can't be pruned is named, never a failed prune."""
+    if not data.links_db.exists():
+        return "link store: none yet"
+    try:
+        with LinkStore(data.links_db) as store:
+            pruned = store.prune(now)
+    except sqlite3.Error as exc:
+        return f"link store not pruned: {type(exc).__name__}: {exc}"[:300]
+    return f"link store: {pruned} releases older than {KEY_DAYS} days pruned"
 
 
 def is_npm_tarball(url: str) -> bool:
