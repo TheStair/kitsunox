@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Final
 
@@ -30,7 +31,6 @@ from kitsunox.core.retention import (
     prune,
     prune_caches,
 )
-from kitsunox.core.rules import RuleContext
 from kitsunox.core.run import (
     RESCORE_INFO,
     DataDir,
@@ -75,6 +75,7 @@ from kitsunox.evaluation.ledger import LIVE_DIR, backfill
 from kitsunox.evaluation.live import (
     DEFAULT_D,
     DEFAULT_WINDOWS,
+    HEADLINE,
     LiveReport,
     LiveSources,
     live_paths,
@@ -83,6 +84,7 @@ from kitsunox.evaluation.live import (
     run_live_eval,
 )
 from kitsunox.evaluation.metrics import render_markdown
+from kitsunox.evaluation.replay import parse_ref, record_replay, replay_version
 from kitsunox.evaluation.sample import find_row, ledger_verdict, read_samples, write_samples
 from kitsunox.githost.github import TOKEN_ENV, is_archive_url
 from kitsunox.notify import (
@@ -114,10 +116,12 @@ from kitsunox.reporting.reports_repo import ReportsRepoError, publish_daily, rep
 from kitsunox.reporting.verdicts import (
     OWNER,
     REASONS,
+    RETIRED,
     VERDICTS,
     Reason,
     Verdict,
     append_verdict,
+    counted,
     current,
     probes,
     read_verdicts,
@@ -127,9 +131,9 @@ from kitsunox.reporting.verdicts import (
     verdict_record,
 )
 from kitsunox.stages.code import run_code_stage
+from kitsunox.stages.intel import TRIAGE_INFO, run_triage_stage
 from kitsunox.stages.review import run_correlate_stage
 from kitsunox.stages.static import record_static
-from kitsunox.stages.triage import triage_run
 from kitsunox.util.disk import DiskSpaceError
 from kitsunox.util.env import env_value
 from kitsunox.util.files import group_writable_umask
@@ -151,6 +155,8 @@ live_app = typer.Typer(
 app.add_typer(live_app, name="live")
 data_app = typer.Typer(help="Data directory maintenance.")
 app.add_typer(data_app, name="data")
+funnel_app = typer.Typer(help="The funnel's gates (decision 0030): offline replays of a miss.")
+app.add_typer(funnel_app, name="funnel")
 schedule_app = typer.Typer(
     help="Run `kitsunox collect` on a schedule (macOS launchd or Linux systemd)."
 )
@@ -236,7 +242,7 @@ LiveDirOption = Annotated[
         "data directory, nothing is written to it and no lock is taken.",
     ),
 ]
-VERDICT_HELP: Final = "malicious, unwanted, benign, unverified or reopened."
+VERDICT_HELP: Final = "malicious, benign, unverified or reopened."
 ReasonOption = Annotated[
     str | None,
     typer.Option(
@@ -284,6 +290,24 @@ PopularityOption = Annotated[
     PopularityMode,
     typer.Option(help="watchlist: prebuilt list (fast). api: per-package lookups (slow)."),
 ]
+
+
+class FunnelChoice(StrEnum):
+    """`--funnel` (decision 0030): `shadow` computes and records every gate and drops
+    nothing; `enforce` drops what the gates drop, except what an audit draw carries on."""
+
+    SHADOW = "shadow"
+    ENFORCE = "enforce"
+
+
+FunnelOption = Annotated[
+    FunnelChoice,
+    typer.Option(
+        "--funnel",
+        help="The funnel's mode (decision 0030): shadow records every gate and drops nothing; "
+        "enforce drops what the gates drop, except an audit sample.",
+    ),
+]
 WatchlistOption = Annotated[
     str | None, typer.Option(help="Watchlist id. Default: newest built before --as-of.")
 ]
@@ -330,6 +354,7 @@ def run_cmd(
     workers: WorkersOption = 8,
     popularity: PopularityOption = PopularityMode.WATCHLIST,
     watchlist: WatchlistOption = None,
+    funnel: FunnelOption = FunnelChoice.SHADOW,
 ) -> None:
     """The whole pipeline once: record a run (as `ingest record`), then Stages 1-4 and its
     report. Like `ingest record` without --since-seq/--until-seq, it moves the change-feed
@@ -343,7 +368,7 @@ def run_cmd(
         with data.lock():
             manifest = _record(data, request)
             _print_summary(manifest, data_dir)
-            summary, _ = run_stages(data, manifest.run_id, lambda: None)
+            summary, _ = run_stages(data, manifest.run_id, lambda: None, funnel=funnel.value)
     except DataDirBusyError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -428,12 +453,18 @@ def labels_sync(data_dir: DataDirOption = DEFAULT_DATA_DIR) -> None:
 
 
 @app.command("triage")
-def triage_cmd(run_id: str, data_dir: DataDirOption = DEFAULT_DATA_DIR) -> None:
-    """Stage 1: run the metadata rules on a recorded run; write triage.jsonl and the package
-    batches for Stage 2 (batches.jsonl) into the run directory."""
+def triage_cmd(
+    run_id: str,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    workers: Annotated[int, typer.Option(help="Parallel dependency lookups.")] = 8,
+) -> None:
+    """Stage 1: run the metadata rules and the intel rules (known malware, provenance,
+    dependency lookups in the registry) on a recorded run; write triage.jsonl, the package
+    batches for Stage 2 (batches.jsonl), triage.json and the lookups' record
+    (triage-snapshot.json) into the run directory."""
     data = DataDir(data_dir)
-    manifest = RunManifest.load_json((data.run_dir(run_id) / "manifest.json").read_bytes())
-    candidates, batches = triage_run(data.run_dir(run_id), RuleContext(as_of=manifest.as_of))
+    with data.lock():
+        candidates, batches = run_triage_stage(data, run_id, workers=workers)
     reasons: dict[str, int] = {}
     for candidate in candidates:
         decision = candidate.history[-1]
@@ -468,7 +499,7 @@ def static_cmd(
     with data.lock():
         batches = record_static(data, run_id, NpmEcosystem, workers=workers)
     decisions = [c.history[-1] for b in batches for c in b.versions]
-    flagged = sum(d.forwarded for d in decisions)
+    flagged = sum(d.is_flagged() for d in decisions)
     unavailable = sum(d.reason.startswith("files unavailable") for d in decisions)
     typer.echo(
         f"{len(batches)} batches, {len(decisions)} versions: {flagged} flagged, "
@@ -493,7 +524,7 @@ def ast_cmd(
     with data.lock():
         batches = run_code_stage(data, run_id, workers=workers)
     decisions = [c.history[-1] for b in batches for c in b.versions]
-    flagged = sum(d.forwarded for d in decisions)
+    flagged = sum(d.is_flagged() for d in decisions)
     typer.echo(f"{len(batches)} batches, {len(decisions)} versions: {flagged} flagged")
     typer.echo(f"saved to {run_dir}/ast.jsonl")
 
@@ -510,6 +541,13 @@ def correlate_cmd(
     run_dir = data.run_dir(run_id)
     if not (run_dir / "ast.jsonl").exists():
         typer.echo(f"no ast.jsonl in {run_dir}: run `kitsunox ast {run_id}` first", err=True)
+        raise typer.Exit(code=2)
+    if not (run_dir / TRIAGE_INFO).exists():
+        typer.echo(
+            f"no {TRIAGE_INFO} in {run_dir}: Stage 1 ran without its intel rules (before "
+            f"decision 0029); run `kitsunox triage {run_id}` and the stages after it first",
+            err=True,
+        )
         raise typer.Exit(code=2)
     with data.lock():
         versions = run_correlate_stage(
@@ -680,7 +718,7 @@ def view_cmd(
     ] = False,
 ) -> None:
     """Browse the dashboard, live evaluation results, the review queue and run reports in a local
-    web page, and record reviewers' verdicts (malicious, unwanted, benign, unverified). Safe to run
+    web page, and record reviewers' verdicts (malicious, benign, unverified). Safe to run
     beside `collect`: it takes no lock and writes only the verdict log. Ctrl-C stops it."""
     from kitsunox.web import RemoteBindRefusedError, serve  # http.server only when needed
 
@@ -799,13 +837,14 @@ def verdicts_cmd(
         )
     )
     for record in sorted(now.values(), key=lambda r: r.at, reverse=True):
-        if kind is None or record.verdict == kind:
+        if kind is None or counted(record.verdict) == kind:
             note = f": {record.note}" if record.note else ""
             tags = "".join(f" [{t}]" for t in record.tags)
             reason = f" [{record.reason}]" if record.reason else ""
+            legacy = f" [legacy {record.verdict}]" if record.verdict in RETIRED else ""
             typer.echo(
-                f"{record.verdict:12} {record.name}@{record.version}{reason}{tags} ({record.by}, "
-                f"{record.at:%Y-%m-%d %H:%M}){note}"
+                f"{counted(record.verdict):12} {record.name}@{record.version}{reason}{legacy}"
+                f"{tags} ({record.by}, {record.at:%Y-%m-%d %H:%M}){note}"
             )
 
 
@@ -882,7 +921,11 @@ def eval_run(
         )
         raise typer.Exit(code=2)
     data = DataDir(data_dir)
-    chosen = make_predictor(data, NPM, predictor)
+    try:
+        chosen = make_predictor(data, NPM, predictor, dataset=name)
+    except (LookupError, FileNotFoundError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
     report = run_eval(data, ecosystem=NPM, dataset_name=name, predictor=chosen)
     typer.echo(render_markdown(report))
     notes = getattr(chosen, "notes", None)
@@ -925,6 +968,7 @@ def collect_cmd(
             "(plus 30 minutes) is named as missed ticks in the daily summaries.",
         ),
     ] = DEFAULT_INTERVAL_MINUTES,
+    funnel: FunnelOption = FunnelChoice.SHADOW,
 ) -> None:
     """One unattended collection tick: refresh watchlist/labels when stale, record a chained
     ingest run, run Stages 1-4 and the report, prune old runs, then post the daily summary when
@@ -960,6 +1004,7 @@ def collect_cmd(
                     now=started,
                     policy=policy,
                     log=log,
+                    funnel=funnel.value,
                 )
             except Exception as exc:
                 elapsed = datetime.now(UTC) - started
@@ -1196,7 +1241,7 @@ def live_eval(
             raise typer.Exit(code=2) from exc
     typer.echo(f"dataset {path} ({report.windows['all'].versions:,} versions)")
     for name, w in report.windows.items():
-        m = w.matrices.get("behaviour")
+        m = w.matrices.get(HEADLINE)
         if m is not None and w.versions:
             typer.echo(
                 f"  {name:9s} TP {m.tp:,} FP {m.fp:,} FN {m.fn:,} TN {m.tn:,} "
@@ -1227,8 +1272,9 @@ def live_misses(
     report = LiveReport.load_json(live_paths(live, entries[-1].dataset)[0].read_bytes())
     for m in report.misses:
         verdict = f" verdict {m.verdict}" if m.verdict else ""
+        cause = f"{m.cause} (exit {m.exit})" if m.exit else m.cause
         typer.echo(
-            f"{m.run_id} {m.name!r} {m.version!r} shape {m.shape}, {m.cause}, score {m.score:g}, "
+            f"{m.run_id} {m.name!r} {m.version!r} shape {m.shape}, {cause}, score {m.score:g}, "
             f"tarball {'captured' if m.tarball else 'not captured'}, {', '.join(m.osv) or '-'}"
             f"{verdict}"
         )
@@ -1312,6 +1358,68 @@ def live_verdict(
         f"{record.name}@{record.version}: {verdict_label(record)}{tags} (by {by}, "
         f"rank {record.rank})"
     )
+
+
+@funnel_app.command("replay")
+def funnel_replay(
+    run_id: str,
+    ref: Annotated[str, typer.Argument(metavar="NAME@VER", help="The version to replay.")],
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    live_dir: LiveDirOption = None,
+    record: Annotated[
+        bool, typer.Option(help="Keep the result in LIVE/replays.jsonl for live evaluation.")
+    ] = True,
+) -> None:
+    """Run the full analysis (Stages 1-4, whatever the gates decided) on a version of a run,
+    offline: its tarball and diff base as the run kept them (Stage 2's snapshot or the
+    capture), no network. Says whether full analysis reports it, which settles a live miss as
+    gate-caused, rule-caused or operational. Reads the data directory only; with --record
+    (default) the result goes to the live directory's replays.jsonl, which `live eval` reads."""
+    try:
+        name, version = parse_ref(ref)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    data = DataDir(data_dir)
+    try:
+        result = replay_version(data, run_id, name, version)
+    except LookupError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    live_state = (
+        "not in the run's Stage 4 output"
+        if result.live_reported is None
+        else "reported"
+        if result.live_reported
+        else f"not reported (stopped at {result.live_exit})"
+        if result.live_exit
+        else "not reported"
+    )
+    typer.echo(f"{run_id} {name!r} {version!r}: in the run {live_state}")
+    typer.echo(
+        f"  full analysis: {result.outcome}, score {result.score:g}"
+        + (
+            f"; alone, the funnel stops it at {result.exit} ({result.exit_code})"
+            if result.exit
+            else ""
+        )
+        + (f"; enforce lets it in: {result.entered}" if result.entered else "")
+    )
+    if result.files:
+        typer.echo(f"  files not read: {result.files}")
+    if result.no_base:
+        typer.echo(f"  no usable diff base: {result.no_base}")
+    for rule in result.rules:
+        typer.echo(f"  {rule}")
+    for note in result.notes:
+        typer.echo(f"  note: {note}")
+    if result.cause is not None:
+        typer.echo(f"  miss cause: {result.cause}")
+    if record:
+        live, inside = _live(data, live_dir)
+        with _maybe_locked(data, inside):
+            path = record_replay(live, result)
+        typer.echo(f"recorded in {path}")
 
 
 @data_app.command("prune")
@@ -1484,6 +1592,7 @@ def schedule_system(
     keep_tarball_days: KeepTarballDaysOption = None,
     keep_small_tarball_days: KeepSmallTarballDaysOption = None,
     unit_dir: Annotated[Path, typer.Option(help="Where to write the units.")] = SYSTEM_UNIT_DIR,
+    funnel: FunnelOption = FunnelChoice.SHADOW,
 ) -> None:
     """Write the isolated deployment's system service and timer (decision 0027): `kitsunox
     collect` every INTERVAL_MINUTES as a system user that can write only the data paths.
@@ -1504,6 +1613,7 @@ def schedule_system(
         home=home,
         retention=tuple(retention),
         interval_minutes=interval_minutes,
+        funnel=funnel.value,
     )
     try:
         units = system_units(service)

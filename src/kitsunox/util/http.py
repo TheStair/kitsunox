@@ -207,6 +207,14 @@ class HttpFetcher:
     def close(self) -> None:
         self._client.close()
 
+    def adopt(self, key: str, entry: SnapshotEntry) -> None:
+        """Serve `entry` for the request `key` from now on, as if this run had recorded it,
+        unless the snapshot already holds an answer: an earlier stage's recorded answer to the
+        same request (Stage 4 reusing Stage 1's dependency lookups, decision 0029). It is saved
+        with this snapshot, so a replay reads the same."""
+        with self._lock:
+            self.snapshot.entries.setdefault(key, entry)
+
     def needs_network(
         self, url: str, *, headers: Mapping[str, str] | None = None, immutable: bool = False
     ) -> bool:

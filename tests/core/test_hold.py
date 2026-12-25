@@ -9,9 +9,10 @@ import kitsunox.collect
 from conftest import REPORT_AS_OF, LiveVersion, write_live_run
 from kitsunox.collect import hold_now, is_npm_tarball
 from kitsunox.core import retention as R
+from kitsunox.core.models import Severity
 from kitsunox.core.run import DataDir
-from kitsunox.evaluation.ledger import LIVE_DIR, backfill
-from kitsunox.evaluation.live import LiveReport, LogLine, hold_requests, live_paths
+from kitsunox.evaluation.ledger import LIVE_DIR, backfill, ledgers
+from kitsunox.evaluation.live import LiveReport, LogLine, audit_catch, hold_requests, live_paths
 from kitsunox.evaluation.sample import write_samples
 from kitsunox.githost.github import is_archive_url
 from kitsunox.reporting.verdicts import VerdictRecord, append_verdict
@@ -232,6 +233,79 @@ def test_live_requests_reported_sampled_and_labeled(tmp_path: Path) -> None:
     )
     path.write_text("not json")
     assert not any(h.reason == "labeled" for _, h in hold_requests(data.root, live))
+
+
+def test_audited_versions_that_were_flagged_are_held_with_their_bases(tmp_path: Path) -> None:
+    """W10: the funnel's audit catches (an audit draw carries a drop into Stage 4) that a
+    stage flagged are held 30 days as `audit`, tarball and diff base; an audited version
+    nothing flagged is not, nor is a flagged version no audit drew."""
+    data = DataDir(tmp_path)
+    audited = {
+        "g1": "g1:drop:no-signal:low",
+        "audited": ("triage",),
+        "g2": "g2:pass:code-changed",
+        "g3": "g3:pass:signal",
+        "entered": "audit",
+        "static": "no signal",
+        "ast": "no signal",
+        "tarball_size": 1000,
+        "base_size": 2000,
+    }
+    write_live_run(
+        data.root / "runs",
+        RUN,
+        [
+            LiveVersion("caught", **{**audited, "static": "rules: static.network"}),  # type: ignore[arg-type]
+            LiveVersion(
+                "medium",
+                **audited,  # type: ignore[arg-type]
+                rules=(("code.x", Severity.MEDIUM),),
+            ),
+            LiveVersion("clean", **audited),  # type: ignore[arg-type]
+            LiveVersion(
+                "undrawn",
+                g1="g1:drop:no-signal:low",
+                static="rules: static.network",
+                g2="g2:pass:signal",
+                ast="no signal",
+                g3="g3:pass:signal",
+                tarball_size=1000,
+            ),
+        ],
+        funnel="shadow",
+    )
+    live = tmp_path / LIVE_DIR
+    backfill(data.root / "runs", live)
+    (ledger,) = ledgers(live)
+    assert {r.name for r in ledger.rows() if audit_catch(r)} == {"caught", "medium"}
+    found = {(h.ref, h.reason, s) for s, h in hold_requests(data.root, live)}
+    for name in ("caught", "medium"):
+        version = LiveVersion(name)
+        assert (f"{name}@1.0.1", "audit", sha(version.tarball_url)) in found
+        assert (f"{name}@1.0.1", "audit", sha(version.base_url)) in found
+    assert not any(ref.startswith(("clean@", "undrawn@")) for ref, _, _ in found)
+    assert all(
+        h.until == REPORT_AS_OF + timedelta(days=R.HOLD_DAYS)
+        for _, h in hold_requests(data.root, live)
+    )
+
+
+def test_audit_pins_rank_between_reported_and_sampled(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+    for key in "ras":
+        blob(data, key * 64, size=100)
+    pins: tuple[tuple[str, R.HoldReason], ...] = (
+        ("r", "reported"),
+        ("a", "audit"),
+        ("s", "sample"),
+    )
+    requests = [(k * 64, held(r)) for k, r in pins]
+    hold, _ = R.update_hold(data, requests, now=NOW, cap_bytes=200)
+    assert set(hold.blobs) == {"r" * 64, "a" * 64}  # the sample goes first
+    hold, _ = R.update_hold(data, [], now=NOW, cap_bytes=100)
+    assert set(hold.blobs) == {"r" * 64}  # then the audit
+    merged = R.update_hold(data, [("r" * 64, held("audit"))], now=NOW)[0].blobs["r" * 64]
+    assert merged.reason == "reported"
 
 
 def test_malicious_verdict_held_for_good_before_any_report(tmp_path: Path) -> None:

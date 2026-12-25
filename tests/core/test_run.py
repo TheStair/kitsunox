@@ -1,6 +1,7 @@
 """End-to-end Stage 0 record/replay against a mocked npm registry."""
 
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,8 @@ from conftest import AS_OF, Router, save_watchlist
 from kitsunox.core import run as run_module
 from kitsunox.core.interfaces import DIFF_BASE
 from kitsunox.core.run import (
+    AUDIT_SALT,
+    AUDIT_SALT_BYTES,
     CHAIN_OVERLAP,
     MAX_CHAIN_GAP,
     Checkpoint,
@@ -389,3 +392,25 @@ def test_the_recorded_digest_is_the_written_files_lines(tmp_path: Path, registry
         if line.strip()
     ]
     assert manifest.changes_sha256 == sha256_hex(b"\n".join(lines))
+
+
+def test_the_audit_salt_is_made_once_and_never_replaced(tmp_path: Path) -> None:
+    """Decision 0030: the first stage run that needs it makes the salt (32 random bytes, mode
+    0640, whatever the umask); later runs read the same bytes; a damaged one is refused, not
+    replaced (that would change every audit draw)."""
+    data = DataDir(tmp_path)
+    previous = os.umask(0o077)
+    try:
+        salt = data.audit_salt()
+    finally:
+        os.umask(previous)
+    path = tmp_path / "state" / AUDIT_SALT
+    assert len(salt) == AUDIT_SALT_BYTES and path.read_bytes() == salt
+    assert path.stat().st_mode & 0o777 == 0o640
+    assert data.audit_salt() == salt
+    assert DataDir(tmp_path / "other").audit_salt() != salt  # random per deployment
+    assert not [p for p in path.parent.iterdir() if p.name != AUDIT_SALT]  # no temp file left
+    path.write_bytes(b"short")
+    with pytest.raises(ValueError, match="not replaced"):
+        data.audit_salt()
+    assert path.read_bytes() == b"short"

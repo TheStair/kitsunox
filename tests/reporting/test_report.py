@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import make_report
+from conftest import make_report, report_entry
 from kitsunox.core.models import (
     Candidate,
     Change,
@@ -22,6 +22,7 @@ from kitsunox.core.models import (
     Window,
 )
 from kitsunox.core.run import RunManifest
+from kitsunox.core.scoring import GENERIC_LOW, GENERIC_LOW_CAP
 from kitsunox.reporting.markdown import (
     code,
     link,
@@ -32,8 +33,14 @@ from kitsunox.reporting.markdown import (
     text,
 )
 from kitsunox.reporting.publish import publish_report
-from kitsunox.reporting.report import Report, build_report, stage_of
-from kitsunox.stages.correlate import LOW_CAP
+from kitsunox.reporting.report import (
+    Report,
+    ReportEntry,
+    ScoreTerm,
+    build_report,
+    score_rule,
+    stage_of,
+)
 from kitsunox.stages.ingest import write_jsonl
 
 T0 = datetime(2026, 10, 28, tzinfo=UTC)
@@ -154,9 +161,18 @@ def test_stage_of_rules() -> None:
     assert stage_of("npm.install-explained") == "Stage 3: capabilities"
     assert stage_of("npm.install-build-tool") == "Stage 3: capabilities"
     assert stage_of("agent.hostile-instructions") == "Stage 3: capabilities"
-    assert stage_of("npm.dependency.known-malware") == "Stage 4: correlation"
-    assert stage_of("npm.dependency.fresh-foreign") == "Stage 4: correlation"
-    assert stage_of("npm.dependency.name-embeds-popular") == "Stage 4: correlation"
+    # Stage 1's intel since decision 0029.
+    for rule in (
+        "npm.provenance.githead-dropped",
+        "npm.dependency.known-malware",
+        "npm.known-malware.self",
+        "npm.combination.revived-with-new-dependency",
+        "npm.dependency.fresh-foreign",
+        "npm.dependency.missing",
+        "npm.dependency.name-embeds-popular",
+    ):
+        assert stage_of(rule) == "Stage 1: intel", rule
+    assert stage_of("npm.undeclared.missing") == "Stage 4: correlation"
     assert stage_of("npm.dependency.added") == "Stage 1: metadata"
     assert stage_of("repo.code-differs") == "Stage 4: repository"
     assert stage_of("correlate.follow-on") == "Stage 4: correlation"
@@ -317,12 +333,69 @@ def test_failed_dependency_lookups_are_said_in_the_index(
     assert ("skipped as an outage" in index) == outage
 
 
-def test_the_score_caps_low_rules_and_says_so(tmp_path: Path) -> None:
-    lows = [finding(f"static.r{i}", Severity.LOW, 1.0) for i in range(5)]
-    capped = candidate("capped", True, finding("npm.install-hook", Severity.MEDIUM, 3.0), *lows)
-    plain = candidate("plain", True, finding("npm.install-hook", Severity.MEDIUM, 3.0))
-    report = build_report(run_dir(tmp_path, [capped, plain]))
+@pytest.mark.parametrize(
+    ("stage4", "stage1", "expected"),
+    [
+        (None, {"still_failing": 3, "retry_skipped": None}, (3, False)),
+        ({"still_failing": 1, "retry_skipped": None}, {"still_failing": 2}, (3, False)),
+        ({"still_failing": 0}, {"still_failing": 25, "retry_skipped": "outage"}, (25, True)),
+        ({"still_failing": 4, "retry_skipped": "outage"}, None, (4, True)),
+    ],
+)
+def test_stage1_dependency_lookup_failures_count_too(
+    stage4: object, stage1: object, expected: tuple[int, bool]
+) -> None:
+    """Since decision 0029 most dependency lookups are Stage 1's (`intel`, copied from
+    `triage.json` into `correlate.json`): their failures are said with Stage 4's."""
+    correlation: dict[str, object] = {}
+    if stage4 is not None:
+        correlation["dependency_lookups"] = stage4
+    if stage1 is not None:
+        correlation["intel"] = {"known_bad": None, "dependency_lookups": stage1}
+    assert make_report("r", correlation=correlation).dependency_network_failures() == expected
+
+
+def test_the_score_caps_generic_low_rules_and_says_so(tmp_path: Path) -> None:
+    lows = [finding(rule, Severity.LOW, 1.0) for rule in sorted(GENERIC_LOW)[:5]]
+    hook = finding("npm.install-hook", Severity.MEDIUM, 3.0)
+    capped = candidate("capped", True, hook, *lows)
+    plain = candidate("plain", True, hook)
+    other = candidate("other", True, hook, finding("npm.r", Severity.LOW, 1.0))
+    report = build_report(run_dir(tmp_path, [capped, plain, other]))
     by_name = {e.name: e for e in report.entries}
-    assert by_name["capped"].score == 3.0 + LOW_CAP
-    assert "together count at most 3" in render_entry(by_name["capped"])
+    assert by_name["capped"].score == 3.0 + GENERIC_LOW_CAP
+    rendered = render_entry(by_name["capped"])
+    assert "the generic Stage 2 rules (static.dynamic-code, " in rendered
+    assert "together count at most 3" in rendered
+    assert by_name["other"].score == 4.0  # other LOW-only rules count in full
     assert "together count" not in render_entry(by_name["plain"])
+    assert "together count" not in render_entry(by_name["other"])
+
+
+def test_a_report_written_under_the_old_low_cap_still_says_so() -> None:
+    """Stage 4 versions 7 to 28 capped every LOW-only rule: an old `report.json` whose score
+    the generic cap doesn't explain keeps the old wording."""
+    terms = (
+        ScoreTerm(rule_id="npm.install-hook", severity=Severity.MEDIUM, weight=3.0, count=1),
+        *(
+            ScoreTerm(rule_id=f"npm.r{i}", severity=Severity.LOW, weight=1.0, count=1)
+            for i in range(4)
+        ),
+    )
+    entry = report_entry(1, "old", "1.0.1", 6.0, Severity.MEDIUM)
+    old = entry.model_copy(update={"score_terms": terms})
+    assert score_rule(old) == (
+        "Each rule counts once, at its largest weight; rules with only LOW findings together "
+        "count at most 3."
+    )
+    new = old.model_copy(update={"score": 7.0})
+    assert score_rule(new) == "Each rule counts once, at its largest weight."
+
+
+def test_via_is_left_out_of_a_report_written_before_the_funnel() -> None:
+    """A report entry from before decision 0030 has no `via`: it reads and writes as before."""
+    old = report_entry(1, "kx", "1.0.0", 7.0, Severity.HIGH)
+    assert old.via is None and "via" not in json.loads(old.model_dump_json())
+    new = old.model_copy(update={"via": "audit"})
+    assert json.loads(new.model_dump_json())["via"] == "audit"
+    assert ReportEntry.model_validate_json(new.model_dump_json()) == new

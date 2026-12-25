@@ -1,18 +1,23 @@
 # Stage 1: Metadata triage
 
 > **Status:** implemented 2026-10-27 (`stages/triage.py`, `ecosystems/npm/rules/metadata.py`).
-> Evaluated on real benign traffic and DataDog malware samples; numbers below.
+> Evaluated on real benign traffic and DataDog malware samples; numbers below. Since step 3 W4
+> (2026-12-17, [decision 0029](../decisions/0029-intel-in-stage-1.md)) Stage 1 also runs the
+> intel rules after the metadata rules ([Intel](#intel-decision-0029), `stages/intel.py`).
 
 ## Purpose
 
 Look at every change from Stage 0 using only metadata (the manifests and publish info of the new
 and previous versions) and decide which changes go on to the tarball stages. It costs nothing
-beyond Stage 0's fetches: a full day (109,497 changes) triages in 44 s.
+beyond Stage 0's fetches: a full day (109,497 changes) triages in 44 s. Then add what outside
+data says about the change ([Intel](#intel-decision-0029)): OSV malware records, provenance,
+and the registry records of the dependencies it adds.
 
 ## Usage
 
 ```sh
-uv run kitsunox triage <run_id>                          # writes runs/<run_id>/triage.jsonl
+uv run kitsunox triage <run_id>                          # writes triage.jsonl, batches.jsonl, triage.json,
+                                                         # triage-snapshot.json (takes the lock; fetches)
 uv run kitsunox eval run <dataset> --predictor stage1-rules   # rules only
 uv run kitsunox eval run <dataset> --predictor stage1         # full forward policy (what reaches Stage 2)
 ```
@@ -22,7 +27,9 @@ uv run kitsunox eval run <dataset> --predictor stage1         # full forward pol
 - **Input:** `Change`. **Output:** `Candidate` (findings + a `StageDecision`).
 - **Rules** implement `core.rules.Rule`: `evaluate(change, ctx) -> findings`. `RuleContext`
   carries `as_of` and nothing else; rules never read the clock, network or environment. Each
-  finding records the rule id and version.
+  finding records the rule id and version. `triage()` is a pure function of the change and
+  `as_of`. The intel rules after it are not (see [Intel](#intel-decision-0029)), so Stage 1 as a
+  whole is no longer a pure function of `changes.jsonl` and `as_of` since decision 0029.
 - **Forward policy** (the reason is recorded, first match wins):
   1. `rules: ...`: any finding is MEDIUM or above. The change is *flagged*: Stage 1 alone would
      report it.
@@ -53,6 +60,78 @@ uv run kitsunox eval run <dataset> --predictor stage1         # full forward pol
   captures the tarball of each one that declares at most 1 MiB unpacked, as data, after
   Stage 2 ([0024](../decisions/0024-capture-dropped-tarballs.md)): a late label can then still
   be read.
+
+## Intel (decision 0029)
+
+Since step 3 W4 ([decision 0029](../decisions/0029-intel-in-stage-1.md)), `triage_run` runs
+`stages/intel.py` on the triaged candidates before it forms the batches and writes anything. It
+runs seven of the npm correlation rules, which need only the change, Stage 1's own findings and
+outside data, in the order they had in Stage 4, with their code, ids and versions unchanged:
+
+| Rule | Reads |
+|---|---|
+| `npm.provenance.githead-dropped` | the two versions' `gitHead`; Stage 1's `npm.publish-method.downgrade` |
+| `npm.dependency.known-malware` | the OSV label set synced by `as_of` |
+| `npm.known-malware.self` | the same label set |
+| `npm.combination.revived-with-new-dependency` | Stage 1's `npm.dormant-revived` and `npm.dependency.added` |
+| `npm.dependency.fresh-foreign` | the registry records of added dependencies |
+| `npm.dependency.missing` | the same records (a 404) |
+| `npm.dependency.name-embeds-popular` | the run's watchlist (and a record when looked up) |
+
+The rules are described in [correlate.md](correlate.md#rules), and the lookups (which names,
+updates first, 1,000 names a started day and 40 a package, retry passes and the outage guard,
+a failed lookup "not evaluated", never "missing") in
+[correlate.md, Dependency lookups](correlate.md#dependency-lookups). They run through the Stage 4
+contract (`evaluate_candidate` with a `CorrelationContext` holding `as_of`, the label set, the
+watchlist and the lookups; no repository comparison, follow-on or git dependencies).
+
+- **Outputs:** the findings join each `Candidate`'s findings (after the metadata rules'), so
+  `triage.jsonl`, `batches.jsonl` and every later stage carry them. `triage.json` records the
+  label set, the watchlist, the intel rules' fingerprint and the lookup counts
+  (`dependency_lookups`); the lookups' requests are in `triage-snapshot.json` (one of the stage
+  snapshots retention keeps by class). Both are written before `triage.jsonl`. Stage 4 copies
+  `triage.json` into `correlate.json` as `intel`.
+- **Routing:** since gate 1 (step 3 W5, [below](#gate-1-decision-0030)) an intel finding at
+  MEDIUM or above routes the version to Stage 2. `flagged` stays the metadata rules' alone.
+  (In W4 the decision was still the metadata rules' only, and such a version reached Stage 4
+  without its files read.)
+- **Re-score:** `rescore_run` seeds the lookups with the run's `triage-snapshot.json`; a run
+  from before decision 0029 with the registry records of its `correlate-snapshot.json`
+  (`registry_records`). A pending run from before it whose Stage 4 hasn't run is resumed from
+  Stage 1 (`collect._resume_from`), never at Stage 3 or 4, which would lose the intel findings.
+- **Measured** (acceptance, decision 0029): offline, from each run's recorded lookups, Stage 1's
+  intel findings equal those of the live Stage 4 on all 86,119 versions of the 16 runs of
+  2026-12-17 (957 intel findings, every moved rule among them).
+
+## Gate 1 (decision 0030)
+
+Since step 3 W5 ([decision 0030](../decisions/0030-funnel-gates-and-audit-sample.md)),
+`triage_run` puts gate 1 (`stages/funnel.gate1`) on Stage 1's decision after the intel, before
+the batches are formed and anything is written (`triage.gated`):
+
+- **The bar first:** `signal` over the metadata and intel findings (any finding at MEDIUM or
+  above, or a score of at least `GATE_SCORE` = 4), code `g1:pass:signal`. Then the route the
+  forward policy above recorded (`watched`, `new`, `hook`, `grown`, `size-unknown`, `small`;
+  unchanged, decision 0008), then `intel-incomplete` (a dependency lookup still failed, or was
+  over the caps: never read as clean, decision 0009). Anything else drops:
+  `g1:drop:no-signal:low` (a LOW finding) or `:clean`.
+- **The decision:** `forwarded` is the gate's, `code` its code, `score` the score it saw, and on
+  a drop `audit` the rate enforce mode would audit it at, when the version's keyed draw is
+  below it. `flagged` stays the metadata rules'. A version gate 1 passes beyond its route (a
+  signal from the intel or from LOW findings, an incomplete lookup) has the reason
+  `signal: <rules>`, `signal: score N` or `intel-incomplete`; the others keep their reason.
+- **Batch siblings:** every other version of a package with a passing version is coded
+  `g1:pass:batch-sibling`, `forwarded`, reason `batch sibling`: Stage 2 reads it with its
+  batch, as before. The batches hold the same versions as without the gate.
+- **Shadow mode drops nothing:** the versions gate 1 drops are the ones Stage 1 never routed
+  before (they still reach Stage 4, as before); the only change to Stage 2's input is the few
+  versions the intel's signal, a score of 4 or an incomplete lookup now route.
+- **Enforce mode** (W9, `--funnel enforce`): `triage.jsonl` is the same; `batches.jsonl` also
+  holds the gate-1 drops an audit draw carries on (`audit` set; `triage.batch_audited`), one
+  batch per package, each version diffed against its own previous release, so the audit can
+  measure what gate 1 loses.
+- **Measured** on the 16 runs of 2026-12-17 (replayed offline from W4's lookups,
+  `/srv/kitsunox/notes/step3/w5-gate1.json`): see the decision note.
 
 ## Bursty packages and the Stage 2 contract
 
@@ -374,4 +453,7 @@ version.
 ## Tests
 
 `tests/ecosystems/npm/test_rules_metadata.py` (every rule, hostile manifest types, forward
-policy), `tests/test_cli.py::test_triage_writes_candidates`.
+policy), `tests/test_cli.py::test_triage_writes_candidates`. The intel:
+`tests/stages/test_intel.py` (the same findings as in Stage 4, the lookup plan and caps, retries
+and failures, Stage 4's undeclared lookups sharing them), `tests/test_collect.py` (`triage.json`,
+the legacy resume, the legacy re-score seed).

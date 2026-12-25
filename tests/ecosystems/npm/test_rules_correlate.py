@@ -1,4 +1,5 @@
-"""Stage 4 npm rules: gitHead provenance and known malware (dependencies and the package)."""
+"""npm correlation rules Stage 1's intel runs (decision 0029): gitHead provenance and known
+malware (dependencies and the package)."""
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -14,6 +15,7 @@ from kitsunox.core.models import (
     VersionSnapshot,
 )
 from kitsunox.ecosystems.npm.rules.correlate import (
+    INTEL_RULES,
     PROJECTION_DAYS,
     GitHeadDropped,
     KnownMalwareDependency,
@@ -22,6 +24,7 @@ from kitsunox.ecosystems.npm.rules.correlate import (
 )
 from kitsunox.evaluation.labels import AffectedRange, LabelSet, MalwareLabel, parse_osv_export
 from kitsunox.stages.correlate import CorrelationContext, correlate
+from kitsunox.stages.intel import with_intel
 from kitsunox.stages.review import CORRELATION_RULES
 
 T0 = datetime(2026, 10, 28, tzinfo=UTC)
@@ -367,7 +370,8 @@ def test_known_malware_self_reports_a_package_osv_calls_malware() -> None:
     assert "MAL-1" in found.explanation and found.evidence[0].path == "osv:MAL-1"
     # Enough on its own to report the version.
     ctx = CorrelationContext(as_of=T0, known_bad=SELF_LABELS)
-    decision = correlate(own("kx", "1.2.3"), ctx, CORRELATION_RULES).history[-1]
+    candidate = with_intel(own("kx", "1.2.3"), ctx, INTEL_RULES)  # Stage 1, then Stage 4
+    decision = correlate(candidate, ctx, CORRELATION_RULES).history[-1]
     assert decision.forwarded and "npm.known-malware.self" in decision.reason
 
 

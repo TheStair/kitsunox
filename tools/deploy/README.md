@@ -28,7 +28,8 @@ writing only its data. Why, and how storage is split across the VM's disks:
 | `/etc/systemd/system/kitsunox-collect.{service,timer}` | root | Written by `kitsunox schedule system` from the deployed code. |
 
 The service runs `/opt/kitsunox/venv/bin/kitsunox collect --data-dir /srv/kitsunox/data
---require-mount /srv/kitsunox --require-mount /mnt/nvme --interval-minutes 60` with every
+--require-mount /srv/kitsunox --require-mount /mnt/nvme --interval-minutes 60 --funnel shadow`
+(the funnel's mode, decision 0030; written by `schedule system --funnel`) with every
 `--keep-*` option written out, as `User=kitsunox`, `UMask=0002`, hourly (`OnBootSec=5min`,
 `OnUnitActiveSec=60min`), after `srv-kitsunox.mount` and `mnt-nvme.mount` (`Wants=`, `After=`;
 never `Requires=`, so a missing disk still reaches `collect`), with `ProtectSystem=strict`,

@@ -40,6 +40,7 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -95,18 +96,26 @@ class IngestDegradedError(RuntimeError):
     """Too many packages failed on the network; nothing was written."""
 
 
-# Later stages' fetch records for a run (Stage 2: tarballs; the capture after it: tarballs of
-# small versions Stage 1 dropped, `stages/capture.py`; Stage 4: repository refs and archives).
-# Retention keeps their blobs by data class (decision 0023).
+# Later stages' fetch records for a run (Stage 1: dependencies' registry records, since step 3
+# W4, decision 0029; Stage 2: tarballs; the capture after it: tarballs of small versions Stage 1
+# dropped, `stages/capture.py`; Stage 4: repository refs and archives, and the registry records
+# of packages Stage 3 found loaded without being declared). Retention keeps their blobs by data
+# class (decision 0023).
+TRIAGE_SNAPSHOT = "triage-snapshot.json"
 STATIC_SNAPSHOT = "static-snapshot.json"
 CAPTURE_SNAPSHOT = "capture-snapshot.json"
 CORRELATE_SNAPSHOT = "correlate-snapshot.json"
-STAGE_SNAPSHOTS = (STATIC_SNAPSHOT, CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT)
+STAGE_SNAPSHOTS = (TRIAGE_SNAPSHOT, STATIC_SNAPSHOT, CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT)
 # A re-score (`collect.rescore_run`) keeps the tick's outputs once in this subdirectory of the
 # run, and records when it re-scored in `RESCORE_INFO`. Defined here, the lowest module the
 # re-score, the ledger and retention all import.
 RESCORE_ORIGINALS = "before-rescore"
 RESCORE_INFO = "rescore.json"
+# The deployment's audit salt (decision 0030), in `data/state/`: `AUDIT_SALT_BYTES` random bytes,
+# made once (`DataDir.audit_salt`). The one random input of the pipeline, fixed once made.
+AUDIT_SALT = "audit-salt"
+AUDIT_SALT_BYTES = 32
+AUDIT_SALT_MODE = 0o640
 PROC_LOCKS = "/proc/locks"  # the file locks held now (`DataDir.in_use`)
 CHAIN_OVERLAP = timedelta(minutes=15)
 # A run catches up on a gap this long (the machine was off or offline). Matches retention.
@@ -220,6 +229,37 @@ class DataDir:
             "retry": [item.model_dump(mode="json") for item in checkpoint.retry],
         }
         atomic_write(path, (json.dumps(raw) + "\n").encode())
+
+    def audit_salt(self) -> bytes:
+        """The funnel's audit salt (`stages/funnel.audit_draw`, decision 0030): read from
+        `state/AUDIT_SALT`, or made by the first stage run that needs it: `AUDIT_SALT_BYTES`
+        random bytes, mode 0640 (the service user and the reviewer's group read it; nobody else
+        may learn which versions are audited). Never replaced: a salt that isn't
+        `AUDIT_SALT_BYTES` long raises `ValueError` rather than change every draw. The caller
+        holds the lock."""
+        path = self.root / "state" / AUDIT_SALT
+        try:
+            salt = path.read_bytes()
+        except FileNotFoundError:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{AUDIT_SALT}.{os.getpid()}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+            try:
+                os.fchmod(fd, AUDIT_SALT_MODE)  # exactly, whatever the umask
+                os.write(fd, secrets.token_bytes(AUDIT_SALT_BYTES))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.link(tmp, path)  # never over a salt that is there
+            except FileExistsError:
+                pass
+            finally:
+                tmp.unlink(missing_ok=True)
+            salt = path.read_bytes()
+        if len(salt) != AUDIT_SALT_BYTES:
+            raise ValueError(f"{path}: {len(salt)} bytes, not {AUDIT_SALT_BYTES}; not replaced")
+        return salt
 
     @contextmanager
     def lock(self) -> Iterator[None]:

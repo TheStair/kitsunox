@@ -701,3 +701,123 @@ def test_the_rule_says_a_carried_dependency_is_still_declared() -> None:
         release("2.0.9", 60), CorrelationContext(as_of=T0, follow_on=follow)
     )
     assert "(npm.dependency.missing, still declared)" in finding.explanation
+
+
+def coded(candidate: Candidate, *codes: str) -> Candidate:
+    """`candidate` with a history of funnel gate codes (decision 0030), none audited."""
+    history = tuple(
+        StageDecision(stage=stage, forwarded=":pass:" in code, reason="r", code=code)
+        for stage, code in zip(("triage", "static", "ast"), codes, strict=False)
+    )
+    return candidate.model_copy(update={"history": history})
+
+
+@pytest.mark.parametrize(
+    ("leader", "vias"),
+    [
+        # The leader entered through the gates: its follow-ons are the follow-on pass's.
+        (("g1:pass:watched", "g2:pass:signal", "g3:pass:signal"), ["funnel", "follow-on"]),
+        # Gate 1 dropped the leader and no audit carried it on: enforce reports it only if an
+        # audit draws it, and its chain is that audit's too.
+        (("g1:drop:no-signal:clean",), ["audit", "audit"]),
+    ],
+)
+def test_the_follow_on_pass_enters_dropped_followers_and_chains_via(
+    tmp_path: Path, leader: tuple[str, ...], vias: list[str]
+) -> None:
+    by_version = stealer_run(tmp_path, "2.0.1", "2.0.2", "2.0.3", "other")
+    lines = [
+        coded(by_version["2.0.1"], *leader),
+        coded(by_version["2.0.2"], "g1:drop:no-signal:clean"),
+        coded(by_version["2.0.3"], "g1:drop:no-signal:clean"),
+        coded(by_version["other"], "g1:drop:no-signal:clean"),
+    ]
+    write_jsonl(tmp_path / "triage.jsonl", lines)
+    out = correlate_run(tmp_path, CTX, RULES, follow_on=lookup(TREES))
+    first, second, third, other = (c.history[-1] for c in out)
+    assert [first.via, second.via, third.via] == [vias[0], vias[1], vias[1]]
+    assert second.entered == third.entered == "follow-on"
+    assert second.code == "g4:pass:follow-on"
+    assert other.entered is None and other.code == "g1:drop:no-signal:clean"
+    assert other.via is None and not other.forwarded
+    index = [
+        ReportedRelease.model_validate_json(line)
+        for line in (tmp_path / FOLLOW_ON_INDEX).read_bytes().splitlines()
+    ]
+    assert [r.via for r in index] == [vias[0], vias[1], vias[1]]
+    funnel = json.loads((tmp_path / CORRELATE_INFO).read_text())["funnel"]
+    assert funnel["entered"]["follow-on"] == 2
+    assert sum(funnel["reports_via"].values()) == 3
+    assert funnel["exits"] == (
+        {"g1": {"no-signal:clean": 1}}
+        if leader[0].startswith("g1:pass")
+        else {"g1": {"no-signal:clean": 2}}
+    )
+    out.close()
+
+
+def test_an_audited_follower_reported_by_the_follow_on_is_not_a_gate_loss(
+    tmp_path: Path,
+) -> None:
+    """An audit draw carried the dropped follower into Stage 4, but its report rests on the
+    follow-on, which enforce's follow-on pass gives it with or without the audit: `via` is
+    `follow-on`, not `audit` (a report the gates would lose)."""
+    by_version = stealer_run(tmp_path, "2.0.1", "2.0.2")
+    drawn = StageDecision(
+        stage="triage", forwarded=False, reason="r", code="g1:drop:no-signal:clean", audit=0.005
+    )
+    lines = [
+        coded(by_version["2.0.1"], "g1:pass:watched", "g2:pass:signal", "g3:pass:signal"),
+        by_version["2.0.2"].model_copy(update={"history": (drawn,)}),
+    ]
+    write_jsonl(tmp_path / "triage.jsonl", lines)
+    out = correlate_run(tmp_path, CTX, RULES, follow_on=lookup(TREES))
+    first, second = (c.history[-1] for c in out)
+    assert second.forwarded and second.entered == "audit"
+    assert [first.via, second.via] == ["funnel", "follow-on"]
+    out.close()
+
+
+def test_a_follow_on_knows_how_its_earlier_release_was_reported() -> None:
+    entry = reported_stealer().model_copy(update={"via": "audit"})
+    later = release("2.0.2", 15, previous=entry.release)
+    follow = lookup(TREES)(entry, later)
+    assert follow is not None and follow.previous_via == "audit"
+
+
+def test_enforce_rescues_a_dropped_follower(tmp_path: Path) -> None:
+    """W9: the follow-on pass still reads every line in enforce mode. A follower gate 1 dropped
+    (written through, never correlated) is correlated with what it still holds of the reported
+    release before it, and reported, entering Stage 4 as `follow-on`; a chain carries on."""
+    by_version = stealer_run(tmp_path, "2.0.1", "2.0.2", "2.0.3", "other")
+    drop = "g1:drop:no-signal:clean"
+    leader = ("g1:pass:watched", "g2:pass:signal", "g3:pass:signal")
+    lines = [
+        coded(by_version["2.0.1"], *leader),
+        coded(by_version["2.0.2"], drop),
+        coded(by_version["2.0.3"], drop),
+        coded(by_version["other"], drop),
+    ]
+    write_jsonl(tmp_path / "triage.jsonl", lines)
+    out = correlate_run(tmp_path, CTX, RULES, follow_on=lookup(TREES), mode="enforce")
+    first, second, third, other = (c.history[-1] for c in out)
+    assert [first.forwarded, second.forwarded, third.forwarded] == [True, True, True]
+    assert [first.via, second.via, third.via] == ["funnel", "follow-on", "follow-on"]
+    assert second.entered == third.entered == "follow-on"
+    assert other.reason == f"score 0; dropped at g1: {drop[len('g1:drop:') :]}"
+    assert not other.forwarded and other.entered is None
+    assert len((tmp_path / "correlate.jsonl").read_bytes().splitlines()) == 4
+    info = json.loads((tmp_path / CORRELATE_INFO).read_text())
+    assert info["follow_on"]["newly_reported"] == 2
+    funnel = info["funnel"]
+    assert funnel["entered"] == {"gates": 1, "git-dependency": 0, "follow-on": 2, "audit": 0}
+    assert funnel["exits"] == {"g1": {"no-signal:clean": 1}}
+    out.close()
+
+    # A dropped leader no audit carried on is not correlated in enforce mode, so its chain is
+    # lost: shadow mode reports it `via` audit (the test above), enforce reports none of it.
+    lines[0] = coded(by_version["2.0.1"], drop)
+    write_jsonl(tmp_path / "triage.jsonl", lines)
+    out = correlate_run(tmp_path, CTX, RULES, follow_on=lookup(TREES), mode="enforce")
+    assert not any(c.history[-1].forwarded for c in out)
+    out.close()

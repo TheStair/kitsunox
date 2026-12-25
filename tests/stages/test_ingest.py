@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -113,6 +113,26 @@ def test_jsonl_round_trip(tmp_path: Path) -> None:
     assert list(read_changes(tmp_path / "c.jsonl")) == changes
 
 
+def test_an_interrupted_jsonl_write_leaves_no_file_or_the_old_one(tmp_path: Path) -> None:
+    """A tick killed mid-write used to leave a truncated stage output that the next tick's
+    resume took as finished."""
+    path = tmp_path / "c.jsonl"
+
+    def interrupted() -> Iterator[Change]:
+        yield change("a", "1.0.0")
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        write_jsonl(path, interrupted())
+    assert list(tmp_path.iterdir()) == []
+    old = [change("b", "1.0.0")]
+    write_jsonl(path, old)
+    with pytest.raises(KeyboardInterrupt):
+        write_jsonl(path, interrupted())
+    assert list(read_changes(path)) == old
+    assert [p.name for p in tmp_path.iterdir()] == ["c.jsonl"]
+
+
 def popular_fixture() -> FakeEcosystem:
     return FakeEcosystem(
         {
@@ -192,3 +212,29 @@ def test_feed_start_estimate_ignores_lagging_outliers() -> None:
     result = run_ingest(eco, WINDOW, since=0, until=10)
     assert result.feed_start_estimate == base.replace(minute=0)  # 1st percentile, not min
     assert result.window_covered is False
+
+
+def test_a_record_holding_a_lone_surrogate_is_written_not_failed(tmp_path: Path) -> None:
+    import json
+
+    from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity, StageDecision
+    from kitsunox.stages.ingest import write_jsonl
+
+    finding = Finding(
+        rule_id="r",
+        rule_version=1,
+        severity=Severity.LOW,
+        weight=1,
+        title="t\udcff",
+        explanation="e",
+        evidence=(Evidence(kind=EvidenceKind.FILE_SPAN, path="a\udcff.js", snippet="\ud800"),),
+    )
+    assert finding.title == "t<U+DCFF>"
+    assert finding.evidence[0].path == "a<U+DCFF>.js"
+    # A record that slipped past the scrubbing where text enters is still written.
+    decision = StageDecision(stage="static", forwarded=True, reason="path a\udcff.js")
+    out = tmp_path / "out.jsonl"
+    write_jsonl(out, [finding, decision])
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert json.loads(lines[1])["reason"] == "path a<U+DCFF>.js"
+    assert json.loads(lines[0]) == json.loads(finding.model_dump_json())

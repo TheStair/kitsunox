@@ -1,5 +1,13 @@
-"""Stage 4 rules for npm: release provenance, known malware (the package itself or a dependency)
-and the reputation of newly added dependencies.
+"""Correlation rules for npm: release provenance, known malware (the package itself or a
+dependency), the reputation of newly added dependencies, and the comparison with the source
+repository. They share Stage 4's `CorrelationRule` contract (`evaluate_candidate` with a
+`CorrelationContext`).
+
+Since step 3 (W4, decision 0029) they run in two places. `INTEL_RULES` (provenance, known
+malware, the dependency rules and the revived-with-new-dependency combination) need only the
+change, Stage 1's findings and outside data, so Stage 1 runs them (`stages/intel.py`). `RULES`
+(the undeclared-and-missing check, which needs Stage 3's findings, and the repository rules)
+stay in Stage 4.
 
 Numbers are from `day1` (2026-10-28; "updates" are shape-A first releases, DataDog for
 malicious) and, for the dependency rules, `docs/proposals/dependency-reputation.md` (run
@@ -1337,15 +1345,24 @@ class DependencyNotInRepo(BaseRule):
         )
 
 
-RULES: Final = (
+# Stage 1's intel rules (step 3 W4, decision 0029): they read only the change, Stage 1's own
+# findings and outside data (OSV records, the run's watchlist, dependencies' registry records),
+# so they run in Stage 1 after the metadata rules (`stages/intel.py`), in this order (the
+# order they had in Stage 4), with their code, ids and versions unchanged.
+INTEL_RULES: Final = (
     GitHeadDropped(),
     KnownMalwareDependency(),
     KnownMalwareSelf(),
     RevivedWithNewDependency(),
     FreshForeignDependency(),
     MissingDependency(),
-    UndeclaredMissing(),
     NameEmbedsPopular(),
+)
+INTEL_RULE_IDS: Final = frozenset(rule.id for rule in INTEL_RULES)
+# Stage 4's: they need Stage 3's findings (`npm.undeclared.missing`) or the repository
+# comparison.
+RULES: Final = (
+    UndeclaredMissing(),
     InstallScriptNotInRepo(),
     DependencyNotInRepo(),
     NoNewCommits(),

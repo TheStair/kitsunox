@@ -10,7 +10,8 @@ Each tick, in order:
    what captures tarballs: npm deletes malicious ones, often within hours, so they are fetched
    in the same tick. Right after Stage 2, the tarballs of the small versions Stage 1 dropped
    (declared unpacked size at most 1 MiB) are captured as data, unread, for labels that arrive
-   later (`stages/capture.py`, decision 0024). Runs from the last `STAGES_CATCH_UP` with
+   later, with the diff bases of those that are updates (`stages/capture.py`, decision 0024
+   and its W10 addendum). Runs from the last `STAGES_CATCH_UP` with
    unfinished stages are resumed first, oldest first, from the first stage whose output is
    missing (from Stage 1 if Stage 2 hit network failures; cached tarballs and results make
    this cheap). A catch-up whose stages hit the blob store's floor is given up (`GIVEN_UP` in
@@ -63,6 +64,7 @@ import json
 import os
 import pathlib
 import shutil
+import time
 import traceback
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -72,7 +74,7 @@ from typing import Final
 import httpx
 
 from kitsunox import __version__
-from kitsunox.core.models import PackageBatch
+from kitsunox.core.models import Candidate, PackageBatch
 from kitsunox.core.retention import (
     DEFAULT_RETENTION,
     RetentionPolicy,
@@ -81,13 +83,13 @@ from kitsunox.core.retention import (
     prune_caches,
     update_hold,
 )
-from kitsunox.core.rules import RuleContext
 from kitsunox.core.run import (
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
     RESCORE_INFO,
     RESCORE_ORIGINALS,
     STATIC_SNAPSHOT,
+    TRIAGE_SNAPSHOT,
     DataDir,
     IngestDegradedError,
     IngestRequest,
@@ -114,7 +116,7 @@ from kitsunox.evaluation.ledger import (
     pipeline_fingerprints,
     write_ledger,
 )
-from kitsunox.evaluation.live import LiveSources, hold_requests, run_live_eval
+from kitsunox.evaluation.live import HEADLINE, LiveSources, hold_requests, run_live_eval
 from kitsunox.evaluation.sample import write_samples
 from kitsunox.githost.github import TOKEN_ENV, is_archive_url
 from kitsunox.notify import Tick
@@ -123,10 +125,11 @@ from kitsunox.reporting.queue import build_queue, write_queue
 from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.stages.capture import CaptureTarget, capture_run, capture_targets, read_triage
 from kitsunox.stages.code import run_code_stage
-from kitsunox.stages.correlate import repo_network_failures, repo_over_budget
+from kitsunox.stages.correlate import CORRELATE_INFO, repo_network_failures, repo_over_budget
+from kitsunox.stages.funnel import FunnelMode
+from kitsunox.stages.intel import TRIAGE_INFO, registry_records, run_triage_stage
 from kitsunox.stages.review import run_correlate_stage
 from kitsunox.stages.static import WILL_RETRY, needs_retry, record_static
-from kitsunox.stages.triage import triage_run
 from kitsunox.util.disk import GIB, DiskSpaceError, free_bytes, gib
 from kitsunox.util.env import env_value
 from kitsunox.util.files import atomic_write, share_with_group
@@ -166,10 +169,13 @@ def collect(
     policy: RetentionPolicy = DEFAULT_RETENTION,
     log: Log,
     clients: Callable[[], httpx.Client] | None = None,
+    funnel: FunnelMode = "shadow",
 ) -> Tick:
     """`clients` makes a fresh HTTP client per step (each step closes its own); tests pass a
-    mock. Default: a real client per step. Returns what the tick did: the new run's manifest
-    (None if the registry couldn't be read), the reports written, and the steps that failed."""
+    mock. Default: a real client per step. `funnel`: the funnel's mode (decision 0030: `shadow`
+    records the gates and drops nothing, `enforce` drops). Returns what the tick did: the new
+    run's manifest (None if the registry couldn't be read), the reports written, and the steps
+    that failed."""
 
     def client() -> httpx.Client | None:
         return clients() if clients else None
@@ -257,7 +263,7 @@ def collect(
 
     def stages(run_id: str, start: int = 1) -> Callable[[], str]:
         def action() -> str:
-            summary, report = run_stages(data, run_id, client, start)
+            summary, report = run_stages(data, run_id, client, start, funnel=funnel)
             reports.append(report)
             staged.append(run_id)
             return summary
@@ -318,6 +324,12 @@ def _watchlist(data: DataDir, now: datetime, client: httpx.Client | None) -> str
     return f"built {watchlist.id} ({len(watchlist.entries)} packages)"
 
 
+# The outputs a redone Stage 1 makes stale, deleted before it runs (`run_stages`; a re-score
+# keeps the last, `correlate.jsonl`). The stage snapshots stay: a re-score seeds from them,
+# and they are rewritten as the stages run.
+DOWNSTREAM_OF_STAGE1: Final = ("batches.jsonl", "static.jsonl", "ast.jsonl", "correlate.jsonl")
+
+
 def run_stages(
     data: DataDir,
     run_id: str,
@@ -325,14 +337,25 @@ def run_stages(
     start: int = 1,
     *,
     seeded: bool = False,
+    funnel: FunnelMode = "shadow",
 ) -> tuple[str, Report]:
     """Stages 1-4 and the report on one run, from Stage `start` (a catch-up resumes where
     outputs are missing; `REPORT_ONLY` redoes just the report), with the capture of dropped
     versions' tarballs after Stage 2 (also on a run resumed at Stage 3 or 4 that has no
-    `capture-snapshot.json` yet). Each fetching stage gets its own
-    client (fetchers close theirs). `seeded` (a re-score) starts Stages 2 and 4 and the capture
-    from the run's own snapshots, so what they recorded is served as it was then."""
+    `capture-snapshot.json` yet). Redoing Stage 1 first deletes the outputs it makes stale
+    (`DOWNSTREAM_OF_STAGE1`), so an interrupted redo resumes on its own outputs only. Each
+    fetching stage gets its own client (fetchers close theirs). `seeded` (a re-score) starts
+    Stages 1, 2 and 4 and the capture from the run's own snapshots, so what they recorded is
+    served as it was then. A run
+    from before Stage 1 had its intel (decision 0029) has no `triage-snapshot.json`: its Stage 1
+    is seeded with the registry records of its `correlate-snapshot.json`, which holds the same
+    dependency requests (Stage 4 made them then). `funnel`: the funnel's mode (decision
+    0030): `shadow` drops nothing; `enforce` has Stage 2 read the audited gate-1 drops too,
+    Stage 3 analyse only what gate 2 or an audit let through, and Stage 4 work only on the
+    versions that enter it. Each stage's seconds go to `correlate.json` (`funnel.timings`;
+    those of this call only)."""
     run_dir = data.run_dir(run_id)
+    timings: dict[str, float] = {}
 
     def seed(name: str) -> Snapshot | None:
         path = run_dir / name
@@ -349,19 +372,34 @@ def run_stages(
     # (docs/proposals/streaming-stages.md).
     targets: tuple[CaptureTarget, ...] | None = None
     if start <= 2:
-        manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
-        candidates, forwarded = triage_run(run_dir, RuleContext(as_of=manifest.as_of))
+        # Stage 1 is redone, so every later output is stale: without them a tick killed
+        # before Stage 4 finishes resumes from the first one missing (`_resume_from`), never
+        # on a mix of new and old outputs (a run written before the funnel or the intel
+        # rules, whose old `ast.jsonl` has neither). A re-score keeps `correlate.jsonl`
+        # until its own replaces it: `rescore_run` needs one to be tried again.
+        for name in DOWNSTREAM_OF_STAGE1[: -1 if seeded else None]:
+            (run_dir / name).unlink(missing_ok=True)
+        stage1_seed = seed(TRIAGE_SNAPSHOT)
+        if seeded and stage1_seed is None and (legacy := seed(CORRELATE_SNAPSHOT)) is not None:
+            stage1_seed = registry_records(legacy)
+        clock = time.monotonic()
+        candidates, forwarded = run_triage_stage(
+            data, run_id, client=client(), seed=stage1_seed, funnel=funnel
+        )
+        timings["triage"] = time.monotonic() - clock
         triaged = len(candidates)
-        stage1 = sum(c.history[-1].reason.startswith("rules:") for c in candidates)
+        stage1 = sum(c.history[-1].is_flagged() for c in candidates)
         targets = capture_targets(candidates)
         del candidates, forwarded
+        clock = time.monotonic()
         batches = record_static(
             data, run_id, NpmEcosystem, client=client(), seed=seed(STATIC_SNAPSHOT)
         )
+        timings["static"] = time.monotonic() - clock
         read = stage2 = missing = 0
         for decision in (c.history[-1] for b in batches for c in b.versions):
             read += 1
-            stage2 += decision.forwarded
+            stage2 += decision.is_flagged()
             missing += decision.reason.startswith("files unavailable")
         retry = " (network failures: retried next tick)" if needs_retry(batches) else ""
         del batches
@@ -372,10 +410,14 @@ def run_stages(
     # Right after Stage 2, before tarballs of dropped versions can be deleted. A run resumed
     # past Stage 2 (a tick stopped after it) captures if it hasn't yet.
     if start <= 2 or (start <= 4 and not (run_dir / CAPTURE_SNAPSHOT).exists()):
+        clock = time.monotonic()
         parts.append(_capture(data, run_id, targets, client, seed(CAPTURE_SNAPSHOT)))
+        timings["capture"] = time.monotonic() - clock
     if start <= 3:
-        coded = run_code_stage(data, run_id, client=client())
-        stage3 = sum(c.history[-1].forwarded for b in coded for c in b.versions)
+        clock = time.monotonic()
+        coded = run_code_stage(data, run_id, client=client(), funnel=funnel)
+        timings["ast"] = time.monotonic() - clock
+        stage3 = sum(c.history[-1].is_flagged() for b in coded for c in b.versions)
         del coded
         parts.append(f"{stage3} flagged by Stage 3")
     if start <= 4:
@@ -386,6 +428,8 @@ def run_stages(
             client=client(),
             seed=seed(CORRELATE_SNAPSHOT),
             github_token=env_value(TOKEN_ENV),
+            funnel=funnel,
+            timings=timings,
         )
         compared = sum(
             any(
@@ -432,6 +476,8 @@ def _capture(
 # What a re-score rewrites, kept once under `RESCORE_ORIGINALS` as the tick wrote it.
 RESCORED_OUTPUTS: Final = (
     "triage.jsonl",
+    TRIAGE_INFO,
+    TRIAGE_SNAPSHOT,
     "batches.jsonl",
     "static.jsonl",
     STATIC_SNAPSHOT,
@@ -448,8 +494,9 @@ def rescore_run(
     data: DataDir, run_id: str, client: Callable[[], httpx.Client | None], now: datetime
 ) -> str:
     """Stages 1-4 and the report again on a finished run, with the current rules, from the
-    run's recorded inputs: its changes, and its Stage 2 and 4 snapshots as seeds (`run_stages`
-    with `seeded`), so only requests today's rules newly need go to the network. Reports
+    run's recorded inputs: its changes, and its Stage 1, 2 and 4 snapshots as seeds
+    (`run_stages` with `seeded`; a run from before decision 0029 seeds Stage 1 from its Stage 4
+    snapshot), so only requests today's rules newly need go to the network. Reports
     written by older rules otherwise stay in the queue until their run is pruned. The first
     re-score keeps the tick's outputs under `before-rescore/`. Verdicts are by version, so they
     carry over. The caller holds the lock."""
@@ -472,7 +519,7 @@ def rescore_run(
         share_with_group(staging)
         staging.rename(originals)
     before = Report.model_validate_json((originals / REPORT_DIR / "report.json").read_bytes())
-    summary, report = run_stages(data, run_id, client, seeded=True)
+    summary, report = run_stages(data, run_id, client, seeded=True, funnel=run_funnel(run_dir))
     info = {
         "rescored_at": now.isoformat(),
         "tool_version": __version__,
@@ -484,17 +531,47 @@ def rescore_run(
 
 
 def _resume_from(run_dir: pathlib.Path) -> int | None:
-    """The first stage whose output is missing (or, for Stage 2, hit network failures)."""
+    """The first stage whose output is missing (or, for Stage 2, hit network failures). A run
+    whose Stage 4 hasn't run starts again from Stage 1 when its Stage 1 had no intel
+    (`triage.json`: written before decision 0029; Stage 4 no longer runs the intel rules, so
+    resuming it at Stage 3 or 4 would lose their findings) or no funnel (`_before_funnel`), so
+    a run never continues under mixed semantics."""
     static = run_dir / "static.jsonl"
     if not static.exists() or _static_needs_retry(static):
         return 1
+    correlated = (run_dir / "correlate.jsonl").exists()
+    if not correlated and (not (run_dir / TRIAGE_INFO).exists() or _before_funnel(run_dir)):
+        return 1
     if not (run_dir / "ast.jsonl").exists():
         return 3
-    if not (run_dir / "correlate.jsonl").exists():
+    if not correlated:
         return 4
     if not _report_complete(run_dir / REPORT_DIR):
         return REPORT_ONLY
     return None
+
+
+def _before_funnel(run_dir: pathlib.Path) -> bool:
+    """Whether Stage 1's decisions have no gate code (`triage.jsonl` written before decision
+    0030): its first line tells, since one Stage 1 run writes them all. A run with no versions
+    has nothing to mix."""
+    with (run_dir / "triage.jsonl").open("rb") as handle:
+        first = next((line for line in handle if line.strip()), None)
+    if first is None:
+        return False
+    decisions = Candidate.model_validate_json(first).history
+    return not decisions or decisions[-1].code is None
+
+
+def run_funnel(run_dir: pathlib.Path) -> FunnelMode:
+    """The funnel mode a run's Stage 4 recorded (`correlate.json`), so a re-score keeps it;
+    `shadow` for a run from before the funnel, whose Stage 4 read every version."""
+    try:
+        info = json.loads((run_dir / CORRELATE_INFO).read_bytes())
+    except OSError, ValueError:
+        return "shadow"
+    funnel = info.get("funnel") if isinstance(info, dict) else None
+    return "enforce" if isinstance(funnel, dict) and funnel.get("mode") == "enforce" else "shadow"
 
 
 def _static_needs_retry(path: pathlib.Path) -> bool:
@@ -674,9 +751,9 @@ def _live_eval(data: DataDir, now: datetime) -> str:
     report, line, _ = run_live_eval(LiveSources(data.root, live), built_at=now)
     state = data.root / "state" / LIVE_STATE
     atomic_write(state, json.dumps({"last": now.isoformat()}).encode() + b"\n")
-    headline = report.windows["all"].matrices["behaviour"]
+    headline = report.windows["all"].matrices[HEADLINE]
     return (
-        f"labels {line.label_set}: {headline.tp} of {headline.tp + headline.fn} flag-worthy "
+        f"labels {line.label_set}: {headline.tp} of {headline.tp + headline.fn} malicious "
         f"reported, {headline.fp} reported benign ({line.newly_labeled} newly labeled, "
         f"{line.newly_reported} of them reported); {len(written)} ledgers, {len(samples)} "
         f"samples drawn, {line.sample_unreviewed} sampled versions to review "

@@ -53,6 +53,15 @@ from kitsunox.rules.static import (
     HardcodedIp,
     ShellStartup,
 )
+from kitsunox.stages.funnel import (
+    TEST_SALT,
+    CodeDiff,
+    CodeFacts,
+    code_diff,
+    code_facts,
+    gate2_diff,
+    recorded,
+)
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.triage import at_least
 from kitsunox.util.archive import KeepPolicy
@@ -413,31 +422,50 @@ def content_matches(
     return [_demoted(m, item.path, before, note, manifest, loaded) for m in matches]
 
 
-def _npm_loaded(tree: Tree) -> frozenset[str]:
+def _npm_loaded(tree: Tree, install: Mapping[str, bytes] | None) -> frozenset[str]:
     from kitsunox.ecosystems.npm.entry import load_sources
     from kitsunox.ecosystems.npm.install import install_sources
 
-    return frozenset(install_sources(tree)) | frozenset(load_sources(tree))
+    sources = install_sources(tree) if install is None else install
+    return frozenset(sources) | frozenset(load_sources(tree))
 
 
-LOADED_BY_ECOSYSTEM: Final[dict[str, Callable[[Tree], frozenset[str]]]] = {"npm": _npm_loaded}
+def _npm_install(tree: Tree) -> Mapping[str, bytes]:
+    from kitsunox.ecosystems.npm.install import install_sources
+
+    return install_sources(tree)
+
+
+LOADED_BY_ECOSYSTEM: Final[
+    dict[str, Callable[[Tree, Mapping[str, bytes] | None], frozenset[str]]]
+] = {"npm": _npm_loaded}
+# What a tree's install runs (npm: `install_sources`), worked out once per version for gate 2
+# (`funnel.code_facts`) and `LoadedFiles`. Gate 2 is npm's: a version of an ecosystem without
+# an entry here gets no gate-2 code.
+INSTALL_BY_ECOSYSTEM: Final[dict[str, Callable[[Tree], Mapping[str, bytes]]]] = {
+    "npm": _npm_install
+}
 
 
 class LoadedFiles(Container[str]):
     """The files a version's install hooks and entry points load, in its ecosystem's terms
     (npm: `install_sources` and `load_sources`), worked out on the first question: only a
     MEDIUM or higher match in a documentation or test path asks. An ecosystem with no such
-    function loads nothing Stage 2 knows of."""
+    function loads nothing Stage 2 knows of. `install`: what the tree's install runs, when the
+    caller has worked it out already (gate 2 does, for every version)."""
 
-    def __init__(self, ecosystem: str, tree: Tree) -> None:
+    def __init__(
+        self, ecosystem: str, tree: Tree, install: Mapping[str, bytes] | None = None
+    ) -> None:
         self.ecosystem = ecosystem
         self.tree = tree
+        self.install = install
         self._paths: frozenset[str] | None = None
 
     def __contains__(self, path: object) -> bool:
         if self._paths is None:
             loaded = LOADED_BY_ECOSYSTEM.get(self.ecosystem)
-            self._paths = loaded(self.tree) if loaded is not None else frozenset()
+            self._paths = loaded(self.tree, self.install) if loaded is not None else frozenset()
         return path in self._paths
 
 
@@ -464,6 +492,7 @@ def analyse_batch(
     *,
     artifact_rules: Sequence[ArtifactRule] = (),
     threshold: Severity = DEFAULT_THRESHOLD,
+    salt: bytes = TEST_SALT,
 ) -> PackageBatch:
     """Run Stage 2 on a batch. `trees` gives a version's extracted files (fetching as needed).
     File rules see each new content once; `artifact_rules` see each version's metadata and
@@ -480,7 +509,14 @@ def analyse_batch(
     build) or kept any other match of the version before it got the match MEDIUM again, where
     the evaluation (one version against its own previous release) gets it LOW
     (`docs/proposals/precision-round9-S.md`, S2). When the previous release's files are
-    unavailable, the base is used, as before, and the reason says so."""
+    unavailable, the base is used, as before, and the reason says so.
+
+    Gate 2 (`funnel.gate2_diff`, decision 0030) then decides each version, over its Stage 1-2
+    findings and its files against its `change.previous`'s (the base Stage 3 diffs against,
+    not the batch's base): `forwarded` is the gate's, `flagged` says whether Stage 2's own
+    findings reached `threshold`. Each tree's `CodeFacts` are worked out once, and only a
+    small `CodeDiff` is kept per version until the findings are known. `salt`: the audit
+    draw's."""
     # A base read partially is no base for a batch with a version read whole (`partial_base`).
     whole = next(
         (
@@ -506,28 +542,42 @@ def analyse_batch(
     base_tree = None if isinstance(base, Unavailable) else base
     base_files = BaseFiles(base_tree)
     # The files the version being read is compared with (its own previous release's), and the
-    # last version read: usually the next one's previous release.
+    # last version read (with its gate-2 facts): usually the next one's previous release.
     compared = [base_files]
-    last: list[tuple[str, Tree]] = []
+    last: list[tuple[str, Tree, CodeFacts | None]] = []
+    # Gate 2: each version's files against its previous release's (`funnel.CodeDiff`).
+    diffs: dict[str, CodeDiff] = {}
+    base_facts: list[CodeFacts | Unavailable | None] = []
 
-    def own_previous(candidate: Candidate) -> BaseFiles:
+    def batch_base(ecosystem: str) -> CodeFacts | Unavailable | None:
+        if not base_facts:
+            if base_tree is not None:
+                base_facts.append(_facts(base_tree, ecosystem)[0])
+            else:
+                base_facts.append(base if isinstance(base, Unavailable) else None)
+        return base_facts[0]
+
+    def own_previous(candidate: Candidate) -> tuple[BaseFiles, CodeFacts | Unavailable | None]:
+        """The files Stage 2 compares the version's matches with (the batch's base when its
+        previous release's are unavailable), and gate 2's view of the previous release."""
         previous = candidate.change.previous
-        if previous is None or (
-            batch.base is not None and previous.ref.version == batch.base.ref.version
-        ):
-            return base_files
+        ecosystem = candidate.change.new.ref.ecosystem
+        if previous is None:
+            return base_files, None
+        if batch.base is not None and previous.ref.version == batch.base.ref.version:
+            return base_files, batch_base(ecosystem)
         if (
             last
             and last[0][0] == previous.ref.version
             and not partial_base(trees, candidate.change.new, previous)
         ):
-            return BaseFiles(last[0][1])
+            return BaseFiles(last[0][1]), last[0][2]
         tree = diff_base(trees, candidate.change.new, previous)
         if isinstance(tree, Unavailable):
             note = f"; previous {previous.ref.version} {_unavailable(tree)}"
             previous_notes[candidate.change.new.ref.version] = note
-            return base_files
-        return BaseFiles(tree)
+            return base_files, tree
+        return BaseFiles(tree), _facts(tree, ecosystem)[0]
 
     def versions() -> Iterator[tuple[str, Tree]]:
         for candidate in batch.versions:
@@ -542,9 +592,12 @@ def analyse_batch(
             )
             if omitted := omitted_files(tree):
                 partial_notes[version] = f"{PARTIAL_NOTE}{partial_summary(omitted)}"
-            loaded[version] = LoadedFiles(snapshot.ref.ecosystem, tree)
-            compared[0] = own_previous(candidate)
-            last[:] = [(version, tree)]
+            facts, install = _facts(tree, snapshot.ref.ecosystem)
+            loaded[version] = LoadedFiles(snapshot.ref.ecosystem, tree, install)
+            compared[0], previous = own_previous(candidate)
+            if facts is not None:
+                diffs[version] = code_diff(candidate, facts, previous)
+            last[:] = [(version, tree, facts)]
             yield version, tree
 
     found: dict[str, list[tuple[str, FileMatch]]] = {}
@@ -564,16 +617,25 @@ def analyse_batch(
         else:
             reason = f"rules: {', '.join(flagged)}" if flagged else "no signal"
         note = partial_notes.get(version, "") + base_note + previous_notes.get(version, "")
-        decision = StageDecision(stage=STAGE_ID, forwarded=bool(flagged), reason=reason + note)
-        updated.append(
-            candidate.model_copy(
-                update={
-                    "findings": candidate.findings + findings,
-                    "history": (*candidate.history, decision),
-                }
-            )
+        decision = StageDecision(
+            stage=STAGE_ID, forwarded=bool(flagged), reason=reason + note, flagged=bool(flagged)
         )
+        read = candidate.model_copy(update={"findings": candidate.findings + findings})
+        diff: CodeDiff | Unavailable | None = missing.get(version, diffs.get(version))
+        if diff is not None:  # None: an ecosystem without gate 2 (`INSTALL_BY_ECOSYSTEM`)
+            decision = recorded(decision, gate2_diff(read, diff), read, salt)
+        updated.append(read.model_copy(update={"history": (*candidate.history, decision)}))
     return batch.model_copy(update={"versions": tuple(updated)})
+
+
+def _facts(tree: Tree, ecosystem: str) -> tuple[CodeFacts | None, Mapping[str, bytes] | None]:
+    """Gate 2's facts of a tree (`funnel.code_facts`) and what its install runs, worked out
+    once; (None, None) for an ecosystem gate 2 doesn't know."""
+    install_of = INSTALL_BY_ECOSYSTEM.get(ecosystem)
+    if install_of is None:
+        return None, None
+    install = install_of(tree)
+    return code_facts(tree, install), install
 
 
 def _unavailable(missing: Unavailable) -> str:
@@ -776,20 +838,30 @@ def static_run(
     *,
     workers: int = 8,
     artifact_rules: Sequence[ArtifactRule] = (),
+    finish: Callable[[], None] | None = None,
+    salt: bytes = TEST_SALT,
 ) -> tuple[PackageBatch, ...]:
     """Stage 2 over a triaged run: reads `batches.jsonl`, writes `static.jsonl` (the same
     batches in the same order, each version with Stage 2 findings and decision). `files` must
-    be thread-safe."""
+    be thread-safe. `finish` runs once every version is analysed, before `static.jsonl` is
+    written (atomically, `write_jsonl`): the caller saves its request snapshot there, so a
+    run that has `static.jsonl` has the snapshot too. `salt`: gate 2's audit draw's."""
     lines = (run_dir / "batches.jsonl").read_bytes().splitlines()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         batches = tuple(
             pool.map(
                 lambda line: analyse_batch(
-                    PackageBatch.load_json(line), files, cache, artifact_rules=artifact_rules
+                    PackageBatch.load_json(line),
+                    files,
+                    cache,
+                    artifact_rules=artifact_rules,
+                    salt=salt,
                 ),
                 [line for line in lines if line.strip()],
             )
         )
+    if finish is not None:
+        finish()
     write_jsonl(run_dir / "static.jsonl", batches)
     return batches
 
@@ -805,7 +877,8 @@ def record_static(
 ) -> tuple[PackageBatch, ...]:
     """Stage 2 on a recorded, triaged run, fetching live. Tarballs go into the data directory's
     blob store (immutable, so a tarball already fetched is not fetched again), and the requests
-    are recorded in `static-snapshot.json` next to the run. A `seed` (the run's own earlier
+    are recorded in `static-snapshot.json` next to the run (before `static.jsonl` is
+    written). A `seed` (the run's own earlier
     snapshot, when re-scoring) serves what it holds as recorded and keeps it. The caller holds
     `DataDir.lock()`."""
     run_dir = data.run_dir(run_id)
@@ -827,11 +900,12 @@ def record_static(
             cache,
             workers=workers,
             artifact_rules=ARTIFACT_RULES_BY_ECOSYSTEM.get(ecosystem.name, ()),
+            finish=lambda: snapshot.save(run_dir / STATIC_SNAPSHOT),
+            salt=data.audit_salt(),
         )
     finally:
         cache.close()
         fetcher.close()
-    snapshot.save(run_dir / STATIC_SNAPSHOT)
     return batches
 
 

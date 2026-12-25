@@ -744,6 +744,10 @@ def test_triage_forward_policy() -> None:
     hook = change(snap("2", {"scripts": {"preinstall": "x"}}), snap("1"))
     decision = triage(hook, CTX).history[-1]
     assert decision.forwarded and decision.reason == "rules: npm.install-hook"
+    assert decision.flagged and decision.is_flagged()
+    # Forwarded without a flag: a route is not a Stage 1 flag.
+    watched = triage(change(snap("2"), snap("1"), watched=True), CTX).history[-1]
+    assert watched.forwarded and watched.flagged is False and not watched.is_flagged()
     low_only = change(
         snap("2", size=BIG, maintainers=("a", "b")), snap("1", size=BIG, maintainers=("a",))
     )

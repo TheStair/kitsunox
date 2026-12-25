@@ -20,11 +20,11 @@ from kitsunox.core.models import (
     StageDecision,
     VersionSnapshot,
 )
+from kitsunox.core.scoring import GENERIC_LOW, GENERIC_LOW_CAP
 from kitsunox.stages import correlate as correlate_module
 from kitsunox.stages.correlate import (
     BUDGET_UNCOMPARED,
     CORRELATE_INFO,
-    LOW_CAP,
     NETWORK_UNCOMPARED,
     OUTAGE_MIN,
     STAGE_VERSION,
@@ -36,6 +36,7 @@ from kitsunox.stages.correlate import (
     repo_network_failures,
     repo_over_budget,
     score,
+    wants_repo,
 )
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.repo import NetworkRequests, RepoComparison
@@ -73,16 +74,21 @@ def test_score_counts_each_rule_once_and_ignores_info() -> None:
     assert score(found) == 3.0
 
 
-def test_low_rules_together_count_at_most_the_cap() -> None:
+def test_generic_low_rules_together_count_at_most_the_cap() -> None:
     """Six routine LOW regexes of a large release no longer reach the report score alone."""
-    lows = [finding(f"static.{i}", Severity.LOW, 1.0) for i in range(6)]
-    assert score(lows) == LOW_CAP
+    lows = [finding(rule, Severity.LOW, 1.0) for rule in sorted(GENERIC_LOW)[:6]]
+    assert score(lows) == GENERIC_LOW_CAP
     assert not decide(lows).forwarded
     # A rule with any finding above LOW is outside the cap, at its largest weight.
     mixed = [*lows, finding("x", Severity.LOW, 1.0), finding("x", Severity.MEDIUM, 3.0)]
-    assert score(mixed) == 3.0 + LOW_CAP
+    assert score(mixed) == 3.0 + GENERIC_LOW_CAP
     weak = finding("npm.publish-method.downgrade", Severity.MEDIUM, 3.0)
     assert decide([weak, *lows]).forwarded  # a weak MEDIUM with three LOWs still reaches 6
+    # Other LOW-only rules are outside the cap (stage version 29, decision 0028).
+    others = [finding(f"npm.r{i}", Severity.LOW, 1.0) for i in range(6)]
+    assert score(others) == 6.0
+    assert decide(others).forwarded
+    assert decide(others).reason == "score 6 >= 6"
 
 
 def test_report_on_severity_or_score() -> None:
@@ -92,6 +98,8 @@ def test_report_on_severity_or_score() -> None:
     assert decision.forwarded and decision.reason == "score 3 >= 3"
     medium = decide([finding("m", Severity.MEDIUM, 0.5)], report_score=3)
     assert medium.forwarded and medium.reason == "score 0.5; medium: m"
+    # Stage 4's `flagged` is its report decision, like `forwarded`.
+    assert (medium.flagged, decide([finding("a", Severity.LOW, 1.0)]).flagged) == (True, False)
 
 
 def test_an_unwatched_downgrade_alone_is_not_reported() -> None:
@@ -112,13 +120,15 @@ def test_a_watched_downgrade_without_a_cosignal_alone_is_not_reported() -> None:
 
 def test_the_axios_shape_is_still_reported() -> None:
     """`axios@1.14.1` as `vm-day1` scores it (unwatched): the downgrade keeps MEDIUM 3 because
-    a dependency was added, and the LOWs reach the cap: 3 + 3 = 6, exactly the bar."""
+    a dependency was added, and the metadata LOWs add 4 (3 under the old cap on every LOW-only
+    rule, exactly the bar)."""
     findings = [
         finding("npm.publish-method.downgrade", Severity.MEDIUM, 3.0),
         finding("npm.dependency.added", Severity.LOW, 1.0),
         finding("npm.provenance.githead-dropped", Severity.LOW, 2.0),
         finding("npm.dependency.name-embeds-popular", Severity.LOW, 1.0),
     ]
+    assert score(findings) == 7.0
     assert decide(findings).forwarded
 
 
@@ -346,10 +356,81 @@ def test_run_streams_in_order_across_write_windows(
     out.close()
 
 
+class Interrupt:
+    """Stops the tick (as a kill would) at the version after its first `after`."""
+
+    id = "stop"
+    version = 1
+
+    def __init__(self, after: int) -> None:
+        self.left = after
+
+    def evaluate_candidate(self, c: Candidate, ctx: CorrelationContext) -> Sequence[Finding]:
+        self.left -= 1
+        if self.left < 0:
+            raise KeyboardInterrupt
+        return []
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_run_output_appears_only_once_stage4_is_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier: bool
+) -> None:
+    """`correlate.jsonl` is streamed to a temp file and renamed last, after `correlate.json`
+    and `finish`: `collect` takes a run that has it as finished with Stage 4."""
+    write_jsonl(tmp_path / "triage.jsonl", [candidate(f"1.0.{i}") for i in range(4)])
+    (tmp_path / "ast.jsonl").write_bytes(b"")
+    output, tmp = tmp_path / "correlate.jsonl", tmp_path / "correlate.jsonl.tmp"
+    old = b"an earlier attempt's output\n"
+    if earlier:
+        output.write_bytes(old)
+    monkeypatch.setattr(correlate_module, "WRITE_WINDOW", 1)  # lines reach the temp file early
+    with pytest.raises(KeyboardInterrupt):
+        correlate_run(tmp_path, CTX, [Interrupt(2)], workers=1)
+    assert (output.read_bytes() if output.exists() else None) == (old if earlier else None)
+    assert not tmp.exists() and not (tmp_path / CORRELATE_INFO).exists()
+
+    seen: list[tuple[bool, bool, bool]] = []
+
+    def finish() -> None:
+        info = tmp_path / CORRELATE_INFO
+        seen.append((output.exists() and output.read_bytes() != old, tmp.exists(), info.exists()))
+
+    out = correlate_run(tmp_path, CTX, [Echo("x")], workers=1, finish=finish)
+    assert seen == [(False, True, True)]  # complete in the temp file, not yet in place
+    assert len(out) == 4 and not tmp.exists()
+    out.close()
+
+
 def flagged(name: str) -> Candidate:
     """A version Stage 2 flagged, so Stage 4 compares it with its repository."""
     decision = StageDecision(stage="static", forwarded=True, reason="rules: s2")
     return candidate("1.0.1", name=name).model_copy(update={"history": (decision,)})
+
+
+def test_wants_repo_reads_each_stage_s_own_flag() -> None:
+    """A stage's `flagged`, not `forwarded` (from the funnel on, "passed this stage's
+    gate"); decisions written before `flagged` read as before: Stage 1's routes are no flag."""
+
+    def with_history(*history: StageDecision) -> Candidate:
+        return candidate("1.0.1", name="kx").model_copy(update={"history": history})
+
+    assert wants_repo(flagged("x"))  # legacy: Stage 2 forwarded on its rules
+    assert not wants_repo(
+        with_history(StageDecision(stage="triage", forwarded=True, reason="new package"))
+    )
+    assert wants_repo(
+        with_history(StageDecision(stage="triage", forwarded=True, reason="rules: npm.x"))
+    )
+    gate_passed = StageDecision(
+        stage="static", forwarded=True, reason="no signal", flagged=False, code="g2:pass:no-base"
+    )
+    assert not wants_repo(with_history(gate_passed))
+    assert wants_repo(
+        with_history(
+            gate_passed, StageDecision(stage="ast", forwarded=True, reason="r", flagged=True)
+        )
+    )
 
 
 class FlakyRepo:
@@ -567,3 +648,28 @@ def test_release_files_failing_on_the_network_are_left_to_stage_2(tmp_path: Path
     network = json.loads((tmp_path / CORRELATE_INFO).read_text())["repo_network"]
     assert network["first_pass"] == 1 and network["still_failing"] == 1
     assert network["package_files_network"] == 1
+
+
+def test_compare_outcome_is_structured() -> None:
+    from kitsunox.stages.correlate import compare_outcome
+    from kitsunox.stages.review import PARTIAL_NOT_COMPARED
+
+    assert compare_outcome(None, False) is None  # not wanted
+    assert compare_outcome(None, True) == "over-budget"
+    assert compare_outcome(RepoComparison(code_files=3, identical=3), False) == "ok"
+    assert compare_outcome(RepoComparison(unavailable="x", transient=True), False) == "network"
+    assert compare_outcome(RepoComparison(unavailable="y", files_transient=True), False) == (
+        "network"
+    )
+    for reason, slug in [
+        ("no GitHub repository", "no-github-repository"),
+        ("repository o/r not found", "repository-not-found"),
+        ("no commit or tag for this version", "no-commit"),
+        ("archive: too large", "archive"),
+        ("the repository has no manifest for this package", "no-manifest"),
+        ("directory 'pkg' is empty", "empty-directory"),
+        (PARTIAL_NOT_COMPARED, "partial-read"),
+        ("package files no artifact", "package-files"),
+        ("something new", "other"),
+    ]:
+        assert compare_outcome(RepoComparison(unavailable=reason), False) == f"none:{slug}"

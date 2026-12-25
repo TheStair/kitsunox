@@ -9,6 +9,7 @@ worker threads fetched it.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from compression import zstd
 from concurrent.futures import ThreadPoolExecutor
@@ -17,12 +18,15 @@ from pathlib import Path
 from typing import Protocol
 
 from pydantic import ValidationError
+from pydantic_core import PydanticSerializationError
 
 from kitsunox.core.interfaces import DIFF_BASE, ChangeStub, Ecosystem, PackageChanges
 from kitsunox.core.models import Change, Persisted, Popularity, Record, Window
 from kitsunox.core.watchlist import WEEKLY_CUTOFF, Watchlist
 from kitsunox.util.disk import DiskSpaceError
+from kitsunox.util.files import atomic_output
 from kitsunox.util.http import FetchError, TransientFetchError
+from kitsunox.util.text import scrub_tree
 
 STAGE_ID = "ingest"
 
@@ -199,12 +203,32 @@ def _with_popularity(
 
 
 def write_jsonl(path: Path, records: Iterable[Record]) -> None:
-    """One JSON object per line, in the given order. Byte-stable for identical records."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """One JSON object per line, in the given order. Byte-stable for identical records.
+    Atomic (`atomic_output`): streamed to `<name>.tmp`, synced and renamed, so `path` is
+    either the whole output or what it was before (a tick killed mid-write used to leave a
+    truncated stage output that the next tick's resume took as finished)."""
+    with atomic_output(path) as tmp:
+        dump_jsonl(tmp, records)
+
+
+def dump_jsonl(path: Path, records: Iterable[Record]) -> None:
+    """`write_jsonl` in place, not atomic: for a temp file a caller renames into place itself
+    once it is complete (`atomic_output`)."""
     with path.open("w", encoding="utf-8", newline="\n") as handle:
         for record in records:
-            handle.write(record.model_dump_json())
+            handle.write(record_json(record))
             handle.write("\n")
+
+
+def record_json(record: Record) -> str:
+    """`record` as one line of JSON. A record holding a lone surrogate (untrusted text that
+    slipped past `scrub_surrogates` where it entered) is written with it escaped as text, never
+    failing the whole stage output (a run's Stage 2 failed on one such tar name, 2026-12-21)."""
+    try:
+        return record.model_dump_json()
+    except PydanticSerializationError:
+        dumped = scrub_tree(record.model_dump(mode="json"))
+        return json.dumps(dumped, ensure_ascii=False, separators=(",", ":"))
 
 
 def changes_file(run_dir: Path) -> Path:

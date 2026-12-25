@@ -345,3 +345,13 @@ and matched every version they matched (16 of 16 corpus and verdict tarballs, 2 
 live tarballs, 1 of 1 in `vm-day1`), so they were retired rather than relabelled (signatures v3,
 `rules/signatures.py` `RETIRED`; [static.md](../stages/static.md)). No fork reported before
 stops being reported; its severity drops from HIGH to MEDIUM.
+
+## Addendum 2026-12-17: `unwanted` removed (decision 0031)
+
+The owner's step 3 plan removes the `unwanted` category: the pipeline is judged by false
+negatives and false positives on malware. A verdict is now `malicious`, `benign` or
+`unverified` (with its reason), and the rulings above that say "unwanted" now read **benign**
+for new verdicts, unless the malicious criteria apply. `unwanted` records already in a log
+still load and count as benign everywhere but live evaluation's secondary `behaviour` matrix.
+See [0031](0031-unwanted-removed.md); this supersedes the "four categories" addendum where it
+creates `unwanted`. The text above is kept as written.

@@ -18,6 +18,7 @@ from kitsunox.core.retention import DEFAULT_RETENTION, RetentionPolicy
 from kitsunox.core.run import DataDir, IngestRequest, PopularityMode, record_ingest
 from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REPLICATE_URL, NpmEcosystem
 from kitsunox.notify import Message, Tick, TickRecord, append_tick, read_ticks
+from kitsunox.stages.review import run_correlate_stage
 from kitsunox.util.disk import GIB, DiskSpaceError
 
 runner = CliRunner()
@@ -222,7 +223,10 @@ def test_triage_writes_candidates(tmp_path: Path, router: Router) -> None:
     result = runner.invoke(app, ["triage", run_id, "--data-dir", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert result.stdout.startswith("0 changes, 0 forwarded")
-    assert (DataDir(tmp_path).run_dir(run_id) / "triage.jsonl").exists()
+    run_dir = DataDir(tmp_path).run_dir(run_id)
+    # Stage 1's intel records what it used and its lookups (decision 0029).
+    for name in ("triage.jsonl", "triage.json", "triage-snapshot.json"):
+        assert (run_dir / name).exists(), name
 
 
 def test_static_needs_triage_first(tmp_path: Path, router: Router) -> None:
@@ -251,6 +255,20 @@ def test_ast_needs_static_first(tmp_path: Path, router: Router) -> None:
     result = runner.invoke(app, ["report", run_id, "--data-dir", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert result.stdout.startswith("0 versions, 0 to review")
+
+
+def test_correlate_refuses_a_run_whose_stage1_had_no_intel(tmp_path: Path, router: Router) -> None:
+    """Decision 0029: Stage 4 no longer runs the intel rules, so a run whose Stage 1 ran before
+    them (no `triage.json`) would lose their findings."""
+    run_id = recorded_run(tmp_path, router)
+    for stage in ("triage", "static", "ast"):
+        assert runner.invoke(app, [stage, run_id, "--data-dir", str(tmp_path)]).exit_code == 0
+    run_dir = DataDir(tmp_path).run_dir(run_id)
+    (run_dir / "triage.json").unlink()
+    result = runner.invoke(app, ["correlate", run_id, "--data-dir", str(tmp_path)])
+    assert result.exit_code == 2 and "without its intel rules" in result.output
+    with pytest.raises(ValueError, match="without its intel rules"):
+        run_correlate_stage(DataDir(tmp_path), run_id)
 
 
 def test_report_daily_prints_one_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -536,31 +554,27 @@ def test_verdict_records_from_the_shell_and_verdicts_lists_them(tmp_path: Path) 
     assert result.exit_code == 0, result.output
     assert result.stdout.strip() == "evil-pkg@1.0.3: malicious (by claude)"
     listed = runner.invoke(app, ["verdicts", *args])
-    assert listed.stdout.splitlines()[0] == "1 malicious, 0 unwanted, 0 benign, 0 unverified"
+    assert listed.stdout.splitlines()[0] == "1 malicious, 0 benign, 0 unverified"
     assert "evil-pkg@1.0.3 (claude," in listed.stdout and listed.stdout.rstrip().endswith(": exfil")
     probe = runner.invoke(app, ["verdict", run_id, "1", "malicious", "--probe", *args])
     assert probe.stdout.strip() == "evil-pkg@1.0.3: malicious [probe] (by owner)"
     listed = runner.invoke(app, ["verdicts", *args])
-    assert listed.stdout.splitlines()[0] == (
-        "1 malicious (probes: 1), 0 unwanted, 0 benign, 0 unverified"
-    )
+    assert listed.stdout.splitlines()[0] == ("1 malicious (probes: 1), 0 benign, 0 unverified")
     assert "evil-pkg@1.0.3 [probe] (owner," in listed.stdout
     grey = runner.invoke(app, ["verdict", run_id, "1", "unverified", "--reason", "remote", *args])
     assert grey.stdout.strip() == "evil-pkg@1.0.3: unverified (remote payload) (by owner)"
     listed = runner.invoke(app, ["verdicts", "unverified", *args])
-    assert listed.stdout.splitlines()[0] == (
-        "0 malicious, 0 unwanted, 0 benign, 1 unverified (remote 1)"
-    )
+    assert listed.stdout.splitlines()[0] == ("0 malicious, 0 benign, 1 unverified (remote 1)")
     assert "evil-pkg@1.0.3 [remote] (owner," in listed.stdout
-    pua = runner.invoke(app, ["verdict", run_id, "1", "unwanted", "--probe", *args])
-    assert pua.stdout.strip() == "evil-pkg@1.0.3: unwanted [probe] (by owner)"
+    probed = runner.invoke(app, ["verdict", run_id, "1", "benign", "--probe", *args])
+    assert probed.stdout.strip() == "evil-pkg@1.0.3: benign [probe] (by owner)"
     # --expect guards against ranks that moved when the report was rebuilt
     wrong = runner.invoke(app, ["verdict", run_id, "1", "benign", "--expect", "x@1", *args])
     assert wrong.exit_code == 2
     assert "entry 1 of run 20261029T210500Z-npm is evil-pkg@1.0.3; x@1 isn't in it" in (
         wrong.output
     )
-    right = ["verdict", run_id, "1", "unwanted", "--expect", "evil-pkg@1.0.3", *args]
+    right = ["verdict", run_id, "1", "benign", "--expect", "evil-pkg@1.0.3", *args]
     assert runner.invoke(app, right).exit_code == 0
     for bad in (
         ["verdict", run_id, "1", "reopened", "--probe", *args],
@@ -569,12 +583,31 @@ def test_verdict_records_from_the_shell_and_verdicts_lists_them(tmp_path: Path) 
         ["verdict", "20261029T000000Z-npm", "1", "benign", *args],
         ["verdict", run_id, "1", "benign", "--by", "Bad Name", *args],
         ["verdict", run_id, "1", "inconclusive", *args],  # no longer recorded
+        ["verdict", run_id, "1", "unwanted", *args],  # retired (decision 0031)
         ["verdict", run_id, "1", "unverified", *args],  # needs --reason
         ["verdict", run_id, "1", "unverified", "--reason", "lost", *args],
         ["verdict", run_id, "1", "malicious", "--reason", "gone", *args],
         ["verdict", run_id, "1", "reopened", "--reason", "gone", *args],
     ):
         assert runner.invoke(app, bad).exit_code == 2, bad
+
+
+def test_verdicts_lists_a_legacy_unwanted_record_as_benign(tmp_path: Path) -> None:
+    from conftest import make_report, report_entry
+    from kitsunox.core.models import Severity
+    from kitsunox.reporting.verdicts import append_verdict, verdict_record
+
+    report = make_report(
+        "20261029T210500Z-npm", report_entry(1, "pua", "1.0.0", 7, Severity.MEDIUM)
+    )
+    at = datetime(2026, 11, 1, tzinfo=UTC)
+    legacy = verdict_record(report, report.entries[0], "benign", by="claude", at=at)
+    append_verdict(tmp_path, legacy.model_copy(update={"verdict": "unwanted"}))
+    args = ["--data-dir", str(tmp_path)]
+    listed = runner.invoke(app, ["verdicts", *args])
+    assert listed.stdout.splitlines()[0] == "0 malicious, 1 benign, 0 unverified"
+    assert "benign       pua@1.0.0 [legacy unwanted] (claude," in listed.stdout
+    assert "pua@1.0.0" in runner.invoke(app, ["verdicts", "benign", *args]).stdout
 
 
 def test_takedowns_scans_new_runs_and_lists_what_it_keeps(tmp_path: Path) -> None:

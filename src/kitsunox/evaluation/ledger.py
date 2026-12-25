@@ -11,8 +11,18 @@ so each finished run is boiled down once to a compact ledger that is kept for go
   only for a secondary recall figure. Rewritten when the run is re-scored again.
 
 The first line is a `LedgerHeader` (the run, which rule versions scored it, and the SHA-256 of
-every input file); then one `LedgerRow` per version that entered Stage 4, in Stage 4's order.
-Rows leave out fields at their defaults, so a quiet version is ~150 bytes before compression.
+every input file); then one `LedgerRow` per triaged version, in Stage 4's order (`population`:
+before the funnel every triaged version entered Stage 4, and in enforce mode `correlate.jsonl`
+still keeps one line per triaged version). Rows leave out fields at their defaults, so a quiet
+version is ~150 bytes before compression.
+
+Since step 3's funnel (decision 0030, W6) a row also says how the funnel treated the version:
+the gate that drops it (`exit`, `exit_code`, `stratum`), how enforce mode would let it into
+Stage 4 (`entered`), the audit draw (`audit_pi`, `audit_selected`), how enforce mode would reach
+its report (`via`) and the repository comparison (`compare`, `would_compare`); the header
+carries the gates' fingerprint and what enforce mode would have cost the run (`FunnelCost`). A
+ledger written before the funnel has none of these: every version entered Stage 4, which was
+true.
 
 Everything is read one line at a time (`correlate.jsonl` is never loaded whole), and the
 ledger is a pure function of the run's files: the same files give the same bytes. Package
@@ -24,17 +34,27 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from compression import zstd
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, cast, get_args
 
 from pydantic import Field
 
 from kitsunox import __version__
-from kitsunox.core.models import Candidate, Persisted, Record, Severity, VersionSnapshot
+from kitsunox.core.models import (
+    Candidate,
+    Entered,
+    Persisted,
+    Record,
+    Severity,
+    StageDecision,
+    VersionSnapshot,
+    Via,
+)
 from kitsunox.core.rules import rules_fingerprint
 from kitsunox.core.run import (
     CAPTURE_SNAPSHOT,
@@ -44,10 +64,18 @@ from kitsunox.core.run import (
     RunManifest,
 )
 from kitsunox.ecosystems.npm.packument import is_registry_placeholder
+from kitsunox.ecosystems.npm.rules.correlate import INTEL_RULES
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts
 from kitsunox.rules.static import RULES as STATIC_RULES
 from kitsunox.stages.code import CODE_RULES
 from kitsunox.stages.correlate import STAGE_VERSION
+from kitsunox.stages.funnel import (
+    AUDIT_RATES,
+    Gate,
+    GateDecision,
+    route_code,
+    stage4_exit,
+)
 from kitsunox.stages.review import CORRELATION_RULES
 from kitsunox.stages.static import ARTIFACT_RULES_BY_ECOSYSTEM
 from kitsunox.stages.triage import RULES_BY_ECOSYSTEM
@@ -66,13 +94,20 @@ UNFINISHED_AFTER: Final = timedelta(hours=48)
 SCORE: Final = re.compile(r"score (-?\d+(?:\.\d+)?)")
 
 Variant = Literal["tick", "rescored"]
-# Stage 1's forward route, from its decision reason (`stages/triage.py`).
+# Stage 1's forward route, from gate 1's code (`stages/funnel.py`) or the decision reason
+# (`stages/triage.py`).
 Route = Literal[
     "rules", "watched", "new", "hook", "grown", "size-unknown", "small", "none", "other"
 ]
 # Stages 2 and 3: never read, read without files (size cap, fetch error), read and clear,
 # read and flagged.
 Read = Literal["unread", "no-files", "clear", "flagged"]
+# Where the funnel stops a version: the gate that drops it, or `no-files` (it exited at gate 2
+# without files: an operational loss, not a gate's).
+Exit = Literal["g1", "g2", "g3", "no-files"]
+# What a ledger's rows are: `triaged`, every triaged version (since W6); `stage4`, written
+# before the field: every version that entered Stage 4, which before the funnel was the same.
+Population = Literal["stage4", "triaged"]
 
 PLACEHOLDER: Final[dict[str, Callable[[VersionSnapshot], bool]]] = {"npm": is_registry_placeholder}
 
@@ -82,6 +117,27 @@ def _npm_hook(snapshot: VersionSnapshot) -> bool:
 
 
 INSTALL_HOOK: Final[dict[str, Callable[[VersionSnapshot], bool]]] = {"npm": _npm_hook}
+
+
+class FunnelCost(Record):
+    """What enforce mode would have done with one run (decision 0030), counted from the gates'
+    codes on every version, beside what the tick did. Enforce mode's Stage 2 reads gate 1's
+    passes (batch siblings too) and the gate-1 drops an audit draws; Stage 3 analyses what
+    Stage 2 read with files and gate 2 passed or an audit drew (a drawn gate-1 drop the tick
+    never read in Stage 2 is counted: gate 2 never saw it); Stage 4 works on the versions with an
+    `entered` other than `audit`, plus the audits."""
+
+    triaged: int
+    stage2: int = Field(description="Enforce: versions Stage 2 would read.")
+    stage3: int = Field(description="Enforce: versions Stage 3 would analyse.")
+    stage4: int = Field(description="Enforce: Stage 4's work set, audits left out.")
+    audits: int = Field(description="Enforce: versions an audit draw carries into Stage 4.")
+    would_compare: int = Field(description="Enforce: repository comparisons it would try.")
+    read2: int = Field(description="The tick: versions Stage 2 read.")
+    read3: int = Field(description="The tick: versions Stage 3 read with files.")
+    compared: int = Field(
+        description="The tick: repository comparisons tried (`compare` other than `over-budget`)."
+    )
 
 
 class LedgerHeader(Persisted):
@@ -99,7 +155,9 @@ class LedgerHeader(Persisted):
         description="`rules` in `correlate.json`: the fingerprint of Stage 4's rule set."
     )
     report_score: float | None
-    known_bad: str | None = Field(description="Label set Stage 4's known-malware rule used.")
+    known_bad: str | None = Field(
+        description="Label set the known-malware rules used (Stage 1's since decision 0029)."
+    )
     watchlist: str | None
     pipeline: dict[str, str] | None = Field(
         default=None,
@@ -112,6 +170,27 @@ class LedgerHeader(Persisted):
     versions: int
     reported: int
     written_by: str = Field(description="Kitsunox version that wrote the ledger.")
+    population: Population = Field(
+        default="stage4",
+        description="What the rows are: `triaged` (every triaged version; every ledger written "
+        "since W6), or `stage4` (an older ledger: the versions that entered Stage 4, which "
+        "were every triaged version then).",
+    )
+    gates: dict[str, object] | None = Field(
+        default=None,
+        description="The gates' fingerprint from `correlate.json` (`funnel.gates`: the bar, "
+        "the definitions' version, the audit rates, the salt's SHA-256, the mode); None for a "
+        "run from before the funnel.",
+    )
+    funnel_cost: FunnelCost | None = Field(
+        default=None, description="What enforce mode would have cost the run (None: no funnel)."
+    )
+
+    @property
+    def mode(self) -> str | None:
+        """The funnel's mode (`shadow`, `enforce`); None for a run from before the funnel."""
+        mode = (self.gates or {}).get("mode")
+        return mode if isinstance(mode, str) else None
 
 
 class LedgerRow(Record):
@@ -127,7 +206,9 @@ class LedgerRow(Record):
     hook: bool = Field(default=False, description="Declares an install hook.")
     declared_size: int | None = Field(default=None, description="Declared unpacked size.")
     s1: Route = "none"
-    s1_forwarded: bool = False
+    s1_forwarded: bool = Field(
+        default=False, description="Stage 1 routed it to Stage 2 (a batch sibling is not)."
+    )
     s2: Read = "unread"
     s3: Read = "unread"
     score: float = 0.0
@@ -140,6 +221,47 @@ class LedgerRow(Record):
     tarball_size: int | None = None
     base_tarball: str | None = Field(default=None, description="The diff base's, if captured.")
     base_tarball_size: int | None = None
+    exit: Exit | None = Field(
+        default=None,
+        description="Where the funnel stops it: the first gate that drops it, or `no-files`. "
+        "Set even when something else carries it into Stage 4 (`entered` says what); None "
+        "when it passed every gate, and on a ledger from before the funnel.",
+    )
+    exit_code: str | None = Field(default=None, description="That gate's code (`no-signal`).")
+    stratum: str | None = Field(default=None, description="That code's stratum (`low`).")
+    entered: Entered | None = Field(
+        default=None, description="How enforce mode lets it into Stage 4; None: it doesn't."
+    )
+    batch_sibling: bool = Field(
+        default=False, description="Read only as a sibling in a forwarded package's batch."
+    )
+    install_unchanged: bool = Field(
+        default=False,
+        description="Gate 2 passed it on install code equal to the previous release's "
+        "(`install-code:unchanged`, owner option A's measure).",
+    )
+    audit_pi: float | None = Field(
+        default=None,
+        description="The chance enforce mode's audit carries it past every gate that drops it "
+        "(the smallest rate of its drops, at the run's `AUDIT_RATES`); None: no drop.",
+    )
+    audit_selected: bool = Field(
+        default=False,
+        description="Its draw falls below every drop's rate and it has no exit: an audit "
+        "carries it into Stage 4.",
+    )
+    via: Via | None = Field(
+        default=None, description="A report's: how enforce mode would reach it."
+    )
+    compare: str | None = Field(
+        default=None, description="The repository comparison's outcome (`ok`, `none:...`)."
+    )
+    would_compare: bool = Field(
+        default=False, description="Enforce mode would compare it with its repository."
+    )
+    score_pre: float | None = Field(
+        default=None, description="The score the last gate before Stage 4 saw."
+    )
 
     @property
     def key(self) -> tuple[str, str]:
@@ -156,6 +278,11 @@ class LedgerRow(Record):
     @property
     def rule_ids(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys(r.split("@", 1)[0] for r in self.rules))
+
+    @property
+    def legacy(self) -> bool:
+        """Written before the funnel (no gate ever stopped or let in the version)."""
+        return self.exit is None and self.entered is None
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,7 +310,8 @@ def pipeline_fingerprints() -> dict[str, str]:
     meaningful when recorded by the process that ran the stages."""
     return {
         "tool": __version__,
-        "stage1": rules_fingerprint(RULES_BY_ECOSYSTEM["npm"]),
+        # Stage 1's metadata rules and, since decision 0029, its intel rules.
+        "stage1": rules_fingerprint([*RULES_BY_ECOSYSTEM["npm"], *INTEL_RULES]),
         "stage2": rules_fingerprint([*STATIC_RULES, *ARTIFACT_RULES_BY_ECOSYSTEM["npm"]]),
         "stage3": rules_fingerprint(CODE_RULES),
         "stage4": rules_fingerprint(CORRELATION_RULES),
@@ -212,21 +340,26 @@ def finished(run_dir: Path, variant: Variant = "tick") -> bool:
     )
 
 
-def stage1_route(reason: str) -> Route:
-    if reason.startswith("rules: "):
+def stage1_route(reason: str, code: str | None = None, flagged: bool | None = None) -> Route:
+    """Stage 1's route. `rules` means Stage 1's own rules flagged it (`flagged`, the decision's
+    `is_flagged()`; without it, a `rules:` reason); else the route its reason names; else, from
+    gate 1's code: a batch sibling or a drop routed nothing itself (`none`), and a version
+    passed only on a signal of the intel rules or of LOW findings' score, or because a lookup
+    failed, is `other`."""
+    if flagged or (flagged is None and reason.startswith("rules: ")):
         return "rules"
+    route = route_code(reason)
+    if route is not None:
+        return cast(Route, route)
+    if code is not None:
+        gate = GateDecision.parse(code)
+        if gate.gate == "g1":
+            if not gate.passed or gate.code == "batch-sibling":
+                return "none"
+            return cast(Route, gate.code) if gate.code in get_args(Route) else "other"
     if reason == "no signal":
         return "none"
-    routes: dict[str, Route] = {
-        "watched package": "watched",
-        "new package": "new",
-        "install hook": "hook",
-        "unpacked size unknown": "size-unknown",
-        "small update": "small",
-    }
-    if reason in routes:
-        return routes[reason]
-    return "grown" if reason.startswith("unpacked size grew") else "other"
+    return "other"
 
 
 def _read(candidate: Candidate, stage: str) -> Read:
@@ -236,14 +369,40 @@ def _read(candidate: Candidate, stage: str) -> Read:
     last = decisions[-1]
     if last.reason.startswith("files unavailable"):
         return "no-files"
-    return "flagged" if last.forwarded else "clear"
+    return "flagged" if last.is_flagged() else "clear"
+
+
+Rates = Mapping[tuple[Gate, str], float]
+
+
+def _coded(candidate: Candidate) -> list[tuple[StageDecision, GateDecision]]:
+    """Stages 1-3's decisions with their gate's code, in order (Stage 4's code says only how it
+    entered, or repeats the stopping gate's)."""
+    return [
+        (decision, GateDecision.parse(decision.code))
+        for decision in candidate.history
+        if decision.code is not None and decision.stage != "correlate"
+    ]
+
+
+def _audit_pi(coded: list[tuple[StageDecision, GateDecision]], rates: Rates) -> float | None:
+    """The chance enforce mode's audit carries the version past every gate that drops it: the
+    draw is the same at every gate, so it is the smallest of their rates."""
+    pis = [
+        rates.get((gate.gate, gate.audit_stratum or ""), 0.0)
+        for _, gate in coded
+        if gate.verb == "drop"
+    ]
+    return min(pis) if pis else None
 
 
 def ledger_row(
     candidate: Candidate,
     ranks: Mapping[tuple[str, str], int],
     tarballs: Mapping[str, tuple[str, int]],
+    rates: Rates = AUDIT_RATES,
 ) -> LedgerRow:
+    """One version's row. `rates`: the audit rates the run's gates used (`correlate.json`)."""
     change = candidate.change
     new, previous = change.new, change.previous
     ecosystem = new.ref.ecosystem
@@ -262,6 +421,16 @@ def ledger_row(
             if f.severity != Severity.INFO
         }
     )
+    coded = _coded(candidate)
+    stop = next((gate for _, gate in coded if not gate.passed), None)
+    drops = [d for d, gate in coded if gate.verb == "drop"]
+    sibling = any(g.gate == "g1" and g.code == "batch-sibling" for _, g in coded)
+    unchanged = any(g.gate == "g2" and g.stratum == "unchanged" for _, g in coded)
+    before = [d.score for d in candidate.history if d.stage != "correlate" and d.score is not None]
+    if decision is not None and decision.score is not None:
+        score = decision.score
+    else:
+        score = float(match.group(1)) if match else 0.0
     return LedgerRow(
         name=new.ref.name,
         version=new.ref.version,
@@ -272,11 +441,11 @@ def ledger_row(
         placeholder=bool(is_placeholder and is_placeholder(new)),
         hook=bool(has_hook and has_hook(new)),
         declared_size=new.artifact.unpacked_size if new.artifact else None,
-        s1=stage1_route(triage.reason) if triage else "other",
-        s1_forwarded=bool(triage and triage.forwarded),
+        s1=stage1_route(triage.reason, triage.code, triage.is_flagged()) if triage else "other",
+        s1_forwarded=bool(triage and triage.forwarded and not sibling),
         s2=_read(candidate, "static"),
         s3=_read(candidate, "ast"),
-        score=float(match.group(1)) if match else 0.0,
+        score=score,
         forwarded=bool(decision and decision.forwarded),
         rank=ranks.get((new.ref.name, new.ref.version)),
         rules=tuple(rules),
@@ -284,7 +453,81 @@ def ledger_row(
         tarball_size=tarball[1] if tarball else None,
         base_tarball=base[0] if base else None,
         base_tarball_size=base[1] if base else None,
+        exit=_exit(stop),
+        exit_code=stop.code if stop else None,
+        stratum=stop.stratum if stop else None,
+        entered=decision.entered if decision else None,
+        batch_sibling=sibling,
+        install_unchanged=unchanged,
+        audit_pi=_audit_pi(coded, rates),
+        audit_selected=bool(drops) and stage4_exit(candidate) is None,
+        via=decision.via if decision else None,
+        compare=decision.compare if decision else None,
+        would_compare=bool(decision and decision.would_compare),
+        score_pre=before[-1] if before else None,
     )
+
+
+def _exit(stop: GateDecision | None) -> Exit | None:
+    if stop is None:
+        return None
+    return "no-files" if stop.verb == "exit" else cast(Exit, stop.gate)
+
+
+class _Cost:
+    """`FunnelCost`, counted one version at a time."""
+
+    def __init__(self) -> None:
+        self.counts: Counter[str] = Counter()
+
+    def add(self, candidate: Candidate, row: LedgerRow) -> None:
+        coded = _coded(candidate)
+        g1 = next(((d, g) for d, g in coded if g.gate == "g1"), None)
+        g2 = next(((d, g) for d, g in coded if g.gate == "g2"), None)
+        reads2 = g1 is None or g1[1].passed or g1[0].audit is not None
+        reads3 = reads2 and (
+            g2 is None or g2[1].passed or (g2[1].verb == "drop" and g2[0].audit is not None)
+        )
+        self.counts.update(
+            {
+                "triaged": 1,
+                "stage2": reads2,
+                "stage3": reads3,
+                "stage4": row.entered not in (None, "audit"),
+                "audits": row.entered == "audit",
+                "would_compare": row.would_compare,
+                "read2": row.s2 != "unread",
+                "read3": row.s3 in ("clear", "flagged"),
+                "compared": row.compare not in (None, "over-budget"),
+            }
+        )
+
+    def freeze(self) -> FunnelCost:
+        return FunnelCost.model_validate(
+            {field: self.counts[field] for field in FunnelCost.model_fields}
+        )
+
+
+def audit_rates(info: Mapping[str, object]) -> dict[tuple[Gate, str], float]:
+    """The audit rates a run's gates used, from its `correlate.json` (`funnel.gates`); the
+    code's `AUDIT_RATES` when it has none."""
+    funnel = info.get("funnel")
+    gates = funnel.get("gates") if isinstance(funnel, dict) else None
+    raw = gates.get("audit_rates") if isinstance(gates, dict) else None
+    if not isinstance(raw, dict):
+        return dict(AUDIT_RATES)
+    rates: dict[tuple[Gate, str], float] = {}
+    for key, rate in raw.items():
+        gate, _, stratum = str(key).partition(":")
+        if gate in get_args(Gate) and isinstance(rate, int | float):
+            rates[(cast(Gate, gate), stratum)] = float(rate)
+    return rates
+
+
+def _gates(info: Mapping[str, object]) -> dict[str, object] | None:
+    funnel = info.get("funnel")
+    gates = funnel.get("gates") if isinstance(funnel, dict) else None
+    return dict(gates) if isinstance(gates, dict) else None
 
 
 def captured_tarballs(path: Path) -> dict[str, tuple[str, int]]:
@@ -338,12 +581,18 @@ def build_ledger(
     rows = bytearray()
     count = reported = 0
     compressor = zstd.ZstdCompressor(level=ZSTD_LEVEL)
+    gates = _gates(info)
+    rates = audit_rates(info)
+    cost = _Cost()
     with (out / "correlate.jsonl").open("rb") as handle:
         for line in handle:
             digest.update(line)
             if not line.strip():
                 continue
-            row = ledger_row(Candidate.model_validate_json(line), ranks, tarballs)
+            candidate = Candidate.model_validate_json(line)
+            row = ledger_row(candidate, ranks, tarballs, rates)
+            if gates is not None:
+                cost.add(candidate, row)
             count += 1
             reported += row.reported
             rows += compressor.compress(row.model_dump_json(exclude_defaults=True).encode() + b"\n")
@@ -375,6 +624,9 @@ def build_ledger(
         versions=count,
         reported=reported,
         written_by=__version__,
+        population="triaged",
+        gates=gates,
+        funnel_cost=cost.freeze() if gates is not None else None,
     )
     head = zstd.ZstdCompressor(level=ZSTD_LEVEL)
     first = head.compress(header.model_dump_json().encode() + b"\n") + head.flush()

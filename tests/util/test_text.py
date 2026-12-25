@@ -232,3 +232,11 @@ def test_defang_leaves_nothing_linkable(raw: str) -> None:
 def test_defang_leaves_nothing_linkable_in_any_text(raw: str) -> None:
     clean = strip_hidden(raw)[0]
     assert not linkable(defang(clean)), defang(clean)
+
+
+def test_scrub_surrogates_writes_lone_surrogates_out() -> None:
+    from kitsunox.util.text import scrub_surrogates, scrub_tree
+
+    assert scrub_surrogates("plain ✓") == "plain ✓"
+    assert scrub_surrogates("a\udcffb\ud800") == "a<U+DCFF>b<U+D800>"
+    assert scrub_tree({"k\udcff": ["v\udcff", 1, None]}) == {"k<U+DCFF>": ["v<U+DCFF>", 1, None]}

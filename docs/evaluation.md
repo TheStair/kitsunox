@@ -11,6 +11,8 @@ uv run kitsunox labels sync                  # OSV MAL- records for npm (~220 MB
 uv run kitsunox eval build <name>            # join all recorded runs with the newest labels
 uv run kitsunox samples datadog --intent 2000   # DataDog npm samples (~5 GB, kept encrypted)
 uv run kitsunox eval run <name> --predictor stage1-rules   # or stage1, popularity-only, forward-all
+uv run kitsunox eval run <name> --predictor full       # every stage, live code; writes the dump
+uv run kitsunox eval run <name> --predictor funnel     # re-decided from the dump (also funnel@1..3)
 ```
 
 - **Labels** (`evaluation/labels.py`): every OSV `MAL-` record for npm, reduced to
@@ -44,6 +46,82 @@ uv run kitsunox eval run <name> --predictor stage1-rules   # or stage1, populari
     run the raw popularity-only rate was 50.0% and the weighted one 13.5%.
   - **Baselines:** `forward-all` (upper bound on recall) and `popularity-only` (the watchlist
     half of the forward policy, with no detection). Stage 1 will plug in as another predictor.
+
+### File predictors and the funnel (`evaluation/static_eval.py`, `funnel_eval.py`)
+
+Since step 3 W7 every predictor that reads package files runs the live stages' own code on one
+sample at a time, as a one-version batch: Stage 1 (`triage`, and for the predictors with intel
+`intel.with_intel`, decision 0029), gate 1 (`triage.gated`), Stage 2 (`static.analyse_batch`,
+which records gate 2) and Stage 3 (`ast.analyse_batch`, which records gate 3). Gate 1 decides
+what Stage 2 reads, and Stage 2's own size cap (`read_mode`) makes a version too large to read
+exit without files (`g2:exit:no-files:size-cap`). The evaluation's copy of the routing and the
+synthetic Stage 1-3 history `pipeline+4` built for Stage 4 are gone. A sample's base is its
+previous release's npm tarball; a version read whole keeps its base whole (decision 0021,
+option B), as before.
+
+| Predictor | What it decides | Stage 1 intel | Notes |
+|---|---|---|---|
+| `stage2-rules`, `stage1+2-rules`, `stage3-rules` | a stage's rules on every sample | no | upper bounds: no routing, no size cap |
+| `pipeline` | **Stages 1-2**: Stage 1 flags it, or Stage 2 does on what gate 1 passes | no | step 1's column; the step-1 results table called it end to end, but it never ran Stage 3 |
+| `pipeline+3` | Stages 1-3, no gate after gate 1 | no | step 1's column |
+| `pipeline+4` | Stage 4's report, Stages 2-3 on what gate 1 passes | yes, newest label set and watchlist | step 1's column, now with the LOW fix (decision 0028) |
+| `full` | as `pipeline+4` (the live shadow mode) | yes, the **dataset's** label set and the watchlist each sample was **imported** with | writes the dump |
+| `funnel` | enforce mode: gates 1-3 in order, then Stage 4 on the stages reached | from the dump | the headline: entries through the gates or a git dependency |
+| `funnel@1`, `funnel@2`, `funnel@3` | the funnel stopped after Stage N: a stage it reads, up to N, flags the sample (Stage 1 with its intel); no Stage 4 | from the dump | `funnel@3` is the honest "Stages 1-3" column |
+
+`pipeline+4` and `full` differ only in the pins: `full` reads the label set the dataset was
+built with (`EvalDataset.label_set_id`) and each sample's import watchlist (a DataDog set's
+`watchlist_id`, a run's manifest), not the newest ones, so its numbers don't move when new
+labels or watchlists are synced. Neither applies the live lookup caps: a sample whose added
+dependencies exceed what one package may look up in a run (`MAX_LOOKUPS_PER_RELEASE`, 40)
+counts as `would_cap` (in the dump and the notes); the run-wide cap (1,000 a day) has no
+per-sample meaning. Stage 4 runs the live rule set (`review.CORRELATION_RULES`) with no label
+set, as live since decision 0029.
+
+**The dump.** `full` writes `eval/reports/<ecosystem>/<dataset>--full.samples.jsonl.zst`: a
+`SampleDumpHeader` line (dataset and its SHA-256, the label set, the watchlists, every stage's
+rule fingerprint, the gates' fingerprint, the notes), then one `SampleRow` per sample. A row
+is a ledger row (`LedgerRow`: `s1`-`s3`, `exit`, `entered`, `score_pre`, `via`, `compare`,
+`would_compare`, ... from the full analysis) plus what re-deciding needs: Stage 1's own
+decision before gate 1, the findings by stage, Stages 2-3's decisions, gate 2's inputs
+(`GateInputs`: the install sources and whether they are unchanged, why there is no base, a
+changed manifest entry point, how many runnable files changed, and the sizes of both
+runnable-file indexes), the repository comparison (made when today's `wants_repo` or
+enforce's `would_compare` asks), the git dependencies and `would_cap`. The `funnel*`
+predictors read it and refuse a dump written for another version of the dataset; they run
+no Stage 1-3 analysis, so a re-decision takes minutes, and a change to the gates (for
+example `GATE_SCORE`) can be measured without reading a file. A gate that passes more than
+the collector's did (Stage 2 not collected for a version gate 1 dropped then) leaves that
+version where its data ends.
+
+**Audits.** The evaluation's audit draws use the fixed test salt (`funnel.TEST_SALT`), not a
+deployment's secret, so `entered=audit` only illustrates what enforce would draw; `funnel`
+counts only entries through the gates or a git dependency, as the live headline does.
+
+**`Outcome`** (`metrics.Outcome`). A predictor may answer with an `outcome()` instead of
+`forward()`: its decision (`forwarded`), the first gate that does not pass the sample (`exit`,
+`exit_code`, as the ledger's), how enforce lets it into Stage 4 (`entered`), whether the
+funnel and full analysis report it (`funnel_reported`, `full_reported`), whether gate 2 had a
+base (`base_available`), whether the report rests on `npm.known-malware.self` alone
+(`self_known_only`) and the stages with a finding above INFO in that report
+(`deciding_stages`).
+
+**The report's funnel tables** (`EvalReport.funnel`, per cell, for `full` and the `funnel*`
+predictors):
+
+- `full` and `funnel` reports side by side, each with a **follow-on pair**: the evaluation
+  has no follow-on pass, so the lower value is what the predictor reports, and the upper one
+  also counts a follow-on sample (`ExternalSample.previous_malicious`) whose previous
+  release is a sample of the dataset that was reported. A previous release that is not a
+  sample can't rescue anything;
+- `funnel, not full`: reports only the funnel makes (must be 0; `EvalReport.funnel_not_full`
+  lists them), and `self-known only`;
+- **the gates table:** per gate (`g1`, `g2`, its exit `no-files`, `g3`), the samples it
+  decided (the funnel reached it), dropped, dropped while full analysis reports them (**gate
+  loss**) and dropped while full analysis misses them too (**rule loss**). Gate 2 is also
+  split by `base_available`. Every malicious gate loss is listed by sample
+  (`EvalReport.gate_losses`);
+- how the samples entered Stage 4 (`gates`, `git-dependency`, `audit`, `none`).
 
 ### Why malicious samples will be scarce at first
 
@@ -94,7 +172,13 @@ hourly run of ~2,200 versions). Its first line is a header: the run, `as_of`, St
 `stage_version` and rule fingerprint (`correlate.json`), the report bar, the label set and
 watchlist Stage 4 used, the SHA-256 of every file read, and, when `collect` wrote it in the tick
 that ran the stages, the rule fingerprint of every stage and the tool version (`pipeline`; a
-backfill can't know them, so it is empty). Then one row per version that entered Stage 4:
+backfill can't know them, so it is empty). Since step 3's funnel (W6,
+[0030](decisions/0030-funnel-gates-and-audit-sample.md)) the header also has `population`
+(`triaged`: one row per triaged version; a ledger written before it reads as `stage4`, the
+versions that entered Stage 4, which then were every triaged version), the gates' fingerprint
+from `correlate.json` (`gates`: the bar, the definitions' version, the audit rates, the
+salt's SHA-256 and the mode) and `funnel_cost`, what enforce mode would have cost the run (below).
+Then one row per version:
 
 | Field | Meaning |
 |---|---|
@@ -104,7 +188,27 @@ backfill can't know them, so it is empty). Then one row per version that entered
 | `s2`, `s3` | Stages 2 and 3: `unread`, `no-files` (size cap or fetch error), `clear`, `flagged` |
 | `score`, `forwarded`, `rank` | Stage 4's score and decision; the rank in the run's report (empty: not reported) |
 | `rules` | `rule_id@version:severity` of every finding above INFO |
-| `tarball`, `tarball_size`, `base_tarball`, `base_tarball_size` | SHA-256 and size of the tarballs Stage 2 captured; since 2026-12-17 also, for a version Stage 2 didn't read, the tarball captured for a small dropped version (`capture-snapshot.json`, decision 0024) |
+| `tarball`, `tarball_size`, `base_tarball`, `base_tarball_size` | SHA-256 and size of the tarballs Stage 2 captured; since 2026-12-17 also, for a version Stage 2 didn't read, the tarball captured for a small dropped version (`capture-snapshot.json`, decision 0024) and, since W10, its diff base (the 0024 addendum) |
+| `exit`, `exit_code`, `stratum` | Where the funnel stops the version: the first gate that drops it (`g1`, `g2`, `g3`) or `no-files` (gate 2's exit without files), with that gate's code and stratum (`g1`, `no-signal`, `low`). Set even when an audit, a git dependency or the follow-on pass still carries it into Stage 4; empty when it passed every gate |
+| `entered` | How enforce mode would let it into Stage 4: `gates`, `git-dependency`, `follow-on`, `audit`; empty: it would not |
+| `batch_sibling` | Read only as a sibling in a forwarded package's batch (`s1_forwarded` is then false: Stage 1 didn't route it) |
+| `install_unchanged` | Gate 2 passed it on install code equal to the previous release's (`install-code:unchanged`: what owner option A would drop) |
+| `audit_pi`, `audit_selected` | The audit draw: the chance enforce mode's audit carries the version past every gate that drops it (the smallest rate of its drops, at the run's `AUDIT_RATES`: the draw is the same number at every gate), and whether it does (every drop drawn, no exit) |
+| `via` | A report's: how enforce mode would reach it, `funnel`, `follow-on` or `audit` (only through an audit draw, or, in shadow mode, not at all: the report rests on a repository comparison enforce wouldn't make). An audited version whose report rests on the follow-on is `follow-on`: enforce's follow-on pass reports it without the audit |
+| `compare`, `would_compare` | The repository comparison's outcome (`ok`, `none:<reason>`, `over-budget`, `network`) and whether enforce mode would compare it |
+| `score_pre` | The score the last gate before Stage 4 saw |
+
+`s1`, `s2` and `s3` keep their meaning: what the stage's own rules flagged (`StageDecision.flagged`,
+`is_flagged()`). `s1` is `rules` only when Stage 1's metadata rules flagged the version; one gate 1
+passed on an intel finding or a LOW score and no route is `other`. A ledger from before the funnel
+has none of the funnel fields: every version entered Stage 4, which was true.
+
+**What enforce mode would cost** (`funnel_cost`, per run, counted from the gates' codes): Stage 2's
+reads (gate 1's passes and siblings, plus the gate-1 drops an audit draws), Stage 3's inputs
+(read with files and passed or drawn at gate 2; a drawn gate-1 drop that Stage 2 never read in
+shadow mode is counted, since gate 2 never saw it), Stage 4's work set (an `entered` other than
+`audit`), the audits and `would_compare`; and beside them what the tick did: Stage 2 and 3
+reads and the repository comparisons tried.
 
 A re-scored run (`kitsunox rescore`) is ledgered as the tick scored it (`before-rescore/`); its
 current outputs go to `<run_id>.rescored.jsonl.zst`, used only for a secondary recall figure.
@@ -121,18 +225,23 @@ recorded after it are not used. Rebuilding from the same files gives the same by
 report goes to `data/eval/live/reports/live-<id>.json` and `.md`, and a line to
 `data/eval/live/log.jsonl` (`collect` never edits `docs/`).
 
-**Population.** Each version that entered Stage 4 in a finished run, once, in the first run
-that recorded it. A **window** is the runs whose `as_of` falls in `[start, end)`: A is
+**Population.** Each triaged version of a finished run (the ledger's rows; before the funnel
+each one entered Stage 4), once, in the first run that recorded it. A **window** is the runs whose `as_of` falls in `[start, end)`: A is
 2026-10-29 to 2026-11-04, B (the rule freeze, [0019](decisions/0019-live-evaluation.md)) is
 2026-11-25 to 2026-12-02, a fresh unbroken week after a host outage cut the first freeze week
 (B0, 2026-11-16 to 2026-11-23, 80 runs to 11-19 07:44Z; decision 0019 addenda 2026-11-10 and
 2026-11-23). `all` is every window together. A version captured more than 6 hours
 after its release (the first VM run's 24-hour window, the 4-day catch-up of 11-07) is counted
 in a separate `catch-up` group, not in any window: npm may already have removed the malware, so
-its recall is survivor-biased.
+its recall is survivor-biased. Every evaluation also has a `funnel` window: from the first run
+whose ledger records the gates to the end of the newest run's day (`funnel_window`).
 
-**Flagged** = in the run's report as the tick wrote it (`before-rescore/` for a re-scored run).
-The row "flagged = current report" uses the report after re-scores, for recall.
+**Flagged** = in the run's report as the tick wrote it (`before-rescore/` for a re-scored run),
+reached the way enforce mode would reach it: `via` `funnel` or `follow-on` (W6). A report only an
+audit draw would make (`via` `audit`) is in the queue, tagged, but out of the headline; the
+`operated` matrix (strict truth) counts every report, audit catches included. Before the
+funnel every report counts. The row "flagged = current report" uses the report after
+re-scores, for recall.
 
 **Reported only by the package's own OSV record** (`npm.known-malware.self`, round 12 P,
 [proposal](proposals/self-known-malware-round12-P.md)): that rule reads the same OSV labels the
@@ -144,23 +253,26 @@ no other MEDIUM-or-above finding outside `WEAK_ALONE` is left, and the score les
 | Matrix | A version the rule alone reports |
 |---|---|
 | OSV truth, OSV only | not flagged (an OSV-labelled one is a FN) |
-| Flag-worthy and strict, verdict `malicious` / `unwanted` / `benign` | flagged (TP or FP as usual) |
-| Flag-worthy and strict, no verdict (truth falls back to OSV) | not flagged |
+| Strict and behaviour, verdict `malicious` / `benign` (or a legacy `unwanted`) | flagged (TP or FP as usual) |
+| Strict and behaviour, no verdict (truth falls back to OSV) | not flagged |
 | `/best`, `/worst` with an `unverified` verdict | flagged (the bound decides) |
-| by shape | as the flag-worthy headline |
+| by shape | as the strict headline |
 
 Each window counts these versions ("Reported only by the package's own OSV record"). The
 funnel, the miss causes and `live misses` still treat them as reported: they are in the queue.
 
-**Truth** for a version, in this order (`live.truth`). Verdicts come in four categories
-([0015](decisions/0015-reviewer-verdicts.md), addendum "four categories"); how each counts is
-the owner's ([0019](decisions/0019-live-evaluation.md), addendum):
+**Truth** for a version, in this order (`live.truth`). Verdicts are `malicious`, `benign` and
+`unverified` ([0015](decisions/0015-reviewer-verdicts.md)); [0031](decisions/0031-unwanted-removed.md)
+removed `unwanted` and made **strict truth the headline** (`live.HEADLINE`). Behaviour truth,
+the headline until then ([0019](decisions/0019-live-evaluation.md), addendum 2026-11-08), stays
+as a secondary matrix, only for continuity with window B: it differs only on legacy `unwanted`
+records, which it counts as positives.
 
-| | Flag-worthy (headline, `behaviour`) | Strict (`strict`) | OSV truth | OSV only |
+| | Strict (**headline**, `strict`) | Behaviour (`behaviour`, secondary) | OSV truth | OSV only |
 |---|---|---|---|---|
 | npm placeholder (`0.0.1-security`, `0.0.0-stage`) | excluded | excluded | excluded | excluded |
 | verdict `malicious` | malicious | malicious | malicious | ignored |
-| verdict `unwanted` | malicious (an OSV record doesn't change it) | benign (an OSV record doesn't change it) | malicious | ignored |
+| legacy verdict `unwanted` (none recorded since decision 0031) | benign (an OSV record doesn't change it) | malicious (an OSV record doesn't change it) | used only without an OSV record, as benign | ignored |
 | verdict `benign` | benign (an OSV record doesn't change it) | benign | used only without an OSV record | ignored |
 | verdict `unverified` (and legacy `inconclusive`) | excluded (bounded below) | excluded (bounded below) | as no verdict: the rows below | ignored |
 | OSV record *observes* it ([0005](decisions/0005-label-hygiene.md)) | malicious | malicious | malicious | malicious |
@@ -174,27 +286,91 @@ many have no verdict, so they are *presumed* benign); FN = not flagged and malic
 flagged and benign. Recall = TP / (TP + FN), precision = TP / (TP + FP), FP rate = FP / (FP +
 TN), each with a Wilson 95% interval. Excluded versions are counted by reason.
 
-**Unverified bounds.** The flag-worthy and strict matrices each have a best case
-(`behaviour/best`, `strict/best`) and a worst case (`/worst`) that put the unverified versions
+**Unverified bounds.** The strict and behaviour matrices each have a best case
+(`strict/best`, `behaviour/best`) and a worst case (`/worst`) that put the unverified versions
 back: best = the pipeline was right about each one (reported → TP, unreported → TN), worst =
 it was wrong about each one (reported → FP, unreported → FN). For reported versions, where
 nearly all verdicts are, that is "all unverified malicious" vs "all benign". Each true recall,
-precision and FP rate lies between the two. The sensitivity rows (`+ takedowns`, `rescored`, D
-= 3 and 14) use the flag-worthy headline. Each window also counts its versions per verdict
-category, and its unverified ones per reason (`none` for legacy records).
+precision and FP rate lies between the two. The sensitivity rows (`strict+takedowns`,
+`strict/rescored`, `strict/D3` and `/D14`; `behaviour+...` in reports written before decision
+0031) use the headline. Each window also counts its versions per verdict category (malicious,
+benign, unverified; a legacy `unwanted` counts as benign), and its unverified ones per reason
+(`none` for legacy records). The results log's `malicious`, `recall` and `precision` are the
+headline's; `LogLine.headline` names the truth (`strict`, or `behaviour` for a line written
+before decision 0031).
 
 **Also per window:** the matrix by shape (A = update, B = new package); recall by **OSV record**
 (a record counts as caught if any of its malicious versions was reported) and by **publisher
 account**; the D = 3 and 14 rows and how many OSV labels came more than 3 / 7 / 14 days after
-the release; the **funnel** (entered, Stage 1 rule, Stage 1 forwarded, Stage 2 read, had files,
-flagged, Stage 3 flagged, reported) for malicious and benign versions; **why each miss
-happened** (not read by Stage 2; Stage 2 had no files; read with no finding; findings below the
-report bar), by new package or update; **rule firing** on TP vs FP; how many verdicts were
+the release; the **gate steps** for malicious and benign versions (below); **why each miss
+happened** (below), by new package or update; **rule firing** on TP vs FP (headline reports); how many verdicts were
 recorded after an OSV record or takedown was public; and the **rule sets** that scored it (Stage
 4 fingerprints, full fingerprints where recorded, rules seen with more than one version, and
 whether the window is single-version). **Label timing**, per OSV record from its earliest
 capture: publish → capture, capture → OSV `published`, capture → the first of our label sets
 that had it, capture → npm takedown (n, median, p75, max hours).
+
+**The funnel, per window** (W6, [0030](decisions/0030-funnel-gates-and-audit-sample.md)):
+
+- **Gate steps** (`GATE_STEPS`, they replace the old funnel): triaged; Stage 1's rules flagged
+  it; passed gate 1; Stage 2 had its files; Stage 2 flagged; passed gate 2; Stage 3 flagged;
+  passed gate 3; entered Stage 4 in enforce mode (not by audit); reported (headline); reported
+  at all (`operated`). A gate is passed when the funnel didn't stop the version there (`exit`);
+  before the funnel nothing was stopped.
+- **Why missed** (`MISS_CAUSES`), for a labelled positive the headline didn't report:
+
+  | Cause | When |
+  |---|---|
+  | `gate-caused` | Full analysis reports it: it was reported, but only via an audit draw, so enforce mode's gates lose it (in shadow mode every drop is carried on, so these are exact), or an offline replay (`kitsunox funnel replay`, below) reports it |
+  | `rule-caused` | Every stage read its files and no rule reported it (before the funnel: Stage 2 read it with files; in an enforce run, Stage 4 too: a drop it only wrote through, such as a gate-3 drop no audit carried on, never had Stage 4's rules run on it, so the ledger can't settle it), or a replay read them and reported nothing |
+  | `operational` | Its files were never read (`no-files`, Stage 2 had no files), or a replay found none kept |
+  | `unknown` | A stage never read it (gate 1 drops in shadow mode are carried on as before the gates: Stage 2 doesn't read them; in enforce mode, any drop no audit carried into Stage 4), and it has not been replayed |
+
+- **Replaying a miss** (`kitsunox funnel replay RUN NAME@VER --data-dir DIR`, W10,
+  `evaluation/replay.py`). A gate-1 drop that OSV labels later was never read by Stages 2 and 3
+  in shadow mode, so the ledger can't say whether the gates lost it. The replay runs the full
+  analysis on that one version, offline: Stage 1 with its intel at the run's `as_of` (the label
+  set Stage 1 used, the run's watchlist, the dependency records the run recorded), then Stages
+  2 and 3 whatever gate 1 decided (`static_eval.analyse_sample`, the evaluation's one-version
+  batch, with Stage 2's size caps and partial reads) on the tarball and diff base the run kept
+  (Stage 2's snapshot, or the capture of small dropped versions and, since W10, their bases:
+  decision 0024 addendum), then Stage 4 over every stage's findings and over the stages the
+  funnel reaches (`funnel_eval.decide_row`). The network is disabled: a request the run never
+  recorded, or a blob no longer on disk, makes the files unavailable. There is no repository
+  comparison, git dependency or follow-on pass (their inputs are not kept). It writes nothing to
+  the data directory (Stages 2 and 3's caches are temporary); with `--record` (the default) it
+  keeps a `ReplayRecord` in `LIVE/replays.jsonl` (one per run and version, the newest replay
+  wins): the outcome (`reported`, `not-reported`, `no-files`), the cause it settles, the run's
+  own decision, the score and rules, the funnel's path alone, why the files or the base were
+  missing, and the pipeline's fingerprints. `live eval` reads the file: a sample gets the
+  replay's `outcome` (`LiveSample.replay`; a replay of the same release from an overlapping run
+  counts too), and the dataset header its SHA-256 (`replays_sha256`). A replay settles only a
+  miss the ledger leaves `unknown`. Smoke run on 12 versions Stage 1 dropped in
+  `20261217T202225Z-npm` (scratch copy; `/srv/kitsunox/notes/step3/w10-smoke-replay.json`):
+  with the run's own captures 11 of them had no diff base (the deployed capture took none), and
+  with the bases captured in the W10 measurement every one had one; none reports.
+
+- **Reports lost by each gate** (`gate_loss`, for `g1`, `g2`, `g3`, `no-files` and `compare`):
+  the versions the gate stopped (`compare`: versions no gate stopped that shadow mode compared
+  with their repository and enforce mode would not, `would_compare` false; a report resting on
+  that comparison is one enforce loses), and of them the reports enforce mode would reach only via an audit
+  (`via` `audit`), how many of those its audit draw selects, and the loss as a share of all
+  reports. In shadow mode this is exact. In enforce mode only audited drops are analysed, so
+  the loss is a Horvitz-Thompson estimate, `Σ y/π` over the audited drops (y = reported), with
+  variance `Σ y(1−π)/π²`; per audit stratum (`g1:low` ... `g3:no-finding`, π constant within
+  it) a 95% upper bound, the stratum's drops × the Wilson upper bound of reported among audited
+  (`zero_bound` when none was), summed conservatively as the review sample's bound is. A stratum
+  with drops and no audit leaves the bound open (`n/a`). Versions a git dependency or the
+  follow-on pass let in are not at risk and not counted in a stratum.
+- **Labelled positives by exit** (`positives_by_exit`): the headline's positives by where the
+  funnel stops them (`passed`: nowhere), with how many the headline and `operated` reported.
+- **Reports by `via`**: `funnel`, `follow-on`, `audit` (`legacy` before the funnel).
+
+**What enforce mode would cost**, per funnel run and per feed-hour over them (the ledgers'
+`funnel_cost`): triaged; Stage 2 read and would read; Stage 3 read and would analyse; Stage 4's
+enforce work set; audits; comparisons tried and `would_compare`. Step 3's acceptance numbers
+(Stage 4 work ≤ 2.5% of triaged, audits ≤ 2%, ≤ 130 comparison attempts a feed-hour, Stage 3
+inputs ≤ 60% of Stage 2 reads) are read from this table.
 
 ### The review sample (`evaluation/sample.py`)
 
@@ -205,20 +381,41 @@ are ordered by `sha256("live-sample\n" + day + "\n" + "npm:name@version")` and t
 are kept; nothing about labels, verdicts or the clock is read. A day is sampled once no run of
 it can still finish.
 
+Since the funnel (W6) the strata are where the funnel stops an unreported version, one per audit
+stratum, so the audit rate π is the same within each:
+
+| Stratum | Unreported versions | Per day |
+|---|---|---|
+| `g1:low`, `g1:clean` | dropped at gate 1, with or without a LOW finding | 10 each |
+| `g2:low`, `g2:clean` | dropped at gate 2 (no code change) | 5 each |
+| `g3:low`, `g3:no-finding` | dropped at gate 3, below the bar or with no finding | 5 each |
+| `no-files` | exited at gate 2 without files | 5 |
+| `below-bar` | passed every gate, below the report bar | 10 |
+
+Rows of a ledger from before the funnel keep the score-based strata:
+
 | Stratum | Unreported versions | Per day |
 |---|---|---|
 | U1 | score > 0 | 20 |
 | U2 | score 0, a new package or an install hook, not watched | 20 |
 | U3 | everything else | 15 |
 
+In enforce mode a drop stratum is drawn from its **audit rows** (the drops an audit draw
+carried into Stage 4, analysed in full and, from W10, held). Within a stratum π is the same for
+every version, so the audited ones are a uniform sample of it and the draw a uniform sample of
+those: the weights multiply, each sampled version standing for (1/π) × (audited / sampled)
+versions, about population / sampled. The sample records each stratum's population and, where
+smaller, how many it was drawn from (`frame`); the bound below still weights each stratum by
+its whole population.
+
 A reviewer records verdicts with `kitsunox live verdict RUN_ID NAME VERSION VERDICT`: the same
 `VerdictRecord` as `kitsunox verdict`, built from the ledger row, with **rank 0** (the version is
 in no report). The same command adjudicates the misses `kitsunox live misses` lists. The live
 report then gives, per window (by sample day) and per stratum, the reviewed versions (those with
-a malicious, unwanted or benign verdict; unverified ones don't count) found flag-worthy
-(malicious or unwanted, both shown), a 95% upper bound on that share (Wilson; the exact
-`1 − 0.05^(1/n)` when none was), and the population-weighted bound on unlabeled flag-worthy
-versions among unreported ones (it bounds malware alone too). With a
+a malicious or benign verdict, a legacy `unwanted` one counting as benign; unverified ones
+don't count) found malicious, a 95% upper bound on that share (Wilson; the exact
+`1 − 0.05^(1/n)` when none was), and the population-weighted bound on unlabeled malicious
+versions among unreported ones (decision 0031: the bound counted malicious or unwanted before). With a
 base rate near 0.02% the sample will usually find nothing: the honest output is a bound, not a
 point estimate.
 
@@ -227,7 +424,10 @@ point estimate.
 Labels come a median ~22 h after our capture, but tarballs over 1 MiB are kept only 7 days
 (decision 0023; until 2026-12-17 every blob of a run went after 1-2 days). Before every
 prune, `data/eval/live/hold.json` is updated: every reported version's tarball and diff base,
-and the review sample's tarballs, each held 30 days past its run (until 2026-12-17 also every
+every audited version that was flagged with its diff base (`audit`, since W10: an audit draw
+carried it into Stage 4 in enforce mode, and it was reported, a stage flagged it or a finding
+reached MEDIUM; `live.audit_catch`), and the review sample's tarballs, each held 30 days past
+its run (until 2026-12-17 also every
 captured tarball ≤ 64 KB, 80 of the 86 malicious tarballs captured in window A; retention's
 30-day class for tarballs ≤ 1 MiB covers those now); versions live evaluation has
 labeled malicious are held for good, and (since 2026-11-12, owner's request) so is every version
@@ -236,7 +436,8 @@ verdict by days, and of 60 malicious verdicts only 25 were held for good that da
 for 30 days, 2 not at all; 14 had already lost their tarball, 5 were never captured). Labeled
 blobs are never dropped: they have their own 100 GB budget (`HOLD_LABELED_CAP_BYTES`), past
 which the hold report warns. The other pins are capped at 15 GB of their own bytes (the owner
-approved ~10 GB); until 2026-12-17 labeled pins counted against that cap too, and by 12-02
+approved ~10 GB), dropping `sample` pins first, then `audit`, then `reported`; until
+2026-12-17 labeled pins counted against that cap too, and by 12-02
 they filled it, so every other pin was dropped (devlog 2026-12-07). See
 [0006](decisions/0006-scheduled-collection-and-retention.md#addendum-2026-11-08-a-30-day-label-hold)
 and [0023](decisions/0023-retention-by-data-class.md).
@@ -408,5 +609,6 @@ Target sizes for the first iteration: ~500 known-bad (with as many shape A as we
 | 2026-11-13 | Stage 2 (round 11 O: partial reads, branch) | `vm-day1` `pipeline+4` on the 92 affected samples; the 108 affected of the 3,716 verdicted live versions; live day 2026-11-11 (24 runs, 839 affected versions); the label-blind sample misses | hooked versions from 32 MB to 1 GiB read partially (decision 0021; `static.partial-read` INFO; `STAGE_VERSION` 25) | `vm-day1`: 19 -> **85** of 88 affected malicious, 0 lost | live: +81 unverdicted reports (29 packages, 75 `npm.install-download`); lost 3 benign + 1 unwanted (`doc-detective@5.0.0-v5-rc.16`, an artifact of the unread base) | replay set: 0 positives lost; 23 benign + 1 unverified leave, 6 benign join; `vm-day1` benign 0 -> 1 of 4 | 832 versions a day newly read, 28.7 GB downloaded, 5.9 GB of re-packs; sample miss `@plannotator/opencode@0.28.45` reported; proposal `partial-reads-round11-O.md` |
 | 2026-11-14 | Stages 2-3 (round 11 O, option B, vs main `35be883`) | the same subsets: live day 2026-11-11 (839 affected), the 108 affected replay-set versions, `vm-day1` `pipeline+4` on the 92 affected samples, 3 sample misses | a partially read base is no base for a version read whole (owner's option B; `STAGE_VERSION` 27) | `vm-day1`: 19 -> **85** of 88 affected malicious, 0 lost | live: 0 positives lost, +81 unverdicted, 0 benign added; `doc-detective@5.0.0-v5-rc.16` stays reported | replay set: 0 positives lost, 6 benign added, 12 benign + 1 unverified leave; `vm-day1` benign +1 of 4 | sample miss `@plannotator/opencode@0.28.45` reported; proposal `partial-reads-round11-O.md` |
 | 2026-11-15 | Stage 4 (round 12 P: `npm.known-malware.self`, branch, vs main `039aed5`) | every live tick ledger on disk (241, 2026-10-28 22:18 to 2026-11-15 01:13, 17.1 days, 1,581,270 distinct versions; the real rule on each row with the run's own label set); the 3,716 verdicted live versions (rule on every recorded candidate, the 3 it fires on replayed with r5/K's harness); `vm-day1` (rule on all 4,944 samples, `pipeline+4` on the 68 the 10-31 report missed, main vs branch) | `npm.known-malware.self` (new, HIGH 5, `STAGE_VERSION` 28): the package's own OSV record covers the release; all-versions projections only within 90 days of the record; live evaluation counts a version it alone reports as flagged only where a verdict decides | `vm-day1`: **+18 malicious** (A +3/965, B +2/905, B follow-ons +13/1,093; main already reports 50 of the 68), 0 of 1,500 benign touched; partly OSV grading itself | live: **+5** reported, 0 benign-looking (`@ifasn/ms-doc-mcp` 2.0.9, 2.1.1, catch-up, OSV-observed; `@kelvdra/baileys@1.0.7-rc.1`, `sauruspro-bail@5.3.1`, `spencer-baileys@1.0.5`; none verdicted); the window turns 8 benign-looking into INFO (`@emilgroup/discount-sdk` ×5, `@magda/semantic-indexer-sdk@7.1.1`, `uol-simple-api-futebol` ×2); without it +13 | replay set: 0 positives lost, 0 decisions changed (+1 benign without the window); OSV matrices unchanged by construction | M's estimate (~17 positive) used the newest label set; the run's own set lacked those records (export lag up to 7 days); proposal `self-known-malware-round12-P.md` |
+| 2026-12-18 | Stages 1-4, the funnel (step 3, `3b20c71`; rules frozen) | `baseline-1217` (DataDog `c8768edd47d3`, 3,444; 1,306 benign, 957 provisional) | `full` (the dump) and `funnel` (enforce mode re-decided from it); `funnel@3` = the honest Stages 1-3 column | **99.0%** (follow-on 97.5%; upper 98.1%) | **74.6%** (follow-on 69.9%) | **0.48%** weighted (the same 4 provisional A as step 1; 0 of 349 settled) | All 83.1% (2,863): the same samples as step 1's `pipeline+4`, so the LOW fix (0028) and intel in Stage 1 (0029) change nothing here. Gate loss 0 at g1-g3, funnel-not-full 0, 17 reports rest on `known-malware.self` alone. `funnel@3` 83.1% (2,861; the 2 more are git dependencies), `funnel@2` 75.0%, `funnel@1` 52.1%; step 1's `pipeline` (72.2%) is Stages 1-2, not 1-3. Gate 2 is barely exercised: 848 of the 922 follow-ons that reach it have no base. `full` 1 h 38 min, 3.9 GB peak. Notes: `/srv/kitsunox/notes/step3/README.md` (VM) |
 | 2026-10-27 | Stage 1 | `day1` | baseline `popularity-only` | 21.8% | 0.0% | 13.9% weighted | |
 | 2026-10-27 | Phase 3 label fixes | `first-24h` | baseline `popularity-only` | n/a | n/a | 13.5% weighted (A 14.0%, B 0%; raw sample 33.3%) | 14,743 of 105,350 shape-A releases are watched. Before the fixes, this row read "recall 0/29", every one a label artifact |

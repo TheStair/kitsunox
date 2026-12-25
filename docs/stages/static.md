@@ -101,6 +101,47 @@ uv run kitsunox eval run <dataset> --predictor pipeline   # end to end: what the
 - **Output:** the batch's candidates with Stage 2 findings and a `StageDecision`. A batch is
   forwarded if any finding is MEDIUM or above.
 
+## Gate 2 (decision 0030)
+
+Since step 3 W5 ([decision 0030](../decisions/0030-funnel-gates-and-audit-sample.md)), each
+version's Stage 2 decision is gate 2's (`stages/funnel.gate2_diff`): `forwarded` is the gate's,
+`flagged` whether Stage 2's own findings reached MEDIUM, `code`, `score` (Stages 1-2's) and
+`audit` as in Stage 1. The reason is unchanged (`rules: ...`, `no signal`, `files
+unavailable: ...` with its notes). In order:
+
+1. `g2:pass:signal`: the bar over Stages 1-2's findings.
+2. A version without files exits: `g2:exit:no-files:{size-cap,fetch-failed,transient,no-artifact}`
+   (an operational loss, not a gate; only `transient` is retried next tick, as before).
+3. `g2:pass:install-code`: the version has install code (`funnel.install_code`: the files its
+   install runs, `install_sources`; a hook command in the tarball's `package.json` or in the
+   registry's metadata; `binding.gyp` commands), changed or not (owner option B); stratum
+   `unchanged` when the sources, the hook commands (both) and the gyp commands equal the
+   previous release's (option A, measured only). A hook that is only a shell command
+   (`curl ... | sh`, `npx ...`, `echo ... >> ~/.bashrc`) names no file, yet
+   `npm.install-download`, the always-on forms of `npm.install-persistence` and
+   `npm.install-script-loader` read its command line on every release; until the step-3
+   review it was not counted, and gate 2 dropped such releases although full analysis
+   reported them.
+4. `g2:pass:no-base`: a new package, a previous release unavailable or read partially, or the
+   version read partially.
+5. `g2:pass:manifest-entry`: a manifest entry point (`main`, `module`, `exports`, `imports`,
+   `bin`, `browser`, `type`, `gypfile`, the install hook commands) differs, in the registry's
+   metadata or the tarball's `package.json`.
+6. `g2:pass:code-changed`: a runnable file (JS/TS, gyp files, what installing runs) was added,
+   deleted or changed.
+7. Otherwise `g2:drop:no-code-change:{low,clean}`.
+
+The diff is against the version's `change.previous`, the base Stage 3 uses, not the batch's
+base: the batch's base, the version read before it, or a release fetched on its own (the same
+trees Stage 2 already reads for its own comparisons). Each tree's `CodeFacts` (runnable index,
+hashed install sources, hook and gyp commands, tarball entry points) are worked out once, and
+the install sources are shared with `LoadedFiles`; only a small `CodeDiff` is kept per version
+until its findings are known, so a burst of versions doesn't hold every index. In shadow mode
+gate 2 drops nothing: Stage 3 still reads every version Stage 2 wrote. In enforce mode (W9)
+Stage 3 analyses only gate 2's survivors and the drops an audit draw carries on, and Stage 2's
+input also holds the audited gate-1 drops, in batches of their own
+([triage.md](triage.md#gate-1-decision-0030)).
+
 ## Partial reads of large hooked versions (decision 0021)
 
 A version that declares an install hook (`has_hook`) and more than 32 MB unpacked, up to
@@ -143,6 +184,8 @@ or `None` (not read).
   omitted binaries for an executable or an archive under another format's name.
 - **Evaluation**: `static_eval.as_read` applies the same policy to a sample's files in memory
   (`partial_view`), so `pipeline` and `pipeline+4` read a large hooked sample as live does.
+  Since step 3 W7 the predictors run `analyse_batch` itself on a one-version batch, so they
+  record gate 2 as live ([evaluation.md](../evaluation.md)).
 
 Measured in [partial-reads-round11-O](../proposals/partial-reads-round11-O.md).
 
@@ -1234,10 +1277,13 @@ code: every version that no batch holds (its package had no forwarded version) w
 unpacked size of at most 1 MiB (`stages/capture.py`, `CAPTURE_MAX_UNPACKED`). They are fetched
 and integrity-checked like Stage 2's, into the same blob store and immutable index, and
 recorded in the run's `capture-snapshot.json` (`capture.json`: counts and what wasn't
-captured). Nothing is extracted or analysed. Network failures are retried once in the tick,
-then left; a full disk stops the capture like a stage. The live decision ledger takes the
-`tarball` of these versions from the capture. See
-[0024](../decisions/0024-capture-dropped-tarballs.md).
+captured). Since step 3 (W10) the diff base of each captured update (its `change.previous`
+tarball, at most 1 MiB declared too) is captured with it, so a labelled gate-1 miss can be
+replayed offline through the full analysis (`kitsunox funnel replay`). Nothing is extracted or
+analysed. Network failures are retried once in the tick, then left; a full disk stops the
+capture like a stage. The live decision ledger takes the `tarball` and `base_tarball` of these
+versions from the capture. See [0024](../decisions/0024-capture-dropped-tarballs.md) and its
+addendum.
 
 ## Tarball retention
 
@@ -1246,7 +1292,7 @@ Tarballs fetched by the pipeline go into `data/blobs` and follow
 them when the stored blob is at most 1 MiB, 7 days when larger, and indefinitely for packages
 named in OSV records (pruning pins them from the run's `static-snapshot.json` and
 `capture-snapshot.json`); the label hold
-keeps reported, sampled and labeled versions' tarballs longer. A
+keeps reported, audited-and-flagged (W10), sampled and labeled versions' tarballs longer. A
 partial read's re-pack is recorded under the tarball's URL, so it is kept, pinned and held
 the same way (decision 0021). The
 immutable index is a fetch cache only: an entry whose blob no run references is deleted with

@@ -103,7 +103,7 @@ _ENTRY: Final = re.compile(r"([0-9]{8}T[0-9]{6}Z-[a-z0-9]{1,32}):([1-9][0-9]{0,8
 FORM_TYPE: Final = "application/x-www-form-urlencoded"
 _BACK: Final = re.compile(
     r"/(?:queue|runs/[0-9]{8}T[0-9]{6}Z-[a-z0-9]{1,32}/entries/[1-9][0-9]{0,8}"
-    r"|verdicts/(?:malicious|unwanted|benign|unverified))?"
+    r"|verdicts/(?:malicious|benign|unverified))?"
 )
 
 

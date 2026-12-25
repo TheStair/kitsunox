@@ -9,6 +9,10 @@ network, or to run processes, is the change a reviewer needs to see.
 Per-file results are a pure function of (content, language, extractor version), so they are
 cached on disk by content hash; like Stage 2, a file seen in any earlier version or package is
 not parsed again. See `docs/stages/ast.md`.
+
+In the funnel's enforce mode (decision 0030) Stage 3 analyses only the versions gate 2 passed or
+an audit draw carried on; every other version passes through unchanged, with no Stage 3
+decision (its previous release is still loaded when a later version diffs against it).
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ from kitsunox.lang.javascript import (
     analyse_source,
     language_for,
 )
+from kitsunox.stages.funnel import TEST_SALT, FunnelMode, gate3, recorded, stage4_exit
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.static import ArtifactFiles, Unavailable, partial_base
 from kitsunox.stages.triage import at_least
@@ -236,6 +241,8 @@ def analyse_batch(
     build_commands: BuildCommands | None = None,
     load_entries: LoadEntries | None = None,
     threshold: Severity = DEFAULT_THRESHOLD,
+    salt: bytes = TEST_SALT,
+    mode: FunnelMode = "shadow",
 ) -> PackageBatch:
     """Run Stage 3 on a batch. Each version is compared with its `change.previous` (the base,
     or an earlier version in the batch), so a capability is attributed to the version that
@@ -245,7 +252,14 @@ def analyse_batch(
     neither the base nor in the batch is fetched (`@bike4mind/cli` publishes snapshots of many
     branches at once, each following its own branch's last snapshot; without its files every
     capability of their install code counted as new). A previous whose files are unavailable
-    leaves nothing to compare with, so `before` is None as well."""
+    leaves nothing to compare with, so `before` is None as well.
+
+    Each decision is gate 3's (`funnel.gate3`, decision 0030) over the version's Stage 1-3
+    findings: `forwarded` is the gate's, `flagged` says whether Stage 3's own findings reached
+    `threshold`. `salt`: the audit draw's. In enforce `mode` a version an earlier gate stopped
+    (`funnel.stage4_exit`: a drop no audit draw carries on, or no files) is not analysed and
+    passes through as it came, with no Stage 3 decision; it is loaded only as a later
+    version's previous release."""
     profiles: dict[str, tuple[Profile, Profile | None, dict[str, bytes]]] = {}
     unavailable: set[str] = set()
 
@@ -264,6 +278,9 @@ def analyse_batch(
         load(batch.base)
     updated = []
     for candidate in batch.versions:
+        if mode == "enforce" and stage4_exit(candidate) is not None:
+            updated.append(candidate)
+            continue
         snapshot = candidate.change.new
         previous = candidate.change.previous
         if (
@@ -282,9 +299,12 @@ def analyse_batch(
         tree = trees(snapshot)
         if isinstance(tree, Unavailable):
             decision = StageDecision(
-                stage=STAGE_ID, forwarded=False, reason=f"files unavailable: {tree.reason}"
+                stage=STAGE_ID,
+                forwarded=False,
+                reason=f"files unavailable: {tree.reason}",
+                flagged=False,
             )
-            updated.append(_with(candidate, (), decision))
+            updated.append(_gated(_with(candidate, (), decision), salt))
             continue
         after = profile(tree, cache)
         install = _install_profile(tree, cache, install_entries)
@@ -308,8 +328,9 @@ def analyse_batch(
             stage=STAGE_ID,
             forwarded=bool(flagged),
             reason=f"rules: {', '.join(flagged)}" if flagged else "no signal",
+            flagged=bool(flagged),
         )
-        updated.append(_with(candidate, findings, decision))
+        updated.append(_gated(_with(candidate, findings, decision), salt))
         profiles[snapshot.ref.version] = (after, install, files)
     return batch.model_copy(update={"versions": tuple(updated)})
 
@@ -371,6 +392,13 @@ def _with(
     )
 
 
+def _gated(candidate: Candidate, salt: bytes) -> Candidate:
+    """`candidate` (with Stage 3's decision last) with gate 3's outcome on that decision."""
+    *earlier, decision = candidate.history
+    decision = recorded(decision, gate3(candidate), candidate, salt)
+    return candidate.model_copy(update={"history": (*earlier, decision)})
+
+
 def ast_run(
     run_dir: Path,
     files: Callable[[VersionSnapshot], Tree | Unavailable],
@@ -381,10 +409,14 @@ def ast_run(
     build_commands: BuildCommands | None = None,
     load_entries: LoadEntries | None = None,
     workers: int = 8,
+    salt: bytes = TEST_SALT,
+    mode: FunnelMode = "shadow",
 ) -> tuple[PackageBatch, ...]:
     """Stage 3 over a run that Stage 2 has processed: reads `static.jsonl`, writes `ast.jsonl`
-    (the same batches in the same order, with Stage 3 findings and decisions). `files` must be
-    thread-safe; parsers are per thread."""
+    (the same batches in the same order, with Stage 3 findings and decisions, gate 3's
+    included). `files` must be thread-safe; parsers are per thread. `salt`: the audit
+    draw's. `mode`: the funnel's (enforce: only what gate 2 or an audit let through is
+    analysed, `analyse_batch`)."""
     lines = [line for line in (run_dir / "static.jsonl").read_bytes().splitlines() if line]
     with ThreadPoolExecutor(max_workers=workers) as pool:
         batches = tuple(
@@ -397,6 +429,8 @@ def ast_run(
                     install_entries=install_entries,
                     build_commands=build_commands,
                     load_entries=load_entries,
+                    salt=salt,
+                    mode=mode,
                 ),
                 lines,
             )
@@ -416,10 +450,12 @@ def record_ast(
     load_entries: LoadEntries | None = None,
     workers: int = 8,
     client: httpx.Client | None = None,
+    mode: FunnelMode = "shadow",
 ) -> tuple[PackageBatch, ...]:
-    """Stage 3 on a run Stage 2 has processed. Tarballs come from the blob store through the
-    immutable index (Stage 2 fetched and recorded them); anything not there is fetched but not
-    recorded, since Stage 2's snapshot is what retention keeps. The caller holds the lock."""
+    """Stage 3 on a run Stage 2 has processed (`mode`: the funnel's, `ast_run`). Tarballs come
+    from the blob store through the immutable index (Stage 2 fetched and recorded them);
+    anything not there is fetched but not recorded, since Stage 2's snapshot is what retention
+    keeps. The caller holds the lock."""
     fetcher = HttpFetcher(
         store=data.blobs,
         snapshot=Snapshot(),
@@ -438,6 +474,8 @@ def record_ast(
             build_commands=build_commands,
             load_entries=load_entries,
             workers=workers,
+            salt=data.audit_salt(),
+            mode=mode,
         )
     finally:
         cache.close()

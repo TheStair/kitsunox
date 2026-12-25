@@ -51,7 +51,14 @@ from kitsunox.evaluation.live import LogLine
 from kitsunox.reporting.markdown import strip_controls
 from kitsunox.reporting.queue import Queue
 from kitsunox.reporting.report import Report, ReportEntry
-from kitsunox.reporting.verdicts import Verdict, VerdictRecord, current, probes, tally
+from kitsunox.reporting.verdicts import (
+    Verdict,
+    VerdictRecord,
+    counted,
+    current,
+    probes,
+    tally,
+)
 from kitsunox.util.disk import GIB
 from kitsunox.util.files import atomic_write
 
@@ -103,7 +110,6 @@ SEVERITY_COLOUR: Final = {
 }
 VERDICT_LABELS: Final[tuple[tuple[Verdict, str], ...]] = (
     ("malicious", "☠️ Malicious"),
-    ("unwanted", "⚠️ Unwanted"),
     ("benign", "✅ Benign"),
     ("unverified", "❔ Unverified"),
 )
@@ -416,13 +422,16 @@ def live_line(live: LogLine) -> str:
     share = f"{live.recall:.0%}" if live.recall is not None else ""
     strict = (
         f"malicious only {live.strict_reported:,} / {live.strict_malicious:,}"
-        if live.strict_malicious is not None and live.strict_reported is not None
+        if live.headline != "strict"
+        and live.strict_malicious is not None
+        and live.strict_reported is not None
         else ""
     )
     detail = "; ".join(x for x in (share, strict) if x)
+    what = "malicious" if live.headline == "strict" else "flag-worthy"
     return (
         f"🧪 Live eval (labels {escape(live.label_set, 20)}): {live.reported_malicious:,} / "
-        f"{live.malicious:,} flag-worthy reported{f' ({detail})' if detail else ''}; "
+        f"{live.malicious:,} {what} reported{f' ({detail})' if detail else ''}; "
         f"+{live.newly_labeled} newly labeled, "
         f"{live.newly_reported} reported; review sample: {live.sample_unreviewed} to review"
     )
@@ -697,7 +706,7 @@ def _review(
     if verdicts:
         now = current(verdicts)
         counts = tally(now)
-        that_day = Counter(r.verdict for r in now.values() if r.at.date() == day)
+        that_day = Counter(counted(r.verdict) for r in now.values() if r.at.date() == day)
         probed = probes(now, "malicious")
         for kind, label in VERDICT_LABELS:
             value = f"**{counts[kind]:,}**\n+{that_day[kind]} that day"

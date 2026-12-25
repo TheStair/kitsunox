@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from kitsunox.util.schema import require_schema_version
+from kitsunox.util.text import scrub_surrogates
 
 
 class Record(BaseModel):
@@ -166,6 +167,13 @@ class Evidence(Record):
     before: str | None = None
     after: str | None = None
 
+    @field_validator("path", "snippet", "before", "after")
+    @classmethod
+    def _encodable(cls, value: str | None) -> str | None:
+        """Lone surrogates written out as escapes (`util.text.scrub_surrogates`), so evidence
+        quoting untrusted text can always be stored."""
+        return None if value is None else scrub_surrogates(value)
+
 
 class Finding(Record):
     """One rule firing on one change."""
@@ -178,13 +186,89 @@ class Finding(Record):
     explanation: str
     evidence: tuple[Evidence, ...] = ()
 
+    @field_validator("title", "explanation")
+    @classmethod
+    def _encodable(cls, value: str) -> str:
+        return scrub_surrogates(value)
+
+
+# How a version entered Stage 4 (`StageDecision.entered`, `stages/funnel.stage4_entry`).
+Entered = Literal["gates", "git-dependency", "follow-on", "audit"]
+# How enforce mode would reach a report (`StageDecision.via`, `stages/funnel.report_via`): the
+# funnel's gates (or a git dependency), the follow-on pass, or an audit draw of a drop.
+Via = Literal["funnel", "follow-on", "audit"]
+
+
+def _unset(value: object) -> bool:
+    return value is None
+
 
 class StageDecision(Record):
-    """What one stage decided about a candidate, kept so per-stage metrics can be computed."""
+    """What one stage decided about a candidate, kept so per-stage metrics can be computed.
+
+    `forwarded` means "passed this stage's gate": Stage 1 routed the version on (gate 1, its
+    batch siblings included), Stages 2 and 3 passed their funnel gates (since step 3's shadow
+    funnel, decision 0030; before, it was the same as `flagged`), and Stage 4 reported it.
+    `flagged` says whether the stage's own findings reached MEDIUM (Stage 1: its metadata
+    rules'; Stage 4: whether it reported the version). The funnel fields are None on decisions
+    written before them and are then left out on disk, so old files read the same and new ones
+    stay compact; read `is_flagged()`, which falls back to the old meaning. `entered`, `via`,
+    `compare` and `would_compare` are Stage 4's only."""
 
     stage: str
     forwarded: bool
     reason: str
+    code: str | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="The funnel's code, `<gate>:<pass|drop|exit>:<code>[:<stratum>]` "
+        "(`stages/funnel.py` writes and parses it).",
+    )
+    flagged: bool | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="This stage's findings reach MEDIUM (Stage 4: reported). None: written "
+        "before the field.",
+    )
+    score: float | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="The score of the findings so far: Stage 4's score, and on a gate's "
+        "decision (Stages 1-3) the score the gate saw.",
+    )
+    audit: float | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="The audit rate (pi) when an audit draw carried this dropped version on.",
+    )
+    entered: Entered | None = Field(
+        default=None, exclude_if=_unset, description="Stage 4 only: how the version entered it."
+    )
+    via: Via | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="Stage 4 only, on a reported version: how enforce mode would report it "
+        "(`audit`: only through an audit draw of a dropped version, if at all).",
+    )
+    compare: str | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="Stage 4 only: the repository comparison's outcome for a version it wanted "
+        "compared: `ok`, `none:<reason>`, `over-budget` or `network`.",
+    )
+    would_compare: bool | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="Stage 4 only: enforce mode would compare it with its repository.",
+    )
+
+    def is_flagged(self) -> bool:
+        """`flagged`, or for a decision written before the field, what `forwarded` meant
+        then: Stage 1 forwarded on a MEDIUM rule finding (a `rules:` reason; its other routes
+        are not flags), any other stage forwarded."""
+        if self.flagged is not None:
+            return self.flagged
+        return self.forwarded and (self.stage != "triage" or self.reason.startswith("rules:"))
 
 
 class Candidate(Record):

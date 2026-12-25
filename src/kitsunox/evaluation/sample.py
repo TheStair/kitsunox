@@ -6,11 +6,17 @@ The sample is a pure function of the day's ledgers: within each stratum, version
 by `sha256("live-sample\\n" + day + "\\n" + ref)` and the first `n` are kept. No label, verdict
 or clock is read to choose them.
 
-| Stratum | Unreported versions | Per day |
-|---|---|---|
-| U1 | score > 0 | 20 |
-| U2 | score 0, a new package or an install hook, not watched | 20 |
-| U3 | everything else | 15 |
+Since step 3's funnel (decision 0030, W6) the strata are where the funnel stops an unreported
+version: each audit stratum of each gate (`g1:low` ... `g3:no-finding`, `AUDIT_RATES`'
+keys), an exit without files, and the versions that passed every gate but stayed below the
+report bar (`GATE_SAMPLE_SIZES`). Rows of a ledger from before the funnel keep the score-based
+strata U1-U3 (`LEGACY_SAMPLE_SIZES`).
+
+In enforce mode a drop stratum is drawn from its audit rows only (the versions an audit draw
+carried into Stage 4, analysed in full): within a stratum every version has the same audit
+rate pi, so the audited ones are a uniform sample of it and the draw a uniform sample of them.
+The weights multiply: each sampled version stands for (1 / pi) x (audited / sampled) versions,
+about population / sampled. `DailySample.frame` records how many each stratum was drawn from.
 
 A day's sample is written once, to `<live>/sample/<day>.json` (and a Markdown review list),
 when no run of that day can still finish, and never rewritten. Verdicts on sampled versions go
@@ -32,6 +38,7 @@ from kitsunox.core.run import RunManifest
 from kitsunox.evaluation.intervals import wilson, zero_bound
 from kitsunox.evaluation.ledger import (
     UNFINISHED_AFTER,
+    Exit,
     Ledger,
     LedgerHeader,
     LedgerRow,
@@ -54,23 +61,60 @@ from kitsunox.util.files import atomic_write
 from kitsunox.util.hashing import sha256_hex
 
 SAMPLE_DIR: Final = "sample"
-SAMPLE_SIZES: Final[Mapping[str, int]] = {"U1": 20, "U2": 20, "U3": 15}
-STRATA: Final = {
-    "U1": "unreported, score > 0",
-    "U2": "unreported, score 0, new package or install hook, unwatched",
-    "U3": "unreported, everything else",
+# The funnel's strata (W6): where the funnel stops an unreported version, by audit stratum, as
+# `<gate>:<stratum or code>`; 55 a day, as before.
+NO_FILES: Final = "no-files"
+BELOW_BAR: Final = "below-bar"
+GATE_SAMPLE_SIZES: Final[Mapping[str, int]] = {
+    "g1:low": 10,
+    "g1:clean": 10,
+    "g2:low": 5,
+    "g2:clean": 5,
+    "g3:low": 5,
+    "g3:no-finding": 5,
+    NO_FILES: 5,
+    BELOW_BAR: 10,
 }
+# The score-based strata of rows from before the funnel.
+LEGACY_SAMPLE_SIZES: Final[Mapping[str, int]] = {"U1": 20, "U2": 20, "U3": 15}
+SAMPLE_SIZES: Final[Mapping[str, int]] = {**GATE_SAMPLE_SIZES, **LEGACY_SAMPLE_SIZES}
+STRATA: Final = {
+    "g1:low": "unreported, dropped at gate 1 with a LOW finding",
+    "g1:clean": "unreported, dropped at gate 1 with no finding",
+    "g2:low": "unreported, dropped at gate 2 (no code change) with a LOW finding",
+    "g2:clean": "unreported, dropped at gate 2 (no code change), no LOW finding",
+    "g3:low": "unreported, dropped at gate 3 below the bar",
+    "g3:no-finding": "unreported, dropped at gate 3 with no finding",
+    NO_FILES: "unreported, files never read (an operational exit)",
+    BELOW_BAR: "unreported, passed every gate, below the report bar",
+    "U1": "unreported, score > 0 (before the funnel)",
+    "U2": "unreported, score 0, new package or install hook, unwatched (before the funnel)",
+    "U3": "unreported, everything else (before the funnel)",
+}
+DROPS: Final[tuple[Exit, ...]] = ("g1", "g2", "g3")
 
 
 def stratum(row: LedgerRow) -> str | None:
     """The row's stratum; None for reported versions and registry placeholders."""
     if row.reported or row.placeholder:
         return None
-    if row.score > 0:
-        return "U1"
-    if (row.new_package or row.hook) and not row.watched:
-        return "U2"
-    return "U3"
+    if row.legacy:
+        if row.score > 0:
+            return "U1"
+        if (row.new_package or row.hook) and not row.watched:
+            return "U2"
+        return "U3"
+    if row.exit == "no-files":
+        return NO_FILES
+    if row.exit is not None:
+        return f"{row.exit}:{row.stratum or row.exit_code}"
+    return BELOW_BAR
+
+
+def from_audits(row: LedgerRow, enforce: bool) -> bool:
+    """Whether the row can be drawn for its stratum: in enforce mode a drop stratum is drawn
+    from its audit rows only (`audit_selected`); anything else from every row."""
+    return not enforce or row.exit not in DROPS or row.audit_selected
 
 
 def order_key(day: date, ecosystem: str, name: str, version: str) -> str:
@@ -90,6 +134,9 @@ class SampledVersion(Record):
     tarball: str | None = None
     tarball_size: int | None = None
     base_tarball: str | None = None
+    audit_pi: float | None = Field(
+        default=None, description="Drawn from the audit rows: their audit rate (pi)."
+    )
 
 
 class DailySample(Persisted):
@@ -97,20 +144,30 @@ class DailySample(Persisted):
     ecosystem: str
     sizes: dict[str, int]
     ledgers: dict[str, str] = Field(description="Ledger file -> SHA-256 the sample was drawn from.")
-    population: dict[str, int] = Field(description="Unreported versions per stratum that day.")
+    population: dict[str, int] = Field(
+        description="Unreported versions per stratum that day (strata with any)."
+    )
     versions: tuple[SampledVersion, ...]
+    frame: dict[str, int] = Field(
+        default_factory=dict,
+        description="Versions each stratum was drawn from, where fewer than its population "
+        "(enforce mode's audit rows); empty before W6.",
+    )
 
 
 def draw(
     day: date, day_ledgers: Sequence[Ledger], sizes: Mapping[str, int] = SAMPLE_SIZES
 ) -> DailySample:
     """The sample of `day` from the ledgers of its runs. Keeps only the `n` best-ordered rows
-    per stratum while streaming, so memory stays small."""
+    per stratum while streaming, so memory stays small. Strata with no version that day are
+    left out of `population`."""
     best: dict[str, list[tuple[str, SampledVersion]]] = {s: [] for s in sizes}
     population: dict[str, int] = dict.fromkeys(sizes, 0)
+    frame: dict[str, int] = dict.fromkeys(sizes, 0)
     seen: set[tuple[str, str]] = set()
     ecosystem = day_ledgers[0].header.ecosystem if day_ledgers else "npm"
     for lg in sorted(day_ledgers, key=lambda x: x.header.run_id):
+        enforce = lg.header.mode == "enforce"
         for row in lg.rows():
             if row.key in seen:
                 continue
@@ -119,10 +176,13 @@ def draw(
             if name is None or name not in sizes:
                 continue
             population[name] += 1
+            if not from_audits(row, enforce):
+                continue
+            frame[name] += 1
             key = order_key(day, lg.header.ecosystem, row.name, row.version)
             kept = best[name]
             if len(kept) < sizes[name] or key < kept[-1][0]:
-                kept.append((key, _sampled(name, lg.header, row)))
+                kept.append((key, _sampled(name, lg.header, row, enforce)))
                 kept.sort(key=lambda kv: kv[0])
                 del kept[sizes[name] :]
     return DailySample(
@@ -130,12 +190,14 @@ def draw(
         ecosystem=ecosystem,
         sizes=dict(sizes),
         ledgers={lg.path.name: lg.sha256 for lg in day_ledgers},
-        population=population,
+        population={k: n for k, n in population.items() if n},
         versions=tuple(v for s in sizes for _, v in best[s]),
+        frame={k: n for k, n in frame.items() if n != population[k]},
     )
 
 
-def _sampled(name: str, header: LedgerHeader, row: LedgerRow) -> SampledVersion:
+def _sampled(name: str, header: LedgerHeader, row: LedgerRow, enforce: bool) -> SampledVersion:
+    audit = enforce and row.exit in DROPS
     return SampledVersion(
         stratum=name,
         run_id=header.run_id,
@@ -149,6 +211,7 @@ def _sampled(name: str, header: LedgerHeader, row: LedgerRow) -> SampledVersion:
         tarball=row.tarball,
         tarball_size=row.tarball_size,
         base_tarball=row.base_tarball,
+        audit_pi=row.audit_pi if audit else None,
     )
 
 
@@ -223,16 +286,17 @@ def render_sample(sample: DailySample) -> str:
         "Label-blind: chosen by hash, before any label is read. Review each version by what its "
         "code does (decision 0015) and record the verdict with:",
         "",
-        "    kitsunox live verdict RUN_ID NAME VERSION malicious|unwanted|benign --by NAME",
+        "    kitsunox live verdict RUN_ID NAME VERSION malicious|benign --by NAME",
         "    kitsunox live verdict RUN_ID NAME VERSION unverified --reason "
         "gone|remote|obfuscated|binary --by NAME",
         "",
-        "| Stratum | Population | Sampled |",
-        "|---|---|---|",
+        "| Stratum | Population | Drawn from | Sampled |",
+        "|---|---|---|---|",
     ]
     for name, size in sample.population.items():
         sampled = sum(v.stratum == name for v in sample.versions)
-        out.append(f"| {name}: {STRATA.get(name, name)} | {size:,} | {sampled} |")
+        drawn = sample.frame.get(name, size)
+        out.append(f"| {name}: {STRATA.get(name, name)} | {size:,} | {drawn:,} | {sampled} |")
     out += [
         "",
         "| Stratum | Run | Package | Version | Score | Tarball |",
@@ -252,12 +316,14 @@ def render_sample(sample: DailySample) -> str:
 class StratumBound(Record):
     population: int
     sampled: int
-    reviewed: int = Field(description="With a malicious, unwanted or benign verdict.")
-    malicious: int
-    unwanted: int = 0
-    upper: float | None = Field(
-        description="95% upper bound on the flag-worthy (malicious or unwanted) share."
+    reviewed: int = Field(
+        description="With a malicious or benign verdict (a legacy unwanted one counts, as benign)."
     )
+    malicious: int
+    unwanted: int = Field(
+        default=0, description="Of the reviewed, legacy `unwanted` verdicts (decision 0031)."
+    )
+    upper: float | None = Field(description="95% upper bound on the malicious share.")
 
 
 def sample_bound(
@@ -265,11 +331,11 @@ def sample_bound(
     verdicts: Mapping[tuple[str, str], VerdictRecord],
     windows: Mapping[str, tuple[date, date]] | None = None,
 ) -> dict[str, object]:
-    """Per window (by sample day) and overall: per stratum, the reviewed share found
-    flag-worthy (malicious or unwanted) and its 95% upper bound (exact `zero_bound` when none
-    was), and the population-weighted bound on unlabeled flag-worthy versions among unreported
-    ones. Reviewed means the behaviour was seen: `unverified` verdicts don't count. The bound
-    holds for malware alone too, since malicious versions are a subset."""
+    """Per window (by sample day) and overall: per stratum, the reviewed share found malicious
+    (`FLAG_WORTHY`; decision 0031 retired `unwanted`, and a legacy one counts as benign) and
+    its 95% upper bound (exact `zero_bound` when none was), and the population-weighted bound
+    on unlabeled malicious versions among unreported ones. Reviewed means the behaviour was
+    seen: `unverified` verdicts don't count."""
     chosen = list(samples)
     groups: dict[str, list[DailySample]] = {"all": chosen}
     for name, (start, end) in (windows or {}).items():

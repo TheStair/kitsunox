@@ -431,11 +431,16 @@ def test_the_daily_summary_carries_the_verdict_tally() -> None:
     assert lines([review])[1:5] == [
         "☠️ Malicious: **2**",
         "☠️ Malicious: +1 that day",
-        "⚠️ Unwanted: **0**",
-        "⚠️ Unwanted: +0 that day",
+        "✅ Benign: **0**",
+        "✅ Benign: +0 that day",
     ]
     flipped = lines(render_daily(DAY, ticks_of_a_day(), [a], [earlier, benign]))
     assert "☠️ Malicious: **0**" in flipped and "✅ Benign: +1 that day" in flipped
+    assert not any("Unwanted" in line for line in flipped)  # retired (decision 0031)
+    # A legacy unwanted record counts as benign, that day too.
+    legacy = benign.model_copy(update={"verdict": "unwanted"})
+    old = lines(render_daily(DAY, ticks_of_a_day(), [a], [earlier, legacy]))
+    assert "✅ Benign: **1**" in old and "✅ Benign: +1 that day" in old
     probe = other.model_copy(update={"tags": ("probe",)})
     tagged = lines(render_daily(DAY, ticks_of_a_day(), [a], [earlier, probe]))
     assert "☠️ Malicious: +1 that day, research probes 1" in tagged
@@ -529,4 +534,12 @@ def test_the_daily_summary_has_one_live_eval_line() -> None:
     assert (
         "52 / 190 flag-worthy reported (27%; malicious only 40 / 150);"
         in (lines(render_daily(DAY, [], [], [], None, strict))[-1])
+    )
+    # Since decision 0031 the headline is strict truth: malicious only, said once.
+    now = strict.model_copy(
+        update={"headline": "strict", "malicious": 150, "reported_malicious": 40, "recall": 0.27}
+    )
+    assert lines(render_daily(DAY, [], [], [], None, now))[-1] == (
+        "🧪 Live eval (labels 20261124T000000Z): 40 / 150 malicious reported (27%); "
+        "+4 newly labeled, 1 reported; review sample: 3 to review"
     )

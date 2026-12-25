@@ -35,7 +35,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from functools import lru_cache
-from typing import Final
+from typing import Any, Final
 
 HIDDEN_CATEGORIES: Final = frozenset({"Cc", "Cf", "Co", "Cs", "Zl", "Zp"})
 KEPT: Final = frozenset("\t\n")
@@ -58,6 +58,33 @@ _ASCII_HIDDEN: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _HOST: Final = r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
 _SAFE_URL: Final = re.compile(rf"https://{_HOST}(?::[0-9]{{1,5}})?(?:[/?#][\x21-\x7e]*)?")
 _UNSAFE_URL_CHARS: Final = frozenset("\"'<>`\\")
+
+
+_SURROGATE: Final = re.compile("[\ud800-\udfff]")
+
+
+def scrub_surrogates(value: str) -> str:
+    """`value` with every lone surrogate written out as `<U+DCFF>`, so it can be encoded as
+    UTF-8 and stored as JSON (no backslash or slash: archive paths stay safe paths).
+
+    Untrusted text reaches us with them: tarfile decodes a member name's invalid UTF-8 bytes
+    with `surrogateescape`, and `json.loads` accepts a lone `\\ud800` escape in a package's
+    own package.json. Pydantic refuses to serialize them, so one such tar name failed a whole
+    live run's Stage 2 (2026-12-21). Valid text is returned as it is (one scan)."""
+    if _SURROGATE.search(value) is None:
+        return value
+    return _SURROGATE.sub(lambda m: f"<U+{ord(m.group()):04X}>", value)
+
+
+def scrub_tree(value: Any) -> Any:
+    """`scrub_surrogates` over every string in a JSON-like value (dict keys included)."""
+    if isinstance(value, str):
+        return scrub_surrogates(value)
+    if isinstance(value, dict):
+        return {scrub_tree(k): scrub_tree(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub_tree(v) for v in value]
+    return value
 
 
 @lru_cache(maxsize=65_536)

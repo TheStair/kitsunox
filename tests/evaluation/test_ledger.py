@@ -6,11 +6,12 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from conftest import REPORT_AS_OF, LiveVersion, write_live_run
+from conftest import REPORT_AS_OF, LiveVersion, live_candidate, write_live_run
 from kitsunox.cli import app
-from kitsunox.core.models import Severity
+from kitsunox.core.models import Severity, StageDecision
 from kitsunox.core.run import CAPTURE_SNAPSHOT, RESCORE_INFO, RESCORE_ORIGINALS
 from kitsunox.evaluation import ledger as L
+from kitsunox.stages.funnel import AUDIT_RATES
 from kitsunox.util.http import Snapshot, SnapshotEntry
 
 RUN = "20261029T210500Z-npm"
@@ -168,6 +169,33 @@ def test_stage1_routes() -> None:
     assert L.stage1_route("small update") == "small"
     assert L.stage1_route("something new") == "other"
     assert L.stage1_route("rules: npm.install-hook") == "rules"
+    assert L.stage1_route("unpacked size grew by 70000 bytes") == "grown"
+    assert L.stage1_route("no signal") == "none"
+
+
+def test_stage1_route_reads_flagged_then_the_reason_then_the_funnel_code() -> None:
+    """W6: `rules` keeps its meaning, Stage 1's own rules flagged it (`flagged`); a version
+    gate 1 passed only on the intel's signal or LOW findings' score is `other`."""
+    assert L.stage1_route("watched package", "g1:pass:watched", False) == "watched"
+    assert L.stage1_route("rules: npm.x", "g1:pass:signal", True) == "rules"
+    assert L.stage1_route("watched package", "g1:pass:signal", True) == "rules"
+    assert L.stage1_route("new package", "g1:pass:signal", False) == "new"  # intel MEDIUM
+    assert L.stage1_route("signal: score 4", "g1:pass:signal", False) == "other"  # LOWs
+    assert L.stage1_route("no signal", "g1:drop:no-signal:low", False) == "none"
+    assert L.stage1_route("batch sibling", "g1:pass:batch-sibling", False) == "none"
+    assert L.stage1_route("intel-incomplete", "g1:pass:intel-incomplete", False) == "other"
+    assert L.stage1_route("small update", "g4:pass:gates") == "small"  # not gate 1's code
+    assert L.stage1_route("x", "g4:pass:gates") == "other"
+
+
+def test_stage_reads_come_from_flagged() -> None:
+    """From the funnel on, Stages 2 and 3 forward what passed their gate; s2 and s3 stay
+    "the stage's own findings flagged it"."""
+    candidate = live_candidate(LiveVersion("kx"))
+    passed = StageDecision(stage="static", forwarded=True, reason="no signal", flagged=False)
+    assert L._read(candidate.model_copy(update={"history": (passed,)}), "static") == "clear"
+    legacy = StageDecision(stage="static", forwarded=True, reason="rules: s")
+    assert L._read(candidate.model_copy(update={"history": (legacy,)}), "static") == "flagged"
 
 
 def test_pipeline_fingerprints_cover_every_stage() -> None:
@@ -206,3 +234,172 @@ def test_cli_backfill_outside_the_data_dir(tmp_path: Path) -> None:
     inside = CliRunner().invoke(app, ["live", "ledger", RUN, "--data-dir", str(data)])
     assert inside.exit_code == 0 and "1 ledgers written" in inside.output
     assert (data / ".lock").exists()
+
+
+FUNNEL_RUN = "20261217T200500Z-npm"
+MISSING = "files unavailable: declared unpacked size 99999999 bytes"
+
+
+def funnel_versions() -> list[LiveVersion]:
+    """One version per way through the funnel (decision 0030), as a shadow run records it."""
+    return [
+        LiveVersion(
+            "passed",
+            previous=None,
+            triage="new package",
+            g1="g1:pass:new",
+            static="rules: static.exfil",
+            g2="g2:pass:signal",
+            ast="rules: code.x",
+            g3="g3:pass:signal",
+            entered="gates",
+            reported=True,
+            via="funnel",
+            score=9,
+            score_pre=8,
+            compare="ok",
+            would_compare=True,
+            rules=(("static.exfil", Severity.HIGH),),
+        ),
+        LiveVersion("dropped", g1="g1:drop:no-signal:clean"),
+        LiveVersion(
+            "audited",
+            g1="g1:drop:no-signal:low",
+            audited=("triage",),
+            static="no signal",
+            g2="g2:pass:code-changed",
+            ast="rules: code.x",
+            g3="g3:pass:signal",
+            entered="audit",
+            reported=True,
+            via="audit",
+            score=7,
+        ),
+        LiveVersion(
+            "g2drop",
+            triage="small update",
+            g1="g1:pass:small",
+            static="no signal",
+            g2="g2:drop:no-code-change:low",
+            ast="no signal",
+            g3="g3:drop:below-gate:low",
+            reported=True,
+            via="audit",
+            score=6,
+            compare="over-budget",
+        ),
+        LiveVersion(
+            "g2drawn",
+            triage="small update",
+            g1="g1:pass:small",
+            static="no signal",
+            g2="g2:drop:no-code-change:clean",
+            audited=("static",),
+            ast="no signal",
+            g3="g3:drop:no-finding",
+        ),
+        LiveVersion(
+            "nofiles",
+            triage="unpacked size grew by 70000 bytes",
+            g1="g1:pass:grown",
+            static=MISSING,
+            g2="g2:exit:no-files:size-cap",
+            ast=MISSING,
+            g3="g3:drop:no-finding",
+        ),
+        LiveVersion(
+            "sibling",
+            triage="batch sibling",
+            g1="g1:pass:batch-sibling",
+            static="no signal",
+            g2="g2:pass:install-code:unchanged",
+            ast="no signal",
+            g3="g3:drop:no-finding",
+        ),
+        LiveVersion(
+            "follow",
+            g1="g1:drop:no-signal:clean",
+            entered="follow-on",
+            reported=True,
+            via="follow-on",
+            score=6,
+        ),
+    ]
+
+
+def test_ledger_rows_record_each_exit(tmp_path: Path) -> None:
+    """W6: each row says where the funnel stops the version, how it enters Stage 4, the audit
+    draw and the comparison; the header has the gates and what enforce mode would cost."""
+    runs = tmp_path / "runs"
+    write_live_run(runs, FUNNEL_RUN, funnel_versions(), funnel="shadow")
+    path = L.write_ledger(runs, tmp_path / "live", FUNNEL_RUN)
+    assert path is not None
+    header, rows = L.read_ledger(path)
+    by = {r.name: r for r in rows}
+    assert header.population == "triaged" and header.mode == "shadow"
+    assert header.gates is not None and header.gates["gate_score"] == 4.0
+
+    def fields(name: str) -> tuple[object, ...]:
+        r = by[name]
+        return (r.exit, r.exit_code, r.stratum, r.entered, r.audit_pi, r.audit_selected, r.via)
+
+    assert fields("passed") == (None, None, None, "gates", None, False, "funnel")
+    assert fields("dropped") == ("g1", "no-signal", "clean", None, 0.005, False, None)
+    assert fields("audited") == ("g1", "no-signal", "low", "audit", 0.05, True, "audit")
+    assert fields("g2drop") == ("g2", "no-code-change", "low", None, 0.05, False, "audit")
+    # Drawn at gate 2 but not at gate 3: the audit doesn't carry it into Stage 4.
+    assert fields("g2drawn") == ("g2", "no-code-change", "clean", None, 0.01, False, None)
+    assert fields("nofiles") == ("no-files", "no-files", "size-cap", None, 0.01, False, None)
+    assert fields("sibling") == ("g3", "no-finding", None, None, 0.01, False, None)
+    assert fields("follow") == ("g1", "no-signal", "clean", "follow-on", 0.005, False, "follow-on")
+    passed = by["passed"]
+    assert (passed.score, passed.score_pre, passed.compare, passed.would_compare) == (
+        9.0,
+        8.0,
+        "ok",
+        True,
+    )
+    assert (passed.s1, passed.s1_forwarded) == ("new", True)
+    sibling = by["sibling"]
+    assert sibling.batch_sibling and sibling.install_unchanged
+    assert (sibling.s1, sibling.s1_forwarded, sibling.s2) == ("none", False, "clear")
+    assert by["nofiles"].s2 == "no-files" and by["dropped"].s1 == "none"
+    assert not by["passed"].legacy and not by["dropped"].legacy
+    assert header.funnel_cost == L.FunnelCost(
+        triaged=8,
+        stage2=6,  # gate 1's passes, the sibling and the drawn drop
+        stage3=4,  # gate 2's passes and its drawn drop
+        stage4=2,  # gates and follow-on
+        audits=1,
+        would_compare=1,
+        read2=6,
+        read3=5,
+        compared=1,  # over-budget is no attempt
+    )
+
+
+def test_audit_pi_uses_the_runs_rates(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    write_live_run(
+        runs, FUNNEL_RUN, funnel_versions()[:3], funnel="shadow", audit_rates={"g1:low": 0.5}
+    )
+    _, rows = L.read_ledger(L.write_ledger(runs, tmp_path / "live", FUNNEL_RUN) or Path())
+    by = {r.name: r.audit_pi for r in rows}
+    # g1:clean is not in the run's table: enforce mode would never audit it.
+    assert by == {"passed": None, "dropped": 0.0, "audited": 0.5}
+    assert L.audit_rates({"funnel": {"gates": {"audit_rates": {"g9:x": 1, "g1:low": "x"}}}}) == {}
+    assert L.audit_rates({}) == dict(AUDIT_RATES)
+
+
+def test_a_ledger_from_before_the_funnel_still_reads(tmp_path: Path) -> None:
+    """Old ledgers have no `population`, `gates` or funnel fields: every row entered Stage 4."""
+    runs = tmp_path / "runs"
+    write_live_run(runs, RUN, versions())
+    path = L.write_ledger(runs, tmp_path / "live", RUN)
+    assert path is not None
+    header, rows = L.read_ledger(path)
+    assert header.population == "triaged" and header.gates is None
+    assert header.funnel_cost is None and header.mode is None
+    assert all(r.legacy and r.exit is None and r.score_pre is None for r in rows)
+    old = header.model_dump(exclude={"population", "gates", "funnel_cost"})
+    assert L.LedgerHeader.load_json(json.dumps(old, default=str).encode()).population == "stage4"

@@ -100,6 +100,11 @@ decided how each one counts:
   new fields `strict_malicious`, `strict_reported` and `unverified` are added. The ledger is
   unchanged.
 
+**Superseded in part (2026-12-17, [0031](0031-unwanted-removed.md)):** `unwanted` is no
+longer recorded, and strict truth (`strict`) is the headline; `behaviour` stays as a secondary
+matrix for continuity with window B, and the sensitivity rows follow the strict headline
+(`strict+takedowns`, `strict/rescored`, `strict/D3`, `/D14`).
+
 ## Addendum 2026-11-10: the freeze moves to 2026-11-16..23
 
 The owner moved the rule freeze (window B) from `[2026-11-12, 2026-11-19)` to

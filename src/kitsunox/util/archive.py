@@ -27,6 +27,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import IO, Any, Final, Literal
 
+from kitsunox.util.text import scrub_surrogates
+
 
 class ArchiveError(ValueError):
     """The archive is malformed or exceeds a safety limit."""
@@ -136,7 +138,7 @@ def extract_tar_gz(
                     continue  # directories are implied by file paths; nothing to extract
                 path = safe_relative_path(member.name, strip_components)
                 if path is None:
-                    skipped.append(SkippedEntry(member.name, "unsafe path"))
+                    skipped.append(SkippedEntry(scrub_surrogates(member.name), "unsafe path"))
                     continue
                 if not member.isfile():
                     skipped.append(SkippedEntry(path, _entry_kind(member)))
@@ -251,7 +253,10 @@ def extract_zip(
 
 def safe_relative_path(name: str, strip_components: int = 0) -> str | None:
     """Normalize an archive member name to a safe relative POSIX path, or None if it is absolute,
-    escapes the root, contains NUL/backslashes/drive letters, or is empty after stripping."""
+    escapes the root, contains NUL/backslashes/drive letters, or is empty after stripping. Lone
+    surrogates (tarfile's `surrogateescape` decoding of invalid UTF-8) are written out as
+    escapes first (`scrub_surrogates`): the path is stored as JSON in findings."""
+    name = scrub_surrogates(name)
     if not name or "\x00" in name or "\\" in name:
         return None
     if name.startswith("/") or (len(name) > 1 and name[1] == ":"):
@@ -575,7 +580,7 @@ def stream_tar_gz(
                     continue
                 path = safe_relative_path(member.name, strip_components)
                 if path is None:
-                    skipped.append(SkippedEntry(member.name, "unsafe path"))
+                    skipped.append(SkippedEntry(scrub_surrogates(member.name), "unsafe path"))
                     continue
                 if not member.isfile():
                     skipped.append(SkippedEntry(path, _entry_kind(member)))
