@@ -41,10 +41,19 @@ class RemoteEval(BaseRule):
 
     LOW, weight 1 (outside `core.scoring.GENERIC_LOW`): the brief's MEDIUM only within one
     review item a day, and the offline replay of four step-3 runs added one (6 a day): a
-    proxy's rule loader that downloads a rule file and `require`s it, the shape itself."""
+    proxy's rule loader that downloads a rule file and `require`s it, the shape itself.
+
+    v2 (2026-12-25, extractor v30): `eval` is the global one only (`eval`, an indirect `(0,
+    eval)`, `globalThis.eval`/`window.eval`/`global["eval"]`, a name given one of those);
+    a method named `eval` on another object is no sink (a Redis client's `this.eval(<Lua>)`
+    in `@rtpackx/dsh-cluster-mesh@0.2.0`, an expression library's `Rn.eval(expr)` in
+    `@lionlang/factory@0.2.0`, both benign LOW in the fix loop's replay). `Function`, `vm`'s
+    runners, `new vm.Script` and `_compile` count by name as before. A URL's query
+    parameters (`url.searchParams.get(...)`, `new URLSearchParams(...).get(...)`) are no
+    network request."""
 
     id = "code.remote-eval"
-    version = 1
+    version = 2
     severity = Severity.LOW
     weight = 1.0
     title = "Runs code it downloads"

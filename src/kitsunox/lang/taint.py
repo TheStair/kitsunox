@@ -80,6 +80,7 @@ from kitsunox.lang.at_load import (
     _same,
     load_reach,
 )
+from kitsunox.lang.callee import subscript_key, unwrapped
 from kitsunox.lang.cursor import joint_matches
 from kitsunox.lang.effects import CODE_BUILDERS
 from kitsunox.lang.flow import MAX_REFERENCES, Write, _Flow
@@ -251,6 +252,27 @@ def network_call(call: ts.Node, names: _Names | None = None) -> bool:
     return (names or _Names(None)).network(call)
 
 
+# What `_Names.words` gives a URL's query parameters (2026-12-25, a benign replay hit:
+# `n.searchParams.get("sessionId")` of `new URL(req.url, "http://...")` read as an HTTP
+# client's `get`), and the words that still make a method a request.
+_PARAMS: Final = frozenset({"params"})
+_NETWORK_WORDS: Final = frozenset({"http", "dns", "socket", "module"})
+
+
+def _search_params(node: ts.Node) -> bool:
+    """Whether `node` is a URL's query parameters: `x.searchParams`, `new
+    URLSearchParams(...)` or `URLSearchParams.prototype`."""
+    if node.type == "member_expression":
+        name = _text(node.child_by_field_name("property"))
+        target = node.child_by_field_name("object")
+        return name == "searchParams" or (
+            name == "prototype" and target is not None and _text(target) == "URLSearchParams"
+        )
+    if node.type == "new_expression":
+        return _text(node.child_by_field_name("constructor")) == "URLSearchParams"
+    return False
+
+
 def _unwrapped(node: ts.Node) -> ts.Node:
     while node.type in ("parenthesized_expression", "await_expression") and node.named_children:
         node = node.named_children[-1]
@@ -308,6 +330,9 @@ class _Names:
         if key in self.word_memo:
             return self.word_memo[key]
         self.word_memo[key] = frozenset()  # a cycle adds nothing
+        if _search_params(node):
+            self.word_memo[key] = _PARAMS
+            return _PARAMS
         found = set(self._text_words(node))
         if hops < MAX_ALIAS_HOPS:
             if node.type == "identifier":
@@ -374,8 +399,11 @@ class _Names:
         return False
 
     def method(self, target: ts.Node, name: str) -> bool:
-        """Whether calling `target.name(...)` reaches the network."""
+        """Whether calling `target.name(...)` reaches the network. A URL's query parameters
+        (`_search_params`) reach nothing: `url.searchParams.get("id")`."""
         words = self.words(target)
+        if "params" in words and not words & _NETWORK_WORDS:
+            return False
         if name in ("connect", "createConnection"):
             return "socket" in words
         if name in NETWORK_METHODS:
@@ -633,6 +661,7 @@ class _Shared:
         self.declared: dict[tuple[int, int], set[str]] | None = None
         self.loads: list[tuple[int, int]] | None = None  # load sites (`_RemoteEval.loaded`)
         self.names: _Names | None = None  # what the file's names hold (fix loop F3)
+        self.eval_aliases: frozenset[str] | None = None  # `_eval_aliases`, found once
         self.steps = 0
 
     def word_index(self, root: ts.Node) -> WordIndex:
@@ -802,23 +831,57 @@ class _RemoteEval(_Taint):
         if name in CONTENT_WRITES and index >= 1:
             self.written.append(_text(_arguments(call)[0]) if _arguments(call) else "")
             return False
-        return name in CODE_BUILDERS
+        callee = call.child_by_field_name("function") or call.child_by_field_name("constructor")
+        builder = self.builder(callee)
+        if builder is not None:
+            self.sink_names[call.start_byte] = builder
+        return builder is not None
+
+    def builder(self, node: ts.Node | None) -> str | None:
+        """The code builder (`CODE_BUILDERS`) the callee or handed function `node` stands
+        for, or None (2026-12-25, from two benign replay hits: a Redis client's
+        `this.eval(<Lua>)` and an expression library's `Rn.eval(expr)`). `eval` is the
+        global one only: `eval`, an indirect `(0, eval)`, a member or constant key of the
+        global object (`globalThis.eval`, `window["eval"]`) and a name the file gives one of
+        those (`_eval_aliases`); a method `eval` of any other object is not. The other
+        builders (`Function`, `vm`'s runners, `Script`, `_compile`) count by name, as
+        before."""
+        node = unwrapped(node)
+        if node is None:
+            return None
+        if node.type == "identifier":
+            name = _text(node).rstrip("0123456789")
+            if name in CODE_BUILDERS:
+                return name
+            return "eval" if _text(node) in self.eval_aliases() else None
+        if node.type == "member_expression":
+            name = _text(node.child_by_field_name("property")).rstrip("0123456789")
+        elif node.type == "subscript_expression":
+            name = subscript_key(node) or ""
+        else:
+            return None
+        if name == "eval":
+            return "eval" if _global_object(node.child_by_field_name("object")) else None
+        return name if name in CODE_BUILDERS else None
+
+    def eval_aliases(self) -> frozenset[str]:
+        if self.shared.eval_aliases is None:
+            root = self.root(PATH)
+            self.shared.eval_aliases = _eval_aliases(root, self.shared.word_index(root))
+        return self.shared.eval_aliases
 
     def called(self, path: str, call: ts.Node) -> None:
         super().called(path, call)
         _, name = _callee(call)
         given = _arguments(call)
         for argument in given:  # fix loop F3 (R8-3): `.then(eval)`, `.then(vm.runInThisContext)`
-            builder = argument
-            if builder.type == "member_expression":
-                builder = builder.child_by_field_name("property") or builder
-            if (
-                builder.type in ("identifier", "property_identifier")
-                and _text(builder) in CODE_BUILDERS
-                and self.handed is None
-            ):
+            if self.handed is not None:
+                break
+            if argument.type not in ("identifier", "member_expression", "subscript_expression"):
+                continue
+            if (builder := self.builder(argument)) is not None:
                 self.handed = call
-                self.sink_names[call.start_byte] = _text(builder)
+                self.sink_names[call.start_byte] = builder
         if name == "pipe" and given and given[0].type == "call_expression":
             _, inner = _callee(given[0])
             if inner == "createWriteStream" and _arguments(given[0]):
@@ -857,6 +920,100 @@ class _RemoteEval(_Taint):
 
 # Where a load's argument starts (`_RemoteEval.loaded`).
 _LOAD_SITE: Final = re.compile(rb"\b(?:require|import|fork)\s*\(\s*")
+
+
+def _global_object(node: ts.Node | None) -> bool:
+    """Whether `node` is the global object by name (`globalThis`, `window`, `self`,
+    `global`), through parentheses and a sequence's last expression."""
+    node = unwrapped(node)
+    return node is not None and node.type == "identifier" and _text(node) in _GLOBALS
+
+
+def _global_eval(node: ts.Node | None, aliases: set[str]) -> bool:
+    """Whether the expression `node` is the global `eval` (`_RemoteEval.builder`)."""
+    node = unwrapped(node)
+    if node is None:
+        return False
+    if node.type == "identifier":
+        return _text(node) == "eval" or _text(node) in aliases
+    if node.type == "member_expression":
+        name = _text(node.child_by_field_name("property"))
+    elif node.type == "subscript_expression":
+        name = subscript_key(node) or ""
+    else:
+        return False
+    return name == "eval" and _global_object(node.child_by_field_name("object"))
+
+
+def _eval_aliases(root: ts.Node, words: WordIndex) -> frozenset[str]:
+    """The names the file gives the global `eval` (`const E = eval`, `let E; E = (0,
+    globalThis.eval)`, `const { eval: E } = globalThis`, an alias of an alias),
+    `MAX_ALIAS_HOPS` deep, found from the file's word index: each mention of `eval` (then of
+    each alias) that is the value of a declaration or an assignment to a name. By name in the
+    whole file, not by scope, as `lang.callee.aliases` reads them: this only adds sinks."""
+    out: set[str] = set()
+    frontier = ["eval"]
+    for _ in range(MAX_ALIAS_HOPS):
+        found: list[str] = []
+        for name in frontier:
+            size = len(name.encode())
+            for count, start in enumerate(words.get(name.encode(), ())):
+                if count >= MAX_REFERENCES:
+                    break
+                node = root.descendant_for_byte_range(start, start + size)
+                alias = _alias_given(node, out) if node is not None else None
+                if alias is not None and alias != "eval" and alias not in out:
+                    out.add(alias)
+                    found.append(alias)
+        if not found:
+            break
+        frontier = found
+    return frozenset(out)
+
+
+def _alias_given(node: ts.Node, aliases: set[str]) -> str | None:
+    """The name a mention of `eval` or of an alias (`node`) is given, if any (`_eval_aliases`)."""
+    parent = node.parent
+    if parent is None:
+        return None
+    if node.type == "property_identifier" and parent.type == "pair_pattern":
+        if _text(node) != "eval" or not _same(node, parent.child_by_field_name("key")):
+            return None
+        bound = parent.child_by_field_name("value")
+        if bound is not None and bound.type == "assignment_pattern":
+            bound = bound.child_by_field_name("left")
+        source = _pattern_source(parent.parent)
+        if bound is None or bound.type != "identifier" or not _global_object(source):
+            return None
+        return _text(bound)
+    value: ts.Node | None = node
+    if node.type == "string_fragment":  # `globalThis["eval"]`
+        value = parent.parent if parent.type == "string" else None
+    elif node.type == "property_identifier":  # `globalThis.eval`
+        value = parent if parent.type == "member_expression" else None
+    if value is None or not _global_eval(value, aliases):
+        return None
+    while (holder := value.parent) is not None and (
+        holder.type == "parenthesized_expression"
+        or (
+            holder.type == "sequence_expression"
+            and (last := unwrapped(holder)) is not None
+            and _same(last, value)
+        )
+    ):
+        value = holder
+    holder = value.parent
+    if holder is None:
+        return None
+    if holder.type == "variable_declarator" and _same(value, holder.child_by_field_name("value")):
+        target = holder.child_by_field_name("name")
+    elif holder.type == "assignment_expression" and _same(
+        value, holder.child_by_field_name("right")
+    ):
+        target = holder.child_by_field_name("left")
+    else:
+        return None
+    return _text(target) if target is not None and target.type == "identifier" else None
 
 
 class _Exfil(_Taint):
@@ -956,6 +1113,10 @@ _USE_NODES: Final = frozenset(
 _TESTS: Final = frozenset({"typeof", "!", "===", "!==", "==", "!=", "<", ">", "<=", ">=",
                            "instanceof", "in"})  # fmt: skip
 _TESTED_BY: Final = frozenset({"if_statement", "while_statement", "do_statement"})
+# `=` and, read the same way (2026-12-25), `??=`, `||=`, `&&=` and the compound assignments
+# (`+=`, ...): tree-sitter's `augmented_assignment_expression`. Round 3 read
+# `headers["Content-Type"] ??= v` as an unknown place, so a header object was a body.
+_ASSIGNMENTS: Final = frozenset({"assignment_expression", "augmented_assignment_expression"})
 # Calls that send nothing of what they are given (review round 3): its keys, a log line.
 _INERT_CALLS: Final = frozenset({"Object.keys", "Object.getOwnPropertyNames"})
 _INERT_RECEIVERS: Final = frozenset({"console"})
@@ -1014,10 +1175,10 @@ def _place(
                 return True
             node = parent.parent  # a field of an object: where the object goes
             continue
-        if kind in ("variable_declarator", "assignment_expression"):
+        if kind in ("variable_declarator", *_ASSIGNMENTS):
             declared = kind == "variable_declarator"
             if not _same(node, parent.child_by_field_name("value" if declared else "right")):
-                return None  # assigned to, or a member of it set: nothing sent
+                return None  # assigned to, or a member of it set (`h[k] ??= v`): nothing sent
             target = parent.child_by_field_name("name" if declared else "left")
             if target is not None and target.type == "member_expression":
                 prop = _text(target.child_by_field_name("property"))
@@ -1097,7 +1258,7 @@ def _defines(name: str, uses: Callable[[str], list[ts.Node] | None] | None) -> b
         if (
             parent.type == "member_expression"
             and parent.parent is not None
-            and parent.parent.type == "assignment_expression"
+            and parent.parent.type in _ASSIGNMENTS
             and _same(parent, parent.parent.child_by_field_name("left"))
         ):
             return True

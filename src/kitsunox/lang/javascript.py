@@ -195,7 +195,14 @@ from kitsunox.lang.work import Work
 #    on only by a read of its own holder (`at_load`); a loopback port must hold a port
 #    (`agent_writes`); `ExportReach` shares one `Folder`, keeps the strings a `const` gives a
 #    load and reads a chosen path by each of its strings.
-EXTRACTOR_VERSION: Final = 29
+# 30 (2026-12-25, regressions the fix loop's measurement found): `??=`, `||=`, `&&=` and the
+#    compound assignments to a member of a header object (or to its name) are read like `=`,
+#    so they keep it a header; the eval sink of a remote-eval flow is the global `eval` only
+#    (`eval`, `(0, eval)`, `globalThis.eval`, `window["eval"]`, a name given one of those),
+#    never a method `eval` of another object, with `Function` and `vm`'s runners by name as
+#    before; a URL's query parameters (`url.searchParams.get(...)`, `new
+#    URLSearchParams(...)`) are no network request (`lang.taint`).
+EXTRACTOR_VERSION: Final = 30
 
 
 class Extractor:

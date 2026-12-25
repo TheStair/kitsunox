@@ -2,6 +2,100 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-25: The loop's two measured regressions, and what sysverify would need
+
+**Stage(s):** Stage 3 (`lang/taint.py`; `code.load-exfil` v6, `code.remote-eval` v2,
+extractor v30).
+**Context:** the loop's measurement (entry "step 4 fix-and-review loop" below) found two
+benign regressions from round 3, and one OSV-labelled sample that lost its only MEDIUM. This
+fixes the two, test first, and writes up the third for the owner without building a rule.
+
+### Decisions
+- **`??=`, `||=`, `&&=` and `+=` on a header object's member are read like `=`.** Round3-1
+  calls an object a header only when every use is known to send nothing or to be a header.
+  tree-sitter writes these as `augmented_assignment_expression`, which `_place` didn't know,
+  so `headers["Content-Type"] ??= "application/json"` made the header object a body. That made
+  `acoe-fireflink-mcp@1.0.0` MEDIUM. Round 3's rule stays (an unknown place is a body); the
+  assignments are now known places (`taint._ASSIGNMENTS`, also in `_defines`). Round3-1's
+  tests pass unchanged. New tests repeat its decoy with every operator: a header object
+  also posted as a body, or assigned into one, still fires.
+- **`eval` is the global one.** The sink test was the callee's name, so `this.eval(<Lua>)` of
+  a Redis client and `Rn.eval(expr)` of an expression library were flows. `eval` now counts
+  as `eval`, `(0, eval)`, a member or constant key of the global object (`globalThis`,
+  `window`, `self`, `global`) or a name the file gives one of those. Aliases come from the
+  word index, so there is no extra tree walk. `Function` and `vm`'s runners still count by
+  name. Rejected: dropping every member `eval` while keeping only the bare one. That would
+  miss `window.eval` and `globalThis.eval`, which obfuscators write. The indirect, subscript
+  and alias forms are new sinks.
+- **A URL's query parameters are no request.** `n.searchParams.get("id")`, with `n = new
+  URL(req.url, "http://...")`, read as an HTTP client's `get` because the base URL gave `n`
+  the word `http`. `x.searchParams`, `new URLSearchParams(...)` and
+  `URLSearchParams.prototype` now read as `params`. A method of something that is only that
+  reaches no network. A name also bound to a client still is one. A probe showed the same
+  hole in `code.load-exfil`: `n.searchParams.get(process.env.NPM_TOKEN)` was MEDIUM. It is
+  now quiet.
+
+### Challenges
+- **Showing nothing else moved.** The speed-up's golden set was used again: every
+  `FileCapabilities` of the 1,017 JavaScript files of 40 benign DataDog tarballs, plus each
+  tarball's `CodeChange` and `CODE_RULES` findings. It is byte-identical to `11235e0`.
+  `analyse_source` CPU is 21.35 s against 21.27 s, so the change costs no time. The three
+  recorded versions were read as data with `extract_tar_gz`. At `HEAD`
+  `acoe-fireflink-mcp@1.0.0` gave `code.load-exfil` MEDIUM, and `@rtpackx/dsh-cluster-mesh@0.2.0`
+  and `@lionlang/factory@0.2.0` each gave `code.remote-eval` LOW. Now none of them gives
+  anything.
+  - **Why it worked:** the tests (`tests/rules/test_measured_regressions.py`, 62 cases)
+    failed before the change and pass after it. The golden set shows no other output
+    changed on that corpus. Not measured: a DataDog run or a replay.
+
+### Evaluation snapshot
+- Not re-run. Expected from the loop's numbers: DataDog benign 3 -> 2 of 1,306
+  (`acoe-fireflink-mcp@1.0.0` gone). Two benign `code.remote-eval` LOW findings gone from the
+  replay (neither was reported). Recall unchanged: sysverify stays lost (below).
+
+### Open questions / next steps
+- **A DataDog run (tune + benign) and the 6-run replay** should confirm the three versions
+  are gone and nothing else moved. They need the Stage 3 cache cold for extractor v30.
+- **sysverify@2.0.10 (OSV, B/follow-on), written up for the owner, no rule built.** It is an
+  Electron "anti-proctor" exam helper. Its `bin` (`bin/kalamasha-tool.js`) detaches itself
+  (`spawn(process.execPath, [__filename, "--background"], { detached, windowsHide })`). It
+  copies the `electron` dependency's `electron.exe` to `SearchApp.exe` beside it (a Windows
+  Search process name) and respawns it on every exit, with a 2/5/15 s backoff and a kill
+  file under `%LOCALAPPDATA%\Microsoft\Windows\Diagnostics`. `bin/chrome_cookies.ps1`
+  decrypts Chrome and Edge cookies (`Local State`'s `os_crypt.encrypted_key`, DPAPI
+  `ProtectedData::Unprotect`, AES-256-GCM over the `Cookies` database) for the OpenAI and
+  ChatGPT domains, and prints them as JSON. No JS or HTML file of the package names it.
+  `main.js` hides its window from screen capture (`SetWindowDisplayAffinity(hwnd, 0x11)`
+  through `koffi`), hooks the keyboard and mouse (`uiohook-napi`), and sends GDI screen
+  captures to `api.groq.com` with two hard-coded keys. What fires now:
+  `static.network`, `static.process-exec` and `static.sensitive-path`, all LOW, all in
+  `GENERIC_LOW`, so the score is 3.
+  - **Candidate A (most specific): a shipped browser-credential decryptor**, MEDIUM, a
+    Stage 2 file rule over any shipped text (`.ps1`, `.py`, `.js`). It needs one file
+    holding the Chromium chain: `Local State` with `encrypted_key`/`os_crypt`, plus a DPAPI
+    unprotect (`ProtectedData]::Unprotect`, `CryptUnprotectData`, `win32crypt`), plus a
+    browser store (`Cookies`, `Network\Cookies`, `Login Data`) or AES-GCM. The explanation
+    writes itself: "this file decrypts the browser's saved cookies or passwords". Closest
+    existing rule: `static.sensitive-path` (LOW since v2; `Local State"` or `Login Data`
+    alone, benign 2.0%/1.6%). `taint`'s `CREDENTIAL_WORDS` only count a JS read that
+    reaches the network. Benign cost: not measured. Cookie-export libraries and
+    browser-automation session helpers carry exactly this chain. My guess is a few a week
+    live, under the brief's 1 a day for a new MEDIUM. Measure it first by searching the
+    chain over the 1,306 benign samples and the replay.
+  - **Candidate B: a disguised respawning binary**, a Stage 3 rule. The package's code
+    copies a program to a system process name (`SearchApp.exe`, `svchost.exe`,
+    `RuntimeBroker.exe`, ...) and spawns it detached, or respawns it from its own `exit`
+    handler. Closest: `code.shipped-exe-run` (MEDIUM, but only for programs the tarball
+    ships; `electron.exe` arrives as a dependency) and `npm.install-persistence` (install
+    time only; this runs from the `bin`). Benign cost: a respawn loop alone is every process
+    manager (pm2, forever, nodemon), so it must key on the system-process name. That name
+    should be rare in benign code, but it is not measured.
+  - Not recommended: `SetWindowDisplayAffinity`, `uiohook-napi` or `koffi` as signals.
+    Screen-recording, macro and accessibility tools use them.
+  - Note for the label: the cookie reader is not invoked by the package's code and targets
+    the user's own ChatGPT sessions. The harm is evading an exam proctor, which may matter
+    for how the owner counts this miss.
+
 ## 2026-12-25: Stage 3 fast again, same output
 
 **Stage(s):** Stage 3 (`lang/`: `at_load`, `taint`, `callee`, `programs`, `payloads`,

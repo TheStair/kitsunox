@@ -182,8 +182,8 @@ is the malicious set.
 | `code.folded-indicator` (v1, step 4 W5) | a string the version's code builds that exists only after folding (extractor v10: concatenation, escapes, `const` names, `join`, reversed splits, `fromCharCode`, `atob`, `Buffer.from(..).toString()`) matches a Stage 2 pattern (`exfil-endpoint`, `webhook-placeholder`, `hardcoded-ip` at their own severity, `sensitive-path`, or `child_process`) across text that no single literal holds. New packages count; on an update, only an indicator the previous version's code didn't build; [below](#folded-strings-codefolded-indicator-extractor-v10-step-4-w5) | MEDIUM (weight 3) | development slices: 3 of 11,677 tarballs as new packages (2.6 per 10k); replay of 4.03 feed-hours: 0 | DataDog at checkpoint 1 |
 | `code.decoded-payload` (v2, fix loop F4: sinks past their written name, parameters, joined chunks, [below](#fix-loop-f4-2026-12-24); v1, step 4 W20a) | text a file decodes from a literal (base64, hex, character codes, gzip; or folded `atob`/`fromCharCode`/`Buffer.from`) reaches `eval`, `Function`, `vm`, `_compile`, a command runner or `require`, and is a command, a module that does something, or code that does something or names an endpoint, URL, credential path or `npm install` (extractor v13); [below](#stage-3-flows-extractor-v13-v16-step-4-w20) | MEDIUM (weight 3) / HIGH (5) at load in load or install code | development slices: 0 of 11,677 tarballs as new packages; replay of 4.03 feed-hours: 0 | DataDog tuning half (rule level): 7 (3 HIGH), 2 step-3 misses (`math-utils-gava`); with the pipeline +1 |
 | `code.download-exec` (v2, fix loop F4: clustered and attached output flags, `\| env sh`, backticks, a `bin` command's `npm` form narrowed, scoped values, [below](#fix-loop-f4-2026-12-24); v1, step 4 W20b) | a command runtime code (load code, `bin` targets) hands a runner pipes a download into a shell, runs or makes executable a download it saved, or `npm install`s non-dependencies (extractor v14); only new command texts | MEDIUM (weight 3) | development slices: 2 of 11,677 (an `irm ... \| iex` installer, a CLI's `npm install -g` of itself); replay: 0 | tuning half: 15, 9 step-3 misses (`internallib_*`, `mgc`, `sysverify`, `jsonlogbundler`), all OSV-labelled; with the pipeline +8 |
-| `code.remote-eval` (v1, step 4 W20c) | network data reaches code that runs it (`eval`, `Function`, `vm`, `_compile`), or a file the same file then loads (extractor v15, `lang/taint.py`) | LOW (weight 1; the replay's one added item, 6 a day, is over the brief's 1 a day for MEDIUM) | development slices: 4 of 11,677 (a rule loader, two hot-reload runtimes, a map worker's script loader); replay: 1 (`@ohos-ports/anyproxy`, as MEDIUM) | tuning half: 17, 3 step-3 misses (`snore-log`; `duckdb-wasm` on Emscripten's own loader); with the pipeline +1 as MEDIUM, 0 as LOW |
-| `code.load-exfil` (v1, step 4 W20d) | at load, in load or install code, the whole environment, a secret-like variable, an identity read or a credential file reaches a network call (extractor v16) | MEDIUM (weight 3) / HIGH (5) to a literal IP, OAST endpoint or webhook | development slices: 8 of 11,677 (telemetry with the host name, API keys sent to their own API, a test agent; all updates); replay: 0 | tuning half: 260 (16 HIGH), 6 step-3 misses, all OSV-labelled; with the pipeline +0 (the six are not read by Stage 3) |
+| `code.remote-eval` (v1, step 4 W20c; v2 since 2026-12-25) | network data reaches code that runs it (`eval`, `Function`, `vm`, `_compile`), or a file the same file then loads (extractor v15, `lang/taint.py`) | LOW (weight 1; the replay's one added item, 6 a day, is over the brief's 1 a day for MEDIUM) | development slices: 4 of 11,677 (a rule loader, two hot-reload runtimes, a map worker's script loader); replay: 1 (`@ohos-ports/anyproxy`, as MEDIUM) | tuning half: 17, 3 step-3 misses (`snore-log`; `duckdb-wasm` on Emscripten's own loader); with the pipeline +1 as MEDIUM, 0 as LOW |
+| `code.load-exfil` (v1, step 4 W20d; v6 since 2026-12-25) | at load, in load or install code, the whole environment, a secret-like variable, an identity read or a credential file reaches a network call (extractor v16) | MEDIUM (weight 3) / HIGH (5) to a literal IP, OAST endpoint or webhook | development slices: 8 of 11,677 (telemetry with the host name, API keys sent to their own API, a test agent; all updates); replay: 0 | tuning half: 260 (16 HIGH), 6 step-3 misses, all OSV-labelled; with the pipeline +0 (the six are not read by Stage 3) |
 | `npm.undeclared-package` (v2) | loading the version (its `exports`/`main`/`module`/`browser` entry, `index.js` by default, and the package files those load by a constant relative path, `ecosystems/npm/entry.py`) loads a package at module load (not in a `try`, not inside a function that isn't called in place; extractor v7) that `dependencies`, `peerDependencies`, `optionalDependencies` and `bundleDependencies` don't list and the tarball doesn't ship (Node's modules, paths and the package's own name don't count; on an update, only names the previous version's code didn't load). One evidence item per package (at most 10), which Stage 4's `npm.undeclared.missing` looks up | INFO (weight 0) | `vm-day1`: 3 of 1,500 (v1: 61), none for a name npm lacks; live: 204 of 29,470 versions in 29.2 h (v1: 993) | `vm-day1`: 131 of 3,443 (v1: 669); live: `tailwind-animate-engine@1.0.6` (with Stage 4's lookup: reported) |
 | `npm.load-fingerprint` (v1) | one file that loading the version runs (`CodeChange.load`) reads two or more of `os.hostname()`, `os.userInfo()`, `os.networkInterfaces()`, `os.homedir()` in code that runs at load (extractor v8, `lang/at_load.py`), and the loaded files use the network; not a `bin` target's file; on an update, only if the previous version's code didn't; [below](#load-time-payloads-npmload-fingerprint-extractor-v8) | MEDIUM | `vm-day1`: 0 of 1,500; live: 4 newly reported in 33.2 h (~3 a day) | `vm-day1`: 310 of 3,444, 42 newly reported (2 new packages, 40 follow-ons); live: `archetype-index-sdk` and 2 others, reported already |
 | `npm.publish-at-load` (v1) | a command that runs at load (extractor v9, `lang.at_load.commands`: an `exec`/`spawn`/`execa` call, or a same-file wrapper of one, reached at load) in a file loading the version runs (not a `bin` target) or a file its install hooks run publishes to npm (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`); on an update, only if the previous version's code didn't; [below](#self-publishing-at-load-or-install-npmpublish-at-load-extractor-v9) | MEDIUM | `vm-day1`: 0 of 1,452; live: 0 of 37,154 versions in 33.7 h; reviewed: 0 of 1,434 | `vm-day1`: 105 of 3,444, **46 newly reported** (the `*_z3n` spam); live positives: none publishes |
@@ -3440,8 +3440,71 @@ functions handed on by name (1.1 MB): 21.0 s -> 0.27 s. The golden comparison (e
 `FileCapabilities` and each tarball's `CodeChange` and `CODE_RULES` findings, sets sorted)
 is byte-identical to `745c67f`.
 
+## Regressions the fix loop's measurement found (2026-12-25)
+
+The loop's measurement (devlog 2026-12-24, "step 4 fix-and-review loop") found two of round
+3's changes making benign noise. Both are fixed here, test first
+(`tests/rules/test_measured_regressions.py`). Versions: `EXTRACTOR_VERSION` 30,
+`code.load-exfil` v6, `code.remote-eval` v2.
+
+- **A logical or compound assignment to a header object's member read as a body
+  (`code.load-exfil` v6).** Round 3 (round3-1) made a header object a header only when every
+  use is known to send nothing or to be a header. `_place` knew `h[k] = v` (an assignment's
+  left side sends nothing) but not tree-sitter's `augmented_assignment_expression`, so
+  `headers["Content-Type"] ??= "application/json"` was an unknown place, hence a body, and
+  the token in the object was "sent". That made the DataDog benign sample
+  `acoe-fireflink-mcp@1.0.0` MEDIUM: an MCP server sending its own
+  `FIREFLINK_BEARER_TOKEN` to the base URL its user configures. `??=`, `||=`, `&&=` and the
+  compound assignments (`+=`, ...) are now read like `=` (`taint._ASSIGNMENTS`), both for a
+  use of the object and in `_defines` (`obj.setHeaders ??= fn` defines a sender). Round3-1's
+  own cases stay as they were: a header object also sent as a body, read by member, merged
+  or assigned into a body (`payload.auth ??= auth`) is still a body. Its tests in
+  `tests/rules/test_round1_rules.py` pass unchanged, and the new ones repeat its decoy with
+  every assignment operator.
+- **A method named `eval` read as an eval sink (`code.remote-eval` v2).** The sink test was
+  the callee's name only, so a Redis client's `this.eval(<Lua script>)`
+  (`@rtpackx/dsh-cluster-mesh@0.2.0`) and an expression library's `Rn.eval(expr)`
+  (`@lionlang/factory@0.2.0`, a bundled web asset) were flows, both benign LOW in the replay.
+  `_RemoteEval.builder` now reads `eval` as the global one only: `eval`, an indirect `(0,
+  eval)` (parentheses and a sequence's last expression, `lang.callee.unwrapped`), a member
+  or constant key of the global object (`globalThis.eval`, `window.eval`, `self.eval`,
+  `global["eval"]`), and a name the file gives one of those (`_eval_aliases`: `const E =
+  eval`, `let E; E = window.eval`, `const { eval: E } = globalThis`, an alias of an alias,
+  `MAX_ALIAS_HOPS` deep, from the file's word index, so no extra walk of the tree). The
+  same test applies to a builder handed to a call (`.then(eval)`, `.then(window.eval)`; not
+  `.then(client.eval)`). `Function`, `vm`'s runners, `new vm.Script` and `_compile` count by
+  name as before. The indirect, subscript and alias forms are new sinks: before, only the
+  plain spellings counted.
+- **A URL's query parameters read as an HTTP client (`code.remote-eval` v2,
+  `code.load-exfil` v6).** `n.searchParams.get("sessionId")`, where `n = new URL(req.url,
+  "http://...")`, was a network call: `_Names.words` gave `n` the word `http` from the
+  base URL, and an HTTP word plus `get` is a request. `_Names.words` now gives
+  `x.searchParams`, `new URLSearchParams(...)` and `URLSearchParams.prototype` (and names
+  bound to them) the word `params`, and a method of something that is only `params` reaches
+  no network. A name also bound to a client (`http`, `dns`, `socket`, a network module)
+  still is one. This also removes a secret handed to `searchParams.get(...)` as "sent".
+
+Checked on the recorded samples with the code rules (`CODE_RULES`, read as data): at `HEAD`
+`acoe-fireflink-mcp@1.0.0` gave `code.load-exfil` MEDIUM and the two replay versions
+`code.remote-eval` LOW; now all three give nothing. The golden comparison of the speed-up
+(every `FileCapabilities` of the 1,017 JavaScript files of 40 benign DataDog tarballs, and
+each tarball's `CodeChange` and `CODE_RULES` findings) is byte-identical to `11235e0`, and
+its CPU is unchanged (21.35 s against 21.27 s). Not measured: a DataDog run or a replay,
+which should show the three versions gone and nothing else changed.
+
 ## Known limits
 
+- The measured regressions (2026-12-25):
+  - The global `eval` is read through the global object's own names only: an alias of the
+    global object (`const g = globalThis; g.eval(t)`), a key the fold would build
+    (`globalThis["ev" + "al"](t)`), `eval.call(null, t)` and `Reflect.apply(eval, ...)` are
+    no sinks (none was one before either). `lang.payloads` reads more of these forms for
+    decoded payloads.
+  - A file that declares its own function named `eval` still has its calls read as the
+    global `eval` (sloppy-mode code only; conservative).
+  - A secret assigned to a member of a body (`body.t = process.env.NPM_TOKEN; axios.post(u,
+    body)`) is not followed into the body, with `=` as with `??=` (a known gap of the
+    follower's `bind_property`, not new here).
 - Review round 3 (2026-12-24):
   - `_wrapping` knows a fixed list of libraries (`_WRAPPER_MODULES`). A wrapper re-exported
     by an app's own module (`import { memo } from "./ui"`) reads as running its argument.

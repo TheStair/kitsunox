@@ -294,3 +294,18 @@ Tests bound time loosely (seconds) against the review's inputs. Not measured on 
 (the fix loop runs no replay). Details:
 [stages/ast.md](../stages/ast.md#review-round-3-of-the-fix-loop-2026-12-24),
 [stages/static.md](../stages/static.md#review-round-3-of-the-fix-loop-2026-12-24).
+
+## Addendum (2026-12-25): round 3's "unknown place is a body", measured
+
+The loop's measurement (devlog 2026-12-24) found the cost of round 3's rule that a use of a
+header object the reader doesn't know is a body: tree-sitter writes `h[k] ??= v` (and `||=`,
+`&&=`, `+=`) as an `augmented_assignment_expression`, which `_place` didn't know, so a
+benign MCP server's own bearer token in a header object given a default `Content-Type`
+became `code.load-exfil` MEDIUM (`acoe-fireflink-mcp@1.0.0`). The rule stays: an unknown
+place is still a body. What changed is that these assignments are known places, read like
+`=` (`code.load-exfil` v6, extractor v30). Options considered: make an assignment of any
+kind neutral (chosen: it sends nothing, whichever operator), or go back to round 2's "header
+unless known to be a body" (rejected: that is the decoy round 3 closed). In the same change
+`code.remote-eval` v2 reads `eval` as the global one only and a URL's `searchParams` as no
+request, two names that were decided by their spelling. Details:
+[stages/ast.md](../stages/ast.md#regressions-the-fix-loops-measurement-found-2026-12-25).

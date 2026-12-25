@@ -216,10 +216,18 @@ class LoadExfil(BaseRule):
     only for Node's `request`/`get` and a socket, and a named or bound callback, a
     `JSON.stringify` body or `agent: false` no longer turns the own-vendor cut off. Callbacks
     of Node's `net.connect`/`tls.connect` and of a file's own `lazy`/`inject` run at load.
+
+    v6 (2026-12-25, extractor v30): a logical or compound assignment to a member of a header
+    object (`headers["Content-Type"] ??= v`, `||=`, `&&=`, `+=`) is read like `=`: it sends
+    nothing, so the object stays a header. v5 read it as an unknown use, hence a body, and
+    `acoe-fireflink-mcp@1.0.0` (DataDog benign: an MCP server sending its own bearer token
+    to the base URL its user configures) became MEDIUM. A header object also sent as a body,
+    or assigned into one, still is a body. A secret sent to a URL's query parameters' `get`
+    is not sent (`url.searchParams.get(...)` is no request).
     """
 
     id = "code.load-exfil"
-    version = 5
+    version = 6
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Sends secrets to the network at load"

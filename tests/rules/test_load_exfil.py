@@ -187,4 +187,4 @@ def test_own_vendor_reads_the_host_strictly() -> None:
 
 
 def test_version() -> None:
-    assert LoadExfil.version == 5  # F3: own-vendor keys; rounds 1-3: redirects, headers
+    assert LoadExfil.version == 6  # F3: own-vendor keys; rounds 1-3: redirects, headers; ??=
