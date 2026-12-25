@@ -3393,6 +3393,53 @@ Cost (each linear now; times on the VM):
 -7, -9, -10 and -18 can only add findings or inputs. round3-16, -17, -19, -20 and -24 only
 remove them. The cost items change no output on the tests.
 
+## Stage 3 speed-up (2026-12-25)
+
+The fix-and-review loop (`745c67f`) made Stage 3 2.3x slower than `2359a3a` (replay ast
+41.19 -> 95.54 minutes per feed-hour). This change makes it faster than `2359a3a` again with
+**byte-identical output**, so the extractor version (29) and every rule version stay as they
+were. Three structural changes, all in `lang/`:
+
+- **One word index per file (`lang/words.py`).** `at_load._Mentions` searched the whole text
+  with a regular expression once per function name (662 names x 23 ms on a 2.6 MB bundle).
+  A name that is one word (`[A-Za-z0-9_$]+`, nearly every name) is now read from an index of
+  the file's words built once, which `lang.taint`'s bindings, references and header uses
+  share. A word at ASCII word edges is exactly a maximal run of those characters, so the hits
+  are the same; any other name (one with a non-ASCII character) is still searched for. The
+  search caps keep their meaning: each name still counts the text's length against
+  `MAX_SEARCH_BYTES` and `_HIT_COST` per hit, and more than `MAX_RAW_HITS` hits still read as
+  handed on, so a name gives `None` exactly where it did. Offsets are `array("q")` (8 bytes
+  each), not a list of Python ints.
+- **One walk of the tree for the queries every file asks (`lang.cursor.joint_matches`).**
+  A query's walk costs about the same whatever it matches (80 ms on the 2.6 MB bundle, 520 ms
+  on a 2.4 MB one holding a template literal of 816,790 children), and `analyse_source`
+  walked a file's tree 8 or more times (25 for a file that uses every reader). The capability
+  query, the identity, runner, call, alias, program-call, sink and taint-source queries now
+  run as one query; each reader gets its own patterns' matches. Tree-sitter orders one walk's
+  states by start depth, then pattern index, so another query's patterns never reorder a
+  query's matches; this was checked match by match on the 1,017 files below in all three
+  grammars (27,459 member walks, 0 differences) and is pinned by
+  `tests/lang/test_shared_walks.py`. A joint walk that raises gives nothing, and each reader
+  then walks alone as before. Files over `MAX_JOINT_BYTES` (4 MiB) walk once per query, so
+  the joint list never makes a larger peak than the 16 MiB file limit already allows (a
+  crafted 4 MB file of 800,000 calls: 1.2 GB -> 1.8 GB traced; 8 MB, walked per query: 2.4 GB
+  before and after).
+- **What one reader computes, the next reuses (`lang.memo.file_scope`).** Within one
+  `analyse_source` call the readers share the word index and the joint walk (and with it the
+  runner, alias, call and source matches that `commands`/`run_commands`, `programs`/`payloads`,
+  every `_Reach` and `remote_evals`/`exfils` each found again). Outside a scope (a rule asking
+  `at_load` directly) every value is computed per call, as before. The scope is a context
+  variable, so each worker thread has its own.
+
+Measured with `lang.javascript.analyse_source` over the 1,017 JavaScript files of 40 benign
+DataDog tarballs (35.5 MB; the loop's `prof.py` selection), CPU seconds, `2359a3a` and this
+change in the same run on the quiet VM: **26.74 -> 21.27 s (0.80x)**; `745c67f` was 33.8-37.5
+s in the same conditions (84.7 s under load). The 2.6 MB `opencode-magic-context` bundle:
+3.62 s at `2359a3a`, 3.80 s now (1.05x); 31.3 s at `745c67f` under load. A file of 1,500
+functions handed on by name (1.1 MB): 21.0 s -> 0.27 s. The golden comparison (every file's
+`FileCapabilities` and each tarball's `CodeChange` and `CODE_RULES` findings, sets sorted)
+is byte-identical to `745c67f`.
+
 ## Known limits
 
 - Review round 3 (2026-12-24):

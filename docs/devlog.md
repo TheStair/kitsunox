@@ -2,6 +2,89 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-25: Stage 3 fast again, same output
+
+**Stage(s):** Stage 3 (`lang/`: `at_load`, `taint`, `callee`, `programs`, `payloads`,
+`javascript`; new `lang/words.py`, `lang/memo.py`).
+**Context:** the fix-and-review loop (entry below, `745c67f`) made Stage 3 2.3x slower than
+fix7 (`2359a3a`): replay ast 41.19 -> 95.54 minutes per feed-hour, too slow for an hourly
+tick. The goal was to make it fast again without changing any output.
+
+### Decisions
+- **A golden output first, compared after every change.** Before any change, every one of the
+  1,017 JavaScript files of the loop's profile set (40 benign DataDog tarballs, 35.5 MB) had
+  its full `FileCapabilities` serialised (sorted keys; frozensets sorted, since their order
+  follows the hash seed; tuples kept in order). Each of the 42 tarballs read had its
+  `CodeChange` (no base) and its `CODE_RULES` findings serialised too. `745c67f` reproduced
+  its own golden output byte for byte twice. Each change below was byte-identical against it.
+  So the extractor stays v29 and no rule version changes.
+- **One index of a file's words instead of one regex per name** (`lang/words.py`). This is
+  the same idea as `taint`'s word index, which now shares it. A name at ASCII word edges is a
+  maximal run of `[A-Za-z0-9_$]`, so for a one-word name the index's entries are the regex's
+  hits. Other names (non-ASCII) are still searched. `MAX_SEARCH_BYTES` and `MAX_RAW_HITS`
+  are counted exactly as before (text length per name, `_HIT_COST` per hit). The caps'
+  "unread, so handed on" reading is unchanged.
+- **One walk of the tree for the queries every file asks** (`lang.cursor.joint_matches`). The
+  profile showed that a walk costs the same whatever the query matches: 80 ms on the 2.6 MB
+  bundle, and 520 ms on a 2.4 MB one whose template literal has 816,790 children. Even
+  `(program) @c` costs that much. `analyse_source` walked a file 8+ times; a file using every
+  reader, 25. Joining nine queries and splitting the matches by pattern range keeps each
+  query's own order, because tree-sitter orders states by start depth, then pattern index.
+  I checked this on all 1,017 files, in the JS, TS and TSX grammars: 27,459 member walks, 0
+  differences. Alternatives considered: (a) only dedupe identical walks (`commands` and
+  `run_commands` ran the same runner query; `remote_evals` and `exfils` the same source
+  query). I did that first and it got to 1.26x, not enough. (b) A text pre-filter before the
+  alias query. Rejected: an alias can come from an escaped string (`cp["\x73pawn"]`) or a
+  folded key, so skipping could change output.
+- **A per-file scope instead of new parameters** (`lang.memo.file_scope`, a context
+  variable). It is set by `analyse_source`, has one value per worker thread, and is dropped
+  at the end of the file. Outside it (a rule calling `at_load` directly) nothing is shared,
+  as before.
+
+### Challenges
+- **The golden output first differed on a frozenset.** `CodeChange.shipped` serialised in
+  hash-seed order (`python -I` ignores `PYTHONHASHSEED`). It was not a code change. The
+  serialiser now sorts sets.
+- **Memory of a joint walk.** All members' matches are alive at once. On a crafted 4 MB file
+  of 800,000 calls, the traced peak went 1.2 -> 1.8 GB. Files over `MAX_JOINT_BYTES` (4 MiB)
+  walk once per query, as before; an 8 MB crafted file is 2.4 GB before and after. So the
+  largest peak a file can reach (the 16 MiB limit) is unchanged. Single-reader members are
+  handed out once and dropped.
+- **`#match?` in the joint.** `taint`'s source query uses it, and py-tree-sitter decodes text
+  for it (the `llm-oracle` SystemError, noted at `_CONSTRUCTOR_KEYS`). A joint walk would now
+  also run it on files whose taint hints don't match. If the joint walk raises, every reader
+  walks alone, so a file fails, or not, exactly as before.
+
+### Evaluation snapshot
+- `analyse_source` CPU on the 1,017 files, `2359a3a` and this change in the same run on the
+  quiet VM: **26.74 s -> 21.27 s (0.80x)**. Target: at most 1.2x. `745c67f`: 33.8-37.5 s
+  under the same conditions; 84.71 s against 45.86 s for `2359a3a` when the collector was
+  busy.
+- The 2.6 MB `opencode-magic-context` bundle (`dist/v2/context-edhk79sk.js`): **3.62 s ->
+  3.80 s (1.05x)**. Target: 1.5x. `745c67f`: 31.3 s under load. The two 2.4 MB bundles
+  (`2359a3a` against this change): 3.8 s -> 1.4 s each.
+- Under cProfile: query walks 7,930 -> 1,739 for the set (`2359a3a`: 6,216), and
+  `_Mentions._search` 25.5 s -> 0.
+- Golden output (files and tarballs): byte-identical to `745c67f`.
+- New tests (`tests/lang/test_shared_walks.py`) cover the old regex search against the index
+  (edges, non-ASCII, leading white space, both caps), each joint member against its own walk
+  in three grammars, a failed joint walk, the output with joint walks off, and the walk count
+  (25 -> 8 for the sample). Two timed shapes: 1,500 functions handed on by name, 21.0 s ->
+  0.27 s with a 6 s bound; a 1 MB template literal, 3.2 s -> 1.6 s with a 10 s bound.
+- Not run: replays and evaluations (this step changes no output, so they would match).
+
+### Open questions / next steps
+- `MAX_SEARCH_BYTES` (8 GiB of search) now bounds work the index no longer does. Relaxing it
+  would let a crafted 60K-function file's names be read rather than counted as handed on. That
+  changes output (extractor bump), so it was left as it is.
+- Pre-existing, not a regression: a crafted 8 MB array of 1,600,000 calls (`[f(x),...]`)
+  takes 150 s and 2.4 GB traced, both at `745c67f` and now. The cost is outside the paths
+  changed here and was not profiled.
+- The conditional walks left (`run_commands`' assignments, `program_uses`' values,
+  `payloads._Finder`'s parameters, call sites and declarations) are 2 s of the remaining 8 s
+  of query time under cProfile. They hold many matches and run on few files, so they are not
+  in the joint walk.
+
 ## 2026-12-24: step 4 fix-and-review loop
 
 **Stage(s):** Stages 1-4 (the whole fix loop, measured end to end).

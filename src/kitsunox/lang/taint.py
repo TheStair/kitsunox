@@ -80,11 +80,12 @@ from kitsunox.lang.at_load import (
     _same,
     load_reach,
 )
-from kitsunox.lang.cursor import cursor
+from kitsunox.lang.cursor import joint_matches
 from kitsunox.lang.effects import CODE_BUILDERS
 from kitsunox.lang.flow import MAX_REFERENCES, Write, _Flow
 from kitsunox.lang.fold import FUNCTION_NODES, Folder
 from kitsunox.lang.javascript import _scope_node, _whole_env
+from kitsunox.lang.words import WordIndex, root_words, word_index
 
 MAX_SOURCES: Final = 16  # sources followed per file and analysis
 POOL_FACTOR: Final = 4  # past the cap, sources asked whether they run at load (`_chosen`)
@@ -100,7 +101,6 @@ MAX_OPTIONS_CHARS: Final = 2000  # of an options object's host value kept (`_red
 PATH = "file.js"  # the one file `_Flow` is given
 _GLOBALS: Final = frozenset({"globalThis", "window", "self", "global"})
 _SOCKET_CLIENT: Final = re.compile(r"\b(?:net|tls|dgram)\b|socket", re.IGNORECASE)
-_WORD: Final = re.compile(rb"[\w$]+")  # as `_Flow.references` bounds a name
 _HTTP_CLIENT: Final = re.compile(
     r"\bhttps?\b|http2|axios|\bgot\b|needle|superagent|undici|\brequest\b|\bky\b",
     re.IGNORECASE,
@@ -629,21 +629,18 @@ class _Shared:
     def __init__(self) -> None:
         self.references: dict[tuple[str, int, int], tuple[list[ts.Node], bool]] = {}
         self.functions: dict[str, list[tuple[str, ts.Node]]] | None = None
-        self.words: dict[bytes, list[int]] | None = None
+        self.words: WordIndex | None = None
         self.declared: dict[tuple[int, int], set[str]] | None = None
         self.loads: list[tuple[int, int]] | None = None  # load sites (`_RemoteEval.loaded`)
         self.names: _Names | None = None  # what the file's names hold (fix loop F3)
         self.steps = 0
 
-    def word_index(self, root: ts.Node) -> dict[bytes, list[int]]:
-        """Where each word (`_WORD`) of the file starts, found once. Review round 2 of the
+    def word_index(self, root: ts.Node) -> WordIndex:
+        """Where each word (`lang.words.WORD`) of the file starts, found once. Review round 2 of the
         fix loop: as offsets of the file, not of the root's text, which starts after any
         leading whitespace (a file starting with a blank line lost every flow)."""
         if self.words is None:
-            self.words = {}
-            base = root.start_byte
-            for match in _WORD.finditer(root.text or b""):
-                self.words.setdefault(match.group(), []).append(base + match.start())
+            self.words = root_words(root)[0]
         return self.words
 
 
@@ -671,10 +668,8 @@ class _Taint(_Flow):
 
     def _references(self, name: str, region: ts.Node) -> tuple[list[ts.Node], bool]:
         if self.shared.words is None:
-            self.shared.words = {}
-            for match in _WORD.finditer(self.content):
-                self.shared.words.setdefault(match.group(), []).append(match.start())
-        starts = self.shared.words.get(name.encode(), [])
+            self.shared.words = word_index(self.content)
+        starts = self.shared.words.get(name.encode(), ())
         first = bisect.bisect_left(starts, region.start_byte)
         size = len(name.encode())
         found: list[ts.Node] = []
@@ -896,7 +891,7 @@ class _Exfil(_Taint):
         """The identifiers (and property names) `name` in the file (`_headers`); None when the
         word occurs more than `MAX_HEADER_USES` times."""
         root = self.root(PATH)
-        starts = self.shared.word_index(root).get(name.encode(), [])
+        starts = self.shared.word_index(root).get(name.encode(), ())
         size = len(name.encode())
         out = []
         if len(starts) > MAX_HEADER_USES:
@@ -1184,8 +1179,10 @@ class Flow:
 
 
 def _sources(root: ts.Node, language: ts.Language) -> list[tuple[str, ts.Node]]:
+    """The source query's calls and environment reads, by position; one walk for
+    `remote_evals` and `exfils` (`lang.cursor.joint_matches`)."""
     out: dict[tuple[int, int], tuple[str, ts.Node]] = {}
-    for _, match in cursor(_source_query(language)).matches(root):
+    for _, match in joint_matches("sources", _source_query(language), root, language):
         if "env_node" in match:
             node = match["env_node"][0]
             out.setdefault((node.start_byte, node.end_byte), ("env", node))

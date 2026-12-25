@@ -40,7 +40,7 @@ import tree_sitter as ts
 
 from kitsunox.lang.at_load import COMMAND_RUNNERS, load_reach
 from kitsunox.lang.callee import aliases, callee_name
-from kitsunox.lang.cursor import cursor
+from kitsunox.lang.cursor import cursor, joint_matches
 from kitsunox.lang.work import Work
 
 COPY_CALLS: Final = frozenset(
@@ -109,7 +109,7 @@ def program_uses(
     calls_query, values_query = _queries(language)
     found: list[tuple[str, ts.Node, ts.Node]] = []
     named = aliases(root, language, _CALLED)
-    for _, match in cursor(calls_query).matches(root):
+    for _, match in joint_matches("program_calls", calls_query, root, language):
         call = match["call"][0]
         if "name" in match:
             name = _name(match["name"][0])

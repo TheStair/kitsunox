@@ -38,7 +38,7 @@ import tree_sitter_typescript as tsts
 
 from kitsunox.core.models import Record
 from kitsunox.lang.at_load import commands, identity_reads, network_calls, run_commands
-from kitsunox.lang.cursor import MAX_QUERY_DEPTH, cursor, parsed, too_deep
+from kitsunox.lang.cursor import MAX_QUERY_DEPTH, cursor, joint_matches, parsed, too_deep
 from kitsunox.lang.fold import (
     BROWSER_GLOBALS,
     CANONICAL_NAMES,
@@ -55,6 +55,7 @@ from kitsunox.lang.fold import (
     unparenthesized,
 )
 from kitsunox.lang.fold import fold_string as fold_string
+from kitsunox.lang.memo import file_scope
 from kitsunox.lang.payloads import payloads
 from kitsunox.lang.work import Work
 
@@ -1126,7 +1127,13 @@ def module_capability(specifier: str) -> Capability | None:
 
 def analyse_source(content: bytes, language: str, *, nested: bool = True) -> FileCapabilities:
     """What the file can do (module docstring). `nested` False: decoded payloads are listed
-    without reading the decoded code itself (`_decoded_payloads` reads it one level deep)."""
+    without reading the decoded code itself (`_decoded_payloads` reads it one level deep).
+    Its readers share what they would each compute again (`lang.memo.file_scope`)."""
+    with file_scope():
+        return _analyse_source(content, language, nested=nested)
+
+
+def _analyse_source(content: bytes, language: str, *, nested: bool) -> FileCapabilities:
     if len(content) > MAX_SOURCE_BYTES:
         return FileCapabilities(language=language, parse_errors=True, uses=())
     parser, query = _parser(language)
@@ -1141,7 +1148,8 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
     folder = Folder(budget=max(MAX_FOLD_WORK, 2 * len(content)))
     declarators: list[dict[str, list[ts.Node]]] = []
     folds: list[dict[str, list[ts.Node]]] = []
-    found = list(_uses(query, tree.root_node, content, loads, folder, declarators, folds))
+    grammar = _language(language)[0]
+    found = list(_uses(query, grammar, tree.root_node, content, loads, folder, declarators, folds))
     found += _aliases(declarators, content, folder, loads)
     for capability, detail, node in found:
         key = (capability, detail[:80])
@@ -1538,6 +1546,7 @@ Found = Iterator[tuple[Capability, str, ts.Node]]
 
 def _uses(
     query: ts.Query,
+    grammar: ts.Language,
     root: ts.Node,
     content: bytes,
     loads: list[tuple[str, ts.Node]],
@@ -1550,7 +1559,7 @@ def _uses(
     that may fold to `folds`."""
     accesses: list[ts.Node] = []
     passes_loader = False
-    for _, match in cursor(query).matches(root):
+    for _, match in joint_matches("uses", query, root, grammar):
         if "declarator" in match:
             declarators.append(match)
             continue

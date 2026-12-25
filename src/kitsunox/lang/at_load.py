@@ -34,13 +34,14 @@ from __future__ import annotations
 
 import bisect
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import cache
 from typing import Final
 
 import tree_sitter as ts
 
-from kitsunox.lang.cursor import cursor
+from kitsunox.lang.cursor import cursor, joint_matches
+from kitsunox.lang.words import WordIndex, is_word, root_words
 
 IDENTITY_CALLS: Final = frozenset({"hostname", "userInfo", "networkInterfaces", "homedir"})
 TIMERS: Final = frozenset({"setTimeout", "setImmediate", "setInterval", "queueMicrotask"})
@@ -216,7 +217,7 @@ class _Reach:
     def __init__(
         self,
         root: ts.Node,
-        calls_query: ts.Query,
+        language: ts.Language,
         *,
         main_guard: bool = False,
         methods: ts.Query | None = None,
@@ -231,7 +232,8 @@ class _Reach:
         self.handed = handed
         self.mentions: _Mentions | None = None
         self.browser = browser
-        self.calls_query = calls_query
+        self.language = language
+        self.calls_query = _queries(language)[1]
         self.memo: dict[tuple[int, int, str], bool] = {}
         self.callers: dict[str, list[ts.Node]] | None = None
         self.main_guard = main_guard
@@ -562,7 +564,8 @@ class _Reach:
             return []
         if self.callers is None:
             self.callers = {}
-            for _, match in cursor(self.calls_query).matches(self.root):
+            calls = joint_matches("reach_calls", self.calls_query, self.root, self.language)
+            for _, match in calls:
                 self.callers.setdefault(_text(match["name"][0]), []).append(match["call"][0])
         return self.callers.get(name, [])[:MAX_CALLERS]
 
@@ -654,9 +657,10 @@ def _wrapper_module(mention: ts.Node) -> bool:
 
 
 class _Mentions:
-    """Where one name is written in a file (review round 2 of the fix loop): found by a search
-    of the file's text for the name, memoised per name, and resolved to the leaf nodes of the
-    given kinds when asked. Round 1's indexes (a query of every call argument, a walk of every
+    """Where one name is written in a file (review round 2 of the fix loop): found in the
+    file's word index (`lang.words`, since 2026-12-25; a search of the text for a name that
+    isn't one word), memoised per name, and resolved to the leaf nodes of the given kinds
+    when asked. Round 1's indexes (a query of every call argument, a walk of every
     node) held a Python match or node per identifier of the file: about 335 bytes per source
     byte, gigabytes for a crafted 16 MiB file. A name written more than `MAX_MENTIONS` times
     (or found inside other words `MAX_RAW_HITS` times), and any name once the file's text has
@@ -666,7 +670,9 @@ class _Mentions:
     def __init__(self, root: ts.Node) -> None:
         self.root = root
         self._source: bytes | None = None
-        self._hits: dict[str, list[int] | None] = {}
+        self._index: WordIndex | None = None
+        self._size = 0
+        self._hits: dict[str, Sequence[int] | None] = {}
         self._nodes: dict[tuple[str, frozenset[str]], list[ts.Node] | None] = {}
         self._searched = 0
 
@@ -700,7 +706,7 @@ class _Mentions:
             return None
         return self._resolve(hits, len(name.encode()), kinds)
 
-    def _resolve(self, hits: list[int], size: int, kinds: frozenset[str]) -> Iterator[ts.Node]:
+    def _resolve(self, hits: Sequence[int], size: int, kinds: frozenset[str]) -> Iterator[ts.Node]:
         for start in hits:
             node = self.root.descendant_for_byte_range(start, start + size)
             if (
@@ -710,13 +716,29 @@ class _Mentions:
             ):
                 yield node
 
-    def _search(self, name: str) -> list[int] | None:
-        if self._source is None:
-            self._source = self.root.text or b""
-        source, raw, base = self._source, name.encode(), self.root.start_byte
-        self._searched += len(source)
+    def _search(self, name: str) -> Sequence[int] | None:
+        """Where `name` is written at ASCII word edges, as offsets of the file. A name that is
+        one word (`lang.words.WORD`, nearly all) is read from the file's word index, built
+        once and shared (Stage 3 speed-up, 2026-12-25: one search of the whole text per name
+        cost 662 x 23 ms on a 2.6 MB bundle); any other is searched for. Either way the
+        search caps count as if the text had been searched once per name, so a name gives
+        None exactly when it did before."""
+        if self._index is None:
+            self._index, self._size = root_words(self.root)
+        raw = name.encode()
+        self._searched += self._size
         if self._searched > MAX_SEARCH_BYTES or not raw:
             return None
+        if is_word(raw):
+            starts = self._index.get(raw, ())
+            if len(starts) > MAX_RAW_HITS:
+                self._searched += (MAX_RAW_HITS + 1) * _HIT_COST
+                return None
+            self._searched += len(starts) * _HIT_COST
+            return starts
+        if self._source is None:
+            self._source = self.root.text or b""
+        source, base = self._source, self.root.start_byte
         word = re.compile(rb"(?<![" + _EDGE + rb"])" + re.escape(raw) + rb"(?![" + _EDGE + rb"])")
         found: list[int] = []
         for count, match in enumerate(word.finditer(source)):
@@ -793,11 +815,11 @@ def _top_level_consts(root: ts.Node) -> Iterator[ts.Node]:
 def identity_reads(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Node]]:
     """Each call reading the machine's identity (`IDENTITY_CALLS`) that runs at load, as
     (name, call node), in source order."""
-    identity_query, calls_query = _queries(language)
-    matches = cursor(identity_query).matches(root)
+    identity_query = _queries(language)[0]
+    matches = joint_matches("identity", identity_query, root, language)
     if not matches:
         return
-    reach = _Reach(root, calls_query, handed=True)
+    reach = _Reach(root, language, handed=True)
     for _, match in sorted(matches, key=lambda m: m[1]["call"][0].start_byte):
         call = match["call"][0]
         if reach.runs(call):
@@ -809,10 +831,10 @@ def commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts.Nod
     order: a `COMMAND_RUNNERS` call, or a call by name of a function of this file that makes
     one. A command whose text can't be read (a parameter, a computed value) is `""`."""
     runner_query, bindings_query = _command_queries(language)
-    matches = cursor(runner_query).matches(root)
+    matches = joint_matches("runner", runner_query, root, language)
     if not matches:
         return
-    reach = _Reach(root, _queries(language)[1], handed=True)
+    reach = _Reach(root, language, handed=True)
     calls = {_key(m[1]["call"][0]): m[1]["call"][0] for m in matches}
     for call in list(calls.values()):  # one level of wrappers: `function run(cmd) {...}`
         function = _enclosing_function(call)
@@ -840,7 +862,7 @@ def load_reach(
     "doesn't run" for a rule that exempts code that doesn't)."""
     return _Reach(
         root,
-        _queries(language)[1],
+        language,
         main_guard=main_guard,
         browser=browser,
         handed=True,
@@ -921,10 +943,10 @@ def run_commands(root: ts.Node, language: ts.Language) -> Iterator[tuple[str, ts
     (`_Scopes`): `testbud`'s message, given to a `t` of another function, was read as the
     command a wrapper's parameter `t` runs."""
     runner_query, _ = _command_queries(language)
-    matches = cursor(runner_query).matches(root)
+    matches = joint_matches("runner", runner_query, root, language)
     if not matches:
         return
-    reach = _Reach(root, _queries(language)[1], handed=True)
+    reach = _Reach(root, language, handed=True)
     calls = {_key(m[1]["call"][0]): m[1]["call"][0] for m in matches}
     methods: dict[str, list[ts.Node]] | None = None
     scopes = _Scopes(root)
@@ -1867,7 +1889,7 @@ def network_calls(root: ts.Node, language: ts.Language) -> Iterator[ts.Node]:
     network call. Since canary v5 (its re-review) also a call of what a call handed a network
     function returns (`_wraps`: `util.promisify(dns.resolveTxt)(h)`), directly or by name."""
     methods = _alias_queries(language)[1]
-    reach = _Reach(root, _queries(language)[1], methods=methods, handed=True)
+    reach = _Reach(root, language, methods=methods, handed=True)
     local, values = _network_aliases(root, language)
     modules = _module_names(root, language, values)
     for _, match in sorted(

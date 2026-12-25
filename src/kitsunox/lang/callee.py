@@ -26,7 +26,7 @@ from typing import Final
 
 import tree_sitter as ts
 
-from kitsunox.lang.cursor import cursor
+from kitsunox.lang.cursor import joint_matches
 from kitsunox.lang.fold import NODE_GLOBALS, Folder, fold_string
 
 MAX_ALIAS_HOPS: Final = 3  # an alias of an alias of an alias
@@ -120,7 +120,8 @@ def aliases(
     out: it already reads as itself."""
     out: dict[str, str] = {}
     pending: list[tuple[str, ts.Node]] = []
-    for _, match in cursor(_alias_query(language)).matches(root):
+    # One walk for every reader of the file (`lang.programs`, `lang.payloads`).
+    for _, match in joint_matches("alias", _alias_query(language), root, language):
         alias = _text(match["alias"][0])
         if alias in names:
             continue

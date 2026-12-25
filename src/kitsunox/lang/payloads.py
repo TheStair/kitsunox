@@ -46,7 +46,7 @@ import tree_sitter as ts
 
 from kitsunox.lang.at_load import COMMAND_RUNNERS, load_reach
 from kitsunox.lang.callee import aliases, callee_name
-from kitsunox.lang.cursor import cursor
+from kitsunox.lang.cursor import cursor, joint_matches
 from kitsunox.lang.fold import FUNCTION_NODES, Folder, fold_string, unparenthesized
 from kitsunox.lang.work import Work
 from kitsunox.util.encoded import MAX_DECODED_BYTES, Segment, decode, encoded_text
@@ -207,11 +207,11 @@ def _sinks(
     for a sink (`lang.callee`: an indirect `(0, eval)`, a constant subscript, `constructor`
     twice, an alias)."""
     out: dict[int, tuple[ts.Node, str]] = {}
-    for _, match in cursor(sink_query).matches(root):
+    for _, match in joint_matches("sinks", sink_query, root, language):
         call = match["call"][0]
         out.setdefault(call.id, (call, _text(match["name"][0])))
     other, aliased, _, _ = _other_queries(language)
-    for _, match in cursor(other).matches(root):
+    for _, match in joint_matches("other_sinks", other, root, language):
         call = match["call"][0]
         name = callee_name(match["function"][0], None, folder)
         if name in SINKS and call.id not in out:
