@@ -273,6 +273,25 @@ def _search_params(node: ts.Node) -> bool:
     return False
 
 
+def _params_value(key: ts.Node) -> ts.Node | None:
+    """The value a mention of `searchParams` (`key`) gives that property, if it gives one
+    (`_Names._params_values`)."""
+    parent = key.parent
+    if parent is None:
+        return None
+    if parent.type == "pair" and _same(key, parent.child_by_field_name("key")):
+        return parent.child_by_field_name("value")
+    if parent.type in ("field_definition", "public_field_definition"):
+        return parent.child_by_field_name("value")
+    if parent.type == "method_definition":
+        return parent.child_by_field_name("body")
+    if parent.type == "member_expression" and parent.parent is not None:
+        holder = parent.parent
+        if holder.type in _ASSIGNMENTS and _same(parent, holder.child_by_field_name("left")):
+            return holder.child_by_field_name("right")
+    return None
+
+
 def _unwrapped(node: ts.Node) -> ts.Node:
     while node.type in ("parenthesized_expression", "await_expression") and node.named_children:
         node = node.named_children[-1]
@@ -298,6 +317,7 @@ class _Names:
         # steps per network test, 28 s for a 6.5 KB file.
         self.function_memo: dict[tuple[str, int], bool] = {}
         self.value_memo: dict[tuple[int, int, str, int], bool] = {}
+        self.params_values: list[ts.Node] | None = None  # `_params_values`, found once
 
     # Bindings: ("value", node, None), ("member", object, key), ("import", None, module:key).
 
@@ -331,8 +351,9 @@ class _Names:
             return self.word_memo[key]
         self.word_memo[key] = frozenset()  # a cycle adds nothing
         if _search_params(node):
-            self.word_memo[key] = _PARAMS
-            return _PARAMS
+            out = _PARAMS | (self._held_params(node, hops) & _NETWORK_WORDS)
+            self.word_memo[key] = out
+            return out
         found = set(self._text_words(node))
         if hops < MAX_ALIAS_HOPS:
             if node.type == "identifier":
@@ -356,6 +377,58 @@ class _Names:
                     found |= self.words(callee, hops + 1) - {"module"}
         out = frozenset(found)
         self.word_memo[key] = out
+        return out
+
+    def _held_params(self, node: ts.Node, hops: int) -> frozenset[str]:
+        """What the file itself puts where `_search_params` reads a URL's query parameters
+        (2026-12-25 review: `{ searchParams: require("https") }`, `const URLSearchParams =
+        require("https")`): the words of every value it gives the property `searchParams`,
+        or of what the name `URLSearchParams` holds, so that a client kept there still is
+        one."""
+        if hops >= MAX_ALIAS_HOPS:
+            return frozenset()
+        if node.type == "new_expression":
+            name = node.child_by_field_name("constructor")
+        elif _text(node.child_by_field_name("property")) == "prototype":
+            name = node.child_by_field_name("object")
+        else:
+            found: set[str] = set()
+            for value in self._params_values():
+                found |= self.words(value, hops + 1)
+            return frozenset(found)
+        return self.words(name, hops + 1) if name is not None else frozenset()
+
+    def _params_values(self) -> list[ts.Node]:
+        """The values the file gives the property `searchParams` (`_held_params`): an
+        object's key, a shorthand property (read as the name), a member assigned, a class
+        field and a getter's body, `MAX_REFERENCES` mentions and `MAX_BINDINGS` values at
+        most."""
+        if self.params_values is not None:
+            return self.params_values
+        out: list[ts.Node] = []
+        shorthand = False
+        name: ts.Node | None = None
+        if self.shared is not None and self.root is not None:
+            word = b"searchParams"
+            for count, start in enumerate(self.shared.word_index(self.root).get(word, ())):
+                if count >= MAX_REFERENCES or len(out) >= MAX_BINDINGS:
+                    break
+                node = self.root.descendant_for_byte_range(start, start + len(word))
+                if node is None:
+                    continue
+                if node.type == "identifier":
+                    name = name or node
+                    continue
+                if node.type == "shorthand_property_identifier":
+                    shorthand = True
+                    continue
+                if node.type == "string_fragment" and node.parent is not None:
+                    node = node.parent
+                if (value := _params_value(node)) is not None:
+                    out.append(value)
+        if shorthand and name is not None:  # `{ searchParams }`: what the name holds
+            out.append(name)
+        self.params_values = out
         return out
 
     def _text_words(self, node: ts.Node) -> set[str]:
@@ -661,7 +734,7 @@ class _Shared:
         self.declared: dict[tuple[int, int], set[str]] | None = None
         self.loads: list[tuple[int, int]] | None = None  # load sites (`_RemoteEval.loaded`)
         self.names: _Names | None = None  # what the file's names hold (fix loop F3)
-        self.eval_aliases: frozenset[str] | None = None  # `_eval_aliases`, found once
+        self.globals: _GlobalNames | None = None  # the global `eval` and object, found once
         self.steps = 0
 
     def word_index(self, root: ts.Node) -> WordIndex:
@@ -841,11 +914,10 @@ class _RemoteEval(_Taint):
         """The code builder (`CODE_BUILDERS`) the callee or handed function `node` stands
         for, or None (2026-12-25, from two benign replay hits: a Redis client's
         `this.eval(<Lua>)` and an expression library's `Rn.eval(expr)`). `eval` is the
-        global one only: `eval`, an indirect `(0, eval)`, a member or constant key of the
-        global object (`globalThis.eval`, `window["eval"]`) and a name the file gives one of
-        those (`_eval_aliases`); a method `eval` of any other object is not. The other
-        builders (`Function`, `vm`'s runners, `Script`, `_compile`) count by name, as
-        before."""
+        global one only (`_GlobalNames`: `eval`, `(0, eval)`, `globalThis.eval`,
+        `window.top["eval"]`, a name the file gives the global object or its `eval`); a
+        method `eval` of any other object is not. The other builders (`Function`, `vm`'s
+        runners, `Script`, `_compile`) count by name, as before."""
         node = unwrapped(node)
         if node is None:
             return None
@@ -853,7 +925,7 @@ class _RemoteEval(_Taint):
             name = _text(node).rstrip("0123456789")
             if name in CODE_BUILDERS:
                 return name
-            return "eval" if _text(node) in self.eval_aliases() else None
+            return "eval" if self.globals().is_eval(node) else None
         if node.type == "member_expression":
             name = _text(node.child_by_field_name("property")).rstrip("0123456789")
         elif node.type == "subscript_expression":
@@ -861,14 +933,15 @@ class _RemoteEval(_Taint):
         else:
             return None
         if name == "eval":
-            return "eval" if _global_object(node.child_by_field_name("object")) else None
+            owner = node.child_by_field_name("object")
+            return "eval" if self.globals().is_owner(owner) else None
         return name if name in CODE_BUILDERS else None
 
-    def eval_aliases(self) -> frozenset[str]:
-        if self.shared.eval_aliases is None:
+    def globals(self) -> _GlobalNames:
+        if self.shared.globals is None:
             root = self.root(PATH)
-            self.shared.eval_aliases = _eval_aliases(root, self.shared.word_index(root))
-        return self.shared.eval_aliases
+            self.shared.globals = _GlobalNames(root, self.shared.word_index(root))
+        return self.shared.globals
 
     def called(self, path: str, call: ts.Node) -> None:
         super().called(path, call)
@@ -922,98 +995,245 @@ class _RemoteEval(_Taint):
 _LOAD_SITE: Final = re.compile(rb"\b(?:require|import|fork)\s*\(\s*")
 
 
-def _global_object(node: ts.Node | None) -> bool:
-    """Whether `node` is the global object by name (`globalThis`, `window`, `self`,
-    `global`), through parentheses and a sequence's last expression."""
-    node = unwrapped(node)
-    return node is not None and node.type == "identifier" and _text(node) in _GLOBALS
+# The global object's own names (2026-12-25 review): Node's `global`/`globalThis`, and a
+# browser window's names for itself and for the windows around it (`top`, `parent`, `frames`),
+# each of which holds the global `eval`.
+_WINDOW_NAMES: Final = frozenset({"globalThis", "window", "self", "global", "top", "parent",
+                                  "frames"})  # fmt: skip
+_CHOICES: Final = frozenset({"||", "??", "&&"})
+MAX_CHAIN: Final = 16  # links of `window.self.top...` read before it is no global object
+_FUNCTIONS: Final = frozenset({"function_expression", "function", "arrow_function"})
 
 
-def _global_eval(node: ts.Node | None, aliases: set[str]) -> bool:
-    """Whether the expression `node` is the global `eval` (`_RemoteEval.builder`)."""
-    node = unwrapped(node)
-    if node is None:
-        return False
-    if node.type == "identifier":
-        return _text(node) == "eval" or _text(node) in aliases
+def _key(node: ts.Node) -> str | None:
+    """The key of a member (`x.key`) or of a constant subscript (`x["key"]`), or None."""
     if node.type == "member_expression":
-        name = _text(node.child_by_field_name("property"))
-    elif node.type == "subscript_expression":
-        name = subscript_key(node) or ""
-    else:
-        return False
-    return name == "eval" and _global_object(node.child_by_field_name("object"))
+        return _text(node.child_by_field_name("property"))
+    if node.type == "subscript_expression":
+        return subscript_key(node)
+    return None
 
 
-def _eval_aliases(root: ts.Node, words: WordIndex) -> frozenset[str]:
-    """The names the file gives the global `eval` (`const E = eval`, `let E; E = (0,
-    globalThis.eval)`, `const { eval: E } = globalThis`, an alias of an alias),
-    `MAX_ALIAS_HOPS` deep, found from the file's word index: each mention of `eval` (then of
-    each alias) that is the value of a declaration or an assignment to a name. By name in the
-    whole file, not by scope, as `lang.callee.aliases` reads them: this only adds sinks."""
-    out: set[str] = set()
-    frontier = ["eval"]
-    for _ in range(MAX_ALIAS_HOPS):
-        found: list[str] = []
-        for name in frontier:
-            size = len(name.encode())
-            for count, start in enumerate(words.get(name.encode(), ())):
-                if count >= MAX_REFERENCES:
-                    break
-                node = root.descendant_for_byte_range(start, start + size)
-                alias = _alias_given(node, out) if node is not None else None
-                if alias is not None and alias != "eval" and alias not in out:
-                    out.add(alias)
-                    found.append(alias)
-        if not found:
-            break
-        frontier = found
-    return frozenset(out)
+def _target_name(holder: ts.Node, value: ts.Node) -> ts.Node | None:
+    """What a declaration or an assignment (`holder`) gives `value` to: its name or pattern."""
+    if holder.type == "variable_declarator" and _same(value, holder.child_by_field_name("value")):
+        return holder.child_by_field_name("name")
+    if holder.type in _ASSIGNMENTS and _same(value, holder.child_by_field_name("right")):
+        return holder.child_by_field_name("left")
+    return None
 
 
-def _alias_given(node: ts.Node, aliases: set[str]) -> str | None:
-    """The name a mention of `eval` or of an alias (`node`) is given, if any (`_eval_aliases`)."""
-    parent = node.parent
-    if parent is None:
-        return None
-    if node.type == "property_identifier" and parent.type == "pair_pattern":
-        if _text(node) != "eval" or not _same(node, parent.child_by_field_name("key")):
-            return None
-        bound = parent.child_by_field_name("value")
+def _pattern_eval(pattern: ts.Node) -> str | None:
+    """The name an object pattern binds the key `eval` to (`{ eval: E }`), or None."""
+    for pair in pattern.named_children:
+        if pair.type != "pair_pattern":
+            continue
+        key = pair.child_by_field_name("key")
+        if key is None or _text(key).strip("\"'`") != "eval":
+            continue
+        bound = pair.child_by_field_name("value")
         if bound is not None and bound.type == "assignment_pattern":
             bound = bound.child_by_field_name("left")
-        source = _pattern_source(parent.parent)
-        if bound is None or bound.type != "identifier" or not _global_object(source):
+        return _text(bound) if bound is not None and bound.type == "identifier" else None
+    return None
+
+
+class _GlobalNames:
+    """The names a file gives the global `eval` and the global object (`_RemoteEval.builder`),
+    by name in the whole file, not by scope, as `lang.callee.aliases` reads them: this only
+    adds sinks. Found from the file's word index, `MAX_ALIAS_HOPS` names deep: each mention of
+    `eval`, of one of the global object's names (`_WINDOW_NAMES`) and then of each name found
+    that is the value of a declaration, an assignment or a function's argument.
+
+    The global `eval` is `eval`, an indirect `(0, eval)`, a member or a constant key `eval` of
+    the global object, or a name given one of those (`const E = eval`, `const { eval: E } =
+    globalThis`). The global object is one of its own names, a chain of them (`window.top`,
+    `globalThis.globalThis`), a choice between those (`typeof window < "u" ? window : global`,
+    `globalThis || window`), a name or a function's parameter given one (`const g = global`,
+    `(function (g) {...})(globalThis)`), or an object literal holding the global `eval` under
+    the key `eval` (`{ eval }`). A method `eval` of any other object (`this.eval`, `x = {
+    eval(s) {...} }`, `Rn.eval`) is not the global one."""
+
+    def __init__(self, root: ts.Node, words: WordIndex) -> None:
+        self.evals: set[str] = set()
+        self.owners: set[str] = set()
+        frontier = ["eval", *sorted(_WINDOW_NAMES)]
+        for _ in range(MAX_ALIAS_HOPS):
+            found: list[str] = []
+            for name in frontier:
+                size = len(name.encode())
+                for count, start in enumerate(words.get(name.encode(), ())):
+                    if count >= MAX_REFERENCES:
+                        break
+                    node = root.descendant_for_byte_range(start, start + size)
+                    given = self._given(node) if node is not None else None
+                    if given is None:
+                        continue
+                    kind, alias = given
+                    known = self.evals if kind == "eval" else self.owners
+                    if alias in known or alias == "eval" or alias in _WINDOW_NAMES:
+                        continue
+                    known.add(alias)
+                    found.append(alias)
+            if not found:
+                break
+            frontier = found
+
+    def is_eval(self, node: ts.Node | None) -> bool:
+        """Whether the expression `node` is the global `eval`."""
+        node = unwrapped(node)
+        if node is None:
+            return False
+        if node.type == "identifier":
+            return _text(node) == "eval" or _text(node) in self.evals
+        return _key(node) == "eval" and self.is_owner(node.child_by_field_name("object"))
+
+    def is_owner(self, node: ts.Node | None, depth: int = 0) -> bool:
+        """Whether the expression `node` is the global object."""
+        for _ in range(MAX_CHAIN):
+            node = unwrapped(node)
+            if node is None:
+                return False
+            if node.type == "identifier":
+                return _text(node) in _WINDOW_NAMES or _text(node) in self.owners
+            if node.type in ("member_expression", "subscript_expression"):
+                if _key(node) not in _WINDOW_NAMES:
+                    return False
+                node = node.child_by_field_name("object")
+                continue
+            if depth >= MAX_ALIAS_HOPS:
+                return False
+            if node.type == "ternary_expression":
+                return self.is_owner(
+                    node.child_by_field_name("consequence"), depth + 1
+                ) or self.is_owner(node.child_by_field_name("alternative"), depth + 1)
+            if (
+                node.type == "binary_expression"
+                and _text(node.child_by_field_name("operator")) in _CHOICES
+            ):
+                return self.is_owner(node.child_by_field_name("left"), depth + 1) or self.is_owner(
+                    node.child_by_field_name("right"), depth + 1
+                )
+            return False
+        return False
+
+    def _given(self, node: ts.Node) -> tuple[str, str] | None:
+        """What a mention (`node`) of `eval`, of a global object's name or of an alias gives
+        a name: ("eval" or "owner", the name), or None."""
+        parent = node.parent
+        if parent is None:
             return None
-        return _text(bound)
-    value: ts.Node | None = node
-    if node.type == "string_fragment":  # `globalThis["eval"]`
-        value = parent.parent if parent.type == "string" else None
-    elif node.type == "property_identifier":  # `globalThis.eval`
-        value = parent if parent.type == "member_expression" else None
-    if value is None or not _global_eval(value, aliases):
+        value: ts.Node | None = node
+        kind: str | None = None
+        if node.type == "string_fragment":  # `globalThis["eval"]`, `{ "eval": eval }`
+            node = parent
+            parent = node.parent
+            if parent is None:
+                return None
+        if parent.type == "pair_pattern" and _same(node, parent.child_by_field_name("key")):
+            # `const { eval: E } = globalThis`
+            source = _pattern_source(parent.parent)
+            if _text(node).strip("\"'`") != "eval" or not self.is_owner(source):
+                return None
+            alias = _pattern_eval(parent.parent) if parent.parent is not None else None
+            return ("eval", alias) if alias is not None else None
+        if parent.type == "pair" and _same(node, parent.child_by_field_name("key")):
+            # `{ eval: eval }`: an object holding the global `eval`
+            if _text(node).strip("\"'`") != "eval":
+                return None
+            if not self.is_eval(parent.child_by_field_name("value")):
+                return None
+            value, kind = parent.parent, "owner"
+        elif node.type == "shorthand_property_identifier":  # `{ eval }`
+            if _text(node) != "eval" or parent.type != "object":
+                return None
+            value, kind = parent, "owner"
+        elif node.type in ("property_identifier", "string"):  # `globalThis.eval`, `w["top"]`
+            if parent.type not in ("member_expression", "subscript_expression"):
+                return None
+            value = parent
+        elif node.type != "identifier":
+            return None
+        if value is None:
+            return None
+        if kind is None:
+            kind = "eval" if self.is_eval(value) else "owner" if self.is_owner(value) else None
+            if kind is None:
+                return None
+        return self._climb(value, kind)
+
+    def _climb(self, value: ts.Node, kind: str) -> tuple[str, str] | None:
+        """The name the expression `value` (the global `eval` or object, by `kind`) is given
+        through the expressions around it, or None."""
+        for _ in range(MAX_CHAIN):
+            holder = value.parent
+            if holder is None:
+                return None
+            if holder.type == "parenthesized_expression" or (
+                holder.type == "sequence_expression" and _same(value, unwrapped(holder))
+            ):
+                value = holder
+                continue
+            if holder.type == "ternary_expression" and not _same(
+                value, holder.child_by_field_name("condition")
+            ):
+                value = holder
+                continue
+            if (
+                holder.type == "binary_expression"
+                and _text(holder.child_by_field_name("operator")) in _CHOICES
+            ):
+                value = holder
+                continue
+            if holder.type in ("member_expression", "subscript_expression"):
+                if kind != "owner" or not _same(value, holder.child_by_field_name("object")):
+                    return None
+                key = _key(holder)
+                if key == "eval":
+                    kind = "eval"
+                elif key not in _WINDOW_NAMES:
+                    return None
+                value = holder
+                continue
+            if holder.type == "pair" and kind == "eval":
+                named = holder.child_by_field_name("key")
+                if named is None or _text(named).strip("\"'`") != "eval" or holder.parent is None:
+                    return None
+                if not _same(value, holder.child_by_field_name("value")):
+                    return None
+                value, kind = holder.parent, "owner"
+                continue
+            if holder.type == "arguments" and kind == "owner":
+                return self._parameter(holder, value)
+            target = _target_name(holder, value)
+            if target is None:
+                return None
+            if target.type == "identifier":
+                return kind, _text(target)
+            if target.type == "object_pattern" and kind == "owner":
+                alias = _pattern_eval(target)
+                return ("eval", alias) if alias is not None else None
+            return None
         return None
-    while (holder := value.parent) is not None and (
-        holder.type == "parenthesized_expression"
-        or (
-            holder.type == "sequence_expression"
-            and (last := unwrapped(holder)) is not None
-            and _same(last, value)
-        )
-    ):
-        value = holder
-    holder = value.parent
-    if holder is None:
-        return None
-    if holder.type == "variable_declarator" and _same(value, holder.child_by_field_name("value")):
-        target = holder.child_by_field_name("name")
-    elif holder.type == "assignment_expression" and _same(
-        value, holder.child_by_field_name("right")
-    ):
-        target = holder.child_by_field_name("left")
-    else:
-        return None
-    return _text(target) if target is not None and target.type == "identifier" else None
+
+    def _parameter(self, arguments: ts.Node, value: ts.Node) -> tuple[str, str] | None:
+        """The parameter a function called in place (`(function (g) {...})(globalThis)`) gives
+        its argument `value` (the global object), or None."""
+        call = arguments.parent
+        function = unwrapped(call.child_by_field_name("function")) if call is not None else None
+        if call is None or call.type != "call_expression" or function is None:
+            return None
+        if function.type not in _FUNCTIONS:
+            return None
+        given = [a for a in arguments.named_children if a.type != "comment"]
+        index = next((i for i, a in enumerate(given) if _same(a, value)), None)
+        parameters = function.child_by_field_name("parameters")
+        if index is None or parameters is None:
+            return None
+        named = [p for p in parameters.named_children if p.type != "comment"]
+        if index >= len(named) or named[index].type != "identifier":
+            return None
+        return "owner", _text(named[index])
 
 
 class _Exfil(_Taint):
@@ -1366,7 +1586,7 @@ def _alias_calls(root: ts.Node, content: bytes, shared: _Shared) -> list[ts.Node
         candidates.update(m.group(1) for m in _RENAMED.finditer(match.group(1)))
     out: list[ts.Node] = []
     candidates -= {n.encode() for n in NETWORK_NAMES}
-    index = shared.word_index(root) if candidates else {}
+    index = shared.word_index(root) if candidates else WordIndex()
     for name in sorted(candidates):
         for count, start in enumerate(index.get(name, [])):
             if count >= MAX_REFERENCES:

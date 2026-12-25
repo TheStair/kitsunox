@@ -223,7 +223,9 @@ class LoadExfil(BaseRule):
     `acoe-fireflink-mcp@1.0.0` (DataDog benign: an MCP server sending its own bearer token
     to the base URL its user configures) became MEDIUM. A header object also sent as a body,
     or assigned into one, still is a body. A secret sent to a URL's query parameters' `get`
-    is not sent (`url.searchParams.get(...)` is no request).
+    is not sent (`url.searchParams.get(...)` is no request), unless the file itself puts a
+    client there (`{ searchParams: require("https") }`, `const URLSearchParams = axios`:
+    extractor v31).
     """
 
     id = "code.load-exfil"

@@ -9,13 +9,16 @@ it starts, in order; within `lang.memo.file_scope` (one `analyse_source` call) t
 text is built once and shared by every reader of that text.
 
 Offsets are held in `array("q")`, 8 bytes each rather than a Python int and a list slot
-(about 40), so the index of a 16 MiB file stays small next to its tree.
+(about 40); a word written once holds its one offset as an int (2026-12-25 review: an array
+per word cost 216 MB more than `745c67f` on a crafted 16 MB file of 3.2 million distinct
+names; an int is a third of an array, and the index is built in half the time).
 """
 
 from __future__ import annotations
 
 import re
 from array import array
+from collections.abc import Iterator, Sequence
 from typing import Final
 
 import tree_sitter as ts
@@ -25,7 +28,28 @@ from kitsunox.lang.memo import per_file
 # A word, as `_Flow.references` bounds a name: ASCII only (a bytes pattern's `\w`).
 WORD: Final = re.compile(rb"[\w$]+")
 
-WordIndex = dict[bytes, array[int]]
+_NONE: Final[Sequence[int]] = ()
+
+
+class WordIndex:
+    """Where each word of a text starts: `get(word)` gives its offsets in increasing order
+    (`()` for a word the text doesn't hold). A word written once keeps one int, any other an
+    `array("q")`."""
+
+    __slots__ = ("_starts",)
+
+    def __init__(self, starts: dict[bytes, int | array[int]] | None = None) -> None:
+        self._starts: dict[bytes, int | array[int]] = starts if starts is not None else {}
+
+    def get(self, word: bytes, default: Sequence[int] = _NONE) -> Sequence[int]:
+        found = self._starts.get(word)
+        if found is None:
+            return default
+        return (found,) if isinstance(found, int) else found
+
+    def items(self) -> Iterator[tuple[bytes, Sequence[int]]]:
+        for word in self._starts:
+            yield word, self.get(word)
 
 
 def word_index(text: bytes, base: int = 0) -> WordIndex:
@@ -35,14 +59,18 @@ def word_index(text: bytes, base: int = 0) -> WordIndex:
 
 
 def _index(text: bytes, base: int) -> WordIndex:
-    index: WordIndex = {}
+    starts: dict[bytes, int | array[int]] = {}
+    get = starts.get
     for match in WORD.finditer(text):
         word = match.group()
-        starts = index.get(word)
-        if starts is None:
-            index[word] = starts = array("q")
-        starts.append(base + match.start())
-    return index
+        found = get(word)
+        if found is None:
+            starts[word] = base + match.start()
+        elif isinstance(found, int):
+            starts[word] = array("q", (found, base + match.start()))
+        else:
+            found.append(base + match.start())
+    return WordIndex(starts)
 
 
 def root_words(root: ts.Node) -> tuple[WordIndex, int]:

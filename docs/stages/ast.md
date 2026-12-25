@@ -3409,7 +3409,7 @@ were. Three structural changes, all in `lang/`:
   search caps keep their meaning: each name still counts the text's length against
   `MAX_SEARCH_BYTES` and `_HIT_COST` per hit, and more than `MAX_RAW_HITS` hits still read as
   handed on, so a name gives `None` exactly where it did. Offsets are `array("q")` (8 bytes
-  each), not a list of Python ints.
+  each), not a list of Python ints, and a word written once keeps one int (review, below).
 - **One walk of the tree for the queries every file asks (`lang.cursor.joint_matches`).**
   A query's walk costs about the same whatever it matches (80 ms on the 2.6 MB bundle, 520 ms
   on a 2.4 MB one holding a template literal of 816,790 children), and `analyse_source`
@@ -3423,7 +3423,8 @@ were. Three structural changes, all in `lang/`:
   then walks alone as before. Files over `MAX_JOINT_BYTES` (4 MiB) walk once per query, so
   the joint list never makes a larger peak than the 16 MiB file limit already allows (a
   crafted 4 MB file of 800,000 calls: 1.2 GB -> 1.8 GB traced; 8 MB, walked per query: 2.4 GB
-  before and after).
+  before and after). The word index is not bounded that way: it grows with the file's
+  distinct words (review, below).
 - **What one reader computes, the next reuses (`lang.memo.file_scope`).** Within one
   `analyse_source` call the readers share the word index and the joint walk (and with it the
   runner, alias, call and source matches that `commands`/`run_commands`, `programs`/`payloads`,
@@ -3492,14 +3493,82 @@ each tarball's `CodeChange` and `CODE_RULES` findings) is byte-identical to `112
 its CPU is unchanged (21.35 s against 21.27 s). Not measured: a DataDog run or a replay,
 which should show the three versions gone and nothing else changed.
 
+### Review of the measured regressions (2026-12-25, extractor v31)
+
+A review ran `analyse_source` on `11235e0` and on v30 over forms the narrowing had not
+tested, and found two of v30's carve-outs too wide. Both are fixed test first (the same test
+file, 51 new cases; the 38 that expect a flow fail on v30). No rule version changes: v30 was
+never deployed.
+
+- **The global object by another name (`code.remote-eval`).** v30 read the global object
+  as the bare names `globalThis`, `window`, `self` and `global` only, so forms `11235e0`
+  caught by the name `eval` stopped being sinks: `const G = globalThis; G.eval(t)`,
+  `.then(G.eval)`, `const g = global; ... g.eval(d)` in an `https.get` callback,
+  `window.top.eval`, `top`/`parent`/`frames.eval`, `window.self.eval`,
+  `globalThis.globalThis.eval`, `global.window.eval` and `const o = { eval }; o.eval(d)`.
+  The known limit that said these were never sinks was wrong. `taint._GlobalNames` now reads
+  both the global `eval` and the global object, `MAX_ALIAS_HOPS` names deep from the word
+  index, as before for `eval`:
+  - the global object is one of its own names (`_WINDOW_NAMES`, now also a window's `top`,
+    `parent` and `frames`), a chain of them (`window.top`, `w["self"]`, `MAX_CHAIN` links),
+    a choice between those (`typeof window < "u" ? window : global`, `globalThis || window`),
+    a name given one (`const g = global`, `let w; w = window.top`), a parameter of a
+    function called in place with one (`(function (g) {...})(globalThis)`, the UMD shape),
+    or an object literal holding the global `eval` under the key `eval` (`{ eval }`, `{
+    eval: globalThis.eval }`);
+  - the global `eval` is `eval`, its member or constant key on the global object, or a name
+    given one of those, also by destructuring (`const { eval: E } = G` with `G` an alias).
+
+  Each name is looked up once, at most `MAX_REFERENCES` mentions, so the cost is linear in
+  the file. It is paid only by a file with a remote-eval flow: a crafted 2.9 MB file
+  declaring 600 aliases of `window`, each written 1,000 times, took 2.2 s at v30 and takes
+  4.9 s now.
+
+  Still no sink, as v30 intends: `this.eval`, `a.b.eval` (`this.parent.eval`,
+  `node.top.eval`), `x = { eval(s) {...} }`, `{ eval: Rn.eval }`, `{ evaluate: eval }`
+  and `module.eval`. Of the review's 86 probe cases (52 remote-eval, 34 exfil), every one
+  `11235e0` caught is caught again except these designed ones (`this.eval`, `module.eval`,
+  a method `eval`);
+  v31 also catches `(0, eval)`, `self["eval"]`, ``globalThis[`eval`]`` and `g["eval"]`
+  with `g = global`, which `11235e0` did not.
+- **A client the file keeps under the name `searchParams` (`code.load-exfil`,
+  `code.remote-eval`).** v30 gave `x.searchParams`, `new URLSearchParams(...)` and
+  `URLSearchParams.prototype` the word `params` before reading anything else, so `const c =
+  { searchParams: require("https") }; c.searchParams.get(url + token)` sent nothing (also
+  with `axios`, `got`, `s.searchParams.request(...)` and `const URLSearchParams =
+  require("https")`). `_Names._held_params` now adds the network words (`http`, `dns`,
+  `socket`, `module`) of what the file itself puts there: each value it gives the property
+  `searchParams` (an object's key, a shorthand property read as the name, an assigned member,
+  a class field, a getter's body; `MAX_REFERENCES` mentions, `MAX_BINDINGS` values), and
+  what the name `URLSearchParams` holds when the file binds it. A URL's own query parameters
+  (`new URL(req.url, "http://...").searchParams`) are still no client: the URL's words are
+  not read. `{ searchParams: new URLSearchParams(...) }` or `got(u, { searchParams: { a: 1 }
+  })` in the same file adds no network word.
+- **The word index on a crafted maximum file.** One `array("q")` per distinct word made the
+  index of a 16,000,003-byte file of 3,199,964 distinct names cost more than `745c67f`
+  (review: 211.1 -> 232.0 CPU s, 1,702 -> 1,918 MB peak RSS), against the speed-up's claim
+  that the largest peak was unchanged. A word written once now keeps its one offset as an
+  int (`lang.words.WordIndex`): that file's index is 614 -> 370 MB traced and is built in
+  1.6 s instead of 3.3 s, and the whole file peaks at 1,704 MB in 229.45 CPU s against
+  1,702 MB and 229.41 s at `745c67f` (back to back on the quiet VM). On the 1,017-file set
+  the index build is 1.65 -> 1.69 s (noise).
+
+The golden set (every `FileCapabilities` of the 1,017 files and each tarball's `CodeChange`
+and `CODE_RULES` findings) is byte-identical to v30 (`60022e7`): neither the new eval forms
+nor a client under `searchParams` occurs there.
+
 ## Known limits
 
 - The measured regressions (2026-12-25):
-  - The global `eval` is read through the global object's own names only: an alias of the
-    global object (`const g = globalThis; g.eval(t)`), a key the fold would build
-    (`globalThis["ev" + "al"](t)`), `eval.call(null, t)` and `Reflect.apply(eval, ...)` are
-    no sinks (none was one before either). `lang.payloads` reads more of these forms for
-    decoded payloads.
+  - The global `eval` is read by name in the whole file, not by scope (`_GlobalNames`): a
+    local `parent`, `top` or `frames` (a tree node's parent) with a method `eval` is read as
+    the global object (conservative: this only adds sinks). A key the fold would build
+    (`globalThis["ev" + "al"](t)`), `eval.call(null, t)`, `Reflect.apply(eval, ...)`, a
+    global object handed to a function that is not called in place, an object holding the
+    global `eval` under another key (`{ run: eval }`) and a global object read from `this`
+    are no sinks (none was one at `11235e0` either). `this.eval` and `module.eval` were
+    sinks at `11235e0` by their spelling and are no longer (a Redis client's `this.eval`).
+    `lang.payloads` reads more of these forms for decoded payloads.
   - A file that declares its own function named `eval` still has its calls read as the
     global `eval` (sloppy-mode code only; conservative).
   - A secret assigned to a member of a body (`body.t = process.env.NPM_TOKEN; axios.post(u,

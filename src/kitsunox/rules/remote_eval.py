@@ -50,7 +50,11 @@ class RemoteEval(BaseRule):
     `@lionlang/factory@0.2.0`, both benign LOW in the fix loop's replay). `Function`, `vm`'s
     runners, `new vm.Script` and `_compile` count by name as before. A URL's query
     parameters (`url.searchParams.get(...)`, `new URLSearchParams(...).get(...)`) are no
-    network request."""
+    network request. Extractor v31 (review of v30): the global object is also a name the
+    file gives it (`const g = globalThis; g.eval(t)`, `(function (g) {...})(window)`), a
+    chain or a choice of its names (`window.top.eval`, `parent.eval`, `(typeof window < "u" ?
+    window : global).eval`) and an object holding the global `eval` (`{ eval }`); each was
+    a sink in v1 and v30 had lost it."""
 
     id = "code.remote-eval"
     version = 2

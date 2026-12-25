@@ -202,7 +202,12 @@ from kitsunox.lang.work import Work
 #    never a method `eval` of another object, with `Function` and `vm`'s runners by name as
 #    before; a URL's query parameters (`url.searchParams.get(...)`, `new
 #    URLSearchParams(...)`) are no network request (`lang.taint`).
-EXTRACTOR_VERSION: Final = 30
+# 31 (2026-12-25, review of v30): the global `eval` is also read through a name the file gives
+#    the global object (`const g = globalThis`, a function's parameter it is handed), a chain
+#    or choice of its names (`window.top`, `typeof window < "u" ? window : global`) and an
+#    object holding it under the key `eval` (`{ eval }`); what the file itself puts under
+#    `searchParams` or `URLSearchParams` (a client) keeps its network words (`lang.taint`).
+EXTRACTOR_VERSION: Final = 31
 
 
 class Extractor:

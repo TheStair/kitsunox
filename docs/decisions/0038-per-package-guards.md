@@ -309,3 +309,8 @@ unless known to be a body" (rejected: that is the decoy round 3 closed). In the 
 `code.remote-eval` v2 reads `eval` as the global one only and a URL's `searchParams` as no
 request, two names that were decided by their spelling. Details:
 [stages/ast.md](../stages/ast.md#regressions-the-fix-loops-measurement-found-2026-12-25).
+A review of that change (extractor v31) found both narrowings too wide and widened them
+back: the global object is also a name the file gives it, a chain or choice of its names
+and an object holding the global `eval`, and a client the file itself keeps under
+`searchParams` or `URLSearchParams` still is one. Details:
+[stages/ast.md](../stages/ast.md#review-of-the-measured-regressions-2026-12-25-extractor-v31).

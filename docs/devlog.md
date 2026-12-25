@@ -2,6 +2,75 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-25: Review of the measured regressions: v30's two carve-outs were too wide
+
+**Stage(s):** Stage 3 (`lang/taint.py`, `lang/words.py`; extractor v31; `code.remote-eval`
+v2 and `code.load-exfil` v6 unchanged, neither was deployed).
+**Context:** a review of the entry below and of the speed-up ran `analyse_source` on
+pristine copies of `11235e0`, `745c67f` and `60022e7` over probe files. It found three
+things: two narrowings that dropped real sinks, and a memory claim of the speed-up that was
+wrong. All three were real. The first two are fixed test first
+(`tests/rules/test_measured_regressions.py`, 51 new cases; the 38 that expect a flow fail on
+v30). The third is fixed in the index and in the docs.
+
+### Decisions
+- **The global object is more than four names.** v30 accepted `eval` only on the bare
+  identifiers `globalThis`, `window`, `self` and `global`. `const G = globalThis; G.eval(t)`,
+  `.then(G.eval)`, `window.top.eval`, `parent.eval`, `globalThis.globalThis.eval` and `const o
+  = { eval }; o.eval(d)` were all sinks at `11235e0` and none was in v30. The known limit
+  said "none was one before either", which was false. `taint._GlobalNames` now finds names
+  for both the global `eval` and the global object from the word index, `MAX_ALIAS_HOPS`
+  deep, by name in the whole file. The global object covers chains and choices of its names
+  (`top`, `parent` and `frames` added), a parameter of a function called in place with one
+  (UMD), and an object literal whose key `eval` holds the global `eval`. `this.eval`,
+  `a.b.eval`, a method `eval` and `{ evaluate: eval }` stay no sinks. Rejected: treating
+  every member `.eval` as a sink unless the object is known to be something else. That
+  brings back the Redis client's `client.eval`, where `client` is a parameter.
+- **A client under the name `searchParams` keeps its network words.** v30 returned `params`
+  for `x.searchParams` before reading anything else, so `{ searchParams: require("https") }`
+  and `const URLSearchParams = require("https")` hid a client. Reading the holder's own
+  words would bring back the benign hit: the base URL `"http://..."` gives the URL object
+  `http`. So the words come from what the file itself gives the property `searchParams`
+  (keys, shorthands, assigned members, class fields, getters) or binds to the name
+  `URLSearchParams`, and only their network words are kept.
+- **A word written once keeps an int, not an array.** The review measured the speed-up's
+  index on a crafted 16 MB file of 3.2 million distinct names: 211.1 -> 232.0 CPU s and
+  1,702 -> 1,918 MB peak RSS against `745c67f`. The devlog said "the largest peak a file can
+  reach (the 16 MiB limit) is unchanged", which held for the joint walk but not for the
+  index. `lang.words.WordIndex` keeps one int for a word with one offset and an `array("q")`
+  for more. Rejected: two passes into one flat array. It is smaller, but it scans every
+  file twice.
+
+### Challenges
+- **Showing nothing else moved.** The golden set (every `FileCapabilities` of the 1,017
+  JavaScript files of 40 benign DataDog tarballs, and each tarball's `CodeChange` and
+  `CODE_RULES` findings) is byte-identical to `60022e7`. The new forms don't occur there.
+  `analyse_source` CPU on the set, `60022e7` and this change alternating while the collector
+  was busy: 32.71 / 32.83 s and 29.00 / 26.47 s (noise). Building the index alone over the
+  set: 1.60-1.65 s -> 1.68-1.69 s.
+- **The crafted 16 MB file** (`w16.js` of the review), one `analyse_source` each, back to back
+  on the quiet VM: `745c67f` 229.41 CPU s and 1,702 MB peak RSS, this change 229.45 s and
+  1,704 MB, same output hash. `60022e7` was 1,918 MB, as the review found (its CPU was
+  measured under load: 214 s against 353 s for `745c67f` in that run, so it is not
+  comparable).
+- **Over the review's 86 probe cases** (52 remote-eval, 34 exfil), every flow `11235e0`
+  found is found again, except the designed ones (`this.eval`, `module.eval`, `x = { eval(s)
+  {...} }`). v31 also finds `(0, eval)`, `self["eval"]`, ``globalThis[`eval`]`` and
+  `g["eval"]` with `g = global`, which `11235e0` missed.
+  - **Why it worked:** the review compared pristine `git archive` trees on the same inputs,
+    which is how the claims in the two previous commits should have been checked.
+
+### Evaluation snapshot
+- Not re-run (no DataDog run or replay). Expected: as the entry below, since none of the
+  three recorded versions uses a form that came back.
+
+### Open questions / next steps
+- The DataDog run and the replay the entry below asks for now need the Stage 3 cache cold
+  for extractor v31.
+- `_GlobalNames` reads `top`, `parent` and `frames` by name in the whole file, so a local
+  `parent` with an `eval` method is a sink if remote text reaches it. It is conservative,
+  and the replay will show whether it is noise.
+
 ## 2026-12-25: The loop's two measured regressions, and what sysverify would need
 
 **Stage(s):** Stage 3 (`lang/taint.py`; `code.load-exfil` v6, `code.remote-eval` v2,
