@@ -2,6 +2,77 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-26: A file that decrypts the browser's cookies or passwords (sysverify, rule A)
+
+**Stage(s):** Stage 2 (`static.browser-credential-decrypt` v1, `rules/browser_credentials.py`;
+[decision 0039](decisions/0039-browser-credential-decrypt.md)).
+**Context:** the owner chose to build both candidates of the sysverify write-up (entry "The
+loop's two measured regressions, and what sysverify would need" below). This is candidate A.
+`sysverify@2.0.10` ships `bin/chrome_cookies.ps1`, which takes Chrome's and Edge's ChatGPT
+session cookies (`Local State`'s `os_crypt.encrypted_key`, DPAPI, AES-256-GCM over `Cookies`).
+Step 4 scored the release 3 (three generic LOWs), so it was not reported.
+
+### Decisions
+- **The whole chain, in one file, together.** The rule needs a master key (`Local State` with
+  its key field, a `Safe Storage` keychain or secret-service item, Linux's `peanuts`), what
+  unprotects it (DPAPI, `find-generic-password`, libsecret / KWallet, `saltysalt`) and a store
+  or its decryption (`Cookies`, `Login Data`, `Web Data`, the value columns, AES-GCM, a
+  `v10`/`v11` prefix, AES-128-CBC), with the unprotect and the store within 16 KiB of the key.
+  Any language: it reads text. Rejected: raising `static.sensitive-path` (one name is not the
+  chain; it was MEDIUM before its v2 and too noisy), and a Stage 3 flow (JavaScript only, and
+  the script prints its loot rather than sending it).
+- **Cheap evasions, with Stage 2's decoder.** Case is ignored, separators may be escaped or
+  doubled. When the text as written lacks a part, adjacent literals joined with `+` and
+  `decoded_strings`' base64 literals and XOR tables fill it in (files up to 256 KiB), and the
+  explanation says the file hides part of the chain. No new decoder. A file that hides the
+  key, its field and every unprotect word is not read further: a search has nothing to start
+  from, and Stage 3's folded and decoded strings cover JavaScript.
+- **Benign shapes stay MEDIUM.** Cookie importers, agent browsing skills and Cursor token
+  tools carry exactly this chain, and the measurement found only those. They are what a
+  reviewer should see, and a stealer can call itself a cookie exporter, so nothing is lowered
+  by name or purpose. Stage 2's own demotions keep it from repeating: LOW in documentation and
+  tests, LOW when the previous release already had the same chain (the explanation names the
+  parts by fixed labels, so a kept chain is "not new"). If the owner finds 1 a day too many,
+  `WEAK_ALONE` is the lever; sysverify would still report at 6.
+- **A gate before the patterns.** The first build took 1.8 s on a 12 MB bundle: about 15
+  IGNORECASE alternations, each a full pass. Now one case-sensitive pass of `GATE` over the
+  lower-cased text decides whether to read further: 0.07 s on that file
+  (`static.sensitive-path` 0.03 s). A bundle that names a master key and a gate word still
+  pays about 2 s.
+
+### Challenges
+- **Words far apart are not a decryptor.** The first build counted the parts anywhere in a
+  file up to 256 KiB. On the live corpus it fired on `dsh-connect-doubao-plus@1.7.0` and 1.7.1:
+  `lib/client.js` (200 KB) names `local state`, `encrypted_key` and `dpapi` in an error
+  classifier's regex, and says the app seals its own session "with DPAPI / AES-256-GCM" in UI
+  strings 150 KB later.
+  - **Resolution:** the 16 KiB window, first meant for bundles, now applies to the text as
+    written in every file; the joined and decoded strings only fill in a part the text lacks.
+    `test_parts_far_apart_in_a_small_file_give_nothing`.
+  - **Why it worked:** re-run on every file the scans fired on, only those two lost the
+    finding. sysverify's chain spans about 1 KB.
+- **No DataDog window.** The collector ran ticks back to back (a cold Stage 3 cache after
+  step 4's deploy: 00:24 to 02:15, then the next at once), and the rule-level DataDog scan
+  (about 25 minutes) was stopped before the first one began. It was not run.
+
+### Evaluation snapshot
+- `sysverify@2.0.10` through the evaluation's own sample reader and Stage 1 + gate 1 + Stage
+  2 (`analyse_sample`): MEDIUM at `bin/chrome_cookies.ps1` line 31 (the `ProtectedData]::
+  Unprotect` call), score 3 -> 6, reported.
+- Live, every tarball of step 4's replay copy (140,819 tarballs, 67.74 feed-hours) as a new
+  package: 52 tarballs of 16 packages, all real decryptors (`omo-ai`, `getalfred`,
+  `marketing-cli`, `api-anything`, `@overdeck/contracts`, `@infinyt/1remote`, `webai-provider`,
+  `cursor-switch`, `mapigate`, `chatccc`, ...). Against their previous releases: 2 to 4 new
+  reports, 0.7 to 1.4 a day. Not measured: DataDog tune and benign, an offline replay.
+
+### Open questions / next steps
+- Run the DataDog tune and benign samples (rule level and `eval run --predictor full`) and the
+  6-run replay in a quiet window.
+- Stage 4's follow-on sets could carry this rule onto unchanged follow-ons
+  (`FOLLOW_ON_COMPANION`), as they do `sensitive-path`. Not done here (one stage per task).
+- Candidate B (a respawning binary under a system process name) is the other half of the
+  owner's choice.
+
 ## 2026-12-25: Stage 3 speed restored; two regressions fixed
 
 **Stage(s):** Stages 1-4, measured (the code under test is Stage 3's: `11235e0` speed-up,

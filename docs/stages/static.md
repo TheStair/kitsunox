@@ -270,6 +270,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 | `static.function-require` (v2) | a function compiled from a string with `require` as its first parameter: `new Function("require", body)`, also via `Function.constructor`; LOW (weight 1) for a module wrapper (`"require", "module", "exports", code`) in a file that neither fetches nor decodes anything (v2) | MEDIUM (weight 3) |
 | `static.decoded-function` (2026-11-13) | in a file of at most 100,000 characters that decodes text (`Buffer.from(x, "base64")`, `atob(`, zlib inflate/gunzip/brotli, `fromCharCode(c ^ key)`), a `Function(`/`new Function(` call with non-constant arguments whose result is handed `require` (a call argument of the result or of the variable it is stored in, `.call`/`.apply` included, or a parameter name other than the first), not a CommonJS module wrapper (`"module"`/`"exports"` among the parameter names) unless the file also fetches; one match per file; [below](#code-handed-require-after-decoding-staticdecoded-function-2026-11-13) | MEDIUM (weight 3) |
 | `static.sensitive-path` | `.npmrc`, `.ssh/id_*`, `.aws/credentials`, `.git-credentials`, shell history, browser credential stores, crypto wallets | LOW (v2; was MEDIUM) |
+| `static.browser-credential-decrypt` (v1, 2026-12-26, `rules/browser_credentials.py`, [decision 0039](../decisions/0039-browser-credential-decrypt.md)) | one file, of any language, names Chromium's whole credential-decryption chain: a master key (`Local State` with `encrypted_key`/`os_crypt`, a `Safe Storage` keychain or secret-service entry, the Linux key `peanuts`), what unprotects it (DPAPI: `ProtectedData]::Unprotect`, `ProtectedData.Unprotect`, `CryptUnprotectData`, `win32crypt`, `dpapi`; `find-generic-password`; libsecret, `secretstorage`, `secret-tool`, KWallet; `saltysalt`) and a store or its decryption (`Cookies`, `Network\Cookies`, `Login Data`, `Web Data`, `encrypted_value`, `password_value`, AES-GCM, a `v10`/`v11` prefix, AES-128-CBC). Case ignored, separators escaped or doubled, adjacent literals joined with `+` and base64 literals and XOR tables decoded (`decoded_strings`; only in a file of at most 256 KiB that names a key, its field or an unprotect as written, when the text lacks a part). As written, an unprotect and a store within 16 KiB of the key. One match per file; [below](#browser-credential-decryption-staticbrowser-credential-decrypt-2026-12-26) | MEDIUM (weight 3) |
 | `static.env-harvest` | the whole of `process.env` serialised or enumerated | LOW (v2; was MEDIUM) |
 | `static.hardcoded-ip` (v8) | URLs with a public IPv4 literal, other than well-known public DNS resolvers (`1.1.1.1`, `8.8.8.8`, ...: connectivity checks; 29 of 56 live MEDIUM findings, none of 159 malicious); LOW in markup, tables, lockfiles, notices and `*.test.js` files and in `package.json`'s own repository/homepage/bugs URLs (v3); AliDNS, DNSPod and 114DNS count as resolvers, and example addresses (`1.2.3.4`, `123.45.67.89`, `93.184.216.34`, ...) are LOW (v4); LOW on a comment line (`//`, `# `, a block comment, `<!--`; v5); LOW as a UI placeholder or example value (`placeholder: '…'`, `# e.g. http://…`; v6); LOW as an environment variable's fallback (`process.env.X || 'http://…'`), a literal compared or hashed (`=== 'http://…'`, `[…].includes(`, `.update(`) and in a JSON catalog with URLs on 20+ hosts (v7); LOW inside an `example(s)` field's value, as a declared option's default (`{ name, type, default: '…' }`, `.default('…')`), as a constant used only as an environment fallback, and in a set only asked `.has(` (v8) | MEDIUM |
 | `static.encoded-blob` (v5, step 4 W9, `rules/encoded.py`; v5, fix loop F1: linear script and source markers, [below](#fix-loop-f1-2026-12-24); v4, step 4 review: the source markers' brackets are bounded and the polyfill's global-object lookup is no dynamic code, below) | encoded volume a file holds that nothing explains (base64 and hex literals, chains of literals, bare runs, byte arrays; decoded up to three layers; source maps, `data:application/json`, images, fonts, WebAssembly and markup subtracted; nothing in lockfiles, `.tsbuildinfo`, SBOMs and `.map` files): LOW weight 1 from 10k characters, 2 from 100k, 3 from 1M. MEDIUM 3 when a segment decodes to JavaScript, shell, PowerShell or batch that runs commands, reads credentials or builds code, or to a program (E1); for code encoded in `package.json`; for 1M+ characters in a file that also decodes and runs code (E2); for 10k+ in a documentation or test path under a name that is neither code nor plain data (E3, never lowered as documentation); [below](#encoded-volume-staticencoded-blob-v3-step-4-w9-2026-12-19) | LOW (weight 1-3, in `GENERIC_LOW`); MEDIUM (weight 3) on an escalation |
@@ -2573,8 +2574,58 @@ at `30fb234` (round 2), and the twins pass both there and here. See
 - **Not measured** on live data or a replay. round3-5 and -8 can only add findings; round3-21
   and -23 only remove them.
 
+## Browser credential decryption (`static.browser-credential-decrypt`, 2026-12-26)
+
+[Decision 0039](../decisions/0039-browser-credential-decrypt.md). `sysverify@2.0.10` (DataDog,
+OSV-labelled) ships `bin/chrome_cookies.ps1`, which reads `Local State`'s
+`os_crypt.encrypted_key`, unprotects it with DPAPI and decrypts the `Cookies` database's `v10`
+values with AES-256-GCM. Step 4 scored it 3 (three generic LOWs). The rule
+(`rules/browser_credentials.py`) fires when one file names all three parts of Chromium's
+chain, on any platform:
+
+| Part | Windows | macOS | Linux |
+|---|---|---|---|
+| master key (`KEY`) | `Local State` with `encrypted_key` or `os_crypt` | a `Safe Storage` keychain item | a `Safe Storage` secret-service entry, or the literal `peanuts` |
+| what unprotects it (`UNPROTECT`) | DPAPI (`ProtectedData]::Unprotect`, `ProtectedData.Unprotect`, `CryptUnprotectData`, `win32crypt`, `dpapi`) | `find-generic-password` / `FindGenericPassword` | libsecret, `secretstorage`, `secret-tool`, KWallet, `org.freedesktop.secrets`; `saltysalt` (PBKDF2) on both |
+| store or its decryption (`STORE`) | `Cookies` as a path (`Network\Cookies`, `"Cookies"`), `encrypted_value`, `Login Data` / `password_value`, `Web Data` / `card_number_encrypted`, AES-GCM, a `v10`/`v11` prefix (also as `0x76 ... 0x31 ... 0x30`) | the same, and AES-128-CBC | the same |
+
+- **Reading.** Every pattern ignores case. A file goes further only when its lower-cased text
+  has a gate word (`GATE`: a master key, `encrypted_key` / `os_crypt`, or an unprotect word):
+  one case-sensitive pass. In any file, the text as written counts when an unprotect and a
+  store sit within 16 KiB of a master key's mention (and `Local State`'s key field too). In a
+  file of at most 256 KiB whose text lacks a part, the missing part is looked for in the text
+  with adjacent literals joined (`"Local " + "State"`) and in Stage 2's decoded strings
+  (`rules.signatures.decoded_strings`: base64 literals of 16+ characters,
+  javascript-obfuscator arrays, XOR tables), anywhere in the file; the explanation then says
+  the file hides part of the chain.
+- **Evidence.** One match per file, at the unprotect call (`ProtectedData]::Unprotect`,
+  `CryptUnprotectData`, `find-generic-password`), else the first unprotect, key or store. The
+  explanation names the parts by fixed labels, so a release that keeps the same chain has the
+  same explanation and is "not new" (LOW, weight 1) against its previous release; in
+  documentation, tests and examples nothing loads it is LOW as every Stage 2 match.
+- **Benign shapes stay MEDIUM** (cookie exporters, session importers for browser automation,
+  password-manager importers, forensic tools): rare, and what a reviewer should see. The
+  finding says what the file does, not that it is malware.
+- **Measured** (decision 0039): every tarball of step 4's replay copy (55 runs, 67.74
+  feed-hours, 140,819 tarballs, 20.2 M files) as a new package: fires on 52 tarballs of 16
+  packages, all real Chromium cookie or credential decryptors (AI-agent browsing skills,
+  cookie importers, Cursor token tools, web-AI wrappers). Against their previous releases, 2
+  to 4 are new reports (`@gunish-goyal/zurl@5.0.0`, `@zjk01/dsh-connect-all@0.1.0`; maybe
+  `@sleds/cli@0.1.133`, `cursor-switch@1.2.2`): 0.7 to 1.4 a day. `sysverify@2.0.10`
+  through the evaluation's sample reader and Stage 1-2: MEDIUM at `bin/chrome_cookies.ps1`
+  line 31, score 3 -> 6, reported. The DataDog benign samples and an offline replay were not
+  run (ticks back to back).
+- **Cost.** 0.07 s on a 12 MB file with no gate word (`static.sensitive-path`: 0.03 s); about
+  2 s for a 12 MB bundle that names a master key and a gate word.
+
 ## Known limits
 
+- `static.browser-credential-decrypt` (decision 0039): a part written with escapes
+  (`Login\x20Data`) or built through a variable in a non-JavaScript file is not joined; a
+  file that hides the key, its field and every unprotect word is not read further (Stage 3's
+  folded and decoded strings cover JavaScript); Firefox (`logins.json`, `key4.db`) and Safari
+  (`Cookies.binarycookies`) are other chains; a decryptor split over files is not one file's
+  chain.
 - Review round 3 (2026-12-24): `static.self-publish` follows a `return` out of at most four
   functions and reads a stringify handed through a helper's parameter (`write(n, d)`) only
   by the name the call gives it. `static.html-redirector` reads a JavaScript string as code
