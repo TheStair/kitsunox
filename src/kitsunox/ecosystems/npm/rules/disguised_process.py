@@ -13,29 +13,36 @@ install code runs or its `bin` names (`shipped_exe.reached_uses`) does both of t
 
 1. **copies a program to a system process's name**: a copy or move (`copyFile`,
    `fs.promises.copyFile`, `cp`, `rename`, `fs-extra`'s `copy`/`move`, a write of what
-   `readFile` read, a stream piped from `createReadStream` into `createWriteStream`) whose
-   destination (`ProgramUse.target`, extractor v32) ends with a name in `SYSTEM_PROCESSES`.
-   The name may be written whole (`path.join(dir, "svchost.exe")`), in pieces
-   (`"svc" + "host.exe"`, a template) or held in a constant, as `lang.programs` reads paths.
-   A Windows name (`*.exe`) counts in any of the destination's strings, an extension-less
-   one (`systemd`, `launchd`) only as its last string or the end of the strings joined (a
-   directory called `systemd` is no program). A copy whose source already has that name
-   (a backup of the real `explorer.exe`) does not count;
+   `readFile` read, inline or through a name, a stream piped from `createReadStream` into
+   `createWriteStream`) whose destination (`ProgramUse.target`, extractor v32) ends with a
+   name in `SYSTEM_PROCESSES`, or a shell command line that copies to it (`shell_copy_name`:
+   `copy`, `xcopy`, `cp`, `mv`, `Copy-Item`, ...). The name may be written whole
+   (`path.join(dir, "svchost.exe")`), in pieces (`"svc" + "host.exe"`, after a directory too,
+   a template) or held in constants, as `lang.programs` reads targets. A Windows name
+   (`*.exe`) counts in any of the destination's strings, an extension-less one (`systemd`,
+   `launchd`) only as the end of its last strings joined (a directory called `systemd` is no
+   program). A copy of the real program (a backup of `explorer.exe`) counts too: the first
+   build skipped a copy whose source strings held the name, and a source's strings are every
+   value its name is given, so one branch that gave it the name turned the rule off;
 2. **starts a program**: a runner (`spawn`, `exec`, `execFile`, their `Sync` forms,
    `execa`; detached or not) in the same file whose program is that name (the first word of
-   its first argument, or the path it is, ends with it), or may be the copy: computed where
-   it runs (its first argument holds no string the file gives it: `spawn(finalPath, ...)`,
-   `"${exe}" --hidden`, as a path returned by the function that made the copy is) or built
-   only from the copy's own strings. A `fork` counts when its arguments name the copy (its
-   `execPath` option): otherwise it starts Node.
+   its first argument, or the path it is, ends with it; past a shell or launcher such as
+   `cmd /c start ""`), or may be the copy: computed where it runs (its program holds no
+   string the file gives it: `spawn(finalPath, ...)`, `"${exe}" --hidden`, `exe || "node"`,
+   a function's return, as a path returned by the function that made the copy is) or built
+   only from the copy's own strings. A run is not its own copy's start. A `fork` counts
+   when its arguments name the copy (its `execPath` option): otherwise it starts Node.
 
 A command that only names the process (`tasklist /FI "IMAGENAME eq svchost.exe"`, `wmic
 process where name='SearchApp.exe'`, `taskkill /IM ...`) starts `tasklist`, `wmic` or
 `taskkill`, so a monitor that reads such names doesn't fire, and neither does a respawn loop
 without the copy. Only new or changed code counts: on an update, a name the previous
-release's code already copied a program to (in any file) gives nothing. MEDIUM, weight 3.
+release's install code or `bin` files already copied a program to gives nothing
+(`_reached_before`; not any of its files, which let a dead file in one release make the next
+release's live copy "not new"). MEDIUM, weight 3.
 
-Known limits: the copy and the start must be in one file; a name built at run time from
+Known limits: the copy and the start must be in one file; a shell copy given as an array
+(`execFile("cp", [a, b])`) is not read; a name built at run time from
 something other than the file's literals (`Buffer.from(...)`, a decoder) or a link
 (`fs.symlinkSync`, `fs.linkSync`) is not read; a program written from downloaded bytes
 (`writeFileSync(dest, body)`) is not a copy (download rules see it); renaming the running
@@ -45,13 +52,14 @@ process (`process.title = "svchost"`) is not this rule.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
-from kitsunox.ecosystems.npm.rules.shipped_exe import reached_uses
-from kitsunox.lang.programs import PACKAGE_DIR
+from kitsunox.ecosystems.npm.rules.load_time import bin_files
+from kitsunox.ecosystems.npm.rules.shipped_exe import LAUNCHERS, reached_uses
+from kitsunox.lang.programs import LAUNCH_WORDS, PACKAGE_DIR
 from kitsunox.stages.ast import CodeChange, PathProgramUse
 
 MAX_SHOWN: Final = 3
@@ -64,6 +72,7 @@ SYSTEM_PROCESSES: Final = {
         # Windows
         ("SearchApp.exe", "Windows Search"),
         ("SearchHost.exe", "Windows Search"),
+        ("SearchUI.exe", "Windows Search (Windows 10)"),
         ("SearchIndexer.exe", "the Windows Search indexer"),
         ("SearchProtocolHost.exe", "the Windows Search indexer"),
         ("svchost.exe", "the Windows service host"),
@@ -88,6 +97,13 @@ SYSTEM_PROCESSES: Final = {
         ("fontdrvhost.exe", "the Windows font driver host"),
         ("ShellExperienceHost.exe", "the Windows shell"),
         ("StartMenuExperienceHost.exe", "the Windows Start menu"),
+        ("TextInputHost.exe", "the Windows touch keyboard and emoji panel"),
+        ("ApplicationFrameHost.exe", "the Windows app frame host"),
+        ("backgroundTaskHost.exe", "the Windows background task host"),
+        ("SecurityHealthService.exe", "Windows Security"),
+        ("SecurityHealthSystray.exe", "Windows Security"),
+        ("MicrosoftEdgeUpdate.exe", "Microsoft Edge's updater"),
+        ("msedgewebview2.exe", "Microsoft Edge WebView2"),
         # macOS
         ("launchd", "the macOS init process"),
         ("kernel_task", "the macOS kernel"),
@@ -103,11 +119,17 @@ SYSTEM_PROCESSES: Final = {
         ("dbus-daemon", "the D-Bus message bus"),
     )
 }
-_COPIES: Final = frozenset({"copy", "stream"})
+_COPIES: Final = frozenset({"copy", "stream", "write"})
 _RUNS: Final = frozenset({"run", "fork"})
 _SEPARATORS: Final = re.compile(r"[\\/]+")
-_SPACE: Final = re.compile(r"\s")
 _QUOTES: Final = "\"'`"
+# A command line's words: a quoted word (to its closing quote, or the end), else up to a space.
+_WORD: Final = re.compile(r""""[^"]*(?:"|$)|'[^']*(?:'|$)|\S+""")
+_COMMANDS: Final = re.compile(r"&&|\|\||[;&|\n]")
+# Shell commands that copy or move a file to the path they are given last (condition 1).
+COPY_COMMANDS: Final = frozenset(
+    {"copy", "xcopy", "cp", "mv", "move", "copy-item", "move-item", "cpi", "ditto", "install"}
+)
 
 
 def _last(text: str) -> str:
@@ -115,38 +137,82 @@ def _last(text: str) -> str:
     return _SEPARATORS.split(text.strip().strip(_QUOTES).strip())[-1].lower()
 
 
-def placed_name(target: Sequence[str]) -> str | None:
+def placed_name(target: Sequence[str], *, anywhere: bool = True) -> str | None:
     """The system process name (a `SYSTEM_PROCESSES` key) a copy's destination ends with
-    (condition 1), or None."""
+    (condition 1), or None: its last string, or its last strings joined (the name in pieces
+    after a directory: `path.join(dir, "Microsoft", "svc" + "host.exe")`), or (`anywhere`)
+    a Windows program's name as any of its strings."""
     parts = [s for s in target if s != PACKAGE_DIR]
     if not parts:
         return None
-    ends = {_last(parts[-1]), _last("".join(parts))}
+    ends = {_last("".join(parts[i:])) for i in range(len(parts))}
     for name in sorted(ends):
         if name in SYSTEM_PROCESSES:
             return name
-    for part in parts:  # a Windows program's name anywhere in the destination's strings
+    for part in parts if anywhere else ():
         if (name := _last(part)).endswith(".exe") and name in SYSTEM_PROCESSES:
+            return name
+    return None
+
+
+def _base(word: str) -> str:
+    """A command word's program name: its last path component, lower case, without `.exe`."""
+    return _last(word).removesuffix(".exe")
+
+
+def _program_at(text: str, words: Sequence[re.Match[str]]) -> int | None:
+    """The index in `words` of the program a command line starts: its first word, or past a
+    shell or launcher (`cmd /c start "" x`, `powershell -NoProfile x`, `nohup x`) and its own
+    words and flags (`programs.LAUNCH_WORDS`; one empty title after `start`). None: nothing
+    after the launcher (the program is computed where it runs)."""
+    if not words or _base(words[0].group()) not in LAUNCHERS:
+        return 0 if words else None
+    title = _base(words[0].group()) == "start"
+    for i, word in enumerate(words[1:], start=1):
+        bare = word.group().strip(_QUOTES).strip()
+        if title and word.group() in ('""', "''"):
+            title = False
+            continue
+        if bare and (_base(bare) in LAUNCHERS or LAUNCH_WORDS.fullmatch(bare)):
+            title = _base(bare) in ("start", "start-process")
+            continue
+        return i
+    return None
+
+
+def shell_copy_name(target: Sequence[str]) -> str | None:
+    """The system process name a shell command copies a file to (condition 1): a command of
+    the line whose program is in `COPY_COMMANDS` and whose last word that is no flag ends with
+    the name (`copy /Y "src" "C:\\x\\SearchApp.exe"`, `cp src /tmp/kworker`), or None."""
+    text = "".join(s for s in target if s != PACKAGE_DIR)
+    for command in _COMMANDS.split(text):
+        words = list(_WORD.finditer(command))
+        at = _program_at(command, words)
+        if at is None or _base(words[at].group().strip(_QUOTES)) not in COPY_COMMANDS:
+            continue
+        rest = [w.group() for w in words[at + 1 :] if not LAUNCH_WORDS.fullmatch(w.group())]
+        if len(rest) >= 2 and (name := placed_name((rest[-1],), anywhere=False)):
             return name
     return None
 
 
 def program_word(target: Sequence[str]) -> tuple[str, list[str]] | None:
     """The program a run's first argument starts: its first word (the text in quotes when it
-    starts with one), with the strings written inside it; None when the program is computed
-    where it runs (condition 2: no string, an empty quoted word, a leading substitution or a
-    flag first)."""
+    starts with one), or the word after a shell or launcher (`_program_at`), with the strings
+    written inside it; None when the program is computed where it runs (condition 2: no
+    string, an empty quoted word, a leading substitution, a flag first, or nothing after the
+    launcher)."""
     parts = [s for s in target if s != PACKAGE_DIR]
     text = "".join(parts)
     if not text.strip() or text[0].isspace():
         return None
-    if text[0] in _QUOTES:
-        start, close = 1, text.find(text[0], 1)
-        end = len(text) if close < 0 else close
-    else:
-        start = 0
-        space = _SPACE.search(text)
-        end = len(text) if space is None else space.start()
+    words = list(_WORD.finditer(text))
+    if (at := _program_at(text, words)) is None:
+        return None
+    start, end = words[at].span()
+    if text[start] in _QUOTES:
+        start += 1
+        end = end - 1 if end - 1 >= start and text[end - 1] == text[start - 1] else end
     word = text[start:end]
     if not word.strip(_QUOTES).strip() or word.startswith("-"):
         return None
@@ -178,16 +244,32 @@ def starts(item: PathProgramUse, name: str, copy: PathProgramUse) -> str | None:
     return None
 
 
-def _copied(items: Sequence[PathProgramUse]) -> list[tuple[str, PathProgramUse]]:
-    """The copies in `items` that place a program under a system process's name, with it."""
+def _copied(items: Iterable[PathProgramUse]) -> list[tuple[str, PathProgramUse]]:
+    """The copies in `items` that place a program under a system process's name, with it: a
+    copy call whose destination ends with the name, or a run of a shell command that copies to
+    it (`shell_copy_name`)."""
     out = []
     for item in items:
-        if item.use.kind not in _COPIES or (name := placed_name(item.use.target)) is None:
-            continue
-        if any(_last(s) == name for s in item.use.strings if s != PACKAGE_DIR):
-            continue  # the source has the name already: the real program, copied
-        out.append((name, item))
+        if item.use.kind in _COPIES:
+            name = placed_name(item.use.target)
+        elif item.use.kind == "run":
+            name = shell_copy_name(item.use.target)
+        else:
+            name = None
+        if name is not None:
+            out.append((name, item))
     return out
+
+
+def _reached_before(change: CodeChange) -> Iterator[PathProgramUse]:
+    """The previous release's calls in its install code and in the files its `bin` named: a
+    name only these copied a program to is not new. Its load reach is not read for a base
+    (`stages.ast.read`), so a copy in code its loading ran counts as new again."""
+    if change.install_before is not None:
+        yield from change.install_before.program_uses
+    if change.before is not None:
+        bins = bin_files(change.manifest_before or {})
+        yield from (item for item in change.before.program_uses if item.path in bins)
 
 
 class DisguisedProcess(BaseRule):
@@ -206,8 +288,7 @@ class DisguisedProcess(BaseRule):
         copies = _copied(reached)
         if not copies:
             return ()
-        before = change.before.program_uses if change.before is not None else ()
-        known = {name for name, _ in _copied(before)}
+        known = {name for name, _ in _copied(_reached_before(change))}
         by_path: dict[str, list[PathProgramUse]] = {}
         for item in reached:
             if item.use.kind in _RUNS:
@@ -221,7 +302,7 @@ class DisguisedProcess(BaseRule):
                 (
                     (how != "it", run.use.line, run)
                     for run in by_path.get(copy.path, ())
-                    if (how := starts(run, name, copy)) is not None
+                    if run is not copy and (how := starts(run, name, copy)) is not None
                 ),
                 key=lambda r: (r[0], r[1]),
             )

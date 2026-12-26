@@ -115,3 +115,63 @@ name is what a reviewer should see.
   copied into one called `systemd` beside a computed start would fire.
 - `code.shipped-exe-run` is unchanged (v7): it skips the new kinds, and the uses it read are
   the same (`test_v32_kinds_are_not_read`, the 1,017-file comparison).
+
+## Addendum: review fixes (2026-12-26, before the rule and extractor v32 shipped)
+
+A review of `5930bd3` found ten problems (scripts in the session's scratch); all were
+reproduced. The rule keeps v1 and the extractor v32: neither was deployed (the collector runs
+`c2f1e19`, extractor v31), and no persistent cache holds v32 rows.
+
+- **v32 spent v31's budget.** `_stream_path` walked the first argument of every `.pipe(` and
+  what its names held, with no memo, on the budget v31's walks used: a 99 KiB file of 40
+  `function fN(e,t){return e.pipe(t)}` beside a 50,000-element `t` was unread and lost v31's
+  run (a new `code.unanalysed` MEDIUM and a lost `code.shipped-exe-run` input). Now v31's
+  walks and v32's each have a `Work` (`program_uses(root, language, work, extra)`; the
+  extractor reports either spent as unread, and a spent `extra` still lists v31's uses with
+  no target), and a stream's names are walked once per value and hop count. The 1,017-file
+  comparison: every v31 use identical.
+- **The name two names deep was the limit** (`stealthExe` -> `STEALTH_NAME` is sysverify's
+  own): targets now follow names two deep and then constants (a name given one value) to 6.
+  Following every name 6 deep gathered what a minified file's reused one-letter names hold
+  (the 1,017 files got 77 added uses instead of 15), so only constants go deeper.
+- **A name in pieces after a directory** (`path.join(APPDATA, "Microsoft", "svc" +
+  "host.exe")`) joined the directory into the name: every suffix of the destination's strings
+  is joined now.
+- **Two copy shapes weren't copies:** a write of what a name holds that `readFile` gave (now
+  kind `write`, which `code.shipped-exe-run` doesn't read, so it sees what it saw) and a shell
+  command that copies (`copy`, `xcopy`, `cp`, `mv`, `move`, `Copy-Item`, `Move-Item`, `ditto`,
+  `install`; the destination is the command's last word). The array form (`execFile("cp",
+  [a, b])`) is a known limit.
+- **The backup exemption was a bag of strings**: a branch that gave the source the name
+  (`src = path.join(dir, STEALTH_NAME)`) turned the rule off. *Options:* a narrower exemption
+  (a source in a system directory, or a single literal: a branch defeats both) or **none
+  (chosen)**: a backup of the real `explorer.exe` beside a computed start now fires, which
+  nothing in 79,048 live tarballs does.
+- **Ordinary starts weren't linked:** `cmd /c start "" path` (the program was `cmd`), `exe
+  || "node"` (a string not of the copy's) and a copying function given an extra literal.
+  A run's target is now the program it starts (past a shell given an array, `a` of `a || b`,
+  no strings for what a function of the file or `require` returns), and the rule reads a
+  command line's program past a shell or launcher and its flags. A run is never its own
+  copy's start.
+- **Names:** `SearchUI.exe` (Windows 10's Windows Search), `MicrosoftEdgeUpdate.exe`,
+  `msedgewebview2.exe`, `TextInputHost.exe`, `ApplicationFrameHost.exe`,
+  `backgroundTaskHost.exe`, `SecurityHealthService.exe` and `SecurityHealthSystray.exe` are
+  added (34 Windows names). Any table can be dodged by a name it lacks; it stays small and
+  documented.
+- **"Not new" read every file of the previous release**, while the release itself counts only
+  code that runs: a dead file in release N that copied to the name made N+1's live copy "not
+  new". Now only the previous release's install code and `bin` files make a name known
+  (`_reached_before`). *Options:* also its load reach (a base is read without its load
+  profile, `stages.ast.read`, for cost; computing it is a Stage 3 cost change not measured
+  here) or **without it (chosen)**: a package whose loading copies to a system name is
+  reported again on each release, and none of 79,048 live tarballs does it. The same
+  asymmetry exists in `code.shipped-exe-run` and `code.agent-config-write` (not changed
+  here).
+
+*Consequences.* sysverify still fires (copy line 96, start line 113, score 9). Every reviewer
+variant fires but a name computed at run time (`"x.dat".replace(...)`, a known limit), and the
+benign shapes stay quiet (`tests/ecosystems/npm/test_disguised_process.py`,
+`tests/lang/test_program_targets.py`). On the 1,017 files: every field but `program_uses`
+identical, every v31 use identical, 15 uses added (the first build's 9 and 6 `write`s), CPU
+33.87 s on a loaded VM (33.10 s before). Benign cost: the replay copy's 1/8 slice through the
+rule (devlog entry of 2026-12-26).

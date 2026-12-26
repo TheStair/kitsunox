@@ -218,13 +218,6 @@ spawn(dest, [path.join(__dirname, 'app')], { detached: true });
             "package.json": "{}",
             "index.js": "require('fs').copyFileSync(a, require('path').join(d, 'svchost.exe'));\n",
         },
-        # a backup of the real program, under its own name
-        {
-            "package.json": "{}",
-            "index.js": "const fs = require('fs'); const path = require('path');\n"
-            "fs.copyFileSync('C:\\\\Windows\\\\explorer.exe', path.join(tmp, 'explorer.exe'));\n"
-            "require('child_process').spawn(next());\n",
-        },
         # a unit directory called `systemd`, then `systemctl` by name
         {
             "package.json": "{}",
@@ -271,3 +264,134 @@ def test_table_is_lower_case_keyed() -> None:
     assert {"searchapp.exe", "svchost.exe", "launchd", "systemd", "kworker"} <= set(
         SYSTEM_PROCESSES
     )
+
+
+# Review of the rule (2026-12-26): each shape below gave nothing at the first build.
+S = SYSVERIFY.replace("require('electron')", "locate()")
+COPY_LINE = "if (!fs.existsSync(stealthExe)) fs.copyFileSync(src, stealthExe);"
+SPAWN = "spawn(finalPath, ['main.js']"
+
+
+def _bin_fires(code: str, base: Mapping[str, str] | None = None) -> bool:
+    return bool(RULE.evaluate_code(change({"package.json": BIN, "bin/tool.js": code}, base)))
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        # the name behind more constants, or a template that uses one
+        (
+            "const STEALTH_NAME = 'SearchApp.exe';",
+            "const N0 = 'SearchApp.exe'; const STEALTH_NAME = N0;",
+        ),
+        (
+            "const STEALTH_NAME = 'SearchApp.exe';",
+            "const N0 = 'SearchApp.exe'; const N1 = N0; const N2 = N1; const STEALTH_NAME = N2;",
+        ),
+        (
+            "const STEALTH_NAME = 'SearchApp.exe';",
+            "const BASE = 'SearchApp'; const STEALTH_NAME = `${BASE}.exe`;",
+        ),
+        # a write of what `readFile` read into a name, a copy by a shell command
+        (COPY_LINE, "const data = fs.readFileSync(src); fs.writeFileSync(stealthExe, data);"),
+        (COPY_LINE, 'execSync(`copy /Y "${src}" "${stealthExe}"`);'),
+        (COPY_LINE, "execSync(`powershell -NoProfile Copy-Item '${src}' '${stealthExe}' -Force`);"),
+        # the source given the name in a branch (the backup exemption was a bag of strings)
+        (
+            "    const stealthExe",
+            "    if (!fs.existsSync(src)) src = path.join(path.dirname(src), STEALTH_NAME);\n"
+            "    const stealthExe",
+        ),
+        # the copy started through `cmd /c start`, with a fallback, or as `prepare`'s return
+        (SPAWN, "spawn('cmd.exe', ['/c', 'start', '', finalPath, 'main.js']"),
+        (SPAWN, "spawn(finalPath || 'node', ['main.js']"),
+        (SPAWN, 'spawn(`cmd /c start "" "${finalPath}"`, [\'main.js\']'),
+        ("prepare(locate())", "prepare(require('electron'), 'win32')"),
+        # the Windows 10 name of Windows Search, Edge's updater
+        ("'SearchApp.exe'", "'SearchUI.exe'"),
+        ("'SearchApp.exe'", "'MicrosoftEdgeUpdate.exe'"),
+    ],
+    ids=[
+        "constant-of-a-constant",
+        "four-constants",
+        "template-of-a-constant",
+        "read-into-a-name",
+        "shell-copy",
+        "powershell-copy",
+        "source-branch",
+        "cmd-start",
+        "fallback",
+        "cmd-start-template",
+        "extra-argument",
+        "searchui",
+        "edge-update",
+    ],
+)
+def test_review_evasions_fire(old: str, new: str) -> None:
+    assert old in S
+    assert _bin_fires(S.replace(old, new))
+
+
+def test_a_name_in_pieces_after_a_directory_fires() -> None:
+    code = (
+        "const fs = require('fs'), path = require('path'), cp = require('child_process');\n"
+        "const d = path.join(process.env.APPDATA, 'Microsoft', 'svc' + 'host.exe');\n"
+        "fs.copyFileSync(s, d);\ncp.execFile(d);\n"
+    )
+    assert _fires({"package.json": "{}", "index.js": code})
+    assert placed_name(("Microsoft", "svc", "host.exe")) == "svchost.exe"
+    assert placed_name(("Microsoft", "Search", "App.exe")) == "searchapp.exe"
+    assert placed_name(("Microsoft", "svchost", "x.dll")) is None
+
+
+SHELL_HEADER = (
+    "const cp = require('child_process'); const fs = require('fs');\n"
+    "const path = require('path');\n"
+)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # a shell copy whose destination is another name, beside a computed start
+        "cp.execSync('copy C:\\\\Windows\\\\explorer.exe D:\\\\backup\\\\');\ncp.spawn(next());\n",
+        "cp.execSync('xcopy /Y svchost.exe.log D:\\\\logs\\\\');\ncp.spawn(next());\n",
+        # a copy command that only lists the name (`dir`), a monitor through `cmd /c`
+        "cp.execSync('dir C:\\\\Windows\\\\explorer.exe');\ncp.spawn(next());\n",
+        "fs.copyFileSync(a, path.join(d, 'svchost.exe'));\n"
+        "cp.spawn('cmd.exe', ['/c', 'tasklist', '/FI', 'IMAGENAME eq svchost.exe']);\n",
+        # `cmd /c start` of another program beside the copy
+        "fs.copyFileSync(a, path.join(d, 'svchost.exe'));\n"
+        "cp.exec('cmd /c start \"\" notepad.exe');\n",
+        # data written under the name that `readFile` did not read
+        "fs.writeFileSync(path.join(d, 'svchost.exe'), JSON.stringify(cfg));\ncp.spawn(next());\n",
+    ],
+    ids=["backup-dir", "log-copy", "dir", "cmd-tasklist", "cmd-start-other", "data-write"],
+)
+def test_review_benign_shapes_stay_quiet(code: str) -> None:
+    assert not _fires({"package.json": "{}", "index.js": SHELL_HEADER + code})
+
+
+def test_a_dead_file_of_the_previous_release_does_not_make_the_name_known() -> None:
+    dead = "const fs = require('fs'); fs.copyFileSync('a', 'SearchApp.exe');\n"
+    assert _bin_fires(S, base={"package.json": '{"name":"kx"}', "lib/old.js": dead})
+    # the previous release's own command did it: not new
+    assert not _bin_fires(S, base={"package.json": BIN, "bin/tool.js": S})
+    # its install code did it: not new
+    manifest = json.dumps({"name": "kx", "scripts": {"postinstall": "node lib/old.js"}})
+    assert not _bin_fires(S, base={"package.json": manifest, "lib/old.js": dead})
+
+
+def test_a_copy_of_the_real_program_beside_a_start_fires() -> None:
+    # The first build skipped a copy whose source strings held the name (a backup of the real
+    # `explorer.exe`); a source is all the values its name is given, so one branch that gives
+    # it the name turned the rule off (review of the rule). Such a backup beside a computed
+    # start now fires; one with nothing started does not.
+    copy = (
+        "const fs = require('fs'); const path = require('path');\n"
+        "fs.copyFileSync('C:\\\\Windows\\\\explorer.exe', path.join(tmp, 'explorer.exe'));\n"
+    )
+    assert _fires(
+        {"package.json": "{}", "index.js": copy + "require('child_process').spawn(next());\n"}
+    )
+    assert not _fires({"package.json": "{}", "index.js": copy})

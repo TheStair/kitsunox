@@ -212,7 +212,11 @@ from kitsunox.lang.work import Work
 #    copies (`stream`: `createReadStream(a).pipe(createWriteStream(b))`, `pipeline(...)`) are
 #    read; a copy is listed when its destination holds a string, and in a file with one, a
 #    run whose arguments hold none. The uses v31 listed are kept first under the cap, so they
-#    are the same (`lang.programs`).
+#    are the same (`lang.programs`). Its review (before it shipped): v31's walks and v32's have
+#    budgets of their own (`program_uses`' `extra`: v32 never spends v31's), a stream's names
+#    are walked once each; `write` (a write of what a name `readFile` read held), a run's
+#    target is the program it starts (past a shell given an array, of `a || b` only `a`, a
+#    function's return computed), targets follow constants 6 deep.
 EXTRACTOR_VERSION: Final = 32
 
 
@@ -1188,14 +1192,15 @@ def _analyse_source(content: bytes, language: str, *, nested: bool) -> FileCapab
     folded, excerpts_capped = _folded_strings(folds, content, folder)
     # The walks of sink and runner arguments (fix loop F2): each its own budget of nodes.
     payload_work, program_work = Work(len(content)), Work(len(content))
+    target_work = Work(len(content))  # extractor v32's walks (`programs.program_uses`)
     decoded = _decoded_payloads(tree.root_node, content, language, nested=nested, work=payload_work)
-    program_uses = _program_uses(tree.root_node, content, language, program_work)
+    program_uses = _program_uses(tree.root_node, content, language, program_work, target_work)
     local_loads, loads_capped = _local_loads(loads, content)
     unread = (
         FOLD_BUDGET_UNREAD
         if folder.exhausted
         else WORK_UNREAD
-        if payload_work.exhausted or program_work.exhausted
+        if payload_work.exhausted or program_work.exhausted or target_work.exhausted
         else LOADS_UNREAD
         if loads_capped
         else EXCERPTS_UNREAD
@@ -1222,7 +1227,7 @@ def _analyse_source(content: bytes, language: str, *, nested: bool) -> FileCapab
 
 
 def _program_uses(
-    root: ts.Node, content: bytes, language: str, work: Work
+    root: ts.Node, content: bytes, language: str, work: Work, extra: Work
 ) -> tuple[ProgramUse, ...]:
     from kitsunox.lang.programs import program_uses
 
@@ -1230,7 +1235,7 @@ def _program_uses(
     # are kept, then the others in the room left, all in source order.
     primary: list[tuple[int, ProgramUse]] = []
     other: list[tuple[int, ProgramUse]] = []
-    for index, call in enumerate(program_uses(root, _language(language)[0], work)):
+    for index, call in enumerate(program_uses(root, _language(language)[0], work, extra)):
         use = ProgramUse(
             kind=call.kind,
             strings=call.strings,

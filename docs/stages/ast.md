@@ -187,7 +187,7 @@ is the malicious set.
 | `npm.undeclared-package` (v2) | loading the version (its `exports`/`main`/`module`/`browser` entry, `index.js` by default, and the package files those load by a constant relative path, `ecosystems/npm/entry.py`) loads a package at module load (not in a `try`, not inside a function that isn't called in place; extractor v7) that `dependencies`, `peerDependencies`, `optionalDependencies` and `bundleDependencies` don't list and the tarball doesn't ship (Node's modules, paths and the package's own name don't count; on an update, only names the previous version's code didn't load). One evidence item per package (at most 10), which Stage 4's `npm.undeclared.missing` looks up | INFO (weight 0) | `vm-day1`: 3 of 1,500 (v1: 61), none for a name npm lacks; live: 204 of 29,470 versions in 29.2 h (v1: 993) | `vm-day1`: 131 of 3,443 (v1: 669); live: `tailwind-animate-engine@1.0.6` (with Stage 4's lookup: reported) |
 | `npm.load-fingerprint` (v1) | one file that loading the version runs (`CodeChange.load`) reads two or more of `os.hostname()`, `os.userInfo()`, `os.networkInterfaces()`, `os.homedir()` in code that runs at load (extractor v8, `lang/at_load.py`), and the loaded files use the network; not a `bin` target's file; on an update, only if the previous version's code didn't; [below](#load-time-payloads-npmload-fingerprint-extractor-v8) | MEDIUM | `vm-day1`: 0 of 1,500; live: 4 newly reported in 33.2 h (~3 a day) | `vm-day1`: 310 of 3,444, 42 newly reported (2 new packages, 40 follow-ons); live: `archetype-index-sdk` and 2 others, reported already |
 | `npm.publish-at-load` (v1) | a command that runs at load (extractor v9, `lang.at_load.commands`: an `exec`/`spawn`/`execa` call, or a same-file wrapper of one, reached at load) in a file loading the version runs (not a `bin` target) or a file its install hooks run publishes to npm (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`); on an update, only if the previous version's code didn't; [below](#self-publishing-at-load-or-install-npmpublish-at-load-extractor-v9) | MEDIUM | `vm-day1`: 0 of 1,452; live: 0 of 37,154 versions in 33.7 h; reviewed: 0 of 1,434 | `vm-day1`: 105 of 3,444, **46 newly reported** (the `*_z3n` spam); live positives: none publishes |
-| `code.disguised-process` (v1, 2026-12-26, extractor v32, `ecosystems/npm/rules/disguised_process.py`, [decision 0040](../decisions/0040-disguised-process.md), [below](#codedisguised-process-extractor-v32-2026-12-26)) | one file of load, install or `bin` code copies a program (copy, move, rename, a write of what `readFile` read, a stream copy) to a system process's name (`SYSTEM_PROCESSES`: `SearchApp.exe`, `svchost.exe`, `explorer.exe`, `launchd`, `systemd`, `kworker`, ...) and starts that name, a program computed where it runs, or one built only from the copy's strings (`spawn`, `exec`, `execFile`, `execa`; `fork` with the copy as its `execPath`). A respawn loop or a monitor naming the process alone doesn't fire. New packages count; on an update, only a name the previous release didn't copy to | MEDIUM (weight 3) | see the section | `sysverify@2.0.10` |
+| `code.disguised-process` (v1, 2026-12-26, extractor v32, `ecosystems/npm/rules/disguised_process.py`, [decision 0040](../decisions/0040-disguised-process.md), [below](#codedisguised-process-extractor-v32-2026-12-26)) | one file of load, install or `bin` code copies a program (copy, move, rename, a write of what `readFile` read, inline or through a name, a stream copy, a shell `copy`/`cp`/`Copy-Item` command) to a system process's name (`SYSTEM_PROCESSES`: `SearchApp.exe`, `SearchUI.exe`, `svchost.exe`, `explorer.exe`, `launchd`, `systemd`, `kworker`, ...) and starts that name, a program computed where it runs, or one built only from the copy's strings (`spawn`, `exec`, `execFile`, `execa`, through `cmd /c start` or another shell too; `fork` with the copy as its `execPath`). A respawn loop or a monitor naming the process alone doesn't fire. New packages count; on an update, only a name the previous release's install code or `bin` files didn't copy to | MEDIUM (weight 3) | see the section | `sysverify@2.0.10` |
 
 New packages get no `capability-gained` finding: with no previous version everything is
 "gained", and 34% of benign new packages would fire. They are covered by what their install
@@ -779,31 +779,57 @@ is what the sample does and what an ordinary launcher doesn't.
   of 40 packages (the speed-up's set) every other field and every v31 use is identical, 9 uses
   are added (4 copies, 2 runs, 2 forks, 1 stream), and the extraction takes the same CPU
   (33.17 s v31, 33.10 s v32).
+- **Review of v32 (2026-12-26, before it shipped).** v32's walks spent the budget v31's
+  shared: a 99 KiB file of 40 `e.pipe(t)` functions beside a 50,000-element `t` was
+  unread ("its calls' arguments are over the reading budget") and lost v31's one run. Now
+  v31's walks (the strings of the runs and copies v31 listed) and v32's (stream paths,
+  targets, the kinds v31 didn't list) each have a `Work` of their own
+  (`program_uses(..., work, extra)`; either spent makes the file unread, and a spent `extra`
+  still lists v31's uses), and a stream's names are walked once per value and hop count
+  (`tests/lang/test_program_targets.py::test_stream_reading_reads_each_value_once`). Also:
+  `write`, a kind of its own, for a write of what a name holds that `readFile` gave (`const
+  data = readFileSync(src); writeFileSync(dest, data)`; inline it stays v31's `copy`); a
+  run's target is the program it starts: past a shell given an array (`spawn("cmd.exe",
+  ["/c", "start", "", exe])`: `exe`), `a` of `a || b` / `a ?? b`, and no strings for what a
+  function of the file or `require` returns (`spawn(prepare(electron, "win32"))`: computed
+  where it runs); targets follow names two deep, then constants (a name given one value) to
+  6 (`MAX_TARGET_HOPS`). On the same 1,017 files every other field and every v31 use is
+  still identical; 15 uses are added (the 9 and 6 `write`s); CPU 33.87 s on a loaded VM.
 
 **The rule** (`ecosystems/npm/rules/disguised_process.py`, v1, MEDIUM 3) fires when one file of
 the code loading the package runs, its install code runs or its `bin` names (the scope of
 `code.shipped-exe-run`) both
 
-1. copies a program to a name in `SYSTEM_PROCESSES` (below): the destination's last string,
-   or its strings joined, ends with the name (`path.join(dir, NAME)`, `"svc" + "host.exe"`,
-   `` `${dir}\\RuntimeBroker.exe` ``); a Windows name (`.exe`) also counts in any of its
-   strings. A copy whose source has the same name (a backup of the real `explorer.exe`) does
-   not count; and
+1. copies a program to a name in `SYSTEM_PROCESSES` (below): the destination's last strings
+   joined end with the name (`path.join(dir, NAME)`, `path.join(dir, "Microsoft", "svc" +
+   "host.exe")`, `` `${dir}\\RuntimeBroker.exe` ``); a Windows name (`.exe`) also counts in
+   any of its strings. A copy is a copy call (`copy`, `stream`, `write`), or a run of a shell
+   command line whose command is `copy`, `xcopy`, `cp`, `mv`, `move`, `Copy-Item`,
+   `Move-Item`, `ditto` or `install` (past `cmd /c`, `powershell` and their flags) and whose
+   last word ends with the name (`` execSync(`copy /Y "${src}" "${dest}"`) ``). The first
+   build skipped a copy whose source strings held the name (a backup of the real
+   `explorer.exe`): a source's strings are every value its name is given, so one branch that
+   gave it the name turned the rule off; there is no such exemption now; and
 2. starts that name or a program that may be the copy: a runner (`spawn`, `exec`,
    `execFile`, their `Sync` forms, `execa`; through an alias or a subscript as
    `lang.callee` reads them) whose program, the first word of its first argument (the quoted
-   text when it starts with a quote), ends with the name; or whose first argument holds no
-   string (computed where it runs: `spawn(finalPath, ...)`, `"${exe}" --hidden`); or is built
-   only from the copy's own strings. A `fork` counts when its arguments name the copy (its
+   text when it starts with a quote; past a shell or launcher and its words and flags: `cmd
+   /c start "" x`, `powershell -NoProfile x`, `nohup x`), ends with the name; or whose
+   program holds no string (computed where it runs: `spawn(finalPath, ...)`, `"${exe}"
+   --hidden`, `cmd /c start "" "${exe}"`, `spawn(exe || "node")`, a function's return); or
+   is built only from the copy's own strings. A run is never its own copy's start. A `fork` counts when its arguments name the copy (its
    `execPath`), since otherwise it starts Node.
 
 The evidence is the copy's line and the start's line, labelled `[copy to SearchApp.exe]` and
 `[start SearchApp.exe]` or `[start a path that may be it]`. On an update, a name the previous
-release's code copied a program to (any file) gives nothing.
+release's install code or `bin` files copied a program to gives nothing. The first build read
+every file of the previous release: a dead file in one release that copied to the name made
+the next release's live copy "not new". A base is read without its load profile
+(`stages.ast.read`), so a copy in code the previous release's loading ran is new again.
 
 | Process names (`SYSTEM_PROCESSES`) | |
 |---|---|
-| Windows | `SearchApp.exe`, `SearchHost.exe`, `SearchIndexer.exe`, `SearchProtocolHost.exe`, `svchost.exe`, `RuntimeBroker.exe`, `explorer.exe`, `csrss.exe`, `lsass.exe`, `winlogon.exe`, `wininit.exe`, `services.exe`, `smss.exe`, `spoolsv.exe`, `dllhost.exe`, `taskhostw.exe`, `conhost.exe`, `WmiPrvSE.exe`, `MsMpEng.exe`, `ctfmon.exe`, `sihost.exe`, `dwm.exe`, `audiodg.exe`, `fontdrvhost.exe`, `ShellExperienceHost.exe`, `StartMenuExperienceHost.exe` |
+| Windows | `SearchApp.exe`, `SearchHost.exe`, `SearchUI.exe` (Windows 10's), `SearchIndexer.exe`, `SearchProtocolHost.exe`, `svchost.exe`, `RuntimeBroker.exe`, `explorer.exe`, `csrss.exe`, `lsass.exe`, `winlogon.exe`, `wininit.exe`, `services.exe`, `smss.exe`, `spoolsv.exe`, `dllhost.exe`, `taskhostw.exe`, `conhost.exe`, `WmiPrvSE.exe`, `MsMpEng.exe`, `ctfmon.exe`, `sihost.exe`, `dwm.exe`, `audiodg.exe`, `fontdrvhost.exe`, `ShellExperienceHost.exe`, `StartMenuExperienceHost.exe`, `TextInputHost.exe`, `ApplicationFrameHost.exe`, `backgroundTaskHost.exe`, `SecurityHealthService.exe`, `SecurityHealthSystray.exe`, `MicrosoftEdgeUpdate.exe`, `msedgewebview2.exe` (added by the review: Windows 10's search, and processes that always run) |
 | macOS | `launchd`, `kernel_task`, `WindowServer`, `loginwindow`, `mds_stores`, `mdworker` |
 | Linux | `systemd`, `kworker`, `kthreadd`, `ksoftirqd`, `dbus-daemon` |
 
@@ -815,8 +841,10 @@ loop alone; a monitor that names the processes (`tasklist /FI "IMAGENAME eq svch
 `taskkill /IM`, `wmic ... where name=...`: the program started is `tasklist`, `taskkill`,
 `wmic`), even beside a copy to the name; an Electron launcher copying its runtime to its own
 product name; the shape in a test file nothing loads, installs or names as a command; a copy
-to the name that nothing starts; a backup of the real program; a unit directory called
-`systemd` followed by `systemctl` by name.
+to the name that nothing starts; a unit directory called `systemd` followed by `systemctl` by
+name; a shell copy to another destination (`copy C:\Windows\explorer.exe D:\backup\`), `cmd
+/c tasklist ...` and `cmd /c start "" notepad.exe` beside a copy, a write of data `readFile`
+didn't give. A backup of the real program beside a computed start fires now.
 
 **Measured** (2026-12-26; scripts in the session's scratch, not in the repository):
 
@@ -3642,11 +3670,15 @@ nor a client under `searchParams` occurs there.
 
 - `code.disguised-process` (2026-12-26, decision 0040): the copy and the start must be in one
   file; a name built at run time from something other than the file's literals (a decoder,
-  `Buffer.from`), a link (`fs.symlinkSync`, `fs.linkSync`) or a program written from
-  downloaded bytes is not a copy; renaming the running process (`process.title`) is not
-  read; a start whose program comes from a function's return value built from other strings
-  (`spawn(resolve('tool'))`) is not linked to the copy; a directory copied into a
-  directory called `systemd` followed by a computed start would fire.
+  `Buffer.from`, `"x.dat".replace(...)`), a link (`fs.symlinkSync`, `fs.linkSync`) or a
+  program written from downloaded bytes is not a copy; renaming the running process
+  (`process.title`) is not read; a name more than six names deep (two of them names given
+  several values) is not read; a shell copy given as an array (`execFile("cp", [a, b])`) is
+  not read (its destination is not the program's target); a name not in the table (it lists
+  processes every machine runs, so one more is always possible) does not count; a start
+  whose program is a function's return counts as computed, so any such start beside a copy
+  to the name links to it; a directory copied into a directory called `systemd` followed by a
+  computed start would fire; a backup of the real program beside a computed start fires.
 - The measured regressions (2026-12-25):
   - The global `eval` is read by name in the whole file, not by scope (`_GlobalNames`): a
     local `parent`, `top` or `frames` (a tree node's parent) with a method `eval` is read as
