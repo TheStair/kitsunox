@@ -48,14 +48,16 @@ extractor v32 in `lang/programs.py`; [decision 0040](decisions/0040-disguised-pr
 ### Evaluation snapshot
 - `sysverify@2.0.10` (sample reader, offline, Stages 1-3): `code.disguised-process` MEDIUM;
   score 3 -> 9 with rule A.
-- Live slice of step 4's replay copy (17,574 tarballs as new packages): 0 fires (205 gated).
+- Live, step 4's replay copy as new packages: the 1/8 slice (17,574 tarballs) and 61,474 of
+  the other 123,283 before the scan was stopped: 0 fires in 79,048 (778 gated).
 - Extractor v31 -> v32 on 1,017 files of 40 packages: identical but for 9 added uses; CPU
   33.17 s -> 33.10 s.
 - Not run: DataDog tuning half and benign samples at rule level, an offline replay.
 
 ### Open questions / next steps
-- The rest of the replay copy (123,283 tarballs) was still being scanned at this commit; its
-  result goes into decision 0040 and this log when it ends.
+- The scan of the copy stopped at 56% (75 minutes beside the collector's ticks, slowed by one
+  package's 4 MB bundles parsed uncached); the rest, the DataDog tuning half and benign
+  samples, and an offline replay are for a quiet window.
 - Deploying v32 rebuilds the Stage 3 cache once (a cold tick, as after step 4's deploy).
 
 ## 2026-12-26: A file that decrypts the browser's cookies or passwords (sysverify, rule A)

@@ -824,6 +824,7 @@ to the name that nothing starts; a backup of the real program; a unit directory 
 |---|---|
 | `sysverify@2.0.10` (sample reader, offline; Stages 1-3, `analyse_sample`) | MEDIUM: copy at `bin/kalamasha-tool.js` line 96, start at line 113; score 3 -> 9 with `static.browser-credential-decrypt` |
 | step 4's replay copy, the 1/8 slice decision 0039 used (17,574 tarballs, each as a new package) | **0**: 205 tarballs have a JavaScript file that ends a string literal with a table name and names a copy call; none has a copy to the name and a start in one file |
+| the rest of the copy, in its order, until stopped (61,474 of 123,283 tarballs) | **0** (573 gated). Stopped after 75 minutes beside the collector's ticks: one package's 4 MB bundles took 25 s each to parse uncached |
 | 1,017 files of 40 packages (extractor output, v31 against v32) | identical but for 9 added uses; CPU 33.17 s -> 33.10 s |
 
 Not run: the DataDog tuning half and benign samples at rule level, and an offline replay (the

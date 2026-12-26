@@ -97,8 +97,11 @@ name is what a reviewer should see.
 - Benign cost, live: the 1/8 slice of step 4's replay copy that decision 0039 used (17,574
   tarballs, each as a new package): 205 have a JavaScript file that ends a string literal with a
   table name and names a copy call; each such file tested on its own as if it ran, then any
-  hit through the rule: **0 fires**. The rule is new and narrow; its volume is expected well
-  under the brief's 1 a day for a new MEDIUM.
+  hit through the rule: **0 fires**. Then the rest of the copy in its order until stopped
+  (61,474 of 123,283 tarballs, 75 minutes beside the collector's ticks; one package's 4 MB
+  bundles took 25 s each to parse uncached): 573 gated, **0 fires**. So 0 in 79,048 tarballs
+  (56% of the copy's 140,857; at most 3.8 in 100,000 at 95%), well under the brief's 1 a day
+  for a new MEDIUM.
 - Extractor output on 1,017 files of 40 packages: every field but `program_uses` identical,
   every v31 use identical, 9 uses added; CPU 33.17 s (v31) and 33.10 s (v32).
 - Not measured: the DataDog benign samples and tuning half at rule level, and an offline
