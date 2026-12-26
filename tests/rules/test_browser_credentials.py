@@ -6,6 +6,7 @@ nothing sent anywhere."""
 from __future__ import annotations
 
 import base64
+import time
 
 import pytest
 
@@ -280,3 +281,100 @@ def test_registered_with_stage2() -> None:
     assert any(isinstance(r, BrowserCredentialDecrypt) for r in RULES)
     without = [r for r in RULES if not isinstance(r, BrowserCredentialDecrypt)]
     assert rules_fingerprint(RULES) != rules_fingerprint(without)
+
+
+# Review of the rule (2026-12-26): padding, mixed quotes, and whitespace runs.
+
+PAD = "# " + "x" * 100 + "\n"
+
+
+def _padded(text: str, after: str, pad: str) -> str:
+    head, cut, tail = text.partition(after)
+    assert cut
+    return head + cut + "\n" + pad + tail
+
+
+@pytest.mark.parametrize(
+    "after",
+    ["os_crypt.encrypted_key)", "'CurrentUser')"],
+    ids=["between-key-and-unprotect", "between-unprotect-and-store"],
+)
+def test_padding_between_the_parts_does_not_hide_the_chain(after: str) -> None:
+    padded = _padded(POWERSHELL, after, PAD * 170)
+    assert len(padded) < SPREAD_BYTES
+    match = matched(padded)
+    assert "ProtectedData]::Unprotect" in match.snippet
+    assert "the `Cookies` database" in match.explanation
+    assert HIDDEN_NOTE not in match.explanation
+
+
+def test_padding_past_the_spread_size_does_not_hide_the_chain() -> None:
+    padded = _padded(POWERSHELL, "'CurrentUser')", PAD * 2700)
+    assert len(padded) > SPREAD_BYTES
+    assert "ProtectedData]::Unprotect" in matched(padded).snippet
+
+
+def test_decoy_words_before_the_chain_do_not_hide_it() -> None:
+    # More than `MAX_POSITIONS` of each word, far from the chain.
+    for decoy in ("dpapi ", "'Local State' "):
+        matched("# " + decoy * 2100 + "\n" + PAD * 170 + POWERSHELL)
+
+
+def test_a_padded_chain_with_a_joined_part_is_read() -> None:
+    split = POWERSHELL.replace('"$profile\\Network\\Cookies"', '"$profile\\Network\\Coo" + "kies"')
+    assert split != POWERSHELL
+    small = _padded(split, "'CurrentUser')", PAD * 170)
+    assert HIDDEN_NOTE in matched(small).explanation
+    big = _padded(split, "'CurrentUser')", PAD * 2700)
+    assert len(big) > SPREAD_BYTES
+    match = matched(big)
+    assert HIDDEN_NOTE in match.explanation
+    assert match.line == 5  # the unprotect call as written
+
+
+def test_far_apart_chain_needs_its_specific_parts() -> None:
+    # The words an ordinary app has (`dpapi`, AES-GCM) far apart stay nothing: only a real
+    # unprotect call and a Chromium store (a `Cookies` path, `encrypted_value`, `Login Data`)
+    # count at any distance.
+    weak = (
+        'const s = JSON.parse(read("Local State")).os_crypt;\n'
+        + PAD * 170
+        + "const dpapi = require('win-dpapi');\n"
+        + PAD * 170
+        + 'const c = createDecipheriv("aes-256-gcm", k, iv);\n'
+    )
+    assert RULE.evaluate_text(weak) == ()
+    strong = weak.replace("require('win-dpapi')", "CryptUnprotectData(k)").replace(
+        '"aes-256-gcm"', '"aes-256-gcm"); q("SELECT encrypted_value FROM cookies"'
+    )
+    matched(strong)
+
+
+@pytest.mark.parametrize(
+    "piece",
+    ["\"Local \" + 'State'", "'Local ' + \"State\"", "\"Local \"'State'"],
+    ids=["double-then-single", "single-then-double", "juxtaposed"],
+)
+def test_literals_of_mixed_quotes_are_joined(piece: str) -> None:
+    text = POWERSHELL.replace('"Local State"', piece)
+    assert text != POWERSHELL
+    assert HIDDEN_NOTE in matched(text).explanation
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ProtectedData" + " " * 400_000,  # no master key: only the joined and decoded reading
+        "Local State os_crypt Cookies\nProtectedData" + " " * 200_000,
+        "Local State os_crypt Cookies\nProtectedData" + " " * 1_000_000,  # over SPREAD_BYTES
+        "os_crypt\n" + '"' + " " * 200_000,
+        "Local State os_crypt\n" + ('"' + " " * 2_000) * 200,
+    ],
+    ids=["unprotect-hidden", "unprotect-near", "unprotect-bundle", "joint", "joints"],
+)
+def test_whitespace_runs_take_linear_time(text: str) -> None:
+    # At the first build, two `\s*` around an optional token backtracked: 200,000 spaces took
+    # minutes (review of the rule, 2026-12-26).
+    start = time.monotonic()
+    assert RULE.evaluate_text(text) == ()
+    assert time.monotonic() - start < 3.0

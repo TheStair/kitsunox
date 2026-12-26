@@ -131,3 +131,43 @@ mention.
 - Not changed: `static.sensitive-path` (still LOW; it fires beside this rule on the same file,
   inside the generic LOW cap), Stage 4's follow-on sets (`FOLLOW_ON_COMPANION` could carry this
   rule onto unchanged follow-ons; a Stage 4 change for later).
+
+## Addendum: review fixes (2026-12-26, before the rule shipped)
+
+A review of `d2604d9` (scripts in the session's scratch) found four problems; the rule keeps
+v1 (it was never deployed).
+
+- **Two regexes backtracked quadratically on runs of spaces** (`ProtectedData\s*\]?\s*(?:::|\.)`
+  in `UNPROTECT` and `CALL`, and the joint `(["'])\s*\+?\s*\1`): `"ProtectedData"` and 40,000
+  spaces took 5.9 s, about 250 s at 256 KiB and an hour for one pass over a 1 MB bundle, with
+  no time guard in Stage 2. Each `\s*` is now followed by a token it can't match
+  (`\s*(?:\]\s*)?`, `\s*(?:\+\s*)?`); `test_whitespace_runs_take_linear_time` runs 200,000 to
+  1,000,000 spaces in well under a second.
+- **Padding was an evasion.** 17 KB of comment lines between the key and the unprotect call
+  (or the call and the store) gave nothing in a file of any size: past 16 KiB `found_near`
+  gave nothing, and in a file of at most 256 KiB `found_hidden` gave nothing because the text
+  as written named all three parts. So did 2,100 `dpapi` words before the chain (beyond the
+  2,000 positions read). *Options:* (a) a wider window (padding is still free); (b) the parts
+  anywhere in a small file (the first build's `dsh-connect-doubao-plus` false positive
+  again); (c) **the parts only a decryptor names, at any distance (chosen)**: `STRONG_KEY`
+  (`Local State` with `encrypted_key` or `os_crypt`, a `Safe Storage` item, `peanuts`),
+  `STRONG_UNPROTECT` (`ProtectedData]::Unprotect`, `CryptUnprotectData`,
+  `find-generic-password`, `saltysalt`) and `STRONG_STORE` (`Network\Cookies`,
+  `encrypted_value`, `Login Data`, `password_value`, `card_number_encrypted`), searched in the
+  lower-cased text as written, in a file of at most 256 KiB also in its joined and decoded
+  strings, and in a larger file that names one of them also with its literals joined. The
+  ordinary words (`dpapi`, AES-GCM, a bare `/Cookies`, libsecret) still need the 16 KiB
+  window, so an error classifier's `dpapi` and UI text's "AES-256-GCM" stay apart.
+- **Literals of mixed quotes weren't joined** (`"Local " + 'State'`); the joint now takes
+  either quote on each side. PowerShell's `-f` and `-join` are not read: a string-building
+  evaluator is beyond a text rule, and the docs never claimed it (now a known limit).
+- **Padding past 256 KiB turned joining off.** A larger file is now joined when it names a
+  part only a decryptor names (cheap test first: `names_strong`), for the strong parts; it is
+  still not decoded.
+
+*Consequences.* sysverify's script still fires at line 31 (score 9 with decision 0040's rule),
+and the padded, decoyed, mixed-quote and padded-then-joined variants fire
+(`tests/rules/test_browser_credentials.py`). Cost: about +0.3 s on a 12 MB synthetic bundle
+with a gate word, +0.4 s on an 11 MB binary that names `Local State` (4.64 -> 5.05 s, most of
+it the window's search, as before). Benign cost: the old and the new rule on every file of the
+replay copy that passes `GATE` (see the devlog entry of 2026-12-26 for the counts).

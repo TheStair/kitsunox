@@ -19,21 +19,28 @@ app's own secrets, AES-GCM is everywhere. Together, one decryptor keeps them in 
 kilobytes (sysverify's span 1 KB); spread over a file they are unrelated code (a bundle of a
 JWE library's `encrypted_key` and `A256GCM`, a token cache's DPAPI, a launcher's `Local
 State`; an app that names `local state` and `dpapi` in an error classifier and "sealed with
-DPAPI / AES-256-GCM" in its UI strings 150 KB later). In any language: the rule reads text, so
+DPAPI / AES-256-GCM" in its UI strings 150 KB later). The parts only a decryptor names
+(`STRONG_KEY`, `STRONG_UNPROTECT`, `STRONG_STORE`: `Local State` with its key field, a `Safe
+Storage` item, `peanuts`; an unprotect call, `find-generic-password`, `saltysalt`; a
+`Network\\Cookies` path or a credential column) count at any distance (`found_strong`), so
+filler between the parts doesn't hide a decryptor (review of the rule, 2026-12-26: 17 KB of
+comments did). In any language: the rule reads text, so
 a PowerShell, Python, shell, batch, C#, Go or JavaScript file, or a text file of another kind
 Stage 2 reads, counts.
 
 Cheap evasions it reads through: case (Windows paths and PowerShell ignore it, so every
 pattern does), escaped or doubled separators (`Network\\\\Cookies`, `Network/Cookies`),
 and, in a file of at most `SPREAD_BYTES` (256 KiB) whose text as written lacks a part,
-adjacent string literals joined with `+` or nothing (`"Local " + "State"`, `"Crypt"
-"UnprotectData"`: `joined`) and base64 string literals and XOR string tables
+adjacent string literals of either quote joined with `+` or nothing (`"Local " + 'State'`,
+`"Crypt" "UnprotectData"`: `joined`) and base64 string literals and XOR string tables
 (`rules.signatures.decoded_strings`, Stage 2's decoder, also read by
 `static.known-signature`). There the parts count anywhere in the file (a decoded string has no
 place in it), and only when the text as written names the master key, its key field
 (`encrypted_key` / `os_crypt`) or what unprotects it (`GATE`): a file that hides all of them
 leaves a search nothing to start from (Stage 3's `code.folded-indicator` and
-`code.decoded-payload` read folded and decoded JavaScript strings).
+`code.decoded-payload` read folded and decoded JavaScript strings). A file whose text names
+all three, only apart, counts there only with the parts only a decryptor names; a larger file
+that names one of them is read with its literals joined for them too.
 
 MEDIUM, weight 3, one finding per file. Benign code that does the same (cookie-export
 libraries, browser-automation session import, password-manager importers, forensic tools)
@@ -95,7 +102,7 @@ KEY: Final = (
 UNPROTECT: Final = (
     _p(
         "Windows DPAPI",
-        r"ProtectedData\s*\]?\s*(?:::|\.)\s*Unprotect|CryptUnprotectData|win32crypt"
+        r"ProtectedData\s*(?:\]\s*)?(?:::|\.)\s*Unprotect|CryptUnprotectData|win32crypt"
         r"|(?<![a-z])dpapi(?![a-z])",
     ),
     _p(
@@ -130,7 +137,7 @@ STORE: Final = (
 # The calls the evidence shows first, when the file makes one (not a comment's "DPAPI").
 CALL: Final = _p(
     "call",
-    r"ProtectedData\s*\]?\s*(?:::|\.)\s*Unprotect|CryptUnprotectData|find-generic-password"
+    r"ProtectedData\s*(?:\]\s*)?(?:::|\.)\s*Unprotect|CryptUnprotectData|find-generic-password"
     r"|FindGenericPassword",
 )
 # What every file the rule reads further names, lower case, searched in the lower-cased text
@@ -142,8 +149,32 @@ GATE: Final = re.compile(
     r"|win32crypt|generic-?password|libsecret|secretstorage|secret-tool|kwallet"
     r"|freedesktop\.secrets|saltysalt"
 )
-# Adjacent string literals of one quote kind, joined by `+` or nothing: `"Local " + "State"`.
-_JOINT: Final = re.compile(r"""(["'])\s*\+?\s*\1""")
+# Adjacent string literals, joined by `+` or nothing: `"Local " + 'State'`. Each `\s*` is
+# followed by a token it can't match, so a run of spaces is read once (review of the rule: two
+# `\s*` around an optional `+` took minutes on 200,000 spaces).
+_JOINT: Final = re.compile(r"""["']\s*(?:\+\s*)?["']""")
+# The parts only a decryptor names, searched at any distance in the lower-cased text (`STRONG`):
+# `Local State` with its key field, a `Safe Storage` item or `peanuts`; an unprotect call
+# (not the word "dpapi"); a Chromium store's path or column (not a cipher's name).
+STRONG_KEY: Final = (
+    (LOCAL_STATE.label, re.compile(r"local[ _]state")),
+    (KEY[1].label, re.compile(r"safe[ _]storage")),
+    (KEY[2].label, re.compile(r"""peanuts(?<=["'`]peanuts)["'`]""")),  # literal first: fast
+)
+STRONG_UNPROTECT: Final = (
+    (
+        UNPROTECT[0].label,
+        re.compile(r"protecteddata\s*(?:\]\s*)?(?:::|\.)\s*unprotect|cryptunprotectdata"),
+    ),
+    (UNPROTECT[1].label, re.compile(r"find-?generic-?password")),
+    (UNPROTECT[3].label, re.compile(r"saltysalt")),
+)
+STRONG_STORE: Final = (
+    (STORE[0].label, re.compile(r"network\W{1,4}cookies(?![\w.-])|encrypted_value")),
+    (STORE[1].label, re.compile(r"login[ _]data|password_value")),
+    (STORE[2].label, re.compile(r"card_number_encrypted")),
+)
+_LOWER_FIELD: Final = re.compile(r"encrypted_key|os_crypt")
 
 
 @dataclass(frozen=True)
@@ -196,24 +227,55 @@ def found_hidden(text: str) -> Found:
     key, its field or what unprotects it. A file whose text names all three, only not
     together (`found_near`), gives nothing: its parts are not one decryptor."""
     keys, unprotects, stores = _key_labels(text), _labels(UNPROTECT, text), _labels(STORE, text)
-    if (keys and unprotects and stores) or not (
-        keys or unprotects or WINDOWS_KEY_FIELD.search(text)
-    ):
+    named = bool(keys and unprotects and stores)
+    if not (named or keys or unprotects or WINDOWS_KEY_FIELD.search(text)):
         return NOTHING
-    at = (
-        _first((CALL,), text) or _first(UNPROTECT, text) or _first(KEY, text) or _first(STORE, text)
-    )
     # The text joined (the text itself when nothing is), then its decoded strings: one text,
     # so `Local State` decoded counts with an `encrypted_key` written plainly.
     whole = joined(text) if _JOINT.search(text) else text
     whole += "\n" + "\n".join(decoded_strings(text))
+    if named:  # spread out as written: only the parts only a decryptor names count
+        return found_strong(text, whole.lower(), hidden=True)
     return Found(
         frozenset(_key_labels(whole)),
         frozenset(_labels(UNPROTECT, whole)),
         frozenset(_labels(STORE, whole)),
-        at,
+        _evidence_at(text),
         hidden=True,
     )
+
+
+def _evidence_at(text: str) -> tuple[int, int] | None:
+    """Where the evidence is when the parts are not read around one mention: the first
+    unprotect call as written, else the first unprotect, key or store word."""
+    return (
+        _first((CALL,), text) or _first(UNPROTECT, text) or _first(KEY, text) or _first(STORE, text)
+    )
+
+
+def _strong(parts: Sequence[tuple[str, re.Pattern[str]]], lowered: str) -> frozenset[str]:
+    return frozenset(label for label, pattern in parts if pattern.search(lowered))
+
+
+def found_strong(text: str, lowered: str, *, hidden: bool = False) -> Found:
+    """The parts only a decryptor names (`STRONG_KEY`, `STRONG_UNPROTECT`, `STRONG_STORE`) at
+    any distance in `lowered` (the text lower-cased, or its joined and decoded strings): a
+    decryptor padded with filler keeps them, and an ordinary file doesn't name all three.
+    `Local State` counts with its key field. Else `NOTHING`."""
+    unprotects = _strong(STRONG_UNPROTECT, lowered)  # the rarest first
+    stores = _strong(STRONG_STORE, lowered) if unprotects else frozenset()
+    keys = _strong(STRONG_KEY, lowered) if stores else frozenset()
+    if LOCAL_STATE.label in keys and not _LOWER_FIELD.search(lowered):
+        keys -= {LOCAL_STATE.label}
+    if not keys:
+        return NOTHING
+    return Found(keys, unprotects, stores, _evidence_at(text), hidden=hidden)
+
+
+def names_strong(lowered: str) -> bool:
+    """Whether `lowered` names one part only a decryptor names (a cheap test before joining a
+    large file's literals)."""
+    return any(p.search(lowered) for _, p in (*STRONG_UNPROTECT, *STRONG_STORE, *STRONG_KEY))
 
 
 def _positions(parts: Sequence[Part], text: str) -> dict[str, list[int]]:
@@ -296,8 +358,12 @@ class BrowserCredentialDecrypt:
         if not GATE.search(lowered):
             return ()
         found = found_near(text) if KEY_GATE.search(lowered) else NOTHING
+        if not found.complete:
+            found = found_strong(text, lowered)
         if not found.complete and len(text) <= SPREAD_BYTES:
             found = found_hidden(text)
+        elif not found.complete and names_strong(lowered) and _JOINT.search(lowered):
+            found = found_strong(text, joined(lowered), hidden=True)
         if not found.complete:
             return ()
         if found.at is None:
