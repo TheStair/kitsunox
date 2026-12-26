@@ -2635,6 +2635,20 @@ chain, on any platform:
   through the evaluation's sample reader and Stage 1-2: MEDIUM at `bin/chrome_cookies.ps1`
   line 31, score 3 -> 6, reported. The DataDog benign samples and an offline replay were not
   run (ticks back to back).
+- **Measured again at `6c84787`** (after the review fixes; devlog 2026-12-26, "two rules for
+  the sysverify shape"). The feed-hours above were wrong: the copy's 55 runs are 55.24
+  feed-hours, the 51 step 4 replayed 50.47. The whole copy (140,819 tarballs) as new
+  packages: 52 tarballs of 17 packages (`@dezignerdrugz/first-steps-forward`'s Chromium cookie
+  import added), all real decryptors. Each release in the 51 runs against step 4's own
+  decision on it (`final-36ce583`): 17 ship the file unchanged, 6 keep the chain (LOW), 2 never
+  reach Stage 2 (gate 1 dropped `@sleds/cli@0.1.133` and `cursor-switch@1.2.2`; their tarballs
+  are in the copy as the next release's base), and **3 become reports**: the new packages
+  `@zjk01/dsh-connect-all@0.1.0` and `@gunish-goyal/zurl@5.0.0` (MEDIUM; step 4 dropped both at
+  gate 3 with 3) and `@infinyt/1remote@3.0.81`, whose LOW "not new" finding (weight 1, not in
+  `GENERIC_LOW`) takes a LOW-only score of 5 to `REPORT_SCORE`. **3 items in 50.47 feed-hours,
+  1.43 a day** (0.95 without the LOW one). DataDog `baseline-1217`: 0 of the 879 benign
+  samples with files; 5 of the tuning half's 1,725 malicious (`sysverify@2.0.10`, the only
+  step-4 miss, and `pgserve@1.1.11`-`1.1.14`'s `scripts/check-env.js`, already reported).
 - **Cost.** 0.07 s on a 12 MB file with no gate word (`static.sensitive-path`: 0.03 s); about
   2 s for a 12 MB bundle that names a master key and a gate word. The search at any distance
   adds about 0.3 s to a 12 MB synthetic bundle with a gate word (0.05 -> 0.30 s without a

@@ -2,6 +2,82 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-26: two rules for the sysverify shape
+
+**Stage(s):** Stage 2 (`static.browser-credential-decrypt` v1, decision 0039) and Stage 3
+(`code.disguised-process` v1, extractor v32, decision 0040), measured at `6c84787`.
+**Context:** both rules and their review fixes are on `step4-fixes`; the collector runs
+`c2f1e19` (step 4, extractor v31). The owner's bar: a new MEDIUM rule adds at most about one
+benign review item a day. Gates at `6c84787`: ruff, format, mypy (322 files) clean; 5,799
+passed, 1 skipped, 1 deselected.
+
+### Decisions
+- **Each rule's own check, outside the pipeline.** Every tarball the copied runs' static
+  snapshots name (140,819 read, 20.19 M files; 42 unreadable) as a new package: rule A through
+  Stage 2's path step on every file that passes its `GATE`, rule B's file-level test
+  (`_copied` + `starts`) on every JavaScript file that ends a string literal with a table name
+  and names a copy word, then `code_change` + `evaluate_code` where it hits. Each fire against
+  step 4's own decision on each release (`final-36ce583` replays of the 51 runs), re-decided
+  with the rule's finding (`correlate.decide`). The same checks on the DataDog benign samples
+  and the tuning half (the held-out half not read).
+- **Per day over the 51 replayed runs, 50.47 feed-hours** (the replay summary's own
+  `feed_hours`). All 55 copied runs are 55.24, not the 67.74 decision 0039 used; the 4 runs
+  step 4 never replayed only hold releases with the file unchanged or LOW.
+- **The DataDog evaluation was not run.** The collector ran ticks back to back all day
+  (04:41-07:30, 07:30-11:22, 11:22 to past 13:30), so no window had the service inactive; the
+  rule-level checks (no `eval run`) ran beside them in a 2 GB scope at `nice 19`. The only
+  malicious sample either rule adds is `sysverify`, already analysed by the pipeline's own
+  reader (score 3 -> 9).
+
+### Challenges
+- **Two rows of decision 0039's "maybe" were not releases Stage 2 reads.** `@sleds/cli@0.1.133`
+  and `cursor-switch@1.2.2` are in the copy only as bases of the next release; gate 1 dropped
+  both.
+  - **Resolution:** a release counts only when step 4's history shows the stage (Stage 2 for
+    A, Stage 3 for B).
+- **A LOW "not new" finding can report.** `@infinyt/1remote@3.0.81` keeps its chain (LOW,
+  weight 1), but the rule isn't in `GENERIC_LOW`, so it adds to a LOW-only score of 5 and
+  reaches 6.
+  - **Resolution:** counted as an item; `GENERIC_LOW` written down as the lever.
+- **Large bundles ran the scans out of memory.** A 7.6 MB bundle takes 1.74 GB to parse; the
+  DataDog scan was killed twice in its scope.
+  - **Resolution:** each sample's (and each gated tarball's) rule B reading in a forked
+    child capped at 700 MB more. The 20 live tarballs whose child died were re-read alone in
+    2 GB (16 to the end, 0 fires; 4 not); the 9 DataDog samples by the prefilter, one parsed
+    alone.
+
+### Evaluation snapshot
+- **Rule A, live:** 52 tarballs of 17 packages as new packages, all real Chromium cookie or
+  credential decryptors. Releases in the 51 runs: 17 unchanged, 6 LOW, 2 not read by Stage 2,
+  **3 reports**: `@zjk01/dsh-connect-all@0.1.0` and `@gunish-goyal/zurl@5.0.0` (new packages,
+  MEDIUM; step 4 dropped both at gate 3 with 3) and `@infinyt/1remote@3.0.81` (the LOW above).
+  **1.43 items a day; 0.95 from MEDIUM findings.**
+- **Rule B, live:** 1,789 tarballs gated, **1 fire, benign**: `cortico-world-rvc-for-coopanion@0.5.33`
+  (new package): `writeFileSync(join(session.dir, rel), audio)` read as a copy to
+  `explorer.exe` (scope-blind names pull in the file's "open folder" path), and its
+  `spawn(explorer, [dir])` as the start. **0.48 items a day.** 4 tarballs of
+  `renovate-config-validator` (14.9 MB bundle) need more than 2 GB to parse: not read.
+- **DataDog benign:** 0 fires from either rule (879 of 1,306 samples have files).
+- **DataDog tuning half (1,725 malicious):** rule A 5 (`sysverify@2.0.10`; `pgserve@1.1.11`-1.1.14,
+  `scripts/check-env.js` line 39, already reported by step 4), rule B 1 (`sysverify`). Newly
+  caught: `sysverify` only (score 3 -> 9; 6 with either rule alone). 9 `@pilllesss/yorn`
+  samples were checked by the prefilter only for rule B (syntax-table strings; the one parsed
+  has no copy to a system name).
+- **Stage 3 cost:** `analyse_source` on the 1,017-file set, alternated beside a tick:
+  `c2f1e19` 34.04 / 33.47 / 34.25 s, `6c84787` 33.97 / 33.68 / 33.71 s (-0.4%, noise); every
+  field and every v31 use identical, 15 uses added.
+
+### Open questions / next steps
+- Owner: keep both (A 1.43 a day, B 0.48), or pull the cheap levers first. Rule A in
+  `GENERIC_LOW` gives 0.95. Rule B's `write`/`copy` reading a Windows name in any destination
+  string gives its only false positive; reading it only at the end of the last string would
+  remove it (not changed).
+- v32 lists `RegExp.prototype.exec` as a string-less run (`/.../.exec(x)`), which rule B counts
+  as a start that may be the copy. No fire here.
+- Not run: `eval run` on the benign samples and the tuning half, an offline replay. The
+  collector's ticks ran 2h49m and 3h52m back to back after step 4's deploy, which deserves a
+  look of its own.
+
 ## 2026-12-26: Review of rules A and B: eleven findings, all real, fixed before shipping
 
 **Stage(s):** Stage 2 (`static.browser-credential-decrypt`, decision 0039) and Stage 3

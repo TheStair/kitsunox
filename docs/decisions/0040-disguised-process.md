@@ -178,3 +178,33 @@ takes the same at v31, the first v32 and now (22.8 / 22.3 / 22.5 s). Benign cost
 1/8 slice of step 4's replay copy (17,574 tarballs, each as a new package; the gate now also
 takes the added names and shell copy words): 213 tarballs gated (205 before), **0 file-level
 hits, 0 fires**.
+
+## Addendum: measured at `6c84787` (2026-12-26)
+
+The rule after the review fixes, on every tarball of step 4's replay copy and the DataDog
+samples (devlog 2026-12-26, "two rules for the sysverify shape").
+
+- **Live: 1 fire in 140,819 tarballs, benign.** `cortico-world-rvc-for-coopanion@0.5.33`
+  (a new package, 2026-12-20; Stage 3 read it, step 4 scored it 2): its `src/world.ts` writes
+  a voice-conversion output with `writeFileSync(join(session.dir, rel), audio)` (`audio` is
+  what `readFileSync` read, so a `write` copy), and the destination's strings, gathered
+  through the extractor's scope-blind names, include `C:\Windows` and `explorer.exe` from the
+  file's "open folder" function; a Windows name counts in any destination string, and that
+  function's `spawn(explorer, [dir])` is a start of the name. One review item in the 51 runs
+  step 4 replayed (50.47 feed-hours): **0.48 a day**. 1,789 tarballs passed the scan's
+  prefilter; 4 (`@suzuki-shunsuke/renovate-config-validator`, a 14.9 MB bundle that names
+  `explorer.exe` as its URL opener) need more than 2 GB to parse and were not read; every
+  release of it is an update whose base ships the same bundle.
+- **DataDog `baseline-1217`:** 0 of the 879 benign samples with files; 1 of the tuning half's
+  1,725 malicious, `sysverify@2.0.10`. Nine `@pilllesss/yorn` samples (a 7.6-8.1 MB bundle)
+  were read by the prefilter only: their table names are syntax-table strings, and the one
+  parsed alone (34 s, 1.74 GB) has no copy to a system name.
+- **The false positive's shape.** A `write` or `copy` whose destination holds a Windows name
+  only among strings its scope-blind names gathered, beside a start of the real program (here
+  `%SystemRoot%\explorer.exe`). Requiring the name at the end of the destination's last
+  string for `write` copies, as for extension-less names, would remove it; not changed here.
+- **Cost:** `analyse_source` on the 1,017-file set, alternated beside a tick: `c2f1e19` (v31)
+  34.04 / 33.47 / 34.25 s, `6c84787` (v32) 33.97 / 33.68 / 33.71 s; every field and every v31
+  use identical, 15 uses added. One added `run` is `RegExp.prototype.exec`
+  (`/^(\d{1,2}):(\d{2})\s*-/.exec(schedule.trim())`), a string-less run, which the rule would
+  count as a start that may be the copy beside a copy to a system name.

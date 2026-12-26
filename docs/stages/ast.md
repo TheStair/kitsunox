@@ -854,9 +854,13 @@ didn't give. A backup of the real program beside a computed start fires now.
 | step 4's replay copy, the 1/8 slice decision 0039 used (17,574 tarballs, each as a new package) | **0**: 205 tarballs have a JavaScript file that ends a string literal with a table name and names a copy call; none has a copy to the name and a start in one file |
 | the rest of the copy, in its order, until stopped (61,474 of 123,283 tarballs) | **0** (573 gated). Stopped after 75 minutes beside the collector's ticks: one package's 4 MB bundles took 25 s each to parse uncached |
 | 1,017 files of 40 packages (extractor output, v31 against v32) | identical but for 9 added uses; CPU 33.17 s -> 33.10 s |
+| **at `6c84787`, after the review fixes:** every tarball of the replay copy (140,819 read, 55 runs; 1,789 gated), each as a new package | **1 fire, benign**: `cortico-world-rvc-for-coopanion@0.5.33` (a new package, 2026-12-20): `writeFileSync(join(session.dir, rel), audio)` (a voice-conversion output) is read as a copy to `explorer.exe`: the destination's strings, gathered through the extractor's scope-blind names, include the `%SystemRoot%\explorer.exe` path of the file's "open folder" function, and a Windows name counts in any of them; that function's `spawn(explorer, [dir])` is the start. 1 review item in the 51 runs step 4 replayed (50.47 feed-hours): **0.48 a day** |
+| DataDog `baseline-1217` at `6c84787`: 1,306 benign samples (879 with files), the tuning half's 1,725 malicious (the held-out half not read) | benign **0**; malicious **1**, `sysverify@2.0.10` (the only step-4 miss either sysverify rule catches) |
+| 1,017 files, `c2f1e19` (v31) against `6c84787` (v32), alternated, beside a tick | CPU 34.04 / 33.47 / 34.25 s -> 33.97 / 33.68 / 33.71 s (-0.4%, noise); every field and every v31 use identical, 15 uses added |
 
-Not run: the DataDog tuning half and benign samples at rule level, and an offline replay (the
-collector's ticks ran with a cold Stage 3 cache; DataDog runs wait for a quiet window).
+The DataDog evaluation (`eval run`) and an offline replay were not run: the collector ran
+ticks back to back all day (2h49m, 3h52m, then longer), so there was no window. Devlog
+2026-12-26 ("two rules for the sysverify shape").
 
 ### Files run as code under other names (extractor v11, step 4 W8)
 

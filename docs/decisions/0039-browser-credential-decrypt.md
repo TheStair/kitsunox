@@ -185,3 +185,29 @@ path step gives none of the three a match (binary files): **0 new reports**. The
 tarballs of the whole copy (before the tightening, which only removes fires): 0
 differences. The 72 files the first build fired on in the whole copy: the same 70 fire, and
 `dsh-connect-doubao-plus` 1.7.0 / 1.7.1 still give nothing.
+
+## Addendum: measured at `6c84787` (2026-12-26)
+
+The rule as shipped to review (strong parts at any distance), on every tarball of step 4's
+replay copy and the DataDog samples (devlog 2026-12-26, "two rules for the sysverify shape").
+
+- **The rate above was wrong on two counts.** The copy's 55 runs are 55.24 feed-hours, not
+  67.74 (the replay summary's own `feed_hours`; the 51 runs step 4 replayed are 50.47). And
+  `@sleds/cli@0.1.133` and `cursor-switch@1.2.2` never reach Stage 2: gate 1 dropped both
+  (`g1:drop:no-signal:clean`), and their tarballs are in the copy only as the next release's
+  base.
+- **Live, against step 4's own decisions** (`final-36ce583`, the 51 runs): 3 releases become
+  reports, each its own review item: the new packages `@zjk01/dsh-connect-all@0.1.0` and
+  `@gunish-goyal/zurl@5.0.0` (MEDIUM; step 4 dropped both at gate 3 with 3), and
+  `@infinyt/1remote@3.0.81`, whose LOW "not new" finding (weight 1; the rule is not in
+  `GENERIC_LOW`) takes a LOW-only score of 5 to `REPORT_SCORE`. **1.43 items a day** (0.95 from
+  the MEDIUM findings). All three are real cookie decryptors. The whole copy as new packages:
+  52 tarballs of 17 packages (`@dezignerdrugz/first-steps-forward`'s Chromium cookie import,
+  adapted from T3 Code, is new with the strong parts).
+- **DataDog `baseline-1217`:** 0 of the 879 benign samples with files (of 1,306); 5 of the
+  tuning half's 1,725 malicious: `sysverify@2.0.10` (step 4: 3, not reported) and
+  `pgserve@1.1.11`-`1.1.14` (`scripts/check-env.js`: `peanuts`, `saltysalt`, `Login Data`,
+  AES-128-CBC; step 4 already reports all four). The held-out half was not read.
+- **Lever, not pulled:** adding the rule to `GENERIC_LOW` (its LOW is a "not new" or docs
+  demotion, like `static.sensitive-path`'s) removes the `1remote` item and leaves 0.95 a day;
+  sysverify is unchanged (its finding is MEDIUM).
