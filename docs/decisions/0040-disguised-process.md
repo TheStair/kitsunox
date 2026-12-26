@@ -173,5 +173,8 @@ variant fires but a name computed at run time (`"x.dat".replace(...)`, a known l
 benign shapes stay quiet (`tests/ecosystems/npm/test_disguised_process.py`,
 `tests/lang/test_program_targets.py`). On the 1,017 files: every field but `program_uses`
 identical, every v31 use identical, 15 uses added (the first build's 9 and 6 `write`s), CPU
-33.87 s on a loaded VM (33.10 s before). Benign cost: the replay copy's 1/8 slice through the
-rule (devlog entry of 2026-12-26).
+33.87 s on a loaded VM (33.10 s before); a 4 MB bundle that takes 22 s to parse uncached
+takes the same at v31, the first v32 and now (22.8 / 22.3 / 22.5 s). Benign cost, live: the
+1/8 slice of step 4's replay copy (17,574 tarballs, each as a new package; the gate now also
+takes the added names and shell copy words): 213 tarballs gated (205 before), **0 file-level
+hits, 0 fires**.

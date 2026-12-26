@@ -150,14 +150,20 @@ v1 (it was never deployed).
   2,000 positions read). *Options:* (a) a wider window (padding is still free); (b) the parts
   anywhere in a small file (the first build's `dsh-connect-doubao-plus` false positive
   again); (c) **the parts only a decryptor names, at any distance (chosen)**: `STRONG_KEY`
-  (`Local State` with `encrypted_key` or `os_crypt`, a `Safe Storage` item, `peanuts`),
+  (`Local State` with `os_crypt`, a browser's `Safe Storage` item such as `Chrome Safe
+  Storage`, `peanuts`),
   `STRONG_UNPROTECT` (`ProtectedData]::Unprotect`, `CryptUnprotectData`,
   `find-generic-password`, `saltysalt`) and `STRONG_STORE` (`Network\Cookies`,
   `encrypted_value`, `Login Data`, `password_value`, `card_number_encrypted`), searched in the
   lower-cased text as written, in a file of at most 256 KiB also in its joined and decoded
   strings, and in a larger file that names one of them also with its literals joined. The
-  ordinary words (`dpapi`, AES-GCM, a bare `/Cookies`, libsecret) still need the 16 KiB
-  window, so an error classifier's `dpapi` and UI text's "AES-256-GCM" stay apart.
+  ordinary words (`dpapi`, AES-GCM, a bare `/Cookies`, libsecret, `encrypted_key`, an
+  Electron app's own `Safe Storage` item) still need the 16 KiB window, so an error
+  classifier's `dpapi` and UI text's "AES-256-GCM" stay apart. The first build of this change
+  took any `Safe Storage` and `Local State` with `encrypted_key`: on the replay slice it fired
+  on `dsh-agy-link`'s 770 KB `CHANGELOG.md` (prose "local state", "Antigravity Safe
+  Storage", `find-generic-password`, `Login Data` far apart; LOW as documentation), so only a
+  browser's item and `os_crypt` count at any distance.
 - **Literals of mixed quotes weren't joined** (`"Local " + 'State'`); the joint now takes
   either quote on each side. PowerShell's `-f` and `-join` are not read: a string-building
   evaluator is beyond a text rule, and the docs never claimed it (now a known limit).
@@ -169,5 +175,13 @@ v1 (it was never deployed).
 and the padded, decoyed, mixed-quote and padded-then-joined variants fire
 (`tests/rules/test_browser_credentials.py`). Cost: about +0.3 s on a 12 MB synthetic bundle
 with a gate word, +0.4 s on an 11 MB binary that names `Local State` (4.64 -> 5.05 s, most of
-it the window's search, as before). Benign cost: the old and the new rule on every file of the
-replay copy that passes `GATE` (see the devlog entry of 2026-12-26 for the counts).
+it the window's search, as before). Benign cost, live: the old and the new rule on every file
+that passes `GATE` in the 1/8 slice of step 4's replay copy (17,574 tarballs, 3,289 files):
+the new rule fires on 3 more files, all compiled copies of real cookie decryptors
+(`@webai-provider/browser-auth` 3.2.4 and 3.2.5's `webaiprovider_browser_auth_native.node`,
+the addon built from the `browser_auth.cpp` the rule already fired on, and
+`@plori/cli-darwin-x64@0.7.11`'s `bin/plori`, a CLI with a Chrome cookie import), and Stage 2's
+path step gives none of the three a match (binary files): **0 new reports**. The first 5,000
+tarballs of the whole copy (before the tightening, which only removes fires): 0
+differences. The 72 files the first build fired on in the whole copy: the same 70 fire, and
+`dsh-connect-doubao-plus` 1.7.0 / 1.7.1 still give nothing.

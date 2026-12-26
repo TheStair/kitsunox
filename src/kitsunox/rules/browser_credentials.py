@@ -20,9 +20,10 @@ kilobytes (sysverify's span 1 KB); spread over a file they are unrelated code (a
 JWE library's `encrypted_key` and `A256GCM`, a token cache's DPAPI, a launcher's `Local
 State`; an app that names `local state` and `dpapi` in an error classifier and "sealed with
 DPAPI / AES-256-GCM" in its UI strings 150 KB later). The parts only a decryptor names
-(`STRONG_KEY`, `STRONG_UNPROTECT`, `STRONG_STORE`: `Local State` with its key field, a `Safe
-Storage` item, `peanuts`; an unprotect call, `find-generic-password`, `saltysalt`; a
-`Network\\Cookies` path or a credential column) count at any distance (`found_strong`), so
+(`STRONG_KEY`, `STRONG_UNPROTECT`, `STRONG_STORE`: `Local State` with `os_crypt`, a
+browser's `Safe Storage` item (`Chrome Safe Storage`), `peanuts`; an unprotect call,
+`find-generic-password`, `saltysalt`; a `Network\\Cookies` path or a credential column)
+count at any distance (`found_strong`), so
 filler between the parts doesn't hide a decryptor (review of the rule, 2026-12-26: 17 KB of
 comments did). In any language: the rule reads text, so
 a PowerShell, Python, shell, batch, C#, Go or JavaScript file, or a text file of another kind
@@ -154,11 +155,15 @@ GATE: Final = re.compile(
 # `\s*` around an optional `+` took minutes on 200,000 spaces).
 _JOINT: Final = re.compile(r"""["']\s*(?:\+\s*)?["']""")
 # The parts only a decryptor names, searched at any distance in the lower-cased text (`STRONG`):
-# `Local State` with its key field, a `Safe Storage` item or `peanuts`; an unprotect call
+# `Local State` with `os_crypt`, a browser's `Safe Storage` item or `peanuts`; an unprotect call
 # (not the word "dpapi"); a Chromium store's path or column (not a cipher's name).
 STRONG_KEY: Final = (
     (LOCAL_STATE.label, re.compile(r"local[ _]state")),
-    (KEY[1].label, re.compile(r"safe[ _]storage")),
+    # a browser's item, not an Electron app's own ("Antigravity Safe Storage", live 2026-12-26)
+    (
+        KEY[1].label,
+        re.compile(r"(?:chrome|chromium|edge|brave|opera|vivaldi|arc|yandex)[ _]safe[ _]storage"),
+    ),
     (KEY[2].label, re.compile(r"""peanuts(?<=["'`]peanuts)["'`]""")),  # literal first: fast
 )
 STRONG_UNPROTECT: Final = (
@@ -174,7 +179,9 @@ STRONG_STORE: Final = (
     (STORE[1].label, re.compile(r"login[ _]data|password_value")),
     (STORE[2].label, re.compile(r"card_number_encrypted")),
 )
-_LOWER_FIELD: Final = re.compile(r"encrypted_key|os_crypt")
+# `Local State`'s field at any distance: Chromium's own `os_crypt` (prose says "local state",
+# JWE says `encrypted_key`).
+_LOWER_FIELD: Final = re.compile(r"os_crypt")
 
 
 @dataclass(frozen=True)
@@ -261,7 +268,7 @@ def found_strong(text: str, lowered: str, *, hidden: bool = False) -> Found:
     """The parts only a decryptor names (`STRONG_KEY`, `STRONG_UNPROTECT`, `STRONG_STORE`) at
     any distance in `lowered` (the text lower-cased, or its joined and decoded strings): a
     decryptor padded with filler keeps them, and an ordinary file doesn't name all three.
-    `Local State` counts with its key field. Else `NOTHING`."""
+    `Local State` counts with `os_crypt`. Else `NOTHING`."""
     unprotects = _strong(STRONG_UNPROTECT, lowered)  # the rarest first
     stores = _strong(STRONG_STORE, lowered) if unprotects else frozenset()
     keys = _strong(STRONG_KEY, lowered) if stores else frozenset()

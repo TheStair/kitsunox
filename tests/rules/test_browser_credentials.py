@@ -378,3 +378,19 @@ def test_whitespace_runs_take_linear_time(text: str) -> None:
     start = time.monotonic()
     assert RULE.evaluate_text(text) == ()
     assert time.monotonic() - start < 3.0
+
+
+def test_an_app_keychain_item_far_from_the_rest_is_no_chain() -> None:
+    # `dsh-agy-link`'s CHANGELOG.md (live, 2026-12-26): "Antigravity Safe Storage" (an Electron
+    # app's own keychain item), `find-generic-password` and "login data" in notes hundreds of
+    # kilobytes apart. At any distance only a browser's `Safe Storage` item counts.
+    notes = (
+        "- before `find-generic-password` in `restoreTokenFromMacKeychain()`\n"
+        + PAD * 170
+        + "- a Firefox profile's `logins.json` / `Login Data` are matched by name\n"
+        + PAD * 170
+        + '- eliminated macOS keychain prompts ("Antigravity Safe Storage").\n'
+    )
+    assert RULE.evaluate_text(notes) == ()
+    match = matched(notes.replace("Antigravity Safe Storage", "Chrome Safe Storage"))
+    assert "`Safe Storage`" in match.explanation

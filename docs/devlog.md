@@ -2,6 +2,85 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-26: Review of rules A and B: eleven findings, all real, fixed before shipping
+
+**Stage(s):** Stage 2 (`static.browser-credential-decrypt`, decision 0039) and Stage 3
+(`code.disguised-process`, extractor v32, decision 0040).
+**Context:** a review of the two sysverify rules (entries below) before they shipped. The
+collector runs `c2f1e19` (extractor v31), so both rules keep v1 and the extractor v32; no
+persistent cache holds v32 rows. Each finding was reproduced with the reviewer's scripts, then
+fixed test first. Both decision notes have an addendum with the options.
+
+### Decisions
+- **Rule A: the parts only a decryptor names count at any distance.** Padding (17 KB of
+  comments between the key and the unprotect call, or 2,100 `dpapi` decoys) hid sysverify's
+  own script. A wider window keeps the evasion; "anywhere" for every part brings back the
+  `dsh-connect-doubao-plus` false positive. Chosen: `Local State` with `os_crypt`, a browser's
+  `Safe Storage` item and `peanuts`; an unprotect call, `find-generic-password` and
+  `saltysalt`; a `Network\Cookies` path and the credential columns, at any distance (as written,
+  joined and decoded in a small file, joined in a larger one). The ordinary words keep the
+  16 KiB window.
+- **Rule B: no backup exemption.** It was a bag of strings (every value of the source's
+  name), so one branch giving the source the name turned the rule off; any narrower exemption
+  is a bag too. A backup of the real program beside a computed start now fires.
+- **Rule B: "not new" only from the previous release's install code and `bin` files.**
+  Reading every file let a dead file in release N make N+1's live copy "not new". Reading the
+  base's load reach would be a Stage 3 cost change not measured now (a base is read without
+  it, `stages.ast.read`); without it, a package whose loading does this is reported on each
+  release, and none of 79,048 live tarballs does.
+- **Extractor v32: its own budget.** v31's walks and v32's each have a `Work`; either spent
+  makes the file unread, and a spent v32 budget still lists v31's uses.
+
+### Challenges
+- **Two regexes in rule A backtracked quadratically** on runs of spaces (`\s*` on both sides
+  of an optional token): 40,000 spaces took 5.9 s.
+  - **Resolution:** each `\s*` is followed by a token it can't match.
+  - **Why it worked:** `test_whitespace_runs_take_linear_time` (up to 1,000,000 spaces, well
+    under a second; the reviewer's scripts: 0.01 s where they took 5.9 s).
+- **Extractor v32 spent v31's budget**: 40 `.pipe(t)` beside a 50,000-element `t` made a
+  99 KiB file unread and lost v31's run.
+  - **Resolution:** a memo for stream paths and a separate budget.
+  - **Why it worked:** the file reads whole with its run
+    (`test_stream_reading_reads_each_value_once`); on the 1,017-file set every v31 use is
+    identical.
+- **The first deeper-constant build followed every name 6 deep** and gathered what minified
+  files' reused one-letter names hold: 77 added uses on the 1,017 files instead of 15.
+  - **Resolution:** two names deep, then only names given one value.
+  - **Why it worked:** 15 added uses (the 9 of the first build and 6 `write`s).
+- **The first strong-parts build fired on a changelog.** On the replay slice
+  `dsh-agy-link`'s 770 KB `CHANGELOG.md` names "local state", "Antigravity Safe Storage",
+  `find-generic-password` and `Login Data` far apart (LOW as documentation).
+  - **Resolution:** at any distance only a browser's `Safe Storage` item and `os_crypt`.
+  - **Why it worked:** the changelog gives nothing (`test_an_app_keychain_item_far_from_the_
+    rest_is_no_chain`); the tightening only removes fires, so the slice's other differences
+    are a subset of the ones measured.
+- Rule B also missed: a constant of a constant and a template that uses one, a name in pieces
+  after a directory, a write of what a name `readFile` gave, a shell copy (`copy`, `cp`,
+  `Copy-Item`), `cmd /c start "" path`, `exe || "node"`, a copying function given an extra
+  literal, `SearchUI.exe` and `MicrosoftEdgeUpdate.exe`. All fire now
+  (`test_review_evasions_fire`, 13 cases); a name computed at run time
+  (`"x.dat".replace(...)`) and an array-form shell copy (`execFile("cp", [a, b])`) are
+  documented limits. Rule A's PowerShell `-f` / `-join` are a documented limit.
+
+### Evaluation snapshot
+- `sysverify@2.0.10` (sample reader, Stages 1-3): both rules MEDIUM, score 9, unchanged.
+- Live, the 1/8 slice of step 4's replay copy (17,574 tarballs): rule A old against new on
+  every `GATE` file (3,289): 3 more files fire, all compiled cookie decryptors (two `.node`
+  builds of `@webai-provider/browser-auth`, `@plori/cli-darwin-x64`'s binary) that Stage 2's
+  path step doesn't match (binary): 0 new reports. Rule B: 213 gated, 0 fires. The 72 files
+  rule A's first build fired on: the same 70 fire, `dsh-connect-doubao-plus` still not.
+- Cost: rule A +0.3 s on a 12 MB bundle with a gate word; the extractor unchanged (a 4 MB
+  bundle 22.8 / 22.3 / 22.5 s at v31, the first v32, now).
+- Not run: DataDog (tuning half, benign samples) and an offline replay, beside the
+  collector's cold-cache ticks. Two wall-clock tests (`test_linear_readers`' nested copies and
+  sinks) failed under the scans' load at HEAD and here alike; they pass with the scans paused.
+
+### Open questions / next steps
+- `code.shipped-exe-run` and `code.agent-config-write` read "not new" from every file of the
+  previous release too (the same two-step evasion); not changed here.
+- Before deploying: the DataDog tuning half and benign samples, and an offline replay, in a
+  quiet window.
+
 ## 2026-12-26: A program copied to a system process's name and started (sysverify, rule B)
 
 **Stage(s):** Stage 3 (`code.disguised-process` v1, `ecosystems/npm/rules/disguised_process.py`;
