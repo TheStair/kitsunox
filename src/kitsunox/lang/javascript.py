@@ -207,7 +207,13 @@ from kitsunox.lang.work import Work
 #    or choice of its names (`window.top`, `typeof window < "u" ? window : global`) and an
 #    object holding it under the key `eval` (`{ eval }`); what the file itself puts under
 #    `searchParams` or `URLSearchParams` (a client) keeps its network words (`lang.taint`).
-EXTRACTOR_VERSION: Final = 31
+# 32 (2026-12-26, `code.disguised-process`): each program use has a target (`ProgramUse.target`:
+#    a copy's destination, a run's first argument); `child_process.fork` (`fork`) and stream
+#    copies (`stream`: `createReadStream(a).pipe(createWriteStream(b))`, `pipeline(...)`) are
+#    read; a copy is listed when its destination holds a string, and in a file with one, a
+#    run whose arguments hold none. The uses v31 listed are kept first under the cap, so they
+#    are the same (`lang.programs`).
+EXTRACTOR_VERSION: Final = 32
 
 
 class Extractor:
@@ -409,14 +415,17 @@ class AgentWrite(Record):
 
 class ProgramUse(Record):
     """A call that runs or copies a path in one file (step 4 W21c, `lang.programs`): `run` or
-    `copy`, the strings the path may be made of (`lang.programs.PACKAGE_DIR` for the package's
-    own directory), where the call is, and whether it runs when the file is loaded."""
+    `copy` (since extractor v32 also `fork` and `stream`, a stream copy), the strings the path
+    may be made of (`lang.programs.PACKAGE_DIR` for the package's own directory), where the
+    call is, and whether it runs when the file is loaded. `target` (v32): the strings of a
+    copy's destination, or of a run's or fork's first argument."""
 
     kind: str
     strings: tuple[str, ...]
     line: int
     snippet: str
     at_load: bool
+    target: tuple[str, ...] = ()
 
 
 class FileCapabilities(Record):
@@ -1217,20 +1226,24 @@ def _program_uses(
 ) -> tuple[ProgramUse, ...]:
     from kitsunox.lang.programs import program_uses
 
-    out = []
-    for kind, strings, node, at_load in program_uses(root, _language(language)[0], work):
-        out.append(
-            ProgramUse(
-                kind=kind,
-                strings=strings,
-                line=node.start_point.row + 1,
-                snippet=_snippet(content, node),
-                at_load=at_load,
-            )
+    # The uses v31 listed (`ProgramCall.primary`) first: the first MAX_PROGRAM_USES of them
+    # are kept, then the others in the room left, all in source order.
+    primary: list[tuple[int, ProgramUse]] = []
+    other: list[tuple[int, ProgramUse]] = []
+    for index, call in enumerate(program_uses(root, _language(language)[0], work)):
+        use = ProgramUse(
+            kind=call.kind,
+            strings=call.strings,
+            line=call.node.start_point.row + 1,
+            snippet=_snippet(content, call.node),
+            at_load=call.at_load,
+            target=call.target,
         )
-        if len(out) >= MAX_PROGRAM_USES:
+        (primary if call.primary else other).append((index, use))
+        if len(primary) >= MAX_PROGRAM_USES:
             break
-    return tuple(out)
+    kept = sorted([*primary, *other[: max(0, MAX_PROGRAM_USES - len(primary))]], key=lambda k: k[0])
+    return tuple(use for _, use in kept)
 
 
 def _agent_writes(root: ts.Node, content: bytes, language: str) -> tuple[AgentWrite, ...]:

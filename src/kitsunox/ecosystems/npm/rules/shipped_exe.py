@@ -234,9 +234,9 @@ def hands_over(item: PathProgramUse, program: str) -> bool:
     return all(word != base and word not in LAUNCHERS for word in words)
 
 
-def _scope(change: CodeChange) -> Iterator[PathProgramUse]:
+def reached_uses(change: CodeChange) -> Iterator[PathProgramUse]:
     """The calls of the files loading the package runs, its install code runs, and its `bin`
-    names."""
+    names (each once, in that order; every kind, `code.disguised-process` reads them too)."""
     seen = set()
     bins = bin_files(change.snapshot.manifest)
     after = [item for item in change.after.program_uses if item.path in bins]
@@ -307,6 +307,8 @@ class ShippedExeRun(BaseRule):
         base = _Programs(before)
         pairs = 0
         for item in change.before.program_uses if change.before is not None else ():
+            if item.use.kind not in KIND_TEXT:
+                continue  # extractor v32's `fork` and `stream`: not read by this rule
             if pairs > MAX_PAIRS:
                 break  # fewer known pairs: more count as new
             for program in base.named_by(item.use.strings):
@@ -315,7 +317,9 @@ class ShippedExeRun(BaseRule):
         index = _Programs(programs)
         found: list[tuple[str, PathProgramUse]] = []
         pairs, over = 0, False
-        for item in _scope(change):
+        for item in reached_uses(change):
+            if item.use.kind not in KIND_TEXT:
+                continue
             for program in sorted(index.named_by(item.use.strings)):
                 pairs += 1
                 if pairs > MAX_PAIRS:

@@ -2,6 +2,62 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-26: A program copied to a system process's name and started (sysverify, rule B)
+
+**Stage(s):** Stage 3 (`code.disguised-process` v1, `ecosystems/npm/rules/disguised_process.py`;
+extractor v32 in `lang/programs.py`; [decision 0040](decisions/0040-disguised-process.md)).
+**Context:** candidate B of the sysverify write-up, built beside rule A (entry below).
+`sysverify@2.0.10`'s command copies the `electron` dependency's `electron.exe` to
+`SearchApp.exe` (Windows Search), starts it detached and starts it again from the child's
+`exit` handler with a 2/5/15 s back-off. Step 4 scored it 3, LOW only.
+
+### Decisions
+- **Copy to a system name, then a start, in one file.** The rule needs both: a copy, move,
+  rename, `readFile` write or stream copy whose destination ends with a name of a small
+  documented table (26 Windows, 6 macOS, 5 Linux processes), and a runner in the same file
+  that starts that name, a path computed where it runs, or one built only from the copy's
+  strings (`fork` only with the copy as its `execPath`). A respawn loop alone (pm2, forever,
+  nodemon) never fires, as the owner asked, and neither does a monitor that names the
+  processes: its program is `tasklist`, `taskkill` or `wmic`, read as the first word of the
+  runner's first argument. Rejected: a Stage 2 text rule (no destination, no constants, a regex
+  per name) and the respawn loop as the signal.
+- **Extend the extractor minimally (v32).** `ProgramUse.target` (a copy's destination, a run's
+  first argument), `fork` and `stream` as kinds of their own (so `code.shipped-exe-run` skips
+  them and sees what it saw), a copy listed by its destination, and a string-less run listed
+  only beside such a copy. The v31 uses stay first under the 64-use cap. The stream reader is
+  gated on the file's word index (both stream words), and no regex runs over a file: the rule
+  compares names with extracted strings.
+- **"Not new" as `code.agent-config-write` does it**: a name the previous release's code
+  already copied to gives nothing.
+
+### Challenges
+- **The started path is a function's return value.** sysverify starts `finalPath`, what the
+  copying function returned; the extractor reads a call's arguments, not its result, so the
+  start's first argument holds no string (or, in a shortened fixture, `require('electron')`'s
+  `electron`). The first build missed the fixture.
+  - **Resolution:** a start counts when its program holds no string, or only strings of the
+    copy itself (source or destination). `test_sysverify_shape_fires_medium_with_both_lines`
+    covers both shapes.
+  - **Why it worked:** the sample fires at its own lines (96, 113); the monitor and launcher
+    negatives still give nothing.
+- **The first benign scan stalled.** Gating tarballs on any table name in any file (`.json`
+  too) parsed hundreds of large bundles with no cache: no progress in ten minutes. Gating each
+  JavaScript file on a name that ends a string literal and a copy word took the slice to 19
+  minutes.
+
+### Evaluation snapshot
+- `sysverify@2.0.10` (sample reader, offline, Stages 1-3): `code.disguised-process` MEDIUM;
+  score 3 -> 9 with rule A.
+- Live slice of step 4's replay copy (17,574 tarballs as new packages): 0 fires (205 gated).
+- Extractor v31 -> v32 on 1,017 files of 40 packages: identical but for 9 added uses; CPU
+  33.17 s -> 33.10 s.
+- Not run: DataDog tuning half and benign samples at rule level, an offline replay.
+
+### Open questions / next steps
+- The rest of the replay copy (123,283 tarballs) was still being scanned at this commit; its
+  result goes into decision 0040 and this log when it ends.
+- Deploying v32 rebuilds the Stage 3 cache once (a cold tick, as after step 4's deploy).
+
 ## 2026-12-26: A file that decrypts the browser's cookies or passwords (sysverify, rule A)
 
 **Stage(s):** Stage 2 (`static.browser-credential-decrypt` v1, `rules/browser_credentials.py`;

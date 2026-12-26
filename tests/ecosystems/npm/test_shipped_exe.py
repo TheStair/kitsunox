@@ -411,3 +411,18 @@ def test_benign_twins_still_quiet() -> None:
     assert RULE.evaluate_code(change(tree)) == ()
     check = 'require("child_process").execSync("file ./decryptor && echo ok");\n'
     assert RULE.evaluate_code(change({**tree, "index.js": check, "decryptor": ELF})) == ()
+
+
+def test_v32_kinds_are_not_read() -> None:
+    """Extractor v32's `fork` and `stream` uses are `code.disguised-process`'s: this rule sees
+    what it saw at v31."""
+    code = (
+        'const fs = require("fs"); const p = require("path");\n'
+        'fs.createReadStream(p.join(__dirname, "payload.bin"))'
+        '.pipe(fs.createWriteStream("/tmp/x"));\n'
+        'require("child_process").fork(p.join(__dirname, "payload.bin"));\n'
+    )
+    tree = {"package.json": "{}", "index.js": code, "payload.bin": ELF}
+    c = change(tree)
+    assert c.load is not None and {u.use.kind for u in c.load.program_uses} == {"stream", "fork"}
+    assert RULE.evaluate_code(c) == ()
