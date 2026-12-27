@@ -21,11 +21,15 @@ install code runs or its `bin` names (`shipped_exe.reached_uses`) does both of t
    a template) or held in constants, as `lang.programs` reads targets. The name counts only
    as the end of the destination's last strings joined (a directory called `systemd` is no
    program; v1 counted a Windows `*.exe` name in any of its strings, and the extractor's
-   scope-blind names fill a destination with strings from elsewhere in the file: a live
-   "open folder" function's `explorer.exe`, v2). A copy of the real program (a backup of
-   `explorer.exe`) counts too: the first build skipped a copy whose source strings held the
-   name, and a source's strings are every value its name is given, so one branch that gave
-   it the name turned the rule off;
+   scope-blind names filled a destination with strings from elsewhere in the file: a live
+   "open folder" function's `explorer.exe`, v2). Since extractor v33 a destination's names
+   are followed only to the values the copy's function scope sees, so another function's
+   binding of the same name (a decoy, a minified file's reused `e`) neither ends its strings
+   nor puts a name there; two values of one name in the copy's own scope still read in file
+   order (`let d = join(t, "svchost.exe"); ...; d = "x.log"` ends with `x.log`). A copy of
+   the real program (a backup of `explorer.exe`) counts too: the first build skipped a copy
+   whose source strings held the name, and a source's strings are every value its name is
+   given, so one branch that gave it the name turned the rule off;
 2. **starts a program**: a runner (`spawn`, `exec`, `execFile`, their `Sync` forms,
    `execa`; detached or not) in the same file whose program is that name (the first word of
    its first argument, or the path it is, ends with it; past a shell or launcher such as
@@ -143,9 +147,9 @@ def placed_name(target: Sequence[str]) -> str | None:
     """The system process name (a `SYSTEM_PROCESSES` key) a copy's destination ends with
     (condition 1), or None: its last string, or its last strings joined (the name in pieces
     after a directory: `path.join(dir, "Microsoft", "svc" + "host.exe")`). A Windows name
-    elsewhere among its strings doesn't count (v2): the extractor's scope-blind names can
-    gather it from another function of the file (`cortico-world-rvc-for-coopanion@0.5.33`'s
-    "open folder" `explorer.exe`)."""
+    elsewhere among its strings doesn't count (v2): a name's other values put it there
+    (`cortico-world-rvc-for-coopanion@0.5.33`'s "open folder" `explorer.exe`, gathered from
+    another function before extractor v33 read a destination's names by scope)."""
     parts = [s for s in target if s != PACKAGE_DIR]
     if not parts:
         return None

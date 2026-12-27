@@ -2,6 +2,46 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-27: `code.disguised-process`'s destination read by scope (extractor v33)
+
+**Stage(s):** Stage 3 (`lang.programs`, extractor v33; `code.disguised-process` v2 unchanged,
+decision 0040).
+**Context:** a review of v2 found that its end-only reading made a new evasion: the extractor
+followed a destination's names to every value the file gives them, in first-seen order, so one
+later binding of the same name in any function (a decoy line, a minified file's reused `e`)
+ended the strings with something else. Not deployed.
+
+### Decisions
+- **Read a copy's destination by function scope** rather than give the mid-list `.exe` name
+  back (v1's reading, which fired on cortico): the nearest function around the use that
+  declares the name, else the module (`_Scopes`). Only copy, stream, write and fork targets;
+  a run's target keeps the file-wide reading, since fewer strings there would make more runs
+  "computed" and link them to copies.
+- **Extractor bump, not a rule bump:** the rule's code is unchanged; the cache scope becomes
+  `v33`, so the first ticks after a deploy analyse every file again.
+
+### Challenges
+- **The same blindness fired the other way.** A copy to a log path whose name a later,
+  unrelated function gives `svchost.exe` ended with the name at v2 and fired (beside any
+  computed start); quiet at v33 (`test_a_system_name_in_another_functions_binding_does_not_count`).
+- **The cap on values a name keeps (8) is file-wide.** A minified `e` with dozens of bindings
+  would keep the first 8 anywhere in the file; the scoped reading filters every binding and
+  then keeps 8 (`_Scopes.every`, uncapped).
+
+### Evaluation snapshot
+- Reviewer probes (sysverify's shape plus a decoy `logPath`, and the `e`/`q` minified form):
+  v2 at v32 quiet, at v33 MEDIUM.
+- `cortico-world-rvc-for-coopanion@0.5.33` line 1220 (replay copy, through the extractor): the
+  write's strings no longer hold `explorer.exe`.
+- 962 files under 1 MB of 40 benign tarballs, v33 against v32's reading: 955 identical, 7
+  differ in copy targets only; CPU 17.74 -> 17.59 s; 214 MB peak.
+- Not re-run: `sysverify@2.0.10` through the sample reader (no DataDog runs beside the
+  collector this time); its shape is `SYSVERIFY` in the tests.
+
+### Open questions / next steps
+- Two values of one name in the copy's own function still read in file order (decision 0040,
+  v33 addendum).
+
 ## 2026-12-27: the sysverify rules' two levers pulled
 
 **Stage(s):** Stage 2 (`static.browser-credential-decrypt` v2, decision 0039), Stage 3

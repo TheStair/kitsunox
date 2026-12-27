@@ -217,7 +217,12 @@ from kitsunox.lang.work import Work
 #    are walked once each; `write` (a write of what a name `readFile` read held), a run's
 #    target is the program it starts (past a shell given an array, of `a || b` only `a`, a
 #    function's return computed), targets follow constants 6 deep.
-EXTRACTOR_VERSION: Final = 32
+# 33 (2026-12-27, review of `code.disguised-process` v2): a copy's, stream's, write's or fork's
+#    target follows a name only to the values its use's function scope sees (`programs._Scopes`:
+#    the nearest function around it that declares the name, as a parameter or by
+#    `const`/`let`/`var`, else the module), not every value the file gives that name. A run's
+#    target and every use's strings are read as before.
+EXTRACTOR_VERSION: Final = 33
 
 
 class Extractor:

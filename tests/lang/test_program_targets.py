@@ -148,3 +148,37 @@ def test_a_copy_target_follows_constants_deeper() -> None:
         "fs.copyFileSync(process.execPath, dest);\n"
     )
     assert _uses(code) == [("copy", 3, (), ("svchost.exe",))]
+
+
+def test_a_copy_target_follows_a_name_in_its_own_scope() -> None:
+    """Extractor v33 (review of `code.disguised-process` v2): a copy's destination follows a
+    name only to the values the copy's function scope sees (its own function's declarations
+    and parameters, else the enclosing ones', else the module's), not every value the file
+    gives that name. A run's target and every use's strings read as before."""
+    code = (
+        "const N = 'svchost.exe';\n"
+        "function a(d) { const e = path.join(d, N); fs.copyFileSync(s, e); cp.spawn(e); }\n"
+        "function b(d) { const e = path.join(d, 'x.log'); return e; }\n"
+        "function c(e) { fs.copyFileSync(s, e); }\n"
+        "let g = '/var/g';\n"
+        "function f() { g = '/var/h'; }\n"
+        "function h() { fs.copyFileSync(s, g); }\n"
+        "function k(g) { g = '/var/local'; }\n"
+    )
+    assert _uses(code) == [
+        ("copy", 2, (), ("svchost.exe",)),  # not b's `x.log`
+        ("run", 2, ("svchost.exe", "x.log"), ("svchost.exe", "x.log")),  # unchanged
+        # `c`'s `e` is its parameter: no value the file gives
+        ("copy", 7, (), ("/var/g", "/var/h")),  # the module's `g`, assigned in `f` too, not `k`'s
+    ]
+
+
+def test_a_copy_target_in_a_nested_function_sees_the_enclosing_values() -> None:
+    code = (
+        "function a(d) {\n"
+        "  const e = path.join(d, 'svchost.exe');\n"
+        "  return () => fs.copyFileSync(s, e);\n"
+        "}\n"
+        "function b(e) { e = 'x.log'; }\n"
+    )
+    assert _uses(code) == [("copy", 3, (), ("svchost.exe",))]

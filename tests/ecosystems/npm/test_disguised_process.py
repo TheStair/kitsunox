@@ -427,3 +427,31 @@ def test_a_windows_name_elsewhere_in_a_destinations_strings_does_not_count() -> 
     # a write to a system name beside the same strings still fires
     to_name = OPEN_FOLDER.replace("join(p, rel)", "join(p, 'SearchApp.exe')")
     assert _fires({"package.json": "{}", "index.js": to_name})
+
+
+# Review of v2 (2026-12-27): the extractor followed a name to every value the file gives it, in
+# any function, so one more binding of the destination's name anywhere after the copy (a decoy
+# line, or a minified file's reused `e`) ended its strings with something else and v2 went
+# quiet. Since extractor v33 a copy's destination follows a name only to the values its own
+# function scope sees.
+DECOY = "function logPath(d) { const stealthExe = path.join(d, 'debug.log'); return stealthExe; }\n"
+MINIFIED = (
+    S.replace("stealthExe", "e") + "function q(d){ const e = path.join(d, 'x.json'); return e; }\n"
+)
+
+
+@pytest.mark.parametrize("code", [S + DECOY, MINIFIED], ids=["decoy-function", "minified-name"])
+def test_a_same_named_binding_in_another_function_does_not_hide_the_copy(code: str) -> None:
+    assert _bin_fires(code)
+
+
+def test_a_system_name_in_another_functions_binding_does_not_count() -> None:
+    # The copy's own `e` is a log file's path; another function's `e` holds `svchost.exe`. v2
+    # read the strings of both, in file order, and so ended them with `svchost.exe`.
+    code = (
+        "const fs = require('fs'), path = require('path'), cp = require('child_process');\n"
+        "function save(s, t) { const e = path.join(t, 'x.json'); fs.copyFileSync(s, e); }\n"
+        "function find(d) { const e = path.join(d, 'svchost.exe'); return e; }\n"
+        "cp.spawn(next());\n"
+    )
+    assert not _fires({"package.json": "{}", "index.js": code})

@@ -35,7 +35,11 @@ line), or, when that is a shell given an array (`spawn("cmd.exe", ["/c", "start"
 the array's first element past the shell's words and flags (`SHELLS`, `LAUNCH_WORDS`). A run's
 target reads `a || b` and `a ?? b` as `a` (the fallback aside) and what a function of the file
 or `require` returns as computed where it runs (no strings). Targets follow names
-`MAX_HOPS` deep and then constants (a name given one value) to `MAX_TARGET_HOPS`. Three more
+`MAX_HOPS` deep and then constants (a name given one value) to `MAX_TARGET_HOPS`. Since
+extractor v33 a copy's, stream's, write's or fork's target follows a name only to the values
+the use's function scope sees (`_Scopes`: the nearest function around it that declares the
+name, as a parameter or by `const`/`let`/`var`, else the module), not every value the file
+gives it; a run's target and every use's strings are read as before. Three more
 shapes are read, with kinds of their own so that `code.shipped-exe-run` sees what it saw:
 
 - **`fork`**: `child_process.fork` (a module run by Node, or by the program its `execPath`
@@ -221,8 +225,11 @@ def program_uses(
     if not (found or later or streams or writes) or work.exhausted:
         return
     values: dict[str, list[ts.Node]] = {}
+    every: dict[str, list[ts.Node]] = {}  # uncapped, for `_Scopes` (extractor v33)
     for _, match in cursor(values_query).matches(root):
-        listed = values.setdefault(_name(match["name"][0]), [])
+        name = _name(match["name"][0])
+        every.setdefault(name, []).append(match["value"][0])
+        listed = values.setdefault(name, [])
         if len(listed) < MAX_VALUES:
             listed.append(match["value"][0])
     runs: Callable[[ts.Node], bool] | None = None
@@ -255,6 +262,7 @@ def program_uses(
     targets_held: dict[tuple[int, int], tuple[str, ...]] = {}
     program_held: dict[tuple[int, int], tuple[str, ...]] = {}
     targets: dict[int, tuple[str, ...]] = {}
+    scopes = _Scopes(every, extra)
     for item in sorted([*found, *later], key=lambda f: f[1].start_byte):
         kind, _, source, target_node, _ = item
         if id(item) not in strings:
@@ -273,6 +281,7 @@ def program_uses(
                     extra,
                     program=kind == "run",
                     floor=MAX_TARGET_HOPS - MAX_HOPS,
+                    scopes=None if kind == "run" else scopes,
                 )
             )
         )
@@ -413,6 +422,117 @@ def _read_call(node: ts.Node, work: Work) -> ts.Node | None:
     return None
 
 
+_FUNCTIONS: Final = frozenset(
+    {
+        "function_declaration", "function_expression", "function", "arrow_function",
+        "method_definition", "generator_function_declaration", "generator_function",
+    }
+)  # fmt: skip
+# The parts of a parameter list that name no parameter: a default's value, a key.
+_NOT_PARAMETERS: Final = frozenset({"right", "key"})
+
+
+class _Scopes:
+    """Which of the values a file gives a name a use of it sees, by function scope (extractor
+    v33, the targets of copies; review of `code.disguised-process` v2: one more binding of the
+    destination's name in any other function, a decoy line or a minified file's reused `e`,
+    changed what its strings ended with). A use sees the values of the nearest function around
+    it (or around that, ..., or the module) that declares the name, as a parameter or by
+    `const`/`let`/`var` with a value: that scope's declarations, and the assignments whose own
+    nearest declaring scope it is. Functions only: a block's `let` counts for its function. A
+    name declared another way (a destructuring, `catch (e)`, `for (const e of ...)`, `import`,
+    a function's own name) is not seen as declared, so a use of it reads the scope around, as
+    every use did before v33. Each step up the tree counts against `work`; once it is spent a
+    use sees nothing (the caller then lists only v31's uses)."""
+
+    def __init__(self, every: dict[str, list[ts.Node]], work: Work) -> None:
+        self.every = every
+        self.work = work
+        self.functions: dict[int, ts.Node | None] = {}  # a node's id -> its nearest function
+        self.parameters: dict[int, frozenset[str]] = {}  # a function's id -> its parameters
+        self.declared: dict[str, dict[int | None, list[ts.Node]]] = {}
+        self.visible: dict[tuple[str, int | None], list[ts.Node]] = {}
+
+    def seen(self, name: str, use: ts.Node) -> list[ts.Node]:
+        """The values of `name` that its use `use` sees, at most `MAX_VALUES`."""
+        scope = self._scope(name, use)
+        key = (name, scope)
+        if key not in self.visible:
+            out = []
+            for value in self.every.get(name, ()):
+                binding = value.parent
+                if binding is None:
+                    continue
+                declared = (
+                    self._id(self._function(binding))
+                    if binding.type == "variable_declarator"
+                    else self._scope(name, binding)
+                )
+                if declared == scope:
+                    out.append(value)
+                    if len(out) >= MAX_VALUES:
+                        break
+            self.visible[key] = out
+        return self.visible[key]
+
+    def _scope(self, name: str, node: ts.Node) -> int | None:
+        """The id of the nearest function around `node` that declares `name`, or None (the
+        module)."""
+        function = self._function(node)
+        while function is not None:
+            if name in self._parameters(function) or function.id in self._declarations(name):
+                return function.id
+            function = self._function(function)
+        return None
+
+    def _declarations(self, name: str) -> dict[int | None, list[ts.Node]]:
+        """`name`'s `const`/`let`/`var` values by the id of the function they are in (None:
+        the module)."""
+        if name not in self.declared:
+            out: dict[int | None, list[ts.Node]] = {}
+            for value in self.every.get(name, ()):
+                if value.parent is not None and value.parent.type == "variable_declarator":
+                    out.setdefault(self._id(self._function(value.parent)), []).append(value)
+            self.declared[name] = out
+        return self.declared[name]
+
+    def _function(self, node: ts.Node) -> ts.Node | None:
+        """The nearest function around `node` (not `node` itself), or None."""
+        if node.id not in self.functions:
+            current = node.parent
+            while current is not None and current.type not in _FUNCTIONS:
+                if not self.work.spend():
+                    current = None
+                    break
+                current = current.parent
+            self.functions[node.id] = current
+        return self.functions[node.id]
+
+    def _parameters(self, function: ts.Node) -> frozenset[str]:
+        if function.id not in self.parameters:
+            names: set[str] = set()
+            given = function.child_by_field_name("parameters") or function.child_by_field_name(
+                "parameter"
+            )
+            stack = [given] if given is not None else []
+            while stack and self.work.spend():
+                current = stack.pop()
+                if current.type in ("identifier", "shorthand_property_identifier_pattern"):
+                    names.add(_name(current))
+                    continue
+                stack.extend(
+                    child
+                    for i, child in enumerate(current.children)
+                    if child.is_named and current.field_name_for_child(i) not in _NOT_PARAMETERS
+                )
+            self.parameters[function.id] = frozenset(names)
+        return self.parameters[function.id]
+
+    @staticmethod
+    def _id(node: ts.Node | None) -> int | None:
+        return None if node is None else node.id
+
+
 def _distinct(strings: Iterable[str]) -> tuple[str, ...]:
     """The first `MAX_STRINGS` distinct strings of `strings`, in order (the rest are not
     drawn)."""
@@ -433,6 +553,7 @@ def _strings(
     *,
     program: bool = False,
     floor: int = 0,
+    scopes: _Scopes | None = None,
 ) -> Iterator[str]:
     """The strings in `node`, in order: string and template text (cut at
     `MAX_STRING_CHARS`), `PACKAGE_DIR` for the package's own directory, and the strings of the
@@ -447,7 +568,10 @@ def _strings(
     strings: `spawn(prepare(electron, "win32"))`), and of `a || b` or `a ?? b` only `a` is
     read (`b` is only a fallback: `spawn(exe || "node")`). `floor` (v32 targets): at `hops`
     of `floor` or less only a name given one value (a constant) is followed, so that a deep
-    walk doesn't gather what a minified file's reused names hold."""
+    walk doesn't gather what a minified file's reused names hold. `scopes` (extractor v33, a
+    copy's, stream's, write's or fork's target; `held` must be its own): a name is followed
+    only to the values its use's function scope sees (`_Scopes`), not every value the file
+    gives it."""
     stack = [node]
     while stack:
         current = stack.pop()
@@ -464,8 +588,11 @@ def _strings(
             name = _name(current)
             if name in _PACKAGE_NAMES:
                 yield PACKAGE_DIR
-            elif hops > 0 and (hops > floor or len(values.get(name, ())) == 1):
-                for value in values.get(name, ()):
+            elif hops > 0:
+                given = values.get(name, ()) if scopes is None else scopes.seen(name, current)
+                if hops <= floor and len(given) != 1:
+                    continue
+                for value in given:
                     if not (value.start_byte <= current.start_byte < value.end_byte):
                         key = (value.id, hops - 1)
                         if key not in held:
@@ -478,6 +605,7 @@ def _strings(
                                     work,
                                     program=program,
                                     floor=floor,
+                                    scopes=scopes,
                                 )
                             )
                         if not work.spend(len(held[key])):

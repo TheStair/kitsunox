@@ -235,3 +235,38 @@ levers pulled").
   the owner's bar is about one benign item a day for a new MEDIUM.
   `test_a_windows_name_elsewhere_in_a_destinations_strings_does_not_count` (one name `p` in two
   functions, the cortico shape) and `test_placed_name`.
+
+## Addendum: a copy's destination read by scope (extractor v33, 2026-12-27)
+
+A review of v2 found its loss wider than the addendum above says.
+
+- **The evasion.** The extractor followed a name to every value the file gives it, in any
+  function, in first-seen order. So one more binding of the destination's name *anywhere later
+  in the file* ended its strings with something else, and v2 went quiet: sysverify's shape plus
+  `function logPath(d) { const stealthExe = path.join(d, 'debug.log'); return stealthExe; }`,
+  or with `stealthExe` renamed `e` beside an unrelated `function q(d){ const e = ...; }`. It
+  takes one decoy line, and minified code reuses `e`, `t`, `n` everywhere, so a variable
+  destination there would almost always miss. The same scope-blindness also fired v2 the other
+  way: a copy to a log path whose name another, later function gives `svchost.exe`.
+- **Change.** Extractor v33 (`lang.programs._Scopes`): a copy's, stream's, write's or fork's
+  target follows a name only to the values its use's function scope sees, that is, the
+  nearest function around it that declares the name (a parameter, or `const`/`let`/`var` with
+  a value), else the module; an assignment counts for the scope its own name resolves to. A
+  run's target and every use's strings are unchanged (a run with fewer strings would read as
+  "computed" and link to more copies). The rule is unchanged (v2, end only).
+- **Consequences.** Both evasions fire again and the reverse case is quiet
+  (`test_a_same_named_binding_in_another_function_does_not_hide_the_copy`,
+  `test_a_system_name_in_another_functions_binding_does_not_count`,
+  `tests/lang/test_program_targets.py`). `cortico-world-rvc-for-coopanion@0.5.33`'s line-1220
+  write no longer holds `explorer.exe` at all (`object`, `default`, `out/mix-1.`, ... from the
+  replay copy through the extractor). On 962 JavaScript files under 1 MB of 40 benign
+  tarballs (the loop's `prof.py` selection), v33 against v32's reading in one process: every
+  field but `program_uses` identical, 955 files identical, 7 differ only in copy targets (and,
+  in two `opencode-magic-context` bundles, a `RegExp.prototype.exec` "run" no longer listed,
+  since no copy target there holds a string any more); CPU 17.74 -> 17.59 s, 214 MB peak.
+- **Still given up.** Two values of one name in the copy's own function still read in file
+  order (`let d = join(t, 'svchost.exe'); ...; d = 'x.log'` in that function ends with
+  `x.log`); a block's `let` counts for its whole function; a name declared another way (a
+  destructuring, `catch (e)`, `for (const e of ...)`, `import`, a function's own name) is read
+  as undeclared there, so its use sees the scope around, as every use did before. A cold
+  capability cache after deploy (the cache's scope is `v33`): every file is analysed again once.
