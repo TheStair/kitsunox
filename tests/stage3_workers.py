@@ -6,12 +6,14 @@ module (`--import-mode=importlib` gives those no importable name)."""
 from __future__ import annotations
 
 import os
+import select
 import signal
 import threading
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
+from multiprocessing.connection import Connection
 from typing import Any
 
 from kitsunox.core.models import Finding, PackageBatch, Severity, VersionSnapshot
@@ -110,3 +112,39 @@ class TreesWorker:
     def __call__(self) -> BatchWorker:
         sink = ListSink() if self.links else None
         return BatchWorker(analyse=partial(self.analyse, sink), links=sink)
+
+
+@dataclass(frozen=True)
+class DiesAnswering(TreesWorker):
+    """A `TreesWorker` whose process is killed while it answers for `package`'s batch, as the
+    OOM killer could: the first message its process sends after analysing that batch is cut
+    as a signal would cut it. A message of at most `select.PIPE_BUF` bytes goes into a pipe in
+    one write or not at all, so it is sent whole first; a longer one is cut halfway."""
+
+    package: str = ""
+
+    def analyse(self, sink: ListSink | None, batch: PackageBatch) -> PackageBatch:
+        result = super().analyse(sink, batch)
+        if batch.name == self.package:
+            _ARMED.set()
+        return result
+
+    def __call__(self) -> BatchWorker:
+        send = Connection._send  # type: ignore[attr-defined]
+
+        def dying(conn: Connection, buf: Any, write: Any = os.write) -> None:
+            if not _ARMED.is_set():
+                send(conn, buf, write)
+                return
+            data = bytes(buf)
+            if len(data) <= select.PIPE_BUF:
+                send(conn, data, write)
+            else:
+                send(conn, data[: len(data) // 2], write)
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        Connection._send = dying  # type: ignore[attr-defined]  # in this worker only
+        return super().__call__()
+
+
+_ARMED = threading.Event()  # this worker process's `DiesAnswering` trigger

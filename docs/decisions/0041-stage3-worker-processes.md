@@ -173,3 +173,37 @@ is the same whoever computes it) and already shared by processes (SQLite in WAL 
 - **What it does not fix.** Stage 2 (17-30% of a tick) still runs on one core, and the
   extractor's cost per file is unchanged (option 3). The comparison budget and the young route
   are discussed in the devlog entry of 2026-12-27.
+
+## Addendum: answers through files (2026-12-27)
+
+A review found one death the pool did not survive. A worker killed (OOM, a signal) while it
+wrote its pickled `PackageBatch` into the pool's shared result pipe left half a message there.
+CPython's pool manager (3.14.11, `concurrent/futures/process.py`
+`wait_result_broken_or_wakeup`) waits on the pipe and the workers' sentinels, then reads a
+whole message without watching the sentinels; the parent and the surviving workers keep the
+pipe's write end open, so the read never ends, and the dead worker held the queue's write lock,
+so the survivors block on their next answer. The parent's `future.result()` waited forever, and
+the unit (`Type=oneshot`, no `RuntimeMaxSec`) with it, so no later tick would start. Rare (the
+send takes milliseconds; an OOM kill of the unit stops it whole, `OOMPolicy=stop`), but a hang,
+not a failed tick.
+
+- **Change.** `_analyse_in_worker` pickles its answer to a file of its own in a
+  `.ast-answers-*` directory of the run's directory and returns the file's name; the parent
+  reads the answers in order (`_answer`) and removes each. An error is pickled there too, with
+  its traceback as a note, and raised in the parent with its type. A file's name is a message
+  of at most `PIPE_BUF` bytes, which a pipe takes in one write or not at all, so a worker
+  killed while answering leaves no half message, and the pool's sentinel watch sees it die:
+  `BrokenProcessPool`, `WorkerDiedError`, nothing written.
+- **Rejected:** a deadline on each result (`future.result(timeout=...)`): the pool's manager
+  thread stays blocked in its read, so `shutdown` and the interpreter's exit (which joins it)
+  hang anyway; a `RuntimeMaxSec` on the unit: it bounds the hang but a tick runs 3-4 hours, so
+  the bound would be most of a day of lag, and it is deployment configuration, the owner's.
+- **Tests.** `test_a_worker_killed_while_answering_fails_the_stage` (a worker whose process
+  cuts its first message after analysing one batch as a kill would: whole when it fits in
+  `PIPE_BUF`, halfway otherwise) hung at `2fd647f` and now ends in `WorkerDiedError` with no
+  answer left behind; a killed tick's directory is removed by the next run
+  (`test_no_link_sink_and_one_process`).
+- **Cost.** One more write and read of each answer, on the data disk, against the analysis'
+  minutes; the answers waiting behind a slow batch now wait on disk rather than in the parent.
+- **Not changed.** Stage 4's `repo.compare_pool` has the same exposure; its answers are
+  comparison results, and the same change would fit it.

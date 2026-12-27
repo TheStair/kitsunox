@@ -29,11 +29,16 @@ from __future__ import annotations
 import atexit
 import json
 import multiprocessing
+import pickle
+import shutil
+import tempfile
 import time
+import traceback
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import closing
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -892,14 +897,53 @@ def _start_worker(setup: WorkerSetup) -> None:
         atexit.register(_worker.close)
 
 
-def _analyse_in_worker(line: bytes) -> tuple[PackageBatch, list[Any]]:
-    """One batch (its `static.jsonl` line) in a worker process: the batch analysed, and the link
-    records analysing it made."""
+# The prefix of the directory in a run's directory that a run's answers pass through.
+ANSWERS_PREFIX: Final = ".ast-answers-"
+
+
+def _analyse_in_worker(answers: str, item: tuple[int, bytes]) -> str:
+    """One batch (its index and `static.jsonl` line) in a worker process: the batch analysed
+    and the link records analysing it made, or the error it raised (with its traceback as a
+    note), pickled to a file of its own in `answers`; returns the file's name.
+
+    The answer goes through a file and not the pool's result pipe (review of decision 0041):
+    a worker killed while it wrote a pickled batch into the pipe left half a message there,
+    and the pool's reader waited for the rest forever, since the parent and the other workers
+    keep the pipe's write end open (and the dead worker held its write lock). A file's name
+    is a message a pipe takes in one write or not at all (`select.PIPE_BUF`), so the pool sees
+    such a death as it sees any other: `BrokenProcessPool`."""
     worker = _worker
     if worker is None:
         raise RuntimeError("not a Stage 3 worker process")
-    batch = worker.analyse(PackageBatch.load_json(line))
-    return batch, worker.links.taken() if worker.links is not None else []
+    index, line = item
+    answer: object
+    try:
+        batch = worker.analyse(PackageBatch.load_json(line))
+        answer = (batch, worker.links.taken() if worker.links is not None else [])
+    except Exception as exc:  # raised again in the parent (`_answer`), with its type
+        exc.add_note("".join(traceback.format_exception(exc)).rstrip())
+        answer = exc
+    name = f"{index}.pickle"
+    with open(Path(answers) / name, "wb") as out:
+        try:
+            pickle.dump(answer, out, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            if not isinstance(answer, Exception):
+                raise
+            raise RuntimeError(f"{type(answer).__name__}: {str(answer)[:500]}") from None
+    return name
+
+
+def _answer(answers: Path, name: str) -> tuple[PackageBatch, list[Any]]:
+    """A worker's answer (`_analyse_in_worker`), read once and removed; its error raised."""
+    path = answers / name
+    with open(path, "rb") as given:
+        answer = pickle.load(given)  # noqa: S301 - written by this run's own worker
+    path.unlink()
+    if isinstance(answer, BaseException):
+        raise answer
+    batch, records = answer
+    return batch, records
 
 
 class WorkerDiedError(RuntimeError):
@@ -911,7 +955,7 @@ class WorkerDiedError(RuntimeError):
 
 def in_order[T, R](
     pool: Executor, call: Callable[[T], R], items: Iterable[T], ahead: int
-) -> Iterator[R]:
+) -> Generator[R]:
     """`pool.map(call, items)`, in order, with at most `ahead` items handed out and not yet
     yielded (`pool.map` hands out every item at once): the results that finish before the one
     next in order wait for it, and there are never more than `ahead` of them. The first
@@ -958,26 +1002,39 @@ def ast_run_in_processes(
 
     Errors are `ast_run`'s: what `analyse_batch` lets through (`DiskSpaceError`, `FetchError`)
     is raised here as it was raised there, and nothing is written. A worker process that dies
-    is `WorkerDiedError`; nothing is written either."""
+    is `WorkerDiedError`, also while it answers (`_analyse_in_worker`); nothing is written
+    either. Answers pass through a directory in `run_dir` (`ANSWERS_PREFIX`), removed when the
+    stage ends, and by the next run of the stage if a killed tick left one."""
     if processes < 1:
         raise ValueError("processes must be at least 1")
     lines = [line for line in (run_dir / "static.jsonl").read_bytes().splitlines() if line]
     batches: list[PackageBatch] = []
-    pool = worker_pool(processes, setup)
-    try:
-        for batch, records in in_order(
-            pool, _analyse_in_worker, lines, processes * AHEAD_PER_WORKER
-        ):
-            batches.append(batch)
-            if links is not None and records:
-                links.extend(records)
-    except BrokenProcessPool as exc:
-        raise WorkerDiedError(
-            f"a Stage 3 worker process died ({exc}); {len(batches)} of {len(lines)} batches "
-            "were analysed, nothing was written"
-        ) from exc
-    finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+    for left in run_dir.glob(ANSWERS_PREFIX + "*"):  # a killed tick's
+        shutil.rmtree(left, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix=ANSWERS_PREFIX, dir=run_dir) as directory:
+        answers = Path(directory)
+        pool = worker_pool(processes, setup)
+        try:
+            with closing(
+                in_order(
+                    pool,
+                    partial(_analyse_in_worker, directory),
+                    enumerate(lines),
+                    processes * AHEAD_PER_WORKER,
+                )
+            ) as names:
+                for name in names:
+                    batch, records = _answer(answers, name)
+                    batches.append(batch)
+                    if links is not None and records:
+                        links.extend(records)
+        except BrokenProcessPool as exc:
+            raise WorkerDiedError(
+                f"a Stage 3 worker process died ({exc}); {len(batches)} of {len(lines)} "
+                "batches were analysed, nothing was written"
+            ) from exc
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
     write_jsonl(run_dir / "ast.jsonl", batches)
     return tuple(batches)
 

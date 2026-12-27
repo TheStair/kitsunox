@@ -39,7 +39,7 @@ from kitsunox.stages.code import CODE_RULES
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.util.disk import DiskSpaceError
 from kitsunox.util.http import FetchError, TransientFetchError
-from stage3_workers import GainedNetwork, ListSink, TreesWorker
+from stage3_workers import DiesAnswering, GainedNetwork, ListSink, TreesWorker
 
 PLAIN = {"index.js": b'const fs = require("fs")'}
 NETWORK = PLAIN | {"lib/x.js": b'require("https").get(u)'}
@@ -116,8 +116,11 @@ def test_no_link_sink_and_one_process(tmp_path: Path) -> None:
     threaded = run_dir(tmp_path / "threads", records)
     ast_run(threaded, TreesWorker(trees=trees).tree, CapabilityCache(None), [GainedNetwork()])
     pooled = run_dir(tmp_path / "processes", records)
+    (pooled / f"{ast.ANSWERS_PREFIX}killed").mkdir()  # a killed tick's answers
+    (pooled / f"{ast.ANSWERS_PREFIX}killed" / "0.pickle").write_bytes(b"x")
     ast_run_in_processes(pooled, TreesWorker(trees=trees), 1)
     assert (pooled / "ast.jsonl").read_bytes() == (threaded / "ast.jsonl").read_bytes()
+    assert sorted(p.name for p in pooled.iterdir()) == ["ast.jsonl", "static.jsonl"]
     with pytest.raises(ValueError, match="at least 1"):
         ast_run_in_processes(pooled, TreesWorker(trees=trees), 0)
 
@@ -151,6 +154,39 @@ def test_a_killed_worker_fails_the_stage_and_nothing_is_written(tmp_path: Path) 
         ast_run_in_processes(root, TreesWorker(trees=trees, fail={"p3": "kill"}), 2)
     assert not (root / "ast.jsonl").exists()
     assert not isinstance(raised.value, FetchError | DiskSpaceError)
+
+
+def test_a_worker_killed_while_answering_fails_the_stage(tmp_path: Path) -> None:
+    """Review of decision 0041: a worker killed while it wrote a pickled `PackageBatch` into
+    the shared result pipe left half a message there. The pool's reader then waited for the
+    rest forever (the parent and the other workers keep the pipe's write end open, and the
+    dead worker held its write lock), and the tick with it. A batch's answer now goes through
+    a file, and the pipe carries only its name, which a pipe takes whole or not at all: the
+    pool sees the worker die, as when it dies analysing."""
+    records, trees = batches(8)
+    big = records[3].model_copy(update={"base": snap("p3", "1.0.0")})
+    assert big.base is not None
+    big = big.model_copy(
+        update={"base": big.base.model_copy(update={"manifest": {"description": "x" * 200_000}})}
+    )
+    records[3] = big
+    root = run_dir(tmp_path / "run", records)
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            ast_run_in_processes(root, DiesAnswering(trees=trees, package="p3"), 2)
+        except BaseException as exc:  # handed to the test's thread
+            raised.append(exc)
+
+    stage = threading.Thread(target=run, daemon=True)
+    stage.start()
+    stage.join(timeout=120)
+    assert not stage.is_alive(), "the stage hung on a worker killed while answering"
+    (error,) = raised
+    assert isinstance(error, WorkerDiedError) and "nothing was written" in str(error)
+    assert not (root / "ast.jsonl").exists()
+    assert [p.name for p in root.iterdir()] == ["static.jsonl"]  # no answers left behind
 
 
 def test_workers_are_replaced_after_their_batches(

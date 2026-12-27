@@ -3725,6 +3725,17 @@ flowchart LR
   type, the batches not started are cancelled, nothing is written. A worker that dies is
   `WorkerDiedError` (nothing written; the run resumes from Stage 3 on the next tick). The
   per-version guards (`code.unanalysed`) run inside the workers, unchanged.
+- **Answers through files** (review, 2026-12-27). A worker pickles its answer (the batch and
+  its link records, or the error it raised, with its traceback as a note) to a file in a
+  `.ast-answers-*` directory of the run's directory and sends the pool only the file's name;
+  the parent reads each in order and removes it. Before, a worker killed while it wrote a
+  pickled batch into the pool's shared result pipe left half a message there, and the pool's
+  reader waited for the rest forever (the parent and the other workers hold the pipe's write
+  end open, the dead worker held its write lock): the oneshot unit, with no runtime limit,
+  would have hung every later tick. A name is a message the pipe takes in one write or not at
+  all, so such a death is `BrokenProcessPool` like any other
+  (`test_a_worker_killed_while_answering_fails_the_stage` hung at `2fd647f`). The directory
+  goes when the stage ends, and a killed tick's is removed by the stage's next run.
 
 Measured on the smallest replayed run (`20261217T053617Z`, 563 batches, 677 versions), offline,
 a fresh cold cache each, `nice 19`, beside a live tick: N = 1 (two threads) and N = 2 write a

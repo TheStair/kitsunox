@@ -2,6 +2,29 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-27: Stage 3's worker answers through files
+
+**Stage(s):** Stage 3 (worker processes, decision 0041 addendum). Not deployed; off by default.
+**Context:** a review of the worker processes found one death they did not survive: a worker
+killed while it wrote its pickled batch into the pool's result pipe hung the pool's reader, and
+the tick, forever.
+
+### Decisions
+- **The answer goes through a file and the pipe carries its name** (at most `PIPE_BUF` bytes,
+  so whole or not at all). Rejected: a per-result deadline (the pool's blocked thread still
+  hangs `shutdown` and the interpreter's exit) and a unit `RuntimeMaxSec` (deployment, and a
+  bound of most of a day for 3-4-hour ticks).
+
+### Challenges
+- **Showing the hang in a test.** A kill lands in the send's milliseconds only by chance, so
+  the test's worker replaces `Connection._send` in its own process: after the chosen batch, its
+  next message is cut as a kill would cut it. At `2fd647f` the stage hung (the test's thread
+  still alive after 120 s, and pytest itself could not exit, since the interpreter joins the
+  pool's thread); now it is `WorkerDiedError` in seconds.
+
+### Open questions / next steps
+- Stage 4's `repo.compare_pool` has the same exposure.
+
 ## 2026-12-27: `code.disguised-process`'s destination read by scope (extractor v33)
 
 **Stage(s):** Stage 3 (`lang.programs`, extractor v33; `code.disguised-process` v2 unchanged,
