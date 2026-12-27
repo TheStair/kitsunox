@@ -127,14 +127,36 @@ def test_the_takeover_shape_reports() -> None:
 
 
 def test_every_generic_rule_finding_alone_still_gives_three() -> None:
-    """All eight generic file rules (step 4 W3 added `static.nul-in-source`), one of them in
-    two files: nine LOW findings, still 3."""
+    """All nine generic file rules (step 4 W3 added `static.nul-in-source`, decision 0039's
+    addendum `static.browser-credential-decrypt`'s LOW), one of them in two files: ten LOW
+    findings, still 3."""
     findings = [finding(rule, Severity.LOW, 1.0) for rule in sorted(GENERIC_LOW)]
     findings.append(finding("static.network", Severity.LOW, 1.0))
-    assert "static.nul-in-source" in GENERIC_LOW
-    assert len(findings) == 9
+    assert {"static.nul-in-source", "static.browser-credential-decrypt"} <= GENERIC_LOW
+    assert len(findings) == 10
     assert score(findings) == GENERIC_LOW_CAP == 3.0
     assert not decide(findings).forwarded
+
+
+def test_a_demoted_browser_decryptor_does_not_lift_a_low_only_score() -> None:
+    """`@infinyt/1remote@3.0.81` (live, 2026-12-18): a LOW-only 5 and the browser-decryptor
+    rule's LOW "not new" (the previous release's file had the same chain). Outside
+    `GENERIC_LOW` it added 1 and reported the release; inside, the cap holds. Its MEDIUM
+    still reports a version on its own."""
+    lows = [
+        finding("static.process-exec", Severity.LOW, 1.0),
+        finding("static.network", Severity.LOW, 1.0),
+        finding("static.sensitive-path", Severity.LOW, 1.0),
+        finding("npm.dependency.added", Severity.LOW, 1.0),
+        finding("npm.maintainer.added", Severity.LOW, 1.0),
+    ]
+    assert score(lows) == 5.0
+    demoted = finding("static.browser-credential-decrypt", Severity.LOW, 1.0)
+    assert score([*lows, demoted]) == 5.0
+    assert not decide([*lows, demoted]).forwarded
+    medium = finding("static.browser-credential-decrypt", Severity.MEDIUM, 3.0)
+    assert decide([medium]).forwarded
+    assert score([*lows, medium]) == 8.0
 
 
 def test_a_generic_rule_above_low_counts_in_full() -> None:

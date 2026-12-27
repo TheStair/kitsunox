@@ -2,6 +2,69 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-27: the sysverify rules' two levers pulled
+
+**Stage(s):** Stage 2 (`static.browser-credential-decrypt` v2, decision 0039), Stage 3
+(`code.disguised-process` v2, decision 0040), scoring (`core/scoring.GENERIC_LOW`).
+**Context:** the measurement of 2026-12-26 ("two rules for the sysverify shape") left two cheap
+levers for the owner: rule A's LOW in `GENERIC_LOW` (1.43 -> 0.95 items a day) and rule B's
+Windows name only at the end of a destination (0.48 -> 0). Both are pulled here, test first,
+with the evidence nit it also found (rule A showing a comment as its evidence). Not deployed;
+the collector still runs `c2f1e19`.
+
+### Decisions
+- **Rule A's LOW shares the generic cap.** Its LOW is always a Stage 2 demotion ("not new",
+  documentation, tests), the kind `static.sensitive-path`'s LOW is, so it joins `GENERIC_LOW`;
+  the MEDIUM is unchanged. `WEAK_ALONE` for the MEDIUM was the other lever and stays rejected
+  (it would hide the new-package decryptors). `@infinyt/1remote@3.0.81` (step 4: four generic
+  LOWs capped at 3, `static.exfil-endpoint` and `static.shell-startup`, 5) now stays at 5 with
+  the rule's LOW (`correlate.decide` on the replay's record): not reported.
+- **Rule B reads a name only at the destination's end** (v2), `.exe` or not. v1 counted a
+  Windows name in any of the destination's strings, and the extractor's scope-blind names
+  gather strings from the whole file. Given up: a destination whose name already appears
+  among its earlier strings (they are kept distinct, first seen first) or that a later value
+  ends; both need the name twice or a reassignment beside the copy (decision 0040 addendum).
+- **Rule A's evidence is code** (v2): code naming the call, else an unprotect, key or store
+  word, before any comment. Only the line shown changes; the explanation, and so "not new",
+  is the same text.
+
+### Challenges
+- **The first comment test read a glob as a block comment.** A `/*` anywhere in the 4 KiB
+  before a match opened a "comment", and `@sleds/cli`'s bundle (`"src/**/*"` strings) lost its
+  `execFileSync6("security", ["find-generic-password", ...])` evidence to a later `saltysalt`.
+  - **Resolution:** a `/* */` or `<# #>` block counts only when its opener starts its line.
+  - **Why it worked:** on the 70 live files the rule fires on, only the 5 comment cases move
+    (`getalfred` 0.10.0 / 0.11.0 line 22 -> 216, `marketing-cli`'s three providers to the
+    `pbkdf2Sync` call or the `Safe Storage` item); `glob-before-the-call` in
+    `test_the_evidence_is_code_not_a_comment_naming_the_call`.
+- **The first test of rule B's fix passed at HEAD.** A `session.dir` copied from the live file
+  gathered no `explorer.exe` in a small fixture (the live file reaches it through other
+  methods' values). One name `p` given the explorer path in one function and a session
+  directory in another reproduces it: v1 fires, v2 doesn't
+  (`test_a_windows_name_elsewhere_in_a_destinations_strings_does_not_count`). Its positive
+  half first wrote to `explorer.exe` itself and gave nothing at v2: the destination's strings
+  already held `explorer.exe` from `p`, so the distinct list ended with `sessions`. That is the
+  limit above; the test writes to `SearchApp.exe`.
+
+### Evaluation snapshot
+- `sysverify@2.0.10` (the evaluation's sample reader, offline, Stages 1-3): rule A v2 MEDIUM at
+  `bin/chrome_cookies.ps1` line 31, rule B v2 MEDIUM (copy line 96, start line 113), score 9,
+  unchanged.
+- `cortico-world-rvc-for-coopanion@0.5.33` (`src/world.ts` from step 4's replay copy, through
+  the extractor): the line-1220 write's strings end with `rel`'s values; no name at v2, so rule
+  B gives nothing. Rule B live: 0.48 -> **0** items a day; rule A: 1.43 -> **0.95**.
+- Rule A cost, v1 against v2 alternated beside a tick: `1remote`'s 2.6 MB bundle 0.99-1.06 s
+  and 1.07-1.10 s, `@overdeck/contracts`' 1.9 MB map 0.76-0.80 s both, `@sleds/cli`'s 2 MB
+  bundle 0.88-0.91 s and 0.80-0.88 s: noise.
+- Not run: a whole-copy rescan, DataDog (`eval run`) and an offline replay (the collector runs
+  back to back, about 3.5 hours behind). The rule-B change only removes fires; rule A's
+  evidence change moves no fire.
+
+### Open questions / next steps
+- Deploy both with the next code update. Rule A's v2 changes Stage 2's rule fingerprint, so
+  the content cache's rows are new keys (a cold Stage 2 cache for a while); rule B runs on
+  Stage 3's cached extractor output (still v32), so its v2 costs nothing there.
+
 ## 2026-12-27: Stage 3 in worker processes (collector throughput)
 
 **Stage(s):** Stage 3 (`stages/ast.py`, `stages/code.py`), the tick's wiring (`collect.py`,

@@ -251,6 +251,64 @@ def test_a_bundle_with_the_key_field_far_away_gives_nothing() -> None:
     matched(text.replace('read("Local State");', 'read("Local State").encrypted_key;'))
 
 
+# Live, 2026-12-26: `getalfred@0.11.0`'s `scripts/browser.ts` and `marketing-cli@0.7.0`'s
+# cookie providers showed a comment naming the call (`find-generic-password`, `saltysalt`) as
+# their evidence (v1). The evidence is a line of code that names a part: the call when there is
+# one, else an unprotect, key or store word, and a comment only when no code line names one.
+KEYCHAIN_COMMENTED = """// One Mac keychain prompt ("Chrome Safe Storage").
+// the import's one `security find-generic-password` for "Chrome Safe Storage".
+import { readChromeCookies } from './agent-chrome';
+function keychainPassword() {
+  return execFile('/usr/bin/security', ['find-generic-password', '-s', 'Chrome Safe Storage']);
+}
+const db = join(profile, 'Default', 'Cookies');
+"""
+SALT_COMMENTED = """import { createDecipheriv, pbkdf2Sync } from 'node:crypto';
+export function deriveKey(password, options) {
+    // Chromium derives the AES-128-CBC key from "Chrome Safe Storage" using PBKDF2.
+    // The salt/length/digest are fixed by Chromium ("saltysalt", 16 bytes, sha1).
+    return pbkdf2Sync(password, 'saltysalt', options.iterations, 16, 'sha1');
+}
+"""
+KEY_ONLY_IN_CODE = """// On macOS, Chrome stores its "Safe Storage" secret in Keychain.
+// `security find-generic-password` is stable and avoids native keychain modules.
+const secret = await readKeychain({ services: ['Chrome Safe Storage'] });
+/* Chromium uses PBKDF2(password, "saltysalt", 1003, 16, sha1) for AES-128-CBC cookie values. */
+const db = resolveChromeCookiesDb(profile) || join(dir, 'Network', 'Cookies');
+"""
+
+
+@pytest.mark.parametrize(
+    ("text", "line", "shown"),
+    [
+        (KEYCHAIN_COMMENTED, 5, "execFile('/usr/bin/security', ['find-generic-password'"),
+        (SALT_COMMENTED, 5, "pbkdf2Sync(password, 'saltysalt'"),
+        (KEY_ONLY_IN_CODE, 3, "services: ['Chrome Safe Storage']"),
+        # a glob's `/*` in a string opens no comment (`@sleds/cli`'s bundle)
+        (
+            'const files = glob("src/**/*.js");\n' + KEYCHAIN_COMMENTED.split("\n", 2)[2],
+            4,
+            "['find-generic-password'",
+        ),
+    ],
+    ids=["getalfred", "marketing-cli-crypto", "marketing-cli-mac", "glob-before-the-call"],
+)
+def test_the_evidence_is_code_not_a_comment_naming_the_call(
+    text: str, line: int, shown: str
+) -> None:
+    match = matched(text)
+    assert match.line == line
+    assert shown in match.snippet
+
+
+def test_the_evidence_is_a_comment_only_when_no_code_names_a_part() -> None:
+    text = (
+        "# Local State os_crypt encrypted_key, CryptUnprotectData, then Network\\Cookies\n"
+        "print('hello')\n"
+    )
+    assert matched(text).line == 1
+
+
 def test_stage2_reports_it_in_code_and_lowers_it_in_docs() -> None:
     (code,) = reported("bin/chrome_cookies.ps1", POWERSHELL)
     assert code.severity == Severity.MEDIUM

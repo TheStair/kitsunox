@@ -208,3 +208,30 @@ samples (devlog 2026-12-26, "two rules for the sysverify shape").
   use identical, 15 uses added. One added `run` is `RegExp.prototype.exec`
   (`/^(\d{1,2}):(\d{2})\s*-/.exec(schedule.trim())`), a string-less run, which the rule would
   count as a start that may be the copy beside a copy to a system name.
+
+## Addendum: the name only at the destination's end (v2, 2026-12-27)
+
+The lever the measurement above named is pulled (devlog 2026-12-27, "the sysverify rules' two
+levers pulled").
+
+- **Change.** A copy's destination counts only when its last strings joined end with the
+  name, for a Windows `.exe` name as for an extension-less one (`placed_name` lost its
+  `anywhere`). v1 counted a Windows name in any of the destination's strings; the extractor's
+  names are scope-blind, so a destination's strings can hold every value its names are given
+  anywhere in the file.
+- **The false positive is gone.** `cortico-world-rvc-for-coopanion@0.5.33`'s `src/world.ts`
+  line 1220, `writeFileSync(join(session.dir, rel), audio)`: its strings are `string`, an empty
+  string, `C:\\Windows`, `explorer.exe`, `ignore`, `out/mix-1.`, ... (the "open folder" function's
+  path among them), and they end with `rel`'s values: no name at v2, so no fire (read from
+  step 4's replay copy through the extractor). The live rate goes from 0.48 a day to **0**
+  (it was the only fire in 140,819 tarballs). `sysverify@2.0.10` still fires (sample reader,
+  offline, Stages 1-3): copy at `bin/kalamasha-tool.js` line 96 (`fs.copyFileSync(src,
+  stealthExe)`, ending in `SearchApp.exe`), start at line 113, score 9.
+- **What v2 gives up.** The extractor keeps a destination's strings distinct in first-seen
+  order, so a destination whose earlier strings already hold the same name (a name given that
+  value elsewhere too), or one that a later value of its name ends (`let d = join(t,
+  'svchost.exe'); ...; d = 'x.log'`), gives nothing. Both need the name to appear twice or a
+  name reassigned beside the copy; v1's reading turned a stray `explorer.exe` into a copy, and
+  the owner's bar is about one benign item a day for a new MEDIUM.
+  `test_a_windows_name_elsewhere_in_a_destinations_strings_does_not_count` (one name `p` in two
+  functions, the cortico shape) and `test_placed_name`.

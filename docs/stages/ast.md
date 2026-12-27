@@ -188,7 +188,7 @@ is the malicious set.
 | `npm.undeclared-package` (v2) | loading the version (its `exports`/`main`/`module`/`browser` entry, `index.js` by default, and the package files those load by a constant relative path, `ecosystems/npm/entry.py`) loads a package at module load (not in a `try`, not inside a function that isn't called in place; extractor v7) that `dependencies`, `peerDependencies`, `optionalDependencies` and `bundleDependencies` don't list and the tarball doesn't ship (Node's modules, paths and the package's own name don't count; on an update, only names the previous version's code didn't load). One evidence item per package (at most 10), which Stage 4's `npm.undeclared.missing` looks up | INFO (weight 0) | `vm-day1`: 3 of 1,500 (v1: 61), none for a name npm lacks; live: 204 of 29,470 versions in 29.2 h (v1: 993) | `vm-day1`: 131 of 3,443 (v1: 669); live: `tailwind-animate-engine@1.0.6` (with Stage 4's lookup: reported) |
 | `npm.load-fingerprint` (v1) | one file that loading the version runs (`CodeChange.load`) reads two or more of `os.hostname()`, `os.userInfo()`, `os.networkInterfaces()`, `os.homedir()` in code that runs at load (extractor v8, `lang/at_load.py`), and the loaded files use the network; not a `bin` target's file; on an update, only if the previous version's code didn't; [below](#load-time-payloads-npmload-fingerprint-extractor-v8) | MEDIUM | `vm-day1`: 0 of 1,500; live: 4 newly reported in 33.2 h (~3 a day) | `vm-day1`: 310 of 3,444, 42 newly reported (2 new packages, 40 follow-ons); live: `archetype-index-sdk` and 2 others, reported already |
 | `npm.publish-at-load` (v1) | a command that runs at load (extractor v9, `lang.at_load.commands`: an `exec`/`spawn`/`execa` call, or a same-file wrapper of one, reached at load) in a file loading the version runs (not a `bin` target) or a file its install hooks run publishes to npm (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`); on an update, only if the previous version's code didn't; [below](#self-publishing-at-load-or-install-npmpublish-at-load-extractor-v9) | MEDIUM | `vm-day1`: 0 of 1,452; live: 0 of 37,154 versions in 33.7 h; reviewed: 0 of 1,434 | `vm-day1`: 105 of 3,444, **46 newly reported** (the `*_z3n` spam); live positives: none publishes |
-| `code.disguised-process` (v1, 2026-12-26, extractor v32, `ecosystems/npm/rules/disguised_process.py`, [decision 0040](../decisions/0040-disguised-process.md), [below](#codedisguised-process-extractor-v32-2026-12-26)) | one file of load, install or `bin` code copies a program (copy, move, rename, a write of what `readFile` read, inline or through a name, a stream copy, a shell `copy`/`cp`/`Copy-Item` command) to a system process's name (`SYSTEM_PROCESSES`: `SearchApp.exe`, `SearchUI.exe`, `svchost.exe`, `explorer.exe`, `launchd`, `systemd`, `kworker`, ...) and starts that name, a program computed where it runs, or one built only from the copy's strings (`spawn`, `exec`, `execFile`, `execa`, through `cmd /c start` or another shell too; `fork` with the copy as its `execPath`). A respawn loop or a monitor naming the process alone doesn't fire. New packages count; on an update, only a name the previous release's install code or `bin` files didn't copy to | MEDIUM (weight 3) | see the section | `sysverify@2.0.10` |
+| `code.disguised-process` (v1 2026-12-26; v2 2026-12-27: the name only at the destination's end; extractor v32, `ecosystems/npm/rules/disguised_process.py`, [decision 0040](../decisions/0040-disguised-process.md), [below](#codedisguised-process-extractor-v32-2026-12-26)) | one file of load, install or `bin` code copies a program (copy, move, rename, a write of what `readFile` read, inline or through a name, a stream copy, a shell `copy`/`cp`/`Copy-Item` command) to a system process's name (`SYSTEM_PROCESSES`: `SearchApp.exe`, `SearchUI.exe`, `svchost.exe`, `explorer.exe`, `launchd`, `systemd`, `kworker`, ...) and starts that name, a program computed where it runs, or one built only from the copy's strings (`spawn`, `exec`, `execFile`, `execa`, through `cmd /c start` or another shell too; `fork` with the copy as its `execPath`). A respawn loop or a monitor naming the process alone doesn't fire. New packages count; on an update, only a name the previous release's install code or `bin` files didn't copy to | MEDIUM (weight 3) | see the section | `sysverify@2.0.10` |
 
 New packages get no `capability-gained` finding: with no previous version everything is
 "gained", and 34% of benign new packages would fire. They are covered by what their install
@@ -797,14 +797,16 @@ is what the sample does and what an ordinary launcher doesn't.
   6 (`MAX_TARGET_HOPS`). On the same 1,017 files every other field and every v31 use is
   still identical; 15 uses are added (the 9 and 6 `write`s); CPU 33.87 s on a loaded VM.
 
-**The rule** (`ecosystems/npm/rules/disguised_process.py`, v1, MEDIUM 3) fires when one file of
+**The rule** (`ecosystems/npm/rules/disguised_process.py`, v2, MEDIUM 3) fires when one file of
 the code loading the package runs, its install code runs or its `bin` names (the scope of
 `code.shipped-exe-run`) both
 
 1. copies a program to a name in `SYSTEM_PROCESSES` (below): the destination's last strings
    joined end with the name (`path.join(dir, NAME)`, `path.join(dir, "Microsoft", "svc" +
-   "host.exe")`, `` `${dir}\\RuntimeBroker.exe` ``); a Windows name (`.exe`) also counts in
-   any of its strings. A copy is a copy call (`copy`, `stream`, `write`), or a run of a shell
+   "host.exe")`, `` `${dir}\\RuntimeBroker.exe` ``). v1 also counted a Windows name (`.exe`)
+   in any of its strings; v2 (2026-12-27) doesn't, because the extractor's scope-blind names
+   fill a destination with strings from elsewhere in the file (live: a write to
+   `join(session.dir, rel)` whose strings held an "open folder" function's `explorer.exe`). A copy is a copy call (`copy`, `stream`, `write`), or a run of a shell
    command line whose command is `copy`, `xcopy`, `cp`, `mv`, `move`, `Copy-Item`,
    `Move-Item`, `ditto` or `install` (past `cmd /c`, `powershell` and their flags) and whose
    last word ends with the name (`` execSync(`copy /Y "${src}" "${dest}"`) ``). The first
@@ -3738,6 +3740,10 @@ tick when the second core is free (decision 0041 has the arithmetic).
   whose program is a function's return counts as computed, so any such start beside a copy
   to the name links to it; a directory copied into a directory called `systemd` followed by a
   computed start would fire; a backup of the real program beside a computed start fires.
+  Since v2 the name counts only at the end of the destination's strings, which the extractor
+  keeps distinct in first-seen order: a destination whose earlier strings (a name given
+  several values, scope-blind) already hold the same name, or that a name given another
+  value later ends, gives nothing.
 - The measured regressions (2026-12-25):
   - The global `eval` is read by name in the whole file, not by scope (`_GlobalNames`): a
     local `parent`, `top` or `frames` (a tree node's parent) with a method `eval` is read as

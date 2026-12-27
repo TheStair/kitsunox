@@ -60,6 +60,10 @@ GENERIC_LOW: Final = frozenset(
         "static.encoded-blob",
         # Step 4 W3: a NUL byte in a source file's first 8 KB is odd, not an attack by itself.
         "static.nul-in-source",
+        # Decision 0039 addendum: the browser-credential decryptor's LOW is Stage 2's demotion
+        # ("not new", documentation, tests), as `static.sensitive-path`'s; its MEDIUM counts in
+        # full. Outside the cap the LOW took `@infinyt/1remote@3.0.81`'s LOW-only 5 to 6.
+        "static.browser-credential-decrypt",
     }
 )
 GENERIC_LOW_CAP: Final = 3.0

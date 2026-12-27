@@ -365,7 +365,7 @@ def test_the_score_caps_generic_low_rules_and_says_so(tmp_path: Path) -> None:
     by_name = {e.name: e for e in report.entries}
     assert by_name["capped"].score == 3.0 + GENERIC_LOW_CAP
     rendered = render_entry(by_name["capped"])
-    assert "the generic Stage 2 rules (static.dynamic-code, " in rendered
+    assert "the generic Stage 2 rules (static.browser-credential-decrypt, " in rendered
     assert "together count at most 3" in rendered
     assert by_name["other"].score == 4.0  # other LOW-only rules count in full
     assert "together count" not in render_entry(by_name["plain"])

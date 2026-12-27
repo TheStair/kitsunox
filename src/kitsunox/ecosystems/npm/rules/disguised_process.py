@@ -18,12 +18,14 @@ install code runs or its `bin` names (`shipped_exe.reached_uses`) does both of t
    name in `SYSTEM_PROCESSES`, or a shell command line that copies to it (`shell_copy_name`:
    `copy`, `xcopy`, `cp`, `mv`, `Copy-Item`, ...). The name may be written whole
    (`path.join(dir, "svchost.exe")`), in pieces (`"svc" + "host.exe"`, after a directory too,
-   a template) or held in constants, as `lang.programs` reads targets. A Windows name
-   (`*.exe`) counts in any of the destination's strings, an extension-less one (`systemd`,
-   `launchd`) only as the end of its last strings joined (a directory called `systemd` is no
-   program). A copy of the real program (a backup of `explorer.exe`) counts too: the first
-   build skipped a copy whose source strings held the name, and a source's strings are every
-   value its name is given, so one branch that gave it the name turned the rule off;
+   a template) or held in constants, as `lang.programs` reads targets. The name counts only
+   as the end of the destination's last strings joined (a directory called `systemd` is no
+   program; v1 counted a Windows `*.exe` name in any of its strings, and the extractor's
+   scope-blind names fill a destination with strings from elsewhere in the file: a live
+   "open folder" function's `explorer.exe`, v2). A copy of the real program (a backup of
+   `explorer.exe`) counts too: the first build skipped a copy whose source strings held the
+   name, and a source's strings are every value its name is given, so one branch that gave
+   it the name turned the rule off;
 2. **starts a program**: a runner (`spawn`, `exec`, `execFile`, their `Sync` forms,
    `execa`; detached or not) in the same file whose program is that name (the first word of
    its first argument, or the path it is, ends with it; past a shell or launcher such as
@@ -137,20 +139,19 @@ def _last(text: str) -> str:
     return _SEPARATORS.split(text.strip().strip(_QUOTES).strip())[-1].lower()
 
 
-def placed_name(target: Sequence[str], *, anywhere: bool = True) -> str | None:
+def placed_name(target: Sequence[str]) -> str | None:
     """The system process name (a `SYSTEM_PROCESSES` key) a copy's destination ends with
     (condition 1), or None: its last string, or its last strings joined (the name in pieces
-    after a directory: `path.join(dir, "Microsoft", "svc" + "host.exe")`), or (`anywhere`)
-    a Windows program's name as any of its strings."""
+    after a directory: `path.join(dir, "Microsoft", "svc" + "host.exe")`). A Windows name
+    elsewhere among its strings doesn't count (v2): the extractor's scope-blind names can
+    gather it from another function of the file (`cortico-world-rvc-for-coopanion@0.5.33`'s
+    "open folder" `explorer.exe`)."""
     parts = [s for s in target if s != PACKAGE_DIR]
     if not parts:
         return None
     ends = {_last("".join(parts[i:])) for i in range(len(parts))}
     for name in sorted(ends):
         if name in SYSTEM_PROCESSES:
-            return name
-    for part in parts if anywhere else ():
-        if (name := _last(part)).endswith(".exe") and name in SYSTEM_PROCESSES:
             return name
     return None
 
@@ -191,7 +192,7 @@ def shell_copy_name(target: Sequence[str]) -> str | None:
         if at is None or _base(words[at].group().strip(_QUOTES)) not in COPY_COMMANDS:
             continue
         rest = [w.group() for w in words[at + 1 :] if not LAUNCH_WORDS.fullmatch(w.group())]
-        if len(rest) >= 2 and (name := placed_name((rest[-1],), anywhere=False)):
+        if len(rest) >= 2 and (name := placed_name((rest[-1],))):
             return name
     return None
 
@@ -278,7 +279,7 @@ class DisguisedProcess(BaseRule):
     on an update, only a name the previous release's code didn't copy to. MEDIUM, weight 3."""
 
     id = "code.disguised-process"
-    version = 1
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Copies a program to a system process's name and starts it"

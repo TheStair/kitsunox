@@ -242,7 +242,10 @@ def test_name_the_previous_release_copied_to_is_not_new() -> None:
 def test_placed_name() -> None:
     assert placed_name(("..", "electron.exe", "SearchApp.exe")) == "searchapp.exe"
     assert placed_name(("C:\\x\\svc", "host.exe")) == "svchost.exe"
-    assert placed_name(("svchost.exe", "x.log")) == "svchost.exe"  # a Windows name anywhere
+    # a Windows name only at the end, as an extension-less one (v2: a destination's strings
+    # can hold it from elsewhere in the file, `cortico-world-rvc-for-coopanion@0.5.33`)
+    assert placed_name(("svchost.exe", "x.log")) is None
+    assert placed_name(("C:\\Windows", "explorer.exe", "out/mix-1.wav")) is None
     assert placed_name(("/etc/systemd", "my.service")) is None  # a directory, then a file
     assert placed_name(("/var/x", "systemd")) == "systemd"
     assert placed_name((PACKAGE_DIR,)) is None and placed_name(()) is None
@@ -395,3 +398,32 @@ def test_a_copy_of_the_real_program_beside_a_start_fires() -> None:
         {"package.json": "{}", "index.js": copy + "require('child_process').spawn(next());\n"}
     )
     assert not _fires({"package.json": "{}", "index.js": copy})
+
+
+# `cortico-world-rvc-for-coopanion@0.5.33`'s `src/world.ts` (live, 2026-12-20; benign): a write
+# of what `readFile` read to `join(session.dir, rel)`, whose strings the extractor's scope-blind
+# names fill with the "open folder" function's `%SystemRoot%\\explorer.exe`, beside that
+# function's `spawn(explorer, [dir])`. Here one name `p` in two functions does the same. v1
+# counted a Windows name in any of the destination's strings.
+OPEN_FOLDER = """const { writeFileSync, readFileSync } = require('fs');
+const { join } = require('path');
+const { spawn } = require('child_process');
+function openDir(dir) {
+    const p = join(process.env.SystemRoot ?? 'C:\\\\Windows', 'explorer.exe');
+    spawn(p, [dir], { detached: true, stdio: 'ignore' }).unref();
+}
+function save(root, output, withBgm) {
+    const p = join(root, 'sessions');
+    const audio = readFileSync(output);
+    const rel = withBgm ? 'out/mix-1.wav' : 'out/clean-1.wav';
+    writeFileSync(join(p, rel), audio);
+}
+module.exports = { save, openDir };
+"""
+
+
+def test_a_windows_name_elsewhere_in_a_destinations_strings_does_not_count() -> None:
+    assert not _fires({"package.json": "{}", "index.js": OPEN_FOLDER})
+    # a write to a system name beside the same strings still fires
+    to_name = OPEN_FOLDER.replace("join(p, rel)", "join(p, 'SearchApp.exe')")
+    assert _fires({"package.json": "{}", "index.js": to_name})

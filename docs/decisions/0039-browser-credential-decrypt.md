@@ -211,3 +211,37 @@ replay copy and the DataDog samples (devlog 2026-12-26, "two rules for the sysve
 - **Lever, not pulled:** adding the rule to `GENERIC_LOW` (its LOW is a "not new" or docs
   demotion, like `static.sensitive-path`'s) removes the `1remote` item and leaves 0.95 a day;
   sysverify is unchanged (its finding is MEDIUM).
+
+## Addendum: the LOW in `GENERIC_LOW`, the evidence in code (v2, 2026-12-27)
+
+The two changes the measurement above recommended (devlog 2026-12-27, "the sysverify rules'
+two levers pulled").
+
+- **The lever is pulled.** `static.browser-credential-decrypt` is in `core.scoring.GENERIC_LOW`.
+  Its LOW is always one of Stage 2's demotions (the previous release's file had the same chain,
+  or the file is documentation, a test or an example nothing loads), the same kind as
+  `static.sensitive-path`'s LOW, so it shares `GENERIC_LOW_CAP` with the other generic file
+  rules. The MEDIUM is unchanged and counts in full (and still reports a version on its own).
+  `@infinyt/1remote@3.0.81`: its step-4 findings (four generic LOWs capped at 3, plus
+  `static.exfil-endpoint` and `static.shell-startup`, 5) with the rule's LOW now score 5, not
+  reported (`correlate.decide` on the replay's record). Live this leaves the two MEDIUM items,
+  **0.95 a day**; `sysverify@2.0.10` is unchanged (sample reader, Stages 1-3: both rules
+  MEDIUM, score 9).
+  *Options:* `WEAK_ALONE` for the MEDIUM (rejected above: it would hide the new-package
+  decryptors), or **`GENERIC_LOW` for the LOW (chosen)**: it changes only the demoted finding.
+- **The evidence is code (rule v2).** v1 showed the unprotect call nearest the key, a comment
+  included: `getalfred@0.11.0`'s `scripts/browser.ts` showed line 22 (`// the import's one
+  \`security find-generic-password\` ...`) instead of the `execFile('/usr/bin/security',
+  ['find-generic-password', ...])` at line 216, and `marketing-cli@0.7.0`'s cookie providers a
+  comment naming `saltysalt` or `find-generic-password`. v2 looks, in order, for code naming
+  the call, an unprotect, a key, a store, then a comment's call or unprotect word (a comment:
+  a line that starts as one, a `//` after code, a `/* */` or `<# #>` block that opens its line
+  within 4 KiB). Only the line shown changes, never whether the rule fires or its explanation
+  (so "not new" still compares the same text). On the 70 files the rule fired on in step 4's
+  replay copy, 5 moved from a comment to code (`getalfred` 0.10.0 and 0.11.0 to the call,
+  `marketing-cli`'s three providers to the `pbkdf2Sync(password, 'saltysalt', ...)` call or
+  the `Safe Storage` item), 65 are unchanged, and the cost is the same (`1remote`'s 2.6 MB
+  bundle 0.99-1.06 s at v1, 1.07-1.10 s at v2, alternated beside a tick; `@sleds/cli`'s 2 MB
+  bundle 0.88-0.91 s and 0.80-0.88 s). The first v2 build read a glob's `"src/**/*"` as an
+  open block comment and moved `@sleds/cli`'s evidence off its call; a block now counts only
+  when its `/*` opens the line (`test_the_evidence_is_code_not_a_comment_naming_the_call`).

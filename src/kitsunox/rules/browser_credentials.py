@@ -49,6 +49,11 @@ stays MEDIUM: it is rare, and a package that decrypts the user's browser secrets
 reviewer should see either way. Stage 2's own rules still lower it: LOW in documentation,
 tests and examples, and LOW when the previous release's file already had the same chain
 (`stages.static._demoted`), so a cookie library's routine release isn't reported again.
+That LOW is in `core.scoring.GENERIC_LOW` (2026-12-27, decision 0039 addendum), as
+`static.sensitive-path`'s, so it never lifts a LOW-only score into a report.
+
+The evidence (v2) is a line of code: the unprotect call, else an unprotect, key or store
+word, and a comment only when no code names a part (`_evidence`).
 """
 
 from __future__ import annotations
@@ -141,6 +146,15 @@ CALL: Final = _p(
     r"ProtectedData\s*(?:\]\s*)?(?:::|\.)\s*Unprotect|CryptUnprotectData|find-generic-password"
     r"|FindGenericPassword",
 )
+# A comment, for the evidence (v2): a line that starts as one (`//`, `/*`, `*`, `#`, `<#`,
+# `--`, `;`, `REM`, `::`), a `//` after code (not a URL's), or inside a `/* */` or `<# #>`
+# block that opens its line at most `COMMENT_LOOKBACK` characters before (a glob's `"**/*"`
+# opens nothing). Only where the evidence points depends on it, never whether the rule fires
+# (live: `getalfred`'s and `marketing-cli`'s comments naming `find-generic-password` and
+# `saltysalt` were shown before their calls).
+_COMMENT_LINE: Final = re.compile(r"\s*(?://|/\*|\*|#|<#|--|;|::|rem\s)", _I)
+_TRAILING_COMMENT: Final = re.compile(r"""(?<![:"'`\\])//""")
+COMMENT_LOOKBACK: Final = 4096
 # What every file the rule reads further names, lower case, searched in the lower-cased text
 # (one case-sensitive pass: an IGNORECASE alternation is ten times slower on a 13 MB bundle):
 # a master key, its key field or what unprotects it, as written. `KEY_GATE`: a master key.
@@ -252,12 +266,61 @@ def found_hidden(text: str) -> Found:
     )
 
 
+def _in_comment(text: str, at: int) -> bool:
+    """Whether position `at` of `text` is in a comment (`_COMMENT_LINE`)."""
+    lo = max(0, at - COMMENT_LOOKBACK)
+    start = text.rfind("\n", lo, at) + 1
+    prefix = text[max(start, lo) : at]
+    if (start >= lo and _COMMENT_LINE.match(prefix)) or _TRAILING_COMMENT.search(prefix):
+        return True
+    for opener, closer in (("/*", "*/"), ("<#", "#>")):
+        opened = text.rfind(opener, lo, at)
+        if (
+            opened != -1
+            and not text[text.rfind("\n", lo, opened) + 1 : opened].strip()  # opens its line
+            and text.find(closer, opened + len(opener), at) == -1
+        ):
+            return True
+    return False
+
+
+# Where the evidence is looked for, in order: code naming the call, an unprotect, a key, a
+# store; then a comment naming the call or an unprotect.
+_EVIDENCE_TIERS: Final = (
+    ((CALL,), True),
+    (UNPROTECT, True),
+    (KEY, True),
+    (STORE, True),
+    ((CALL,), False),
+    (UNPROTECT, False),
+)
+
+
+def _evidence(text: str, at: int | None = None, lo: int = 0, hi: int | None = None) -> int | None:
+    """The evidence's position in `text[lo:hi]` (`_EVIDENCE_TIERS`): in the first tier with a
+    match, the match nearest `at`, or the first one when `at` is None. Each part's first
+    `MAX_POSITIONS` matches are looked at."""
+    end = len(text) if hi is None else hi
+    for parts, code_only in _EVIDENCE_TIERS:
+        found = [
+            m.start()
+            for part in parts
+            for m in _limited(part.pattern.finditer(text, lo, end))
+            if not (code_only and _in_comment(text, m.start()))
+        ]
+        if found:
+            return min(found) if at is None else min(found, key=lambda p: (abs(p - at), p))
+    return None
+
+
 def _evidence_at(text: str) -> tuple[int, int] | None:
     """Where the evidence is when the parts are not read around one mention: the first
-    unprotect call as written, else the first unprotect, key or store word."""
-    return (
-        _first((CALL,), text) or _first(UNPROTECT, text) or _first(KEY, text) or _first(STORE, text)
-    )
+    unprotect call in code, else the first unprotect, key or store word in code, else a
+    comment's call or unprotect word (`_evidence`), else the first key or store word."""
+    found = _evidence(text)
+    if found is not None:
+        return found, found + 1
+    return _first(KEY, text) or _first(STORE, text)
 
 
 def _strong(parts: Sequence[tuple[str, re.Pattern[str]]], lowered: str) -> frozenset[str]:
@@ -340,12 +403,14 @@ def _limited(matches: Iterator[re.Match[str]]) -> Iterator[re.Match[str]]:
 
 
 def _at_unprotect(found: Found, text: str, unprotects: dict[str, list[int]], at: int) -> Found:
-    """`found` placed at the evidence: the unprotect call (`CALL`) nearest the key's mention
-    `at` within `NEAR`, else the nearest unprotect word (a comment's "DPAPI")."""
+    """`found` placed at the evidence: within `NEAR` of the key's mention `at`, the nearest
+    code naming the unprotect call (`CALL`), else an unprotect, key or store word, else a
+    comment's call or unprotect word (`_evidence`); else the nearest unprotect word."""
     lo, hi = max(0, at - NEAR), at + NEAR
-    calls = [m.start() for m in _limited(CALL.pattern.finditer(text, lo, hi))]
-    words = [p for starts in unprotects.values() for p in starts if lo <= p <= hi]
-    nearest = min(calls or words, key=lambda p: (abs(p - at), p))
+    nearest = _evidence(text, at, lo, hi)
+    if nearest is None:
+        words = [p for starts in unprotects.values() for p in starts if lo <= p <= hi]
+        nearest = min(words, key=lambda p: (abs(p - at), p))
     return Found(found.keys, found.unprotects, found.stores, (nearest, nearest + 1))
 
 
@@ -355,7 +420,7 @@ class BrowserCredentialDecrypt:
     MEDIUM, weight 3, one finding per file."""
 
     id: ClassVar[str] = "static.browser-credential-decrypt"
-    version: ClassVar[int] = 1
+    version: ClassVar[int] = 2
     severity: ClassVar[Severity] = Severity.MEDIUM
     weight: ClassVar[float] = 3.0
     title: ClassVar[str] = "Decrypts the browser's saved cookies or passwords"
