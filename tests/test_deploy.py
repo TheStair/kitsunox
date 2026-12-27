@@ -93,6 +93,35 @@ def test_every_retention_option_is_written(tmp_path: Path) -> None:
     assert [o for o, _ in RETENTION_OPTIONS] == expected.split()[::2]
 
 
+def test_stage3_processes_are_written_only_when_not_one(tmp_path: Path) -> None:
+    """`collect --stage3-processes` (decision 0041): a unit without it is the one written before
+    the option, so it still runs if the code is rolled back past it."""
+    for args, expected in (
+        ([], None),
+        (["--stage3-processes", "1"], None),
+        (["--stage3-processes", "2"], "2"),
+    ):
+        unit_dir = tmp_path / str(len(args)) / (args[-1] if args else "none")
+        result = runner.invoke(app, ["schedule", "system", "--unit-dir", str(unit_dir), *args])
+        assert result.exit_code == 0, result.output
+        service = unit_lines((unit_dir / "kitsunox-collect.service").read_text())
+        exec_start = next(line for line in service if line.startswith("ExecStart="))
+        if expected is None:
+            assert "--stage3-processes" not in exec_start
+        else:
+            assert f"--funnel shadow --stage3-processes {expected} --keep-days " in exec_start
+    for bad in (0, 9):
+        with pytest.raises(UnitValueError, match="Stage 3"):
+            system_units(SystemService(stage3_processes=bad))
+    refused = runner.invoke(
+        app, ["schedule", "system", "--unit-dir", str(tmp_path / "x"), "--stage3-processes", "9"]
+    )
+    assert refused.exit_code == 2
+    # install.sh passes it on to `schedule system` (and checks it first).
+    text = (DEPLOY / "install.sh").read_text()
+    assert '"${keep[@]}" "${stage3[@]}"' in text and "--stage3-processes)" in text
+
+
 def test_paths_and_names_that_would_need_quoting_are_refused(tmp_path: Path) -> None:
     for bad in ("/srv/da ta", "/srv/data%n", "/srv/$HOME", "relative", "/srv/../etc", "/a\nB=c"):
         with pytest.raises(UnitValueError):

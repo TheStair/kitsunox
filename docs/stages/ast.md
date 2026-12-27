@@ -21,6 +21,7 @@ supply-chain payloads change packages.
 uv run kitsunox ast <run_id>                                  # after `triage` and `static`; writes ast.jsonl
 uv run kitsunox eval run <dataset> --predictor stage3-rules   # Stage 3 alone, every release
 uv run kitsunox eval run <dataset> --predictor pipeline+3     # end to end with Stage 3
+uv run kitsunox collect --stage3-processes 2                  # the tick's Stage 3 in two worker processes (decision 0041; default 1)
 ```
 
 ## Capabilities (`lang/javascript.py`)
@@ -3670,8 +3671,62 @@ The golden set (every `FileCapabilities` of the 1,017 files and each tarball's `
 and `CODE_RULES` findings) is byte-identical to v30 (`60022e7`): neither the new eval forms
 nor a client under `searchParams` occurs there.
 
+## Worker processes (decision 0041, 2026-12-27)
+
+Since step 4 the tick's Stage 3 takes 2.3-2.8 hours for a 3.5-feed-hour run (69-79% of the
+tick), and the tick uses one of the VM's two cores: the journal's CPU time equals its wall
+time. 96% of a cold batch's CPU is `analyse_source` (a single-process profile of 57 batches:
+178.4 of 186.4 s; the same batches all cached: 7.5 s), Python and tree-sitter calls that the
+eight threads run one at a time under the interpreter lock. Batches are independent (each loads
+its own base and previous releases; the capability cache is pure and shared through SQLite), so
+`collect --stage3-processes N` (and `record_ast(processes=N)`, `run_code_stage(processes=N)`)
+analyses them in N worker processes instead ([decision 0041](../decisions/0041-stage3-worker-processes.md)):
+
+```mermaid
+flowchart LR
+  S[static.jsonl lines] -->|"in_order: at most 64N out"| P{{"ProcessPoolExecutor (forkserver, N)"}}
+  P --> W1["worker 1: DataDirWorker<br/>own fetcher, ast.sqlite, FileKeySink"]
+  P --> W2["worker 2: ..."]
+  W1 -->|"(PackageBatch, link records)"| R[results in input order]
+  W2 --> R
+  R --> A[ast.jsonl, written by the parent]
+  R --> L[parent's FileKeySink, extended]
+```
+
+- **Default 1: unchanged.** `record_ast` runs its `workers` threads as before; the option only
+  takes effect above 1, and only with the default HTTP client (a given client, a test's mock or
+  `rescore --offline`'s refusing one, can't cross a process boundary, so Stage 3 then stays in
+  threads).
+- **Each worker** (`DataDirWorker`, made once per process) opens its own `HttpFetcher` on the
+  blob store and immutable index, the data directory's `ast.sqlite`, the rules and the npm
+  wiring, and its own `FileKeySink`; it analyses one batch at a time, single-threaded, and is
+  replaced after `BATCHES_PER_WORKER` (200) batches so a large batch's fragmented memory is
+  given back.
+- **Same output.** The results come back in input order (`in_order`, which also bounds how many
+  batches are out: `AHEAD_PER_WORKER` = 64 per worker), the parent writes `ast.jsonl` with the
+  same `write_jsonl`, and its `FileKeySink` is extended with each worker's records (sorted in
+  `taken`), so the link store gets the same rows.
+- **Same errors.** `DiskSpaceError` and `FetchError` from a batch reach the caller with their
+  type, the batches not started are cancelled, nothing is written. A worker that dies is
+  `WorkerDiedError` (nothing written; the run resumes from Stage 3 on the next tick). The
+  per-version guards (`code.unanalysed`) run inside the workers, unchanged.
+
+Measured on the smallest replayed run (`20261217T053617Z`, 563 batches, 677 versions), offline,
+a fresh cold cache each, `nice 19`, beside a live tick: N = 1 (two threads) and N = 2 write a
+**byte-identical** `ast.jsonl` (SHA-256 `9c7c07ae...`) and the same 167 link records; CPU 796.3
+s in threads, 702.8 s in processes (four workers, two replaced after 200 batches; the parent
+0.3 s); peak RSS 1,449 MB for the threaded process, 502-867 MB per worker and 95 MB for the
+parent. On the live ticks' 2.3-2.8 hours of Stage 3 that is an estimated 1.2-1.4 hours saved per
+tick when the second core is free (decision 0041 has the arithmetic).
+
 ## Known limits
 
+- Worker processes (decision 0041): a worker analyses one batch at a time, so a batch waiting
+  on the network (a previous release Stage 2 didn't fetch) holds its core idle meanwhile; with
+  two workers the two cores are used only while both have a batch to parse. Results are taken
+  in order from a window of `64N` batches, so a batch slower than all the others in its window
+  together idles the other workers until it is done, and the run's last large batch runs alone.
+  `rescore --offline` and tests with a mock client stay in threads.
 - `code.disguised-process` (2026-12-26, decision 0040): the copy and the start must be in one
   file; a name built at run time from something other than the file's literals (a decoder,
   `Buffer.from`, `"x.dat".replace(...)`), a link (`fs.symlinkSync`, `fs.linkSync`) or a

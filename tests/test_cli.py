@@ -205,6 +205,21 @@ def test_collect_and_prune_take_the_retention_options(
     assert result.exit_code == 2  # every lifetime is at least a day
 
 
+def test_collect_takes_stage3_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[object] = []
+
+    def fake_collect(data: DataDir, *, stage3_processes: int, **_: object) -> None:
+        seen.append(stage3_processes)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(cli, "collect", fake_collect)
+    base = ["collect", "--no-notify", "--data-dir", str(tmp_path)]
+    assert runner.invoke(app, base).exit_code == 0
+    assert runner.invoke(app, [*base, "--stage3-processes", "2"]).exit_code == 0
+    assert seen == [1, 2]  # 1, the default: Stage 3 in the tick's own process, as before
+    assert runner.invoke(app, [*base, "--stage3-processes", "0"]).exit_code == 2
+
+
 def test_prune_needs_labels(tmp_path: Path) -> None:
     result = runner.invoke(app, ["data", "prune", "--data-dir", str(tmp_path)])
     assert result.exit_code == 2

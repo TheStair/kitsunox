@@ -25,11 +25,14 @@ Usage: sudo tools/deploy/install.sh --repo PATH --ref REF --uv PATH --reviewer U
   --keep-small-tarball-days N
                            retention for the service (decision 0023); every option is written
                            into the unit, defaults included
+  --stage3-processes N     worker processes for Stage 3 (1-8; decision 0041): 1, the default, keeps
+                           Stage 3 in the tick's own process (threads) and writes nothing into the
+                           unit; 2 uses both of the VM's cores
 EOF
 }
 
 repo="" ref="" uv_bin="" reviewer="" reports=/srv/kitsunox/reports secrets_from=""
-uninstall_user_timer=0 lock_wait=180 keep=()
+uninstall_user_timer=0 lock_wait=180 keep=() stage3=()
 while [ $# -gt 0 ]; do
   case $1 in
     --repo) repo=${2:?--repo needs a path}; shift 2 ;;
@@ -44,6 +47,9 @@ while [ $# -gt 0 ]; do
       --keep-small-tarball-days)
       [[ ${2:-} =~ ^[1-9][0-9]{0,3}$ ]] || die "$1 needs a whole number of days"
       keep+=("$1" "$2"); shift 2 ;;
+    --stage3-processes)
+      [[ ${2:-} =~ ^[1-8]$ ]] || die "$1 needs a number from 1 to 8"
+      stage3=("$1" "$2"); shift 2 ;;
     -h | --help) usage; exit 0 ;;
     *) usage >&2; die "unknown argument: $1" ;;
   esac
@@ -208,7 +214,7 @@ fi
 units=("$VENV/bin/kitsunox" schedule system --data-dir "$DATA" --executable "$VENV/bin/kitsunox"
   --read-write "$reports" --read-write "$nvme" --mount /srv/kitsunox --mount /mnt/nvme
   --user "$SVC_USER" --home "$SVC_HOME" --unit-dir /etc/systemd/system)
-(cd / && env -i PATH=/usr/bin:/bin HOME=/root LANG=C.UTF-8 "${units[@]}" "${keep[@]}")
+(cd / && env -i PATH=/usr/bin:/bin HOME=/root LANG=C.UTF-8 "${units[@]}" "${keep[@]}" "${stage3[@]}")
 systemctl daemon-reload
 release_data_lock
 

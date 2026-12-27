@@ -172,10 +172,13 @@ def collect(
     log: Log,
     clients: Callable[[], httpx.Client] | None = None,
     funnel: FunnelMode = "shadow",
+    stage3_processes: int = 1,
 ) -> Tick:
     """`clients` makes a fresh HTTP client per step (each step closes its own); tests pass a
     mock. Default: a real client per step. `funnel`: the funnel's mode (decision 0030: `shadow`
-    records the gates and drops nothing, `enforce` drops). Returns what the tick did: the new
+    records the gates and drops nothing, `enforce` drops). `stage3_processes`: Stage 3's worker
+    processes (decision 0041; 1, the default: its threads, as before; only with the default
+    clients, `stages.ast.record_ast`). Returns what the tick did: the new
     run's manifest (None if the registry couldn't be read), the reports written, and the steps
     that failed."""
 
@@ -265,7 +268,9 @@ def collect(
 
     def stages(run_id: str, start: int = 1) -> Callable[[], str]:
         def action() -> str:
-            summary, report = run_stages(data, run_id, client, start, funnel=funnel)
+            summary, report = run_stages(
+                data, run_id, client, start, funnel=funnel, stage3_processes=stage3_processes
+            )
             reports.append(report)
             staged.append(run_id)
             return summary
@@ -341,6 +346,7 @@ def run_stages(
     seeded: bool = False,
     funnel: FunnelMode = "shadow",
     offline: OfflineNetwork | None = None,
+    stage3_processes: int = 1,
 ) -> tuple[str, Report]:
     """Stages 1-4 and the report on one run, from Stage `start` (a catch-up resumes where
     outputs are missing; `REPORT_ONLY` redoes just the report), with the capture of dropped
@@ -363,7 +369,9 @@ def run_stages(
     request for them is refused like any unrecorded one and its input is not evaluated
     (`OfflineNetwork` counts both, and the summary says how many); the capture is skipped
     (offline it could only re-record its seed), and Stage 4 runs without a GitHub token (the
-    live ticks have none, and an offline replay can't ask the API)."""
+    live ticks have none, and an offline replay can't ask the API).
+
+    `stage3_processes`: Stage 3's worker processes (`collect`; decision 0041)."""
     run_dir = data.run_dir(run_id)
     timings: dict[str, float] = {}
 
@@ -430,7 +438,9 @@ def run_stages(
         timings["capture"] = time.monotonic() - clock
     if start <= 3:
         clock = time.monotonic()
-        coded = run_code_stage(data, run_id, client=client(), funnel=funnel)
+        coded = run_code_stage(
+            data, run_id, client=client(), funnel=funnel, processes=stage3_processes
+        )
         timings["ast"] = time.monotonic() - clock
         stage3 = sum(c.history[-1].is_flagged() for b in coded for c in b.versions)
         del coded

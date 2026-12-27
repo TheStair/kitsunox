@@ -2,6 +2,89 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-27: Stage 3 in worker processes (collector throughput)
+
+**Stage(s):** Stage 3 (`stages/ast.py`, `stages/code.py`), the tick's wiring (`collect.py`,
+`cli.py`, `deploy.py`, `tools/deploy/install.sh`); decision
+[0041](decisions/0041-stage3-worker-processes.md).
+**Context:** since step 4 went live (`c2f1e19`, the 2026-12-26 00:24Z tick) every tick runs
+3-3.8 hours for 15-16k changes (about 3.5 feed-hours), back to back, about 3.5 hours behind.
+The journal's CPU time equals the wall time ("Consumed 3h 37min 41s CPU time" for 11:22-15:10Z
+on 12-26), so the tick uses one of the two cores. The collector kept running throughout; every
+measurement here ran at `nice 19`, one at a time, in a 1.5 GB user scope.
+
+### Decisions
+- **Where the time goes.** The stage seconds in `correlate.json` (`funnel.timings`) of the four
+  ticks from 11:22Z on 12-26: Stage 3 8,382-10,002 s (69-79% of the tick), Stage 2
+  1,973-3,634 s, Stage 4 305-561 s, capture ~100 s, triage ~30 s. A single-process profile of
+  every 10th batch of the smallest replayed run (`ws-final/runs/20261217T053617Z-npm`, 57
+  batches, cProfile): 178.4 of 186.4 CPU s (96%) in `analyse_source` with a cold cache (query
+  walks 43.6 s, parses 18.2 s, `program_uses` 23.8 s, `taint`/`flow` 33 s, `_walk_messages`
+  20.3 s, `words._index` 13.1 s); the same batches with every file cached: 7.5 s. The rest of
+  Stage 3 (tarball reads, profiles, 26 rules, the gate) is 4%. The eight threads run that
+  Python one at a time.
+- **A process pool for Stage 3's batches, off by default.** `collect --stage3-processes N`
+  (`record_ast(processes=N)`): N `forkserver` workers (as Stage 4's `compare_pool`), each with
+  its own fetcher, the shared `ast.sqlite` and its own `FileKeySink`, one batch at a time,
+  replaced after 200 batches; results taken in input order from a window of 64 per worker
+  (`in_order`), the parent writing `ast.jsonl` and extending its sink. Default 1 is the old
+  code path. Rejected: more threads (the GIL), a free-threaded build (every dependency), a
+  faster extractor (worth doing, but it doesn't use the second core), Stage 2 in processes too
+  (wider, unmeasured).
+- **Errors as before.** `DiskSpaceError`/`FetchError` from a batch reach `collect` with their
+  type and nothing is written; a dead worker is `WorkerDiedError` (nothing written; resume from
+  Stage 3). A given HTTP client (tests, `rescore --offline`) keeps Stage 3 in threads.
+- **The unit.** `schedule system --stage3-processes N` writes the option only when N is not 1,
+  so installing this code changes nothing; `install.sh --stage3-processes 2` turns it on.
+
+### Challenges
+- **The first window was too narrow.** `AHEAD_PER_WORKER` started at 2 (4 batches out with two
+  workers): behind one slow batch (a minute for a large bundle) the other worker would finish
+  three batches and wait. Raised to 64: a waiting result is an analysed batch the parent keeps
+  anyway, and a worker holds one batch's files whatever the window.
+- **The bench's own mistakes, not the code's.** The profile's tree-read wall time (407 s) is
+  `HttpFetcher` backing off on tarballs the replay never recorded (a refusing `MockTransport`
+  raises a transient error); the equivalence driver used `OfflineNetwork`'s client instead.
+  The driver first lacked a `__main__` guard, so the forkserver re-ran it (the deployed
+  `kitsunox` script has one, and Stage 4's pool already runs under it). An eight-thread N = 1
+  run reached 1.47 GB and was stopped; N = 1 ran with two threads (the thread count doesn't
+  change `ast_run`'s output).
+
+### Evaluation snapshot
+- **Equivalence**, `20261217T053617Z` (563 batches, 677 versions), offline, fresh cold cache
+  each: `ast.jsonl` byte-identical for N = 1 and N = 2 (SHA-256 `9c7c07ae...`, also a second N = 1
+  run), the same 167 link records; CPU 796.3 s (threads) and 702.8 s (processes); peak RSS
+  1,449 MB (threads) against 502-867 MB per worker and 95 MB for the parent. Stage 4 was not
+  re-run: what it takes from Stage 3 (`ast.jsonl`, the link rows) is identical.
+- **Estimate:** on two free cores Stage 3 halves, 1.2-1.4 hours less per tick: 0.55-0.7 hours
+  per feed-hour, so the 3.5-hour lag should be under an hour after three or four ticks.
+  Unproven until a live tick runs with it.
+- Gates: ruff, ruff format (427 files) and mypy (324 files) clean; 5,814 passed, 1 skipped
+  (needs shellcheck), 1 deselected (the previous commit: 5,799 passed).
+
+### Open questions / next steps
+- **Turning it on is the owner's call** (`install.sh ... --stage3-processes 2`, then watch one
+  tick's `funnel.timings.ast` and the unit's memory peak).
+- **`MAX_REPO_COMPARISONS` "over the comparison budget"** (935-1,489 a tick since 12-26
+  11:22Z): the cap is 2,000 a run; a 3.5-feed-hour shadow run wants ~3,500 (every flagged
+  version, all compared, plus every update of a watched package). What is cut is routine
+  watched-package updates late in the run's triage order, never a flagged one, so a
+  repository mismatch on an otherwise silent watched update in the second half of a long run
+  goes unseen: a real but bounded recall cost, and a backlog symptom. An hourly run wants
+  ~1,000, under the cap, so the throughput fix removes it; raising the cap instead trades disk
+  (~14-20 MB of archives a comparison). In enforce mode a run would compare only 145 (the gates'
+  signal plus audits). Not changed.
+- **The young route and other step-4 reads in a backlog.** Stage 1's `young` lookups (4,323 a
+  run) are inside triage's ~30 s: not worth bounding. Stage 2 (17-30% of a tick) is the next
+  CPU and network cost; it was not profiled. Bounding what Stage 2 or 3 reads in a backlog
+  (hookless partial reads, files run under other names) would trade recall for time, against
+  the project's first goal; the designed lever is the funnel's enforce mode (decision 0030):
+  of 9,792 versions Stage 2 read in `20261226T223529Z`, gate 2 would stop 5,506 before Stage 3
+  (4,796 with no code change, which are mostly cache hits and cheap, 710 without files), so
+  enforce saves less Stage 3 time than its count suggests. Both are the owner's switches.
+- **The extractor's hot passes** (devlog 2026-12-25) are still the per-file cost; halving
+  them would add to this.
+
 ## 2026-12-26: two rules for the sysverify shape
 
 **Stage(s):** Stage 2 (`static.browser-credential-decrypt` v1, decision 0039) and Stage 3

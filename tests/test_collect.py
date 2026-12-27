@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import httpx
 import pytest
@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 import kitsunox.cli
 import kitsunox.collect
 import kitsunox.stages.ast
+import kitsunox.stages.code
 import kitsunox.stages.static
 import kitsunox.stages.triage
 from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
@@ -637,11 +638,12 @@ def test_a_catch_up_stopped_by_the_blob_floor_is_given_up(
         start: int = 1,
         *,
         funnel: FunnelMode = "shadow",
+        stage3_processes: int = 1,
     ) -> tuple[str, Report]:
         too_big[:] = too_big or [run_id]  # the first run's tarballs don't fit (250k changes)
         if run_id == too_big[0]:
             raise disk.DiskSpaceError("blob store: 10.0 GB free, below the 10.0 GB floor")
-        return real(data, run_id, client, start, funnel=funnel)
+        return real(data, run_id, client, start, funnel=funnel, stage3_processes=stage3_processes)
 
     monkeypatch.setattr(kitsunox.collect, "run_stages", floor_for_the_first_run)
     log: list[str] = []
@@ -1112,6 +1114,29 @@ def test_an_interrupted_redo_of_a_legacy_run_never_resumes_on_its_old_outputs(
     assert resume is not None
     run_stages(data, first.run_id, registry.client, start=resume)
     assert _resume_from(run_dir) is None
+
+
+def test_stage3_processes_reach_stage3(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`collect(stage3_processes=...)` reaches Stage 3 (decision 0041); with the test's mock
+    clients `record_ast` keeps the stage in its threads, so the tick is the same."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    seen: list[object] = []
+    real = kitsunox.stages.code.run_code_stage
+
+    def recorded(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("processes"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(kitsunox.collect, "run_code_stage", recorded)
+    tick = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client, stage3_processes=2)
+    assert tick.manifest is not None and not tick.failed
+    assert seen == [2]
+    assert (data.run_dir(tick.manifest.run_id) / "ast.jsonl").exists()
 
 
 def test_an_interrupted_rescore_keeps_the_runs_stage4_output(

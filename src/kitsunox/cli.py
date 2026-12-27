@@ -51,6 +51,7 @@ from kitsunox.deploy import (
     DATA_DIR,
     EXECUTABLE,
     HOME,
+    MAX_STAGE3_PROCESSES,
     MOUNTS,
     READ_WRITE,
     SYSTEM_UNIT_DIR,
@@ -334,6 +335,15 @@ class FunnelChoice(StrEnum):
     ENFORCE = "enforce"
 
 
+Stage3ProcessesOption = Annotated[
+    int,
+    typer.Option(
+        min=1,
+        max=MAX_STAGE3_PROCESSES,
+        help="Worker processes for Stage 3's batches (decision 0041): 1 runs them in threads "
+        "of the tick's own process, as before; 2 uses both of the VM's cores.",
+    ),
+]
 FunnelOption = Annotated[
     FunnelChoice,
     typer.Option(
@@ -1270,6 +1280,7 @@ def collect_cmd(
         ),
     ] = DEFAULT_INTERVAL_MINUTES,
     funnel: FunnelOption = FunnelChoice.SHADOW,
+    stage3_processes: Stage3ProcessesOption = 1,
 ) -> None:
     """One unattended collection tick: refresh watchlist/labels when stale, record a chained
     ingest run, run Stages 1-4 and the report, prune old runs, then post the daily summary when
@@ -1306,6 +1317,7 @@ def collect_cmd(
                     policy=policy,
                     log=log,
                     funnel=funnel.value,
+                    stage3_processes=stage3_processes,
                 )
             except Exception as exc:
                 elapsed = datetime.now(UTC) - started
@@ -2029,13 +2041,16 @@ def schedule_system(
     keep_small_tarball_days: KeepSmallTarballDaysOption = None,
     unit_dir: Annotated[Path, typer.Option(help="Where to write the units.")] = SYSTEM_UNIT_DIR,
     funnel: FunnelOption = FunnelChoice.SHADOW,
+    stage3_processes: Stage3ProcessesOption = 1,
 ) -> None:
     """Write the isolated deployment's system service and timer (decision 0027): `kitsunox
     collect` every INTERVAL_MINUTES as a system user that can write only the data paths.
     `tools/deploy/install.sh` runs this as root; then: systemctl daemon-reload && systemctl
     enable --now kitsunox-collect.timer. Every --keep-* option is written, defaults included,
-    so a code update never changes retention by itself. The paths are only written into the
-    units, never read: they may belong to the service user (its home is 0750)."""
+    so a code update never changes retention by itself. --stage3-processes is written only when
+    it is not 1, so a unit without it still runs on code from before the option. The paths are
+    only written into the units, never read: they may belong to the service user (its home is
+    0750)."""
     policy, _ = _retention(
         keep_days, keep_repo_days, keep_packument_days, keep_tarball_days, keep_small_tarball_days
     )
@@ -2050,6 +2065,7 @@ def schedule_system(
         retention=tuple(retention),
         interval_minutes=interval_minutes,
         funnel=funnel.value,
+        stage3_processes=stage3_processes,
     )
     try:
         units = system_units(service)

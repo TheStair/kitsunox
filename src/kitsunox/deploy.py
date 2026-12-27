@@ -82,6 +82,10 @@ _SAFE_ARG: Final = re.compile(r"[A-Za-z0-9._+/=-]+")
 _SAFE_NAME: Final = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 
 
+# `collect --stage3-processes`' ceiling (decision 0041): the VM has 2 cores.
+MAX_STAGE3_PROCESSES: Final = 8
+
+
 class UnitValueError(ValueError):
     """A value that can't be written into a unit file as it is."""
 
@@ -91,7 +95,9 @@ class SystemService:
     """What the system service runs and may write. `retention` is the `--keep-*` options,
     written in full so the unit says exactly how long data is kept: a code update never changes
     retention by itself. `funnel` is written too (`collect --funnel`, decision 0030), so the
-    unit says whether the funnel drops anything."""
+    unit says whether the funnel drops anything. `stage3_processes` (`collect
+    --stage3-processes`, decision 0041) is written only when it is not 1: a unit without it is
+    the one written before the option, and still runs if the code is rolled back past it."""
 
     data_dir: Path = DATA_DIR
     executable: Path = EXECUTABLE
@@ -103,6 +109,7 @@ class SystemService:
     retention: tuple[str, ...] = field(default_factory=tuple)
     interval_minutes: int = 60
     funnel: str = "shadow"
+    stage3_processes: int = 1
 
     @property
     def argv(self) -> tuple[str, ...]:
@@ -117,6 +124,11 @@ class SystemService:
             str(self.interval_minutes),
             "--funnel",
             self.funnel,
+            *(
+                ("--stage3-processes", str(self.stage3_processes))
+                if self.stage3_processes != 1
+                else ()
+            ),
             *self.retention,
         )
 
@@ -165,6 +177,8 @@ def system_units(service: SystemService) -> dict[str, str]:
     would need quoting (see the module docstring)."""
     if service.interval_minutes < 10:
         raise UnitValueError("the interval must be at least 10 minutes")
+    if not 1 <= service.stage3_processes <= MAX_STAGE3_PROCESSES:
+        raise UnitValueError(f"Stage 3's processes must be 1 to {MAX_STAGE3_PROCESSES}")
     user = _name(service.user)
     exec_start = " ".join(_path(Path(a)) if i == 0 else _arg(a) for i, a in enumerate(service.argv))
     # Every path optional (`-`: skipped if missing), so a missing disk reaches `collect`.

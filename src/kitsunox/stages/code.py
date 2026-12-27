@@ -73,10 +73,12 @@ def run_code_stage(
     workers: int = 8,
     client: httpx.Client | None = None,
     funnel: FunnelMode = "shadow",
+    processes: int = 1,
 ) -> tuple[PackageBatch, ...]:
     """Stage 3 on the run, then the role-file keys it collected into the link store (step 4
     W23, `stages/links.py`), counted in `ast-links.json` (`files`, or the store's `error`: a
-    store that can't be written loses this run's keys, never the stage)."""
+    store that can't be written loses this run's keys, never the stage). `processes`: worker
+    processes for the batches (`record_ast`, decision 0041; 1: threads, as before)."""
     sink = FileKeySink()
     batches = record_ast(
         data,
@@ -91,6 +93,7 @@ def run_code_stage(
         client=client,
         mode=funnel,
         links=sink,
+        processes=processes,
     )
     info: dict[str, object] = {"files": 0, "error": None}
     try:

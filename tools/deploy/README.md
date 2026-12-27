@@ -29,7 +29,8 @@ writing only its data. Why, and how storage is split across the VM's disks:
 
 The service runs `/opt/kitsunox/venv/bin/kitsunox collect --data-dir /srv/kitsunox/data
 --require-mount /srv/kitsunox --require-mount /mnt/nvme --interval-minutes 60 --funnel shadow`
-(the funnel's mode, decision 0030; written by `schedule system --funnel`) with every
+(the funnel's mode, decision 0030; written by `schedule system --funnel`; and
+`--stage3-processes N` when it was installed with one other than 1, decision 0041) with every
 `--keep-*` option written out, as `User=kitsunox`, `UMask=0002`, hourly (`OnBootSec=5min`,
 `OnUnitActiveSec=60min`), after `srv-kitsunox.mount` and `mnt-nvme.mount` (`Wants=`, `After=`;
 never `Requires=`, so a missing disk still reaches `collect`), with `ProtectSystem=strict`,
@@ -110,6 +111,19 @@ It does, in order:
 Retention: pass `--keep-days`, `--keep-repo-days`, `--keep-packument-days`,
 `--keep-tarball-days`, `--keep-small-tarball-days` to change it (decision 0023); the unit always
 lists all five, defaults included, so a code update never changes how long data is kept.
+
+Stage 3's worker processes (decision 0041): pass `--stage3-processes 2` to have Stage 3 analyse
+its batches in two worker processes, one per core of the VM, instead of threads of the tick's
+own process (which share one interpreter lock: a tick's Stage 3 used one core). The output is
+the same. The default, 1, writes nothing into the unit, so installing code that has the option
+changes nothing until you pass it; `--stage3-processes 2` adds `--stage3-processes 2` to
+`ExecStart` (after `--funnel`). Running `install.sh` again without it writes the unit without
+it, back to threads. Because a unit without the option is the one older code wrote, rolling the
+code back with `update.sh` past the option needs `install.sh` first only if the unit has it
+(older code refuses an option it doesn't know: the tick fails at once, `collect` never starts).
+The workers run inside the same unit, so `MemoryMax=13G` covers them, and an out-of-memory kill
+of a worker stops the unit as a kill of the tick does (`OOMPolicy=stop`, systemd's default):
+the run resumes from Stage 3 on the next tick.
 
 ### After installing
 

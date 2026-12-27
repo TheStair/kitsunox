@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import posixpath
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Final
@@ -254,7 +254,8 @@ def hooks_hash(tree: Mapping[str, bytes]) -> dict[str, str]:
 
 class FileKeySink:
     """Stage 3's writer (`ast.LinkSink`): collects the role-file keys of every version it
-    reads (thread-safe) for one write after the stage (`taken`)."""
+    reads (thread-safe) for one write after the stage (`taken`); a `CollectingLinkSink`, so
+    worker processes each fill their own and the stage's is `extend`ed with theirs."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -278,3 +279,8 @@ class FileKeySink:
         with self._lock:
             out, self._files = self._files, []
         return sorted(out, key=lambda f: (f.package, f.version, f.path))
+
+    def extend(self, records: Iterable[FileKeys]) -> None:
+        """Add what another sink `taken` (a Stage 3 worker process's, decision 0041)."""
+        with self._lock:
+            self._files.extend(records)

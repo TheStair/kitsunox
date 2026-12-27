@@ -26,14 +26,18 @@ decision (its previous release is still loaded when a later version diffs agains
 
 from __future__ import annotations
 
+import atexit
 import json
+import multiprocessing
 import time
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, runtime_checkable
 
 import httpx
 from pydantic import Field
@@ -448,6 +452,19 @@ class LinkSink[B](Protocol):
     def __call__(self, snapshot: VersionSnapshot, tree: Tree, base: B | None, /) -> None: ...
 
 
+@runtime_checkable
+class CollectingLinkSink[B](LinkSink[B], Protocol):
+    """A `LinkSink` that keeps what it is handed for one write after the stage (npm's
+    `FileKeySink`). With worker processes (`ast_run_in_processes`, decision 0041) each worker
+    has its own, made by calling the parent's type with no arguments; after each batch the
+    worker hands back what it `taken`, and the parent `extend`s its own with it, so the stage
+    ends with the same records in the sink as with threads (`taken` sorts them)."""
+
+    def taken(self) -> list[Any]: ...
+
+    def extend(self, records: Iterable[Any], /) -> None: ...
+
+
 @dataclass(frozen=True)
 class Reading:
     """One version's code as Stage 3 reads it: its profile, its install code's profile and
@@ -833,6 +850,191 @@ def ast_run(
     return batches
 
 
+# --- Stage 3 in worker processes (decision 0041) ------------------------------------------------
+# Batches are independent (each loads its own base and previous releases; the capability cache
+# is pure and shared through SQLite), so they can be analysed in other processes: threads share
+# one interpreter lock, and the tick's Stage 3 used one of the VM's two cores.
+#
+# A worker process is replaced after this many batches, so the memory a large batch left
+# fragmented in it is given back (as Stage 4's `repo.COMPARISONS_PER_WORKER`).
+BATCHES_PER_WORKER: Final = 200
+# Batches handed out ahead per worker process: while the batch next in order is analysed, at
+# most `processes * AHEAD_PER_WORKER` batches are out (analysed, waiting or done), so the
+# results that finish out of order and wait for it are bounded. Generous, because a window full
+# of finished results behind one slow batch (a minute for a large bundle) idles the other
+# workers; a waiting result is one analysed `PackageBatch`, which the parent keeps anyway, and a
+# worker holds one batch's files whatever the window.
+AHEAD_PER_WORKER: Final = 64
+
+
+@dataclass(frozen=True)
+class BatchWorker:
+    """What one worker process analyses batches with: `analyse` (one batch, as
+    `analyse_batch` with the stage's files, cache, rules and wiring), its own link sink (None:
+    no link store), and `close`, called when the process exits."""
+
+    analyse: Callable[[PackageBatch], PackageBatch]
+    links: CollectingLinkSink[Any] | None = None
+    close: Callable[[], None] | None = None
+
+
+# Called once in each worker process to make its `BatchWorker`; must pickle (module-level
+# classes and functions, plain data), so each worker opens its own fetcher and cache.
+WorkerSetup = Callable[[], BatchWorker]
+
+_worker: BatchWorker | None = None  # this process's, in a Stage 3 worker process
+
+
+def _start_worker(setup: WorkerSetup) -> None:
+    global _worker  # one worker per process, made once when it starts
+    _worker = setup()
+    if _worker.close is not None:
+        atexit.register(_worker.close)
+
+
+def _analyse_in_worker(line: bytes) -> tuple[PackageBatch, list[Any]]:
+    """One batch (its `static.jsonl` line) in a worker process: the batch analysed, and the link
+    records analysing it made."""
+    worker = _worker
+    if worker is None:
+        raise RuntimeError("not a Stage 3 worker process")
+    batch = worker.analyse(PackageBatch.load_json(line))
+    return batch, worker.links.taken() if worker.links is not None else []
+
+
+class WorkerDiedError(RuntimeError):
+    """A Stage 3 worker process ended without answering (killed by a signal or the OOM killer,
+    or it could not start). The stage fails as a whole and writes nothing, as when the tick's
+    own process is killed: the run resumes from Stage 3 on a later tick. Neither a
+    `FetchError` nor a `DiskSpaceError`: no package's failure, and no full disk."""
+
+
+def in_order[T, R](
+    pool: Executor, call: Callable[[T], R], items: Iterable[T], ahead: int
+) -> Iterator[R]:
+    """`pool.map(call, items)`, in order, with at most `ahead` items handed out and not yet
+    yielded (`pool.map` hands out every item at once): the results that finish before the one
+    next in order wait for it, and there are never more than `ahead` of them. The first
+    exception in order propagates; the items not yet started are cancelled."""
+    if ahead < 1:
+        raise ValueError("ahead must be at least 1")
+    pending: deque[Future[R]] = deque()
+    try:
+        for item in items:
+            pending.append(pool.submit(call, item))
+            if len(pending) >= ahead:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+    finally:
+        for future in pending:
+            future.cancel()
+
+
+def worker_pool(processes: int, setup: WorkerSetup) -> ProcessPoolExecutor:
+    """`processes` Stage 3 worker processes, each made by `setup`. `forkserver`, not `fork`:
+    the tick's process has threads running (as Stage 4's `repo.compare_pool`)."""
+    return ProcessPoolExecutor(
+        max_workers=processes,
+        mp_context=multiprocessing.get_context("forkserver"),
+        initializer=_start_worker,
+        initargs=(setup,),
+        max_tasks_per_child=BATCHES_PER_WORKER,
+    )
+
+
+def ast_run_in_processes(
+    run_dir: Path,
+    setup: WorkerSetup,
+    processes: int,
+    *,
+    links: CollectingLinkSink[Any] | None = None,
+) -> tuple[PackageBatch, ...]:
+    """`ast_run` with the batches analysed in `processes` worker processes (decision 0041),
+    each made by `setup` and analysing one batch at a time. The output is the same: the same
+    batches in the same order in `ast.jsonl` (results are taken in input order, `in_order`), and
+    the same records in `links` (each worker's, added after each of its batches). A worker
+    holds only the batch it analyses; the parent holds the results, as `ast_run` does.
+
+    Errors are `ast_run`'s: what `analyse_batch` lets through (`DiskSpaceError`, `FetchError`)
+    is raised here as it was raised there, and nothing is written. A worker process that dies
+    is `WorkerDiedError`; nothing is written either."""
+    if processes < 1:
+        raise ValueError("processes must be at least 1")
+    lines = [line for line in (run_dir / "static.jsonl").read_bytes().splitlines() if line]
+    batches: list[PackageBatch] = []
+    pool = worker_pool(processes, setup)
+    try:
+        for batch, records in in_order(
+            pool, _analyse_in_worker, lines, processes * AHEAD_PER_WORKER
+        ):
+            batches.append(batch)
+            if links is not None and records:
+                links.extend(records)
+    except BrokenProcessPool as exc:
+        raise WorkerDiedError(
+            f"a Stage 3 worker process died ({exc}); {len(batches)} of {len(lines)} batches "
+            "were analysed, nothing was written"
+        ) from exc
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    write_jsonl(run_dir / "ast.jsonl", batches)
+    return tuple(batches)
+
+
+@dataclass(frozen=True)
+class DataDirWorker:
+    """`record_ast`'s `WorkerSetup`. In each worker: a fetcher on the data directory's blob
+    store and immutable index with a default client of its own (a client can't cross a process
+    boundary: `record_ast` keeps a given one in its threads), the data directory's capability
+    cache (SQLite in WAL mode, shared by processes, `util.sqlite_cache`), the stage's rules and
+    wiring, and a link sink made by `links` (the parent's sink's type). `client`: makes each
+    worker's client instead (a module-level function; an offline comparison's refusing one)."""
+
+    root: Path
+    factory: EcosystemFactory
+    rules: tuple[CodeRule, ...]
+    salt: bytes
+    mode: FunnelMode = "shadow"
+    install_entries: InstallEntries | None = None
+    build_commands: BuildCommands | None = None
+    load_entries: LoadEntries | None = None
+    code_files: CodeFiles | None = None
+    links: Callable[[], CollectingLinkSink[Any]] | None = None
+    client: Callable[[], httpx.Client] | None = None
+
+    def __call__(self) -> BatchWorker:
+        data = DataDir(self.root)
+        fetcher = HttpFetcher(
+            store=data.blobs,
+            snapshot=Snapshot(),
+            mode=FetchMode.RECORD,
+            immutable_index=data.immutable_index,
+            client=self.client() if self.client is not None else None,
+        )
+        cache = CapabilityCache(data.cache_db(STAGE_ID))
+        links = self.links() if self.links is not None else None
+
+        def close() -> None:
+            cache.close()
+            fetcher.close()
+
+        analyse = partial(
+            analyse_batch,
+            trees=ArtifactFiles(self.factory(fetcher)),
+            cache=cache,
+            rules=self.rules,
+            install_entries=self.install_entries,
+            build_commands=self.build_commands,
+            load_entries=self.load_entries,
+            code_files=self.code_files,
+            salt=self.salt,
+            mode=self.mode,
+            links=links,
+        )
+        return BatchWorker(analyse=analyse, links=links, close=close)
+
+
 def record_ast(
     data: DataDir,
     run_id: str,
@@ -847,12 +1049,36 @@ def record_ast(
     client: httpx.Client | None = None,
     mode: FunnelMode = "shadow",
     links: LinkSink[Any] | None = None,
+    processes: int = 1,
 ) -> tuple[PackageBatch, ...]:
     """Stage 3 on a run Stage 2 has processed (`mode`: the funnel's, `ast_run`; `links`: the
     link store's writer, which the caller empties into the store). Tarballs come
     from the blob store through the immutable index (Stage 2 fetched and recorded them);
     anything not there is fetched but not recorded, since Stage 2's snapshot is what retention
-    keeps. The caller holds the lock."""
+    keeps. The caller holds the lock.
+
+    `processes` above 1 (decision 0041; `collect --stage3-processes`): the batches are analysed
+    in that many worker processes (`ast_run_in_processes`, `DataDirWorker`), one batch at a time
+    each, instead of `workers` threads; the output is the same. Only with the default client
+    (`client` None) and a `links` that is a `CollectingLinkSink` (or none): a given client (a
+    test's mock, an offline re-score's refusing one) can't be handed to another process, so
+    with one the stage runs in threads as before."""
+    if processes > 1 and client is None:
+        if links is not None and not isinstance(links, CollectingLinkSink):
+            raise TypeError("Stage 3 in worker processes needs a CollectingLinkSink")
+        setup = DataDirWorker(
+            root=data.root,
+            factory=factory,
+            rules=tuple(rules),
+            salt=data.audit_salt(),
+            mode=mode,
+            install_entries=install_entries,
+            build_commands=build_commands,
+            load_entries=load_entries,
+            code_files=code_files,
+            links=type(links) if links is not None else None,
+        )
+        return ast_run_in_processes(data.run_dir(run_id), setup, processes, links=links)
     fetcher = HttpFetcher(
         store=data.blobs,
         snapshot=Snapshot(),
