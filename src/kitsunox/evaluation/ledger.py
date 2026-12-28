@@ -98,7 +98,20 @@ Variant = Literal["tick", "rescored"]
 # Stage 1's forward route, from gate 1's code (`stages/funnel.py`) or the decision reason
 # (`stages/triage.py`).
 Route = Literal[
-    "rules", "watched", "new", "hook", "grown", "size-unknown", "small", "young", "none", "other"
+    "rules",
+    "watched",
+    "new",
+    "hook",
+    "grown",
+    "size-unknown",
+    "small",
+    "young",
+    "labelled",
+    "labelled-name",
+    "labelled-account",
+    "reported",
+    "none",
+    "other",
 ]
 # Stages 2 and 3: never read, read without files (size cap, fetch error), read and clear,
 # read and flagged.

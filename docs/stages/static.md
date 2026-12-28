@@ -31,7 +31,11 @@ uv run kitsunox eval run <dataset> --predictor pipeline   # end to end: what the
   2026-11-08). A version with an install hook over 32 MB is **read partially** up to 1 GiB
   declared (`read_mode`, since round 11; [Partial reads](#partial-reads-of-large-hooked-versions-decision-0021)),
   and since step 4 W6 a version without one over 16 MB is too, up to 32 MiB declared
-  (`HOOKLESS_STREAM_MAX`; [Oversized files and packages](#oversized-files-and-packages-staticoversized-source-step-4-w6-2026-12-18)).
+  (`HOOKLESS_STREAM_MAX`; [Oversized files and packages](#oversized-files-and-packages-staticoversized-source-step-4-w6-2026-12-18)),
+  and since step 4 M1 up to 137 MiB (`WIDE_STREAM_MAX`) for a package Stage 1 marks: new,
+  first released at most 14 days before, or read by a known route
+  ([decision 0043](../decisions/0043-wide-hookless-reads.md), `wide_reason`, `triage.json`
+  `wide_reads`).
   Stages 3 and 4 fetch through the same `ArtifactFiles`. Tarballs go into
   `data/blobs` (immutable, so each is downloaded once) and are recorded in the run's
   `static-snapshot.json`.
@@ -482,7 +486,14 @@ Now:
   ([Partial reads](#partial-reads-of-large-hooked-versions-decision-0021)), its text and code
   kept under `PARTIAL_POLICY`, its binaries only listed, and marked partial: it is not
   compared with its repository when files were omitted, and it is no diff base for a version
-  read whole (`partial_base`). Above 32 MiB it stays a `size-cap` exit.
+  read whole (`partial_base`). Above 32 MiB it stays a `size-cap` exit, unless Stage 1 marked
+  its package for the **wide read** (step 4 M1, [decision 0043](../decisions/0043-wide-hookless-reads.md)):
+  a new package, one first released at most `WIDE_YOUNG_DAYS` = 14 days before the version,
+  or one a known route read ([0042](../decisions/0042-known-routes.md)) is read the same way up
+  to `WIDE_STREAM_MAX` = 137 MiB (the four over-cap live misses `termtint`, `raster-svg`,
+  `@disjukr/execute`, `social-dl@2.4.8`; about 371 versions and 26 GB declared a day). Stage 1
+  lists the marked packages in `triage.json` (`wide_reads`), and Stages 2 and 3 read them
+  (`recorded_wide`).
 - **Partial reads keep text over 16 MiB** while it fits the 64 MB budget (`PARTIAL_POLICY`
   4), so (a) reads it there too; only text over 64 MB is still omitted as `file`.
 - Versions: `TEXT_READING` 3, `FILE_DEMOTION` 4 and the new rule change Stage 2's fingerprint
@@ -2696,7 +2707,9 @@ chain, on any platform:
   after download is a candidate.
 - Versions over 32 MiB without an install hook, and hooked ones over 1 GiB, are seen by
   Stage 1 only (step 4 W6 streams hookless ones up to 32 MiB; the owner can raise
-  `HOOKLESS_STREAM_MAX`). A hook added to a package over 16 MB leaves its hookless base unread
+  `HOOKLESS_STREAM_MAX`), except new, young (14 days) and known-route packages up to 137 MiB
+  (decision 0043). An old package padded past 32 MiB and routed only by growth
+  (`social-dl@2.4.7`) is still not read. A hook added to a package over 16 MB leaves its hookless base unread
   or read partially, which is no base for a version read whole, so all its files count as
   new (Stage 1 flags the added hook HIGH anyway).
 - A partial read does not read binaries (beyond their first 512 bytes), text over 64 MB, or

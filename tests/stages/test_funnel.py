@@ -498,7 +498,8 @@ def all_decisions() -> list[GateDecision]:
 
 def test_the_code_grammar_round_trips() -> None:
     decisions = all_decisions()
-    assert len(decisions) == 32  # 31 + `g1:pass:young` (step 4 W22)
+    # 31 + `g1:pass:young` (step 4 W22) + the four known routes (step 4 M1, decision 0042)
+    assert len(decisions) == 36
     for decision in decisions:
         text = decision.encode()
         assert GateDecision.parse(text) == decision

@@ -179,6 +179,8 @@ hook over Stage 2's 16 MB cap is now read partially too, up to `HOOKLESS_STREAM_
 declared, by the same stream, policy and rules as a hooked one (`static.read_mode`). Above that
 it stays a `size-cap` exit. 32 MiB, not 64: about 56 GB a day of declared bytes (2,356
 versions a day, measured on 37 live runs) instead of about 137 GB; the owner can raise it.
+(Since step 4 M1, [0043](0043-wide-hookless-reads.md): up to 137 MiB for new, young and
+known-route packages.)
 
 - **Why:** a package padded past 16 MB hid all its code from Stages 2 and 3 (21 DataDog
   misses are 21-189 MB without a hook), and a hook is not needed to run code at load.

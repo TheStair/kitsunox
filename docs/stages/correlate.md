@@ -857,7 +857,10 @@ in the run's label set, published by the run's `as_of`, covers this release:
   packages compromised once keep an "introduced 0" record while their maintainers keep
   releasing: `@emilgroup/discount-sdk` (220-234 days on), `uol-simple-api-futebol` (139-145),
   `@magda/semantic-indexer-sdk` (420). WhatsApp-library forks still publishing under a MAL name
-  came 6-45 days after theirs.
+  came 6-45 days after theirs. Such a release is still **read**: since step 4 M1 gate 1's
+  `labelled` route sends every update of a package with any OSV record to Stages 2-3
+  ([decision 0042](../decisions/0042-known-routes.md)), so the rules judge it
+  (`ionic-insta-api-wrapper`, 22 releases 7 months after its record, were never read before).
 
 HIGH, weight 5, like a known-malicious dependency: an OSV malware record is a reviewer's
 verdict on the package, so it reports the version on its own. It isn't carried to follow-ons;

@@ -309,6 +309,31 @@ def _time(text: str) -> datetime:
     return datetime.fromisoformat(text)
 
 
+# The packages an account published (its `publisher` key), with each release's publish time
+# (step 4 M1, gate 1's `labelled-account` route, `publisher_packages`).
+_PUBLISHER_PACKAGES: Final = (
+    "SELECT DISTINCT r.package, r.published_at FROM key k JOIN link_key l ON l.key = k.id"
+    " JOIN release r ON r.id = l.release WHERE k.kind = 'publisher' AND k.value = ?"
+)
+
+
+def publisher_packages(db: sqlite3.Connection, publisher: str, before: datetime) -> frozenset[str]:
+    """The packages with a release the account `publisher` published (its `publisher` key,
+    `ecosystems/npm/links.account_keys`: never trusted publishing's CI identity) at or before
+    `before` (step 4 M1, decision 0042)."""
+    rows = db.execute(_PUBLISHER_PACKAGES, (publisher.lower(),)).fetchall()
+    return frozenset(str(p) for p, at in rows if _time(str(at)) <= before)
+
+
+def open_read_only(path: Path) -> sqlite3.Connection:
+    """The store at `path` for reading only, writing nothing beside it: no journal mode, no
+    schema, no `-shm` file (`immutable`: changes a writer has not yet checkpointed out of the
+    WAL are not seen). For offline measurements and replays of a live data directory, whose
+    store belongs to the collector. `sqlite3.Error` when there is none."""
+    uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
+    return sqlite3.connect(uri, uri=True, check_same_thread=False)
+
+
 def _chunks[T](items: Sequence[T]) -> Iterator[Sequence[T]]:
     for start in range(0, len(items), _CHUNK):
         yield items[start : start + _CHUNK]
@@ -657,6 +682,11 @@ class LinkStore:
             for r in rows
         ]
         return sorted(seeds, key=_seed_order)
+
+    def publisher_packages(self, publisher: str, before: datetime) -> frozenset[str]:
+        """`publisher_packages` over this store."""
+        with self._lock:
+            return publisher_packages(self._db, publisher, before)
 
     def active_seeds(self, as_of: datetime) -> list[Seed]:
         """The seeds known by `as_of` and not retracted by then, oldest first."""

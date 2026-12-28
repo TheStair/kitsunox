@@ -467,6 +467,13 @@ def test_stage1_records_its_intel_and_stage4_copies_it(tmp_path: Path, registry:
     # Gate 1's `young` route (step 4 W22) read first releases from Stage 0's packuments.
     assert set(intel["young"]) == {"looked_up", "unknown"}
     assert intel["young"]["unknown"] == {}
+    # Gate 1's known routes (step 4 M1) had the same label set, the link store and no reports.
+    known = intel["known"]
+    assert known["labels"] == intel["known_bad"] and known["store_error"] is None
+    assert known["accounts"] is True and known["reported_packages"] == 0
+    assert set(known["routed"]) == {"labelled", "labelled-name", "labelled-account", "reported"}
+    # The wide read (decision 0043): nothing over 32 MiB in this feed.
+    assert intel["wide_reads"] == {"max_bytes": 137 * 1024 * 1024, "packages": {}}
     correlation = json.loads((run_dir / "correlate.json").read_bytes())
     assert correlation["intel"] == intel and correlation["known_bad"] == intel["known_bad"]
 

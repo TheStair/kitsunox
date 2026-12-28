@@ -11,8 +11,9 @@ gates are defined first and wired into the stages afterwards (shadow mode, then 
   score (`core.scoring.score`) of at least `GATE_SCORE`. Every gate passes a version with it.
 - **Gate 1** (Stage 1, after the intel rules): the bar, then Stage 1's own routes (decision
   0008; since step 4 W22 also `young`, an update of a package first released at most 7 days
-  before it), then an incomplete intel lookup, then a batch sibling (set when the
-  batches are formed). Anything else drops: `no-signal`, stratum `low` (a LOW finding) or
+  before it; since step 4 M1 the known routes, `labelled`, `labelled-name`, `labelled-account`
+  and `reported`, decision 0042), then an incomplete intel lookup, then a batch sibling (set
+  when the batches are formed). Anything else drops: `no-signal`, stratum `low` (a LOW finding) or
   `clean`.
 - **Gate 2** (Stage 2): the bar, then install code (any, changed or not: owner option B; a
   hook that is only a shell command counts, `install_code`),
@@ -108,6 +109,15 @@ GROWN_REASON: Final = "unpacked size grew"
 # Step 4 W22 (owner question 5, default on): an update of a package whose first release is at
 # most `triage.YOUNG_DAYS` days older than it (`triage.young_age`); its reason starts with this.
 YOUNG_REASON: Final = "young package"
+# Step 4 M1 (decision 0042): an update of a package OSV, our reports or its account already
+# speak against (`stages/known.KnownRoutes`), by the start of the reason, as gate-1 codes, in
+# the order Stage 1 tries them.
+KNOWN_ROUTES: Final[Mapping[str, str]] = {
+    "labelled package": "labelled",
+    "near a labelled name": "labelled-name",
+    "labelled account": "labelled-account",
+    "reported package": "reported",
+}
 
 # Every code, by gate and verb, with the strata it may carry (None: no stratum). The order of
 # a gate's pass codes is the order it tries them in.
@@ -121,6 +131,10 @@ CODES: Final[Mapping[tuple[Gate, Verb], Mapping[str, tuple[str | None, ...]]]] =
         "size-unknown": (None,),
         "small": (None,),
         "young": (None,),
+        "labelled": (None,),
+        "labelled-name": (None,),
+        "labelled-account": (None,),
+        "reported": (None,),
         "intel-incomplete": (None,),
         "batch-sibling": (None,),
     },
@@ -166,8 +180,10 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # v6; 9 (fix loop F8, 2026-12-24): `install_fingerprint` v7; 10 (review round 1 of the fix
 # loop, 2026-12-24): `install_fingerprint` v8; 11 (review round 2 of the fix loop,
 # 2026-12-24): `install_fingerprint` v9; 12 (review round 3 of the fix loop, 2026-12-24):
-# `install_fingerprint` v10.
-GATES_VERSION: Final = 12
+# `install_fingerprint` v10; 13 (step 4 M1, decision 0042): gate 1's `labelled`,
+# `labelled-name`, `labelled-account` and `reported` routes, and (decision 0043) gate 2's
+# `no-files:size-cap` exit only above 137 MiB for the packages Stage 1 marks for the wide read.
+GATES_VERSION: Final = 13
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10
@@ -270,6 +286,9 @@ def route_code(reason: str) -> str | None:
         return "grown"
     if reason.startswith(YOUNG_REASON):
         return "young"
+    for start, code in KNOWN_ROUTES.items():
+        if reason.startswith(f"{start}: "):
+            return code
     return ROUTES.get(reason)
 
 

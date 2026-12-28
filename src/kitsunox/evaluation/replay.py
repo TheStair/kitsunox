@@ -14,11 +14,14 @@ What it runs, on the one version, with the run's own inputs:
   the run's Stage 0 snapshot (`triage.recorded_first_releases`, gate 1's `young` route), its
   intel rules (`intel.with_intel`) with the label set Stage 1 used (`triage.json`, else
   `intel.run_labels`), the run's watchlist and the dependency records the run recorded
-  (`triage-snapshot.json`, `correlate-snapshot.json`), then gate 1 (`triage.gated`, with the
+  (`triage-snapshot.json`, `correlate-snapshot.json`), gate 1's known routes (step 4 M1,
+  `known.KnownRoutes`: the same label set, the reports of the runs of the 14 days before, and
+  the link store opened read-only, `links.open_read_only`), then gate 1 (`triage.gated`, with the
   deployment's audit salt when the data directory has one).
 - **Stages 2 and 3 whatever gate 1 decided** (`static_eval.analyse_sample`, the evaluation's
   one-version batch): the files as Stage 2 reads them (`static.ArtifactFiles`: its size caps
-  and partial reads), against the version's `change.previous` (`static.diff_base`).
+  and partial reads, the wide read when Stage 1 would mark the package, decision 0043),
+  against the version's `change.previous` (`static.diff_base`).
 - **Stage 4** (`correlate.correlate`, `review.CORRELATION_RULES`) over every stage's findings,
   and again over the stages the funnel reaches (`funnel_eval.decide_row`), with the same
   dependency records. No repository comparison, no git dependency and no follow-on pass: their
@@ -34,6 +37,7 @@ caches are temporary); `record_replay` keeps the result in the live directory's
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -67,9 +71,18 @@ from kitsunox.stages.correlate import CorrelationContext, SourceDependency, corr
 from kitsunox.stages.funnel import TEST_SALT, stage4_exit
 from kitsunox.stages.ingest import changes_file, iter_changes
 from kitsunox.stages.intel import NPM, TRIAGE_INFO, NpmDependencyLookup, run_labels, with_intel
+from kitsunox.stages.known import AccountPackages, KnownRoutes, reported_packages
+from kitsunox.stages.links import open_read_only, publisher_packages
 from kitsunox.stages.repo import RepoComparison
 from kitsunox.stages.review import CORRELATION_RULES
-from kitsunox.stages.static import ArtifactFiles, ContentCache, Tree, Unavailable, diff_base
+from kitsunox.stages.static import (
+    ArtifactFiles,
+    ContentCache,
+    Tree,
+    Unavailable,
+    diff_base,
+    wide_packages,
+)
 from kitsunox.stages.triage import gated, recorded_first_releases, triage
 from kitsunox.util.files import atomic_write
 from kitsunox.util.http import (
@@ -267,6 +280,22 @@ def _watchlist(data: DataDir, manifest: RunManifest) -> tuple[Watchlist | None, 
     return watchlist, ""
 
 
+def _accounts(data: DataDir, manifest: RunManifest) -> tuple[AccountPackages | None, str]:
+    """The link store's publishers, read-only (nothing is written beside it); none when it
+    can't be opened."""
+    if not data.links_db.exists():
+        return None, ""
+    try:
+        db = open_read_only(data.links_db)
+    except sqlite3.Error as exc:
+        return None, f"link store not readable ({type(exc).__name__}): no labelled-account route"
+
+    def lookup(account: str) -> frozenset[str]:
+        return publisher_packages(db, account, manifest.as_of)
+
+    return lookup, ""
+
+
 def replay_version(data: DataDir, run_id: str, name: str, version: str) -> ReplayRecord:
     """Full analysis of `name@version` from run `run_id`, offline (see the module docstring).
     Reads the data directory only. LookupError when the run or the version isn't there."""
@@ -278,6 +307,13 @@ def replay_version(data: DataDir, run_id: str, name: str, version: str) -> Repla
     change = find_change(run_dir, name, version)
     labels, labels_note = _labels(data, run_dir, manifest)
     watchlist, watchlist_note = _watchlist(data, manifest)
+    accounts, accounts_note = _accounts(data, manifest)
+    known = KnownRoutes(
+        manifest.as_of,
+        labels=labels,
+        reported=reported_packages(run_dir.parent, run_id, manifest),
+        accounts=accounts,
+    )
     snapshot = run_snapshot(run_dir)
     salt = _salt(data)
     fetcher = ReplayFetcher(data.blobs, snapshot)
@@ -287,11 +323,13 @@ def replay_version(data: DataDir, run_id: str, name: str, version: str) -> Repla
     with tempfile.TemporaryDirectory(prefix="kitsunox-replay-") as tmp:
         cache = ContentCache(Path(tmp) / "static.sqlite", STATIC_RULES)
         capabilities = CapabilityCache(Path(tmp) / "ast.sqlite")
+        first_release = recorded_first_releases(data.blobs, run_dir)
         try:
             candidate = triage(
                 change,
                 RuleContext(as_of=manifest.as_of),
-                first_release=recorded_first_releases(data.blobs, run_dir),
+                first_release=first_release,
+                known=known,
             )
             own = candidate.history[-1]
             intel_ctx = CorrelationContext(
@@ -302,7 +340,9 @@ def replay_version(data: DataDir, run_id: str, name: str, version: str) -> Repla
             )
             candidate = with_intel(candidate, intel_ctx, INTEL_RULES)
             (candidate,) = gated((candidate,), salt)
-            files = ArtifactFiles(NpmEcosystem(fetcher))
+            files = ArtifactFiles(
+                NpmEcosystem(fetcher), wide=wide_packages((candidate,), first_release)
+            )
             new = files(change.new)
             base: Tree | Unavailable = NO_BASE
             if change.previous is not None and not isinstance(new, Unavailable):
@@ -375,7 +415,7 @@ def replay_version(data: DataDir, run_id: str, name: str, version: str) -> Repla
             if change.previous is not None and change.previous.artifact is not None
             else None
         ),
-        notes=tuple(n for n in (labels_note, watchlist_note) if n),
+        notes=tuple(n for n in (labels_note, watchlist_note, accounts_note) if n),
         pipeline=pipeline_fingerprints(),
     )
 

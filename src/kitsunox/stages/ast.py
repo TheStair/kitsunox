@@ -87,7 +87,7 @@ from kitsunox.stages.funnel import (
     unchanged,
 )
 from kitsunox.stages.ingest import write_jsonl
-from kitsunox.stages.static import ArtifactFiles, Unavailable, partial_base
+from kitsunox.stages.static import ArtifactFiles, Unavailable, partial_base, recorded_wide
 from kitsunox.stages.triage import at_least
 from kitsunox.util.formats import program_format, program_roles
 from kitsunox.util.hashing import sha256_hex
@@ -1059,6 +1059,7 @@ class DataDirWorker:
     code_files: CodeFiles | None = None
     links: Callable[[], CollectingLinkSink[Any]] | None = None
     client: Callable[[], httpx.Client] | None = None
+    wide: frozenset[str] = frozenset()  # `static.recorded_wide` (decision 0043)
 
     def __call__(self) -> BatchWorker:
         data = DataDir(self.root)
@@ -1078,7 +1079,7 @@ class DataDirWorker:
 
         analyse = partial(
             analyse_batch,
-            trees=ArtifactFiles(self.factory(fetcher)),
+            trees=ArtifactFiles(self.factory(fetcher), wide=self.wide),
             cache=cache,
             rules=self.rules,
             install_entries=self.install_entries,
@@ -1134,6 +1135,7 @@ def record_ast(
             load_entries=load_entries,
             code_files=code_files,
             links=type(links) if links is not None else None,
+            wide=recorded_wide(data.run_dir(run_id)),
         )
         return ast_run_in_processes(data.run_dir(run_id), setup, processes, links=links)
     fetcher = HttpFetcher(
@@ -1147,7 +1149,7 @@ def record_ast(
     try:
         return ast_run(
             data.run_dir(run_id),
-            ArtifactFiles(factory(fetcher)),
+            ArtifactFiles(factory(fetcher), wide=recorded_wide(data.run_dir(run_id))),
             cache,
             rules,
             install_entries=install_entries,

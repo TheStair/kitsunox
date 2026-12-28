@@ -2,6 +2,52 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-28: M1, gate 1's known routes and the wide hookless read
+
+**Stage(s):** Stage 1 (gate 1), Stage 2/3 read limits. Decisions
+[0042](decisions/0042-known-routes.md) and [0043](decisions/0043-wide-hookless-reads.md).
+**Context:** of the 93 OSV-labelled live misses of 2026-12-17..27, 20 were never read (gate 1
+dropped them with no signal) and 8 were over the hookless 32 MiB cap
+(`notes/step4/live-misses-2026-12-27.md`, fixes 8 and 9).
+
+### Decisions
+- **Read, don't report.** Four gate-1 routes for an update no other route takes: `labelled`
+  (any OSV record of the package: also what `npm.known-malware.self` stops counting past its
+  90-day projection window), `labelled-name` (a scope kin to a labelled scope, same name),
+  `labelled-account` (the publisher published an all-versions-labelled package, from the link
+  store) and `reported` (we reported the package in the last 14 days). Making the self-known
+  rule report was rejected: it is excluded where OSV decides, and real packages compromised
+  once keep all-versions records for months.
+- **Wide read:** hookless versions up to 137 MiB (the smallest MiB holding `termtint@1.0.2`)
+  for new packages, packages first released at most 14 days before (the smallest day holding
+  `@disjukr/execute@0.2.7`) and known-route packages, marked by Stage 1 in `triage.json` so
+  Stages 2 and 3 read the same trees.
+
+### Challenges
+- **The link store is two days old.** The account route's live misses (`kurosaki-baileys`
+  1.0.10/1.2.0, `social-dl@2.4.8`) were published before it existed, so `funnel replay` can't
+  apply it; the routes were measured from the ledgers' publishers instead, and the shape is a
+  test fixture.
+  - **Resolution:** the store fills over 90 days; the replay opens it read-only (`immutable`,
+    nothing written next to the collector's file).
+- **Benign cost of a read route** is reports, not reads. 95 replays of route-read releases kept
+  on disk: 68 read, none reported. Not conclusive (upper bound ~23 a day); each route has its
+  own gate-1 code so the live evaluation can count them.
+
+### Evaluation snapshot
+- Replayed with this code: `@divineubg/divine@1.1.3` reported (was a gate-1 drop);
+  `ionic-insta-api-wrapper` 1.4.1/1.4.22 now read, stop at gate 3 (the rule gap, fix 1b,
+  remains); `@zervonexx/baileys@6.0.2` and `mayx-blog` now pass gate 1 (no tarball kept).
+- Reads: +527 versions a day (~0.9% of Stage 2), 46-50 labelled versions among 10 days of them.
+  Wide read: +371 versions and 26 GB declared a day (~9 GB downloaded, ~40 CPU minutes of
+  Stage 2, Stage 3 unmeasured).
+
+### Open questions / next steps
+- Not caught by any route: `terafactory`, `okki-go`, `@v12-engine/editor`,
+  `oh-my-gigabytes-win32-x64` (never reported, labelled or published by a labelled account
+  before their miss), and `social-dl@2.4.7` (an old package padded past 32 MiB).
+- Stage 4's repository comparison and follow-on lookups keep the 32 MiB hookless limit.
+
 ## 2026-12-27: Stage 3's worker answers through files
 
 **Stage(s):** Stage 3 (worker processes, decision 0041 addendum). Not deployed; off by default.
