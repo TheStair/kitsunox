@@ -2469,6 +2469,45 @@ def mask_printed_text(content: bytes, language: str) -> bytes | None:
     return bytes(out + content[position:])
 
 
+def mask_literals(content: bytes, language: str) -> bytes | None:
+    """`content` with the text of every string literal, the text of every template literal
+    (its `${...}` is code and kept, itself masked) and every comment replaced by one NUL byte
+    each; None if it doesn't parse without errors or is over `MAX_SOURCE_BYTES`. Two versions
+    with equal results run the same code but for the text of their literals (step 4 M2,
+    decision 0044: `mtsso-token-exchange@3.4.0`'s install beacon changed only the version in
+    its URL)."""
+    if len(content) > MAX_SOURCE_BYTES:
+        return None
+    parser, _ = _parser(language)
+    root = parsed(parser, content).root_node
+    if root.has_error:
+        return None
+    spans: list[tuple[int, int]] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "comment":
+            spans.append((node.start_byte, node.end_byte))
+        elif node.type == "string":
+            spans.append((node.start_byte + 1, max(node.start_byte + 1, node.end_byte - 1)))
+        elif node.type == "template_string":
+            start = node.start_byte + 1
+            for child in node.children:
+                if child.type == "template_substitution":
+                    spans.append((start, child.start_byte))
+                    stack.append(child)
+                    start = child.end_byte
+            spans.append((start, max(start, node.end_byte - 1)))
+        else:
+            stack.extend(node.children)
+    out = bytearray()
+    position = 0
+    for start, end in sorted(spans):
+        out += content[position:start] + b"\x00"
+        position = end
+    return bytes(out + content[position:])
+
+
 # Besides `PRINTING_CALLS`: the methods loggers and spinners print through (`log.warn(...)`,
 # `spinner.fail(...)`, `p.note(...)`), and the errors a message is thrown in. Never `write`:
 # a stream's `write` may write a file.

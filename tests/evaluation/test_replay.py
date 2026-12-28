@@ -16,9 +16,13 @@ from kitsunox.core.models import (
     ArtifactRef,
     Candidate,
     Change,
+    Evidence,
+    EvidenceKind,
+    Finding,
     PackageVersionRef,
     Popularity,
     PublishInfo,
+    Severity,
     StageDecision,
     VersionSnapshot,
 )
@@ -326,3 +330,67 @@ def test_a_dependency_record_no_longer_on_disk_is_not_evaluated(tmp_path: Path) 
     record = replay_version(data, RUN, "qd", "1.0.1")
     assert record.outcome == "not-reported" and record.files is None
     assert not any("dependency.missing" in r for r in record.rules), record.rules
+
+
+EARLIER = "20261029T200500Z-npm"
+
+
+def reported_base(data: DataDir, run_id: str, *, forwarded: bool = True) -> None:
+    """Run `run_id` (an hour before `RUN`) with `qd@1.0.0` as Stage 4 left it: reported (or
+    not) with a channel follow in `index.js`, carried by follow-ons on its own."""
+    run_dir = data.run_dir(run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if run_id != RUN:
+        manifest = run_manifest(run_id, as_of=REPORT_AS_OF - timedelta(hours=1))
+        (run_dir / "manifest.json").write_text(manifest.model_dump_json())
+    body = tarball(BENIGN, "1.0.0")
+    base = Candidate(
+        change=Change(new=snap("1.0.0", body).model_copy(update={"publish": PublishInfo(
+            published_at=REPORT_AS_OF - timedelta(hours=2))})),
+        findings=(
+            Finding(
+                rule_id="static.channel-follow",
+                rule_version=1,
+                severity=Severity.MEDIUM,
+                weight=3.0,
+                title="t",
+                explanation="e",
+                evidence=(Evidence(kind=EvidenceKind.FILE_SPAN, path="index.js"),),
+            ),
+        ),
+        history=(StageDecision(stage="correlate", forwarded=forwarded, reason="score 3"),),
+    )  # fmt: skip
+    path = run_dir / "correlate.jsonl"
+    existing = path.read_bytes() if path.exists() else b""
+    path.write_bytes(existing + base.model_dump_json().encode() + b"\n")
+
+
+def test_a_follow_on_of_a_reported_release_in_an_earlier_run_is_replayed(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+    write_run(data, BENIGN)  # 1.0.1 keeps 1.0.0's `index.js` byte for byte
+    reported_base(data, EARLIER)
+    before = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
+
+    record = replay_version(data, RUN, "qd", "1.0.1")
+
+    assert record.outcome == "reported" and record.cause == "gate-caused"
+    assert record.funnel_reported
+    assert any(r.startswith("correlate.follow-on@") for r in record.rules), record.rules
+    assert record.follow_on is not None
+    assert record.follow_on.startswith(f"follow-on of 1.0.0 (run {EARLIER}): carried index.js")
+    assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*")) == before
+
+
+def test_an_unreported_or_changed_previous_release_carries_nothing(tmp_path: Path) -> None:
+    data = DataDir(tmp_path)
+    write_run(data, BENIGN.replace(b"a + b", b"b + a"))
+    reported_base(data, EARLIER)
+    changed = replay_version(data, RUN, "qd", "1.0.1")
+    assert changed.outcome == "not-reported"
+    assert changed.follow_on == f"follow-on of 1.0.0 (run {EARLIER}): carried nothing"
+
+    other = DataDir(tmp_path / "other")
+    write_run(other, BENIGN)
+    reported_base(other, EARLIER, forwarded=False)
+    unreported = replay_version(other, RUN, "qd", "1.0.1")
+    assert unreported.outcome == "not-reported" and unreported.follow_on is None

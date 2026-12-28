@@ -2,6 +2,54 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-28: M2, follow-ons carry install code and non-registry sources (young packages)
+
+**Stage(s):** Stage 4 (follow-on pass), `funnel replay`. Decision
+[0044](decisions/0044-follow-on-install-code-and-sources.md).
+**Context:** 11 OSV-labelled live misses of 2026-12-17..27 (`void-lang` x5,
+`mtsso-token-exchange@3.4.0`, `@silonxx/velo-dep-test` x4; fix 3 of
+`notes/step4/live-misses-2026-12-27.md`), plus the 7 `supunfernando-baileys` releases, kept the
+payload of a release we had reported. Stages 1-3 judge changes, and the follow-on pass didn't
+carry install code or non-registry dependencies (round 6 U kept it narrow).
+
+### Decisions
+- **Carry install code (part I) and non-registry sources (part N)**: install-code findings
+  while the follow-on's hooks still run the same file, the same but for its literals
+  (`same_but_literals`, `lang.javascript.mask_literals`), so `mtsso`'s version-in-URL change
+  doesn't break the chain; a non-registry dependency while it comes from the same host and
+  account. Part N fixes `velo-dep-test` in Stage 4 rather than turning off Stage 1's continuity
+  downgrade, which can't know what was reported.
+- **Only in packages first released at most 2 days before (`FOLLOW_ON_YOUNG`)**: the task asked
+  for 7 days in every package. Measured over 9.85 live days, that adds 925 reported versions
+  (94 a day, 10 malicious). Young-only adds 101 (10.3 a day), with the same 10 malicious. 2 days
+  is the smallest whole day that holds `void-lang@1.0.8` (1.23 days); 1 day gives 71 and loses
+  two `void-lang` releases. The 7-day follow-on window still applies on top.
+- **Follow-on lookups read a hookless version up to 137 MiB**, as the `reported` route does
+  (`supunfernando-baileys@0.0.18`, 17.9 MB, was the only follow-on not evaluated for size in
+  220 runs; step 4's 32 MiB already holds it).
+- **`funnel replay` runs the follow-on pass**, so a fix like this one can be checked on the
+  missed release itself.
+
+### Challenges
+- **The first cost run ran out of memory** (`bases.py` was OOM-killed at 1.5 GB, and
+  `measure.py` reached 1.1 GB). **Resolution:** two passes over the ledgers, and slim manifests
+  with a 2-tree cache. **Why it worked:** the rerun finished under 1 GB.
+- **OSV labels came too late to narrow the carry**: `void-lang`, `velo-dep-test` and `mtsso`
+  were labelled hours after the follow-ons, so "carry only when labelled" catches nothing.
+
+### Evaluation snapshot
+- `funnel replay` with this code: `void-lang` 1.0.3-1.0.8 (x5), `mtsso-token-exchange@3.4.0` and
+  `@silonxx/velo-dep-test` 1.0.10-1.0.13 now come out reported (`correlate.follow-on@3`, score
+  3-4). `supunfernando-baileys` has no tarball on disk (no-files); a fixture holds its shape.
+- Benign cost: 91 extra versions in 9.85 days (9.2 a day) that look benign on their install
+  excerpts; no verdicts recorded. Each should join its reported parent's review item, so new
+  review items should stay near 0 (inferred from `reporting/items.py`, not measured).
+
+### Open questions / next steps
+- Established packages' follow-ons are still not carried for install code (a takeover of an
+  old package that publishes the same payload twice).
+- Owner: is about 9 benign follow-on reports a day, inside existing items, acceptable?
+
 ## 2026-12-28: M1, gate 1's known routes and the wide hookless read
 
 **Stage(s):** Stage 1 (gate 1), Stage 2/3 read limits. Decisions

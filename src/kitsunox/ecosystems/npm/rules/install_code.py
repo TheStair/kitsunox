@@ -17,7 +17,12 @@ from typing import Any, Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
-from kitsunox.ecosystems.npm.install import GYP_INLINE, loaded_files
+from kitsunox.ecosystems.npm.install import (
+    GYP_INLINE,
+    SCRIPT_SUFFIXES,
+    code_language,
+    loaded_files,
+)
 from kitsunox.ecosystems.npm.rules.install_persistence import code_text
 from kitsunox.ecosystems.npm.rules.install_shapes import (
     DELETES,
@@ -35,8 +40,10 @@ from kitsunox.lang.javascript import (
     Capability,
     in_text,
     language_for,
+    mask_literals,
     mask_printed_text,
 )
+from kitsunox.lang.shell import string_spans
 from kitsunox.rules.capabilities import evidence
 from kitsunox.rules.static import Obfuscated
 from kitsunox.stages.ast import CodeChange
@@ -718,6 +725,48 @@ def _adds_risky(change: CodeChange, path: str, old: bytes | None, new: bytes) ->
 
 def _lf(data: bytes) -> bytes:
     return data.replace(b"\r\n", b"\n")
+
+
+# The largest install file a follow-on compares with its literals masked (`same_but_literals`);
+# a larger one is the same code only byte for byte. Parsing is in Stage 4, per follow-on.
+LITERAL_COMPARE_BYTES: Final = 1 << 20
+
+
+def same_but_literals(path: str, old: bytes, new: bytes) -> bool:
+    """`new` runs the same code as `old` but for the text of its literals (step 4 M2, decision
+    0044, `correlate.ReleaseFollowOn`): equal once line endings are LF, or, for a source file
+    of at most `LITERAL_COMPARE_BYTES`, equal with every string literal, template text and
+    comment masked (`lang.javascript.mask_literals`, inline hook code as JavaScript) or, for a
+    shell, PowerShell or batch script, every quoted string's text (`lang.shell.string_spans`).
+    A binary file, or any other kind, only when its bytes are equal. `mtsso-token-exchange`
+    3.4.0 changed only the version in its install beacon's URL (`...&v=1.0.0` to `&v=3.4.0`):
+    the same code. A changed host is a changed literal too; a changed call, condition or
+    command outside a string is not."""
+    old, new = _lf(old), _lf(new)
+    if old == new:
+        return True
+    if max(len(old), len(new)) > LITERAL_COMPARE_BYTES:
+        return False
+    if read_as_binary(path, old) or read_as_binary(path, new):
+        return False
+    language = code_language(path)
+    if language is not None:
+        masked_old = mask_literals(old, language)
+        return masked_old is not None and masked_old == mask_literals(new, language)
+    if path.lower().endswith(SCRIPT_SUFFIXES):
+        return _script_masked(old, path) == _script_masked(new, path)
+    return False
+
+
+def _script_masked(data: bytes, path: str) -> str:
+    """A script's text with each quoted string's text (between its quotes) one NUL."""
+    text = data.decode("utf-8", "replace")
+    out: list[str] = []
+    position = 0
+    for start, end in string_spans(text, path):
+        out.append(text[position : start + 1] + "\x00")
+        position = max(start + 1, end)
+    return "".join(out) + text[position:]
 
 
 def _lines(data: bytes) -> list[str]:

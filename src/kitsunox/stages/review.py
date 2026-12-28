@@ -17,12 +17,19 @@ import httpx
 
 from kitsunox.core.models import Candidate, Severity
 from kitsunox.core.run import CORRELATE_SNAPSHOT, TRIAGE_SNAPSHOT, DataDir, RunManifest
+from kitsunox.ecosystems.npm.install import install_sources
 from kitsunox.ecosystems.npm.registry import NpmEcosystem
 from kitsunox.ecosystems.npm.repo import NpmLocator
 from kitsunox.ecosystems.npm.rules.correlate import INTEL_RULE_IDS, _dependency_name
 from kitsunox.ecosystems.npm.rules.correlate import RULES as NPM_CORRELATION_RULES
 from kitsunox.ecosystems.npm.rules.git_dependency import RULES as GIT_DEPENDENCY_RULES
-from kitsunox.ecosystems.npm.rules.metadata import is_registry_spec, runtime_dependencies, scripts
+from kitsunox.ecosystems.npm.rules.install_code import same_but_literals
+from kitsunox.ecosystems.npm.rules.metadata import (
+    dependency_source,
+    is_registry_spec,
+    runtime_dependencies,
+    scripts,
+)
 from kitsunox.ecosystems.npm.rules.obfuscation_only import RULES as OBFUSCATION_ONLY_RULES
 from kitsunox.evaluation.labels import LabelSet
 from kitsunox.githost.github import GitHub
@@ -59,7 +66,7 @@ from kitsunox.stages.repo import (
     with_history,
     with_trust,
 )
-from kitsunox.stages.static import ArtifactFiles, Unavailable
+from kitsunox.stages.static import WIDE_STREAM_MAX, ArtifactFiles, Unavailable
 from kitsunox.stages.triage import FirstRelease, at_least, recorded_first_releases
 from kitsunox.util.http import FetchError, FetchMode, HttpFetcher, Snapshot, TransientFetchError
 
@@ -191,13 +198,45 @@ def declared_dependency(manifest: Mapping[str, object], path: str) -> object:
     return _dependency_name(key, spec)
 
 
-def follow_on_lookup(fetcher: HttpFetcher) -> ReleaseFollowOn:
+def dependency_account(manifest: Mapping[str, object], path: str) -> object:
+    """Where a `package.json:dependencies.<key>` evidence path's dependency is fetched from
+    outside the registry: the (host, account) of its spec (`dependency_source`: a URL's host
+    and first path segment, a git repository's host and owner), as the continuity downgrade of
+    `npm.dependency.non-registry` compares them (`trusted_move`); `ABSENT` when the key is gone,
+    a registry spec or no such source. Any other path: `manifest_field`. A follow-on carries
+    `correlate.FOLLOW_ON_SOURCE` evidence while this is unchanged (step 4 M2, decision 0044:
+    `@silonxx/velo-dep-test@1.0.10` took `s82sym` from `cdn.static-img.workers.dev/t/`, as
+    reported 1.0.9 did, only the tarball's name changed)."""
+    field, _, key = path.removeprefix("package.json:").partition(".")
+    if field != "dependencies" or not key:
+        return manifest_field(manifest, path)
+    spec = runtime_dependencies(manifest).get(key)
+    if spec is None or is_registry_spec(spec):
+        return ABSENT
+    source = dependency_source(spec)
+    return ABSENT if source is None else (source.host, source.owner)
+
+
+def follow_on_lookup(
+    fetcher: HttpFetcher, first_release: FirstRelease | None = None
+) -> ReleaseFollowOn:
     """Follow-on checks for npm (`correlate_run`'s follow-on pass): release files through the
-    run's fetcher, under Stage 2's size limits (recorded in `correlate-snapshot.json`, so a
-    replay reads the same bytes; Stage 2 fetched most of them already), `manifest_field`, and
-    `declared_dependency` for a missing dependency."""
+    run's fetcher, under Stage 2's size limits but with a hookless version read partially up to
+    `WIDE_STREAM_MAX`, as Stage 2 reads a package we reported (decision 0044; recorded in
+    `correlate-snapshot.json`, so a replay reads the same bytes; Stage 2 fetched most of them
+    already), `manifest_field`, `declared_dependency` for a missing dependency,
+    `dependency_account` for one from outside the registry, what the install hooks run
+    (`install_sources`), compared but for their literals (`same_but_literals`), and the
+    packages' first releases (`first_release`, the run's packuments) for what only a young
+    package's follow-on carries (`correlate.FOLLOW_ON_YOUNG_ONLY`)."""
     return ReleaseFollowOn(
-        ArtifactFiles(NpmEcosystem(fetcher)), manifest_field, declared=declared_dependency
+        ArtifactFiles(NpmEcosystem(fetcher), hookless_max_bytes=WIDE_STREAM_MAX),
+        manifest_field,
+        declared=declared_dependency,
+        source=dependency_account,
+        install=install_sources,
+        same_code=same_but_literals,
+        first_release=first_release,
     )
 
 
@@ -365,6 +404,7 @@ def run_correlate_stage(
             earlier=Snapshot.load(earlier) if earlier.exists() else None,
         ),
     )
+    first_releases = recorded_first_releases(data.blobs, run_dir)
     try:
         with compare_pool() as pool:  # archives are extracted in worker processes
             candidates = correlate_run(
@@ -373,7 +413,7 @@ def run_correlate_stage(
                 CORRELATION_RULES,
                 repo=repo_lookup(fetcher, pool=pool, token=github_token),
                 workers=workers,
-                follow_on=follow_on_lookup(fetcher),
+                follow_on=follow_on_lookup(fetcher, first_releases),
                 history=follow_on_history(data, run_id, manifest, reuse=seed is not None),
                 sources=NpmGitDependencyLookup(fetcher, pool=pool),
                 intel=intel,
@@ -384,7 +424,7 @@ def run_correlate_stage(
                 timings=timings,
                 campaign=StoreCampaign(
                     data,
-                    recorded_first_releases(data.blobs, run_dir),
+                    first_releases,
                     lambda: run_labels(data, manifest),
                 ),
             )

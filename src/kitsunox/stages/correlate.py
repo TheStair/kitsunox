@@ -165,8 +165,13 @@ STAGE_ID: Final = "correlate"
 # (`correlate_run(campaign=...)`): a version the link store ties to a seed (a release in another
 # package we confirmed malicious) is correlated again with the links (`ctx.campaign`, the
 # `campaign.*` rules), and `correlate.json` counts the pass under `campaign`.
+# 33 (step 4 M2, decision 0044): follow-ons carry the install code that reported a release while
+# its hooks still run it, unchanged or changed only in literals (`FOLLOW_ON_INSTALL`), and a
+# non-registry dependency that reported it while it comes from the same source
+# (`FOLLOW_ON_SOURCE`), both only in a package first released at most `FOLLOW_ON_YOUNG` before
+# the follow-on; npm reads a hookless follow-on up to `WIDE_STREAM_MAX`.
 # Output without the field is 1.
-STAGE_VERSION: Final = 32
+STAGE_VERSION: Final = 33
 CORRELATE_INFO: Final = "correlate.json"
 # Repository (and dependency) lookups that failed on the network are tried again after the
 # first pass, at most this many times, and only while a pass still recovers some (decision 0010
@@ -810,6 +815,25 @@ FOLLOW_ON: Final = "correlate.follow-on"
 #   campaign's `tailwind-kinetix` 2.0.9 and 2.0.10 (MAL-2026-19078) kept 2.0.8's missing payload
 #   `@unipswap/postcss-animate-units` (bumped from `^1.0.4` to `^1.0.5`), which isn't "added",
 #   so no later run looked it up.
+# - I (step 4 M2, decision 0044): install code that reported the release (`FOLLOW_ON_INSTALL`,
+#   MEDIUM or above: what `npm install` runs reaches the network or runs processes, its change
+#   touches what an attack needs, it loads, sends, hides or downloads), carried while the
+#   follow-on's install code still runs that file (`ReleaseFollowOn.install`), unchanged or
+#   changed only in its literals (`ReleaseFollowOn.same_code`). Option B (decision 0030) passes
+#   unchanged install code, so `void-lang` 1.0.3-1.0.8 (the same postinstall as reported 1.0.2,
+#   byte for byte) and `mtsso-token-exchange@3.4.0` (1.0.0's beacon, only the version in its URL
+#   changed) showed nothing.
+# - N (same decision): a dependency from outside the registry that reported the release
+#   (`FOLLOW_ON_SOURCE`, MEDIUM or above), carried while the follow-on still takes it from the
+#   same account or host (`ReleaseFollowOn.source`, whatever reference): the continuity
+#   downgrade of `npm.dependency.non-registry` (v5, `trusted_move`) vouches for a source because
+#   the previous release used it, and that release was reported for it.
+#   `@silonxx/velo-dep-test` 1.0.10-1.0.13 kept 1.0.9's `cdn.static-img.workers.dev/t/...`.
+# Both only in a young package: first released at most `FOLLOW_ON_YOUNG` before the follow-on
+# (`ReleaseFollowOn.first_release`, the run's packuments). Carried in every package, I and N would
+# have reported 925 more versions in the 10 live days of 2026-12-17..27, 10 of them malicious
+# (the misses above): benign packages reported once for their install code publish often. In
+# packages at most 2 days old, 101, the same 10 malicious (decision 0044).
 FOLLOW_ON_ALONE: Final = frozenset(
     {
         "static.known-signature",
@@ -825,6 +849,22 @@ FOLLOW_ON_ALONE: Final = frozenset(
 # Rules whose manifest evidence a follow-on carries while the field still installs the same thing
 # (`ReleaseFollowOn.declared`), not only while its value is unchanged.
 DECLARED_ONLY: Final = frozenset({"npm.dependency.missing"})
+FOLLOW_ON_INSTALL: Final = frozenset(
+    {
+        "npm.install-script-code",
+        "npm.install-script-changed",
+        "npm.install-script-loader",
+        "npm.install-script-exfil",
+        "npm.install-script-obfuscated",
+        "npm.install-download",
+    }
+)
+FOLLOW_ON_SOURCE: Final = frozenset({"npm.dependency.non-registry"})
+# Evidence carried only in a package first released at most `FOLLOW_ON_YOUNG` before the
+# follow-on: the smallest whole day that holds `void-lang@1.0.8` (1.24 days after the package's
+# first release, 2026-12-20 07:00Z).
+FOLLOW_ON_YOUNG_ONLY: Final = FOLLOW_ON_INSTALL | FOLLOW_ON_SOURCE
+FOLLOW_ON_YOUNG: Final = timedelta(days=2)
 FOLLOW_ON_DESTINATION: Final = frozenset({"static.hardcoded-ip", "static.exfil-endpoint"})
 FOLLOW_ON_COMPANION: Final = frozenset(
     {
@@ -867,11 +907,13 @@ def payload_evidence(
     alone: frozenset[str] = FOLLOW_ON_ALONE,
     destinations: frozenset[str] = FOLLOW_ON_DESTINATION,
     companions: frozenset[str] = FOLLOW_ON_COMPANION,
+    install: frozenset[str] = FOLLOW_ON_INSTALL,
+    sources: frozenset[str] = FOLLOW_ON_SOURCE,
 ) -> list[CarriedEvidence]:
     """The evidence of `findings` (a reported release's) that a follow-on carries: each file or
-    manifest field of a severe finding of `alone`, and each file of a severe finding of
-    `destinations` that a finding of `companions` (LOW or above) of the same release also
-    names."""
+    manifest field of a severe finding of `alone` or `install`, each manifest field of a severe
+    finding of `sources`, and each file of a severe finding of `destinations` that a finding of
+    `companions` (LOW or above) of the same release also names."""
     paired = {
         e.path
         for f in findings
@@ -886,8 +928,15 @@ def payload_evidence(
         for e in f.evidence:
             if not _carried_kind(e):
                 continue
-            if f.rule_id in alone or (
-                f.rule_id in destinations and e.kind is EvidenceKind.FILE_SPAN and e.path in paired
+            if (
+                f.rule_id in alone
+                or f.rule_id in install
+                or (f.rule_id in sources and e.kind is EvidenceKind.MANIFEST_FIELD)
+                or (
+                    f.rule_id in destinations
+                    and e.kind is EvidenceKind.FILE_SPAN
+                    and e.path in paired
+                )
             ):
                 items.append(CarriedEvidence(rule_id=f.rule_id, severity=f.severity, evidence=e))
     return items
@@ -930,6 +979,10 @@ def reported_release(
 ABSENT: Final = object()
 ManifestField = Callable[[Mapping[str, object], str], object]
 ReleaseFiles = Callable[[VersionSnapshot], "Mapping[str, bytes] | FilesUnavailable"]
+# What a release's install hooks run, from its files (path -> the code; npm: `install_sources`).
+InstallFiles = Callable[[Mapping[str, bytes]], Mapping[str, bytes]]
+# Whether two versions of a file (path, old, new) run the same code but for their literals.
+SameCode = Callable[[str, bytes, bytes], bool]
 
 
 class FilesUnavailable(Protocol):
@@ -949,7 +1002,15 @@ class ReleaseFollowOn:
     ecosystem's own format). A file is still there when the later release has the same bytes at
     the same path; a manifest field when it has the same value, except that evidence of a
     `DECLARED_ONLY` rule is compared with `declared` instead (what the field installs, e.g. the
-    dependency's name whatever range is asked), when the ecosystem gives one."""
+    dependency's name whatever range is asked), and one of a `FOLLOW_ON_SOURCE` rule with
+    `source` (where outside the registry it is fetched from), when the ecosystem gives them.
+
+    A file of a `FOLLOW_ON_INSTALL` finding is still there when the later release's install
+    hooks still run it (`install`, the ecosystem's reading of what they run; a file the old
+    release's hooks ran too) and it is the same code: the same bytes, or the same but for its
+    literals (`same_code`). Without `install`, such a file is compared like any other.
+    Evidence of a `FOLLOW_ON_YOUNG_ONLY` rule is carried only when the later release's package
+    was first released at most `young` before it (`first_release`; never without one)."""
 
     def __init__(
         self,
@@ -958,36 +1019,70 @@ class ReleaseFollowOn:
         *,
         window: timedelta = FOLLOW_ON_WINDOW,
         declared: ManifestField | None = None,
+        source: ManifestField | None = None,
+        install: InstallFiles | None = None,
+        same_code: SameCode | None = None,
+        first_release: Callable[[str], datetime | None] | None = None,
+        young: timedelta = FOLLOW_ON_YOUNG,
     ) -> None:
         self.files = files
         self.field = field
         self.window = window
         self.declared = declared
+        self.source = source
+        self.install = install
+        self.same_code = same_code
+        self.first_release = first_release
+        self.young = young
 
     def __call__(self, earlier: ReportedRelease, candidate: Candidate) -> FollowOn | None:
         new = candidate.change.new
         before, after = earlier.release.publish.published_at, new.publish.published_at
         if before is None or after is None or not timedelta(0) <= after - before <= self.window:
             return None
+        evidence = earlier.evidence
+        if any(i.rule_id in FOLLOW_ON_YOUNG_ONLY for i in evidence):
+            first = self.first_release(new.ref.name) if self.first_release else None
+            if first is None or after - first > self.young:
+                # Not a young package: its files aren't read for evidence it can't carry.
+                evidence = tuple(i for i in evidence if i.rule_id not in FOLLOW_ON_YOUNG_ONLY)
         trees: tuple[Mapping[str, bytes], Mapping[str, bytes]] | None = None
         unavailable: FilesUnavailable | None = None
-        if any(i.evidence.kind is EvidenceKind.FILE_SPAN for i in earlier.evidence):
+        if any(i.evidence.kind is EvidenceKind.FILE_SPAN for i in evidence):
             old, now = self.files(earlier.release), self.files(new)
             if isinstance(old, Mapping) and isinstance(now, Mapping):
                 trees = (old, now)
             else:
                 unavailable = old if not isinstance(old, Mapping) else now  # type: ignore[assignment]
+        runs: tuple[Mapping[str, bytes], Mapping[str, bytes]] | None = None
         carried = []
-        for item in earlier.evidence:
+        for item in evidence:
             path = item.evidence.path or ""
             if item.evidence.kind is EvidenceKind.MANIFEST_FIELD:
                 field = self.field
                 if self.declared is not None and item.rule_id in DECLARED_ONLY:
                     field = self.declared
+                elif self.source is not None and item.rule_id in FOLLOW_ON_SOURCE:
+                    field = self.source
                 value = field(earlier.release.manifest, path)
                 if value is not ABSENT and value == field(new.manifest, path):
                     carried.append(item)
-            elif trees is not None and path in trees[0] and trees[1].get(path) == trees[0][path]:
+            elif trees is None:
+                continue
+            elif item.rule_id in FOLLOW_ON_INSTALL and self.install is not None:
+                if runs is None:
+                    runs = (self.install(trees[0]), self.install(trees[1]))
+                old_code, new_code = runs[0].get(path, trees[0].get(path)), runs[1].get(path)
+                if (
+                    old_code is not None
+                    and new_code is not None
+                    and (
+                        new_code == old_code
+                        or (self.same_code is not None and self.same_code(path, old_code, new_code))
+                    )
+                ):
+                    carried.append(item)
+            elif path in trees[0] and trees[1].get(path) == trees[0][path]:
                 carried.append(item)
         return FollowOn(
             previous=earlier.release.ref.version,

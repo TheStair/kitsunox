@@ -44,7 +44,9 @@ for a version read whole, `partial_base`). Stage 1 writes the marked packages to
 (`recorded_wide`) so both read the same trees; `funnel replay` marks the one version itself.
 Stage 4's repository comparison and follow-on lookups keep the 32 MiB limit: such a version is
 not compared with its repository (a partial read with omitted files isn't anyway), and a
-follow-on of it says its files were unavailable, as before.
+follow-on of it says its files were unavailable, as before. (Since decision 0044, npm's
+follow-on lookups read a hookless version up to `WIDE_STREAM_MAX` too: a follow-on's package
+was reported within 7 days, which the `reported` route reads wide.)
 
 `social-dl@2.4.7` is not covered: an 18-month-old package routed only by growth. Covering it
 would mean raising the cap for every hookless version (2,795 versions and 188 GB declared a

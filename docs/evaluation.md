@@ -405,7 +405,10 @@ that had it, capture → npm takedown (n, median, p75, max hours).
   decision 0024 addendum), then Stage 4 over every stage's findings and over the stages the
   funnel reaches (`funnel_eval.decide_row`). The network is disabled: a request the run never
   recorded, or a blob no longer on disk, makes the files unavailable. There is no repository
-  comparison, git dependency or follow-on pass (their inputs are not kept). It writes nothing to
+  comparison or git dependency (their inputs are not kept). Since step 4 M2 (decision 0044) a
+  version full analysis doesn't report gets the follow-on pass: its previous release as Stage
+  4 left it (this run's or a run of the 7 days before), with this code's carry policy, a chain
+  replayed up to 8 releases back; `ReplayRecord.follow_on` says what was carried. It writes nothing to
   the data directory (Stages 2 and 3's caches are temporary); with `--record` (the default) it
   keeps a `ReplayRecord` in `LIVE/replays.jsonl` (one per run and version, the newest replay
   wins): the outcome (`reported`, `not-reported`, `no-files`), the cause it settles, the run's

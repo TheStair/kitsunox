@@ -24,8 +24,18 @@ What it runs, on the one version, with the run's own inputs:
   against the version's `change.previous` (`static.diff_base`).
 - **Stage 4** (`correlate.correlate`, `review.CORRELATION_RULES`) over every stage's findings,
   and again over the stages the funnel reaches (`funnel_eval.decide_row`), with the same
-  dependency records. No repository comparison, no git dependency and no follow-on pass: their
-  data is not kept (archives live a day) and no report has rested on a repository rule alone.
+  dependency records. No repository comparison and no git dependency: their data is not kept
+  (archives live a day) and no report has rested on a repository rule alone.
+- **The follow-on pass** (step 4 M2, decision 0044), when full analysis doesn't report the
+  version: its previous release as Stage 4 left it (`correlate.jsonl` of this run, else of the
+  latest run before it, within `FOLLOW_ON_WINDOW`; `correlated_release`), made a reported
+  release with this code's carry policy (`reported_release`). A previous release that was not
+  reported, or was reported only as a follow-on, is first replayed as a follow-on of its own
+  previous release, up to `FOLLOW_ON_DEPTH` releases back, so a chain is carried as the
+  follow-on pass carries it. The check is npm's (`review.follow_on_lookup`) over both runs'
+  recorded requests; a carried release is decided again with `correlate.follow-on`
+  (`with_follow_on`: the earlier stages' and Stage 4's other findings as recorded, not re-run).
+  Enforce's follow-on pass reads every line, so such a report counts for the funnel too.
 
 A request the run never recorded, or a blob no longer on disk, is never fetched: the files are
 then unavailable (`no-files`). Nothing is written to the data directory (the Stage 2 and 3
@@ -40,6 +50,7 @@ import json
 import sqlite3
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal, override
 
@@ -65,16 +76,28 @@ from kitsunox.evaluation.funnel_eval import SampleRow, decide_row, with_ledger
 from kitsunox.evaluation.labels import LabelSet, label_store
 from kitsunox.evaluation.ledger import Exit, pipeline_fingerprints
 from kitsunox.evaluation.static_eval import NO_BASE, analyse_sample
+from kitsunox.rules.follow_on import FollowOnRelease
 from kitsunox.rules.static import RULES as STATIC_RULES
 from kitsunox.stages.ast import CapabilityCache
-from kitsunox.stages.correlate import CorrelationContext, SourceDependency, correlate
+from kitsunox.stages.correlate import (
+    FOLLOW_ON,
+    FOLLOW_ON_WINDOW,
+    CorrelationContext,
+    FollowOn,
+    ReportedRelease,
+    SourceDependency,
+    correlate,
+    decide,
+    explained,
+    reported_release,
+)
 from kitsunox.stages.funnel import TEST_SALT, stage4_exit
 from kitsunox.stages.ingest import changes_file, iter_changes
 from kitsunox.stages.intel import NPM, TRIAGE_INFO, NpmDependencyLookup, run_labels, with_intel
 from kitsunox.stages.known import AccountPackages, KnownRoutes, reported_packages
 from kitsunox.stages.links import open_read_only, publisher_packages
 from kitsunox.stages.repo import RepoComparison
-from kitsunox.stages.review import CORRELATION_RULES
+from kitsunox.stages.review import CORRELATION_RULES, follow_on_lookup
 from kitsunox.stages.static import (
     ArtifactFiles,
     ContentCache,
@@ -136,6 +159,12 @@ class ReplayRecord(Persisted):
     tarball: str | None = Field(default=None, description="SHA-256 of the tarball read.")
     base_tarball: str | None = Field(default=None, description="The diff base's.")
     notes: tuple[str, ...] = Field(default=(), description="Inputs that were not available.")
+    follow_on: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The replayed follow-on check against the reported previous release "
+        "(decision 0044): what it carried, or why it could not be checked; None: none made.",
+    )
     pipeline: dict[str, str] = Field(description="The rule-set fingerprints of this code.")
     written_by: str = __version__
 
@@ -380,12 +409,21 @@ def replay_version(data: DataDir, run_id: str, name: str, version: str) -> Repla
             cache.close()
             capabilities.close()
             fetcher.close()
-    full = with_ledger(row, decided.full)
+    candidate_full = decided.full
+    follow: FollowOn | None = None
+    if not decided.full_reported and change.previous is not None:
+        follow, candidate_full = replay_follow_on(data, run_dir, manifest.as_of, candidate_full)
+    carried_report = candidate_full is not decided.full and candidate_full.history[-1].forwarded
+    full = with_ledger(row, candidate_full)
     tarballs = _tarballs(snapshot)
     gate2 = row.gate2
     missing = isinstance(new, Unavailable)
     outcome: ReplayOutcome = (
-        "reported" if decided.full_reported else "no-files" if missing else "not-reported"
+        "reported"
+        if decided.full_reported or carried_report
+        else "no-files"
+        if missing
+        else "not-reported"
     )
     live = live_candidate(run_dir, name, version)
     decision = (
@@ -406,7 +444,7 @@ def replay_version(data: DataDir, run_id: str, name: str, version: str) -> Repla
         exit=full.exit,
         exit_code=full.exit_code,
         entered=full.entered,
-        funnel_reported=decided.funnel_reported,
+        funnel_reported=decided.funnel_reported or carried_report,
         files=new.reason if isinstance(new, Unavailable) else None,
         no_base=gate2.no_base if gate2 is not None else None,
         tarball=tarballs.get(change.new.artifact.url) if change.new.artifact else None,
@@ -416,8 +454,118 @@ def replay_version(data: DataDir, run_id: str, name: str, version: str) -> Repla
             else None
         ),
         notes=tuple(n for n in (labels_note, watchlist_note, accounts_note) if n),
+        follow_on=_follow_note(follow),
         pipeline=pipeline_fingerprints(),
     )
+
+
+# How many releases back a replayed follow-on chain is followed (`earlier_release`).
+FOLLOW_ON_DEPTH: Final = 8
+
+
+def correlated_release(
+    runs: Path, run_id: str, as_of: datetime, name: str, version: str
+) -> tuple[Path, RunManifest, Candidate] | None:
+    """`name@version` as Stage 4 left it: in run `run_id`, else in the latest earlier run
+    (by run id) whose `as_of` is at most `FOLLOW_ON_WINDOW` before `as_of`; None if none has
+    it. Each run's `correlate.jsonl` is streamed (`live_candidate`)."""
+    for run_dir in sorted((d for d in runs.iterdir() if d.name <= run_id), reverse=True):
+        path = run_dir / "manifest.json"
+        if not path.exists():
+            continue
+        try:
+            seen = RunManifest.load_json(path.read_bytes())
+        except OSError, ValueError:
+            continue
+        if seen.as_of < as_of - FOLLOW_ON_WINDOW:
+            break
+        candidate = live_candidate(run_dir, name, version)
+        if candidate is not None and candidate.history:
+            return run_dir, seen, candidate
+    return None
+
+
+def with_follow_on(candidate: Candidate, follow: FollowOn, as_of: datetime) -> Candidate:
+    """`candidate` (as Stage 4 left it) decided again with `correlate.follow-on` over `follow`,
+    as the follow-on pass decides it: its findings as recorded (an earlier follow-on finding
+    dropped), the rule's finding added, `explained`, `decide`. Stage 4's other rules are not
+    run again."""
+    findings = tuple(f for f in candidate.findings if f.rule_id != FOLLOW_ON)
+    base = candidate.model_copy(update={"findings": findings, "history": candidate.history[:-1]})
+    found = FollowOnRelease().evaluate_candidate(
+        base, CorrelationContext(as_of=as_of, follow_on=follow)
+    )
+    findings = explained((*findings, *found))
+    decision = decide(findings)
+    if decision.forwarded:
+        decision = decision.model_copy(update={"entered": "follow-on", "via": "follow-on"})
+    return base.model_copy(update={"findings": findings, "history": (*base.history, decision)})
+
+
+def earlier_release(
+    data: DataDir, run_dir: Path, as_of: datetime, name: str, version: str, depth: int
+) -> ReportedRelease | None:
+    """The reported release `name@version` a follow-on in run `run_dir` is checked against,
+    with this code's carry policy (`reported_release`), or None when it isn't reported. One
+    Stage 4 reported on its own findings is taken as it is; one it reported as a follow-on, or
+    didn't report, is first replayed as a follow-on of its own previous release
+    (`replay_follow_on`), while `depth` allows."""
+    found = correlated_release(run_dir.parent, run_dir.name, as_of, name, version)
+    if found is None:
+        return None
+    base_dir, base_manifest, candidate = found
+    follow = None
+    rests_on_follow = any(f.rule_id == FOLLOW_ON and f.weight > 0 for f in candidate.findings)
+    replayed = not candidate.history[-1].forwarded or rests_on_follow
+    if depth > 0 and candidate.change.previous is not None and replayed:
+        follow, candidate = replay_follow_on(
+            data, base_dir, base_manifest.as_of, candidate, depth - 1
+        )
+    release = reported_release(candidate, follow)
+    return None if release is None else release.model_copy(update={"run_id": base_dir.name})
+
+
+def replay_follow_on(
+    data: DataDir,
+    run_dir: Path,
+    as_of: datetime,
+    candidate: Candidate,
+    depth: int = FOLLOW_ON_DEPTH,
+) -> tuple[FollowOn | None, Candidate]:
+    """The follow-on check of `candidate` (run `run_dir`, correlated) against its previous
+    release (`earlier_release`), offline: npm's lookup (`review.follow_on_lookup`) over both
+    runs' recorded requests. Returns the check (None when the previous release isn't a
+    reported one, or is too long before) and the candidate, decided again (`with_follow_on`)
+    when something was carried or couldn't be checked."""
+    previous = candidate.change.previous
+    if previous is None:
+        return None, candidate
+    name = candidate.change.new.ref.name
+    earlier = earlier_release(data, run_dir, as_of, name, previous.ref.version, depth)
+    if earlier is None:
+        return None, candidate
+    snapshot = run_snapshot(run_dir)
+    if earlier.run_id is not None and earlier.run_id != run_dir.name:
+        for key, entry in run_snapshot(data.run_dir(earlier.run_id)).entries.items():
+            snapshot.entries.setdefault(key, entry)
+    fetcher = ReplayFetcher(data.blobs, snapshot)
+    try:
+        lookup = follow_on_lookup(fetcher, recorded_first_releases(data.blobs, run_dir))
+        follow = lookup(earlier, candidate)
+    finally:
+        fetcher.close()
+    if follow is None or (not follow.carried and follow.unavailable is None):
+        return follow, candidate
+    return follow, with_follow_on(candidate, follow, as_of)
+
+
+def _follow_note(follow: FollowOn | None) -> str | None:
+    if follow is None:
+        return None
+    by = f" (run {follow.previous_run})" if follow.previous_run else ""
+    carried = ", ".join(f"{i.evidence.path} ({i.rule_id})" for i in follow.carried) or "nothing"
+    note = f"follow-on of {follow.previous}{by}: carried {carried}"
+    return note + (f"; not all checked: {follow.unavailable}" if follow.unavailable else "")
 
 
 def _tarballs(snapshot: Snapshot) -> dict[str, str]:
