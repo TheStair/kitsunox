@@ -1,18 +1,22 @@
 import gzip
 import io
 import tarfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from conftest import TarEntry, make_tar_gz
 from kitsunox.util.archive import (
+    PARTIAL_LIMITS,
     ArchiveError,
     ArchiveLimitError,
     ExtractLimits,
+    KeepPolicy,
     extract_tar_gz,
     extract_zip,
     safe_relative_path,
+    stream_tar_gz,
 )
 
 
@@ -250,3 +254,38 @@ def test_an_unsafe_invalid_utf8_name_is_skipped_encodable() -> None:
     data = make_tar_gz([TarEntry("/etc/\udcff", b"x")])
     tree = extract_tar_gz(data)
     assert [s.path for s in tree.skipped] == ["/etc/<U+DCFF>"]
+
+
+def _sparse(name: str, size: int) -> bytes:
+    """A tar holding one GNU sparse file of `size` bytes, 512 of them stored."""
+
+    def number(value: int) -> bytes:
+        return b"\x80" + value.to_bytes(11, "big") if value >= 8**11 else b"%011o\0" % value
+
+    header = bytearray(512)
+    fields = {0: name.encode(), 100: b"0000644\0", 124: number(512), 136: number(0), 156: b"S",
+              257: b"ustar  \0", 386: number(0), 398: number(512), 483: number(size),
+              148: b" " * 8}  # fmt: skip
+    for at, value in fields.items():
+        header[at : at + len(value)] = value
+    header[148:156] = b"%06o\0 " % sum(header)
+    return bytes(header) + b"x = 1;  " * 64
+
+
+def test_the_holes_of_sparse_files_count_against_the_limits() -> None:
+    """The sizes sparse entries declare never come out of gzip: a few hundred bytes of archive
+    held a reader for as long as they said."""
+    policy = KeepPolicy(1, 1000, 1000, lambda path, head: True, lambda path, head: 0)
+    limits = replace(PARTIAL_LIMITS, max_total_bytes=100_000)
+    one = gzip.compress(_sparse("package/a.js", 60_000) + bytes(1024))
+    (omitted,) = stream_tar_gz([one], policy, strip_components=1, limits=limits).omitted
+    assert omitted.size == 60_000
+    two = _sparse("package/a.js", 60_000) + _sparse("package/b.js", 60_000)
+    huge = _sparse("package/a.js", 1 << 60)
+    for tar in (two, huge):
+        data = gzip.compress(tar + bytes(1024))
+        with pytest.raises(ArchiveLimitError, match="declared") as raised:
+            stream_tar_gz([data], policy, strip_components=1, limits=limits)
+        assert raised.value.limit == "total"
+    with pytest.raises(ArchiveLimitError, match="declared"):
+        extract_tar_gz(gzip.compress(two + bytes(1024)), limits=limits)

@@ -18,8 +18,9 @@ from kitsunox.core.models import Severity
 from kitsunox.core.rules import FileMatch
 from kitsunox.rules.encoded import PLACED_NOTE, RUN_VOLUME, EncodedBlob, survey
 from kitsunox.rules.static import RULES
-from kitsunox.stages.static import MAX_FILE_BYTES, _encoded_by_path, _run_end, analyse
+from kitsunox.stages.static import MAX_FILE_BYTES, _encoded_by_path, analyse
 from kitsunox.util.encoded import MIN_ARRAY, PEM_MIME, segments
+from kitsunox.util.excerpt import run_end
 
 RULE = EncodedBlob()
 COMMANDS = (
@@ -166,8 +167,8 @@ def test_plain_decoys_before_an_image_named_payload() -> None:
 
 def test_the_tail_excerpt_skips_a_run_it_starts_in() -> None:
     content = b"x = 1;\n" + b"QUJD" * 100 + b'";\nmodule.exports = x;\n'
-    assert _run_end(content, 20) == content.index(b'";')
-    assert _run_end(content, 3) == 3  # not in a run
+    assert run_end(content, 20) == content.index(b'";')
+    assert run_end(content, 3) == 3  # not in a run
 
 
 def test_an_oversized_bundle_with_embedded_wasm_has_no_unexplained_tail() -> None:

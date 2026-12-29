@@ -40,6 +40,7 @@ from kitsunox.core.retention import INTERMEDIATE_OUTPUTS, RetentionPolicy
 from kitsunox.core.run import (
     AUDIT_SALT,
     AUDIT_SALT_BYTES,
+    CAPTURE_LARGE_SNAPSHOT,
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
     MAX_RUN_FEED_SPAN,
@@ -56,7 +57,7 @@ from kitsunox.ecosystems.npm.registry import (
     packument_key,
     packument_url,
 )
-from kitsunox.evaluation.labels import LabelSet, label_store
+from kitsunox.evaluation.labels import AffectedRange, LabelSet, MalwareLabel, label_store
 from kitsunox.notify import Tick
 from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.stages.capture import read_triage
@@ -78,13 +79,13 @@ from kitsunox.util.http import (
 from stage4_workers import RaisesStep, Served
 
 
-def save_labels(data: DataDir) -> None:
+def save_labels(data: DataDir, labelled: dict[str, tuple[MalwareLabel, ...]] | None = None) -> None:
     labels = LabelSet(
         ecosystem="npm",
         source="test",
         fetched_at=AS_OF - timedelta(hours=1),
         source_sha256="0" * 64,
-        labels={},
+        labels=labelled or {},
     )
     label_store(data).save("npm", labels.id, labels)
 
@@ -924,20 +925,22 @@ def test_live_eval_waits_for_a_label_set(tmp_path: Path, registry: Router) -> No
 QUIET_SIZE = 100_000  # declared unpacked: over Stage 1's small-update route, under 1 MiB
 
 
-def quiet_package(registry: Router) -> tuple[str, bytes]:
+def quiet_package(
+    registry: Router, sizes: tuple[int, int] = (QUIET_SIZE, QUIET_SIZE)
+) -> tuple[str, bytes]:
     """Feed (0, 150] also lists `kx-quiet`, an unwatched update with no signal that Stage 1
-    drops. Returns its new version's tarball URL and bytes, which the registry serves (its
-    diff base's, the same bytes, too)."""
+    drops (its two releases declare `sizes`). Returns its new version's tarball URL and bytes,
+    which the registry serves (its diff base's, the same bytes, too)."""
     body = make_tar_gz([TarEntry("package/index.js", b"module.exports = 1\n")])
     versions = {}
-    for version in ("1.0.0", "1.0.1"):
+    for version, size in zip(("1.0.0", "1.0.1"), sizes, strict=True):
         url = f"{REGISTRY_URL}/kx-quiet/-/kx-quiet-{version}.tgz"
         versions[version] = {
             "name": "kx-quiet",
             "version": version,
             "_npmUser": {"name": "alice"},
             "maintainers": [{"name": "alice"}],
-            "dist": {"tarball": url, "integrity": sri_sha512(body), "unpackedSize": QUIET_SIZE},
+            "dist": {"tarball": url, "integrity": sri_sha512(body), "unpackedSize": size},
         }
     registry.add_json(
         f"{REGISTRY_URL}/kx-quiet",
@@ -1009,6 +1012,57 @@ def test_a_tick_captures_the_tarballs_of_small_versions_stage1_dropped(
     rows = list(ledger.rows())
     assert cost.stage4 == sum(r.entered not in (None, "audit") for r in rows)
     assert all(r.exit is not None or r.entered == "gates" for r in rows)
+
+
+def test_a_tick_captures_a_dropped_version_of_1_to_16_mib_apart(
+    tmp_path: Path, registry: Router
+) -> None:
+    """Decision 0024 addendum 2: in `capture-large-snapshot.json`, logged, and in the ledger."""
+    from kitsunox.evaluation.ledger import LIVE_DIR, ledgers
+
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    url, body = quiet_package(registry, (5 << 20, 5 << 20))
+    log: list[str] = []
+    tick = collect(data, now=AS_OF, log=log.append, clients=registry.client)
+    assert tick.manifest is not None and tick.failed == ()
+    run_dir = data.run_dir(tick.manifest.run_id)
+    stages = next(line for line in log if line.startswith("stages: "))
+    assert "; 2 of 2 of 1 to 16 MiB (1 of 1 bases, 0.0 MB)" in stages
+    assert Snapshot.load(run_dir / CAPTURE_SNAPSHOT).entries == {}
+    entry = Snapshot.load(run_dir / CAPTURE_LARGE_SNAPSHOT).entries[request_key(url, None)]
+    (ledger,) = ledgers(tmp_path / LIVE_DIR)
+    quiet = next(row for row in ledger.rows() if row.name == "kx-quiet")
+    assert (quiet.tarball, quiet.tarball_size) == (entry.sha256, len(body))
+    assert quiet.base_tarball == entry.sha256 and CAPTURE_LARGE_SNAPSHOT in ledger.header.inputs
+
+
+def test_a_grown_package_with_an_osv_record_is_marked_for_the_wide_read(
+    tmp_path: Path, registry: Router
+) -> None:
+    """`opencode-skills-collection@5.0.14`: 130.5 MiB, a record since October, routed as grown.
+    Gate 1's route and its counts stay what they were; the mark says `labelled`."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    record = MalwareLabel(
+        id="MAL-2026-1",
+        published=AS_OF - timedelta(days=100),  # past `PROJECTION_DAYS`: INFO, no signal
+        ranges=(AffectedRange(introduced="0"),),
+    )
+    save_labels(data, {"kx-quiet": (record,)})
+    size = 130 << 20
+    url, _ = quiet_package(registry, (size - 588_088, size))
+    tick = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client)
+    assert tick.manifest is not None and tick.failed == ()
+    run_dir = data.run_dir(tick.manifest.run_id)
+    info = json.loads((run_dir / TRIAGE_INFO).read_bytes())
+    assert info["wide_reads"]["packages"] == {"kx-quiet": "labelled"}
+    assert info["known"]["routed"]["labelled"] == 0
+    triaged = {c.change.new.ref.name: c.history[0] for c in read_triage(run_dir)}
+    assert triaged["kx-quiet"].reason == "unpacked size grew by 588088 bytes"
+    assert triaged["kx-quiet"].code == "g1:pass:grown"
+    assert url in registry.requests  # Stage 2 read it
 
 
 def test_a_run_resumed_after_stage2_captures_if_it_has_not(

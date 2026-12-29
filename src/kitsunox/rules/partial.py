@@ -46,10 +46,12 @@ def partial_summary(omitted: Sequence[OmittedFile]) -> str:
 class PartialRead(BaseRule):
     """The version was read partially: some of its files were not read.
     2 (step 4 W6): a version without an install hook is read partially too (up to 32 MiB), so
-    the text no longer says the package has one."""
+    the text no longer says the package has one.
+    3 (decision 0048): the text says how the files not kept were searched, and which were read
+    in their first and last 2 MiB."""
 
     id = "static.partial-read"
-    version = 2
+    version = 3
     severity = Severity.INFO
     weight = 0.0
     title = "Partial read: some files were not read"
@@ -64,6 +66,13 @@ class PartialRead(BaseRule):
         reasons = ", ".join(
             f"{count} {REASONS[reason]}" for reason, count in sorted(by_reason.items())
         )
+        excerpts = sum(o.excerpt is not None for o in omitted)
+        ends = (
+            f" Of {excerpts} text file{'s' if excerpts != 1 else ''} over the per-file limit the"
+            " first and last 2 MiB were read."
+            if excerpts
+            else ""
+        )
         kept = sum(len(content) for content in files.values())
         largest = sorted(omitted, key=lambda o: (-o.size, o.path))[:MAX_EVIDENCE]
         return (
@@ -72,7 +81,8 @@ class PartialRead(BaseRule):
                 "more than Stage 2 downloads whole (16 MB, 32 MB with an install hook), so its "
                 f"text and code were kept ({len(files)} files, {megabytes(kept)}) and every "
                 "other file only listed with its size and SHA-256. No rule read the files not "
-                "kept.",
+                "kept; the text, images, fonts and media among them were searched for a native "
+                f"program's header (`static.embedded-program`).{ends}",
                 *(
                     Evidence(
                         kind=EvidenceKind.METADATA,

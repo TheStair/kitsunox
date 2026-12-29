@@ -68,7 +68,7 @@ STAGE_OF_RULE: Final = {
     # Stage 1's intel since step 3 W4 (decision 0029; Stage 4 ran them before).
     "npm.provenance.": "Stage 1: intel",
     "npm.dependency.known-malware": "Stage 1: intel",
-    "npm.known-malware.self": "Stage 1: intel",
+    "npm.known-malware.": "Stage 1: intel",
     "npm.dependency.fresh-foreign": "Stage 1: intel",
     "npm.dependency.missing": "Stage 1: intel",
     "npm.dependency.name-embeds-popular": "Stage 1: intel",

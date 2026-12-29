@@ -65,6 +65,7 @@ from kitsunox.ecosystems.npm.packument import ECOSYSTEM as NPM
 from kitsunox.ecosystems.npm.packument import is_security_holder
 from kitsunox.ecosystems.npm.registry import ECOSYSTEMS_REGISTRY, NpmEcosystem, packument_url
 from kitsunox.evaluation.confirmations import scan_takedowns
+from kitsunox.evaluation.confirmed import PayloadQuote, append_quote, check_quote
 from kitsunox.evaluation.harness import (
     PREDICTOR_NAMES,
     dataset_store,
@@ -87,6 +88,7 @@ from kitsunox.evaluation.live import (
     HEADLINE,
     LiveReport,
     LiveSources,
+    fraction,
     live_paths,
     parse_window,
     read_log,
@@ -148,9 +150,11 @@ from kitsunox.reporting.queue import QUEUE_DIR, Queue, build_queue, write_queue
 from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.reporting.reports_repo import ReportsRepoError, publish_daily, reports_repo_setting
 from kitsunox.reporting.verdicts import (
+    MAX_NOTE_CHARS,
     OWNER,
     REASONS,
     RETIRED,
+    REVIEWER,
     VERDICTS,
     Reason,
     Verdict,
@@ -171,7 +175,7 @@ from kitsunox.stages.static import record_static
 from kitsunox.util.disk import GIB, DiskSpaceError
 from kitsunox.util.env import env_value
 from kitsunox.util.files import atomic_write, group_writable_umask
-from kitsunox.util.http import OfflineNetwork
+from kitsunox.util.http import FetchError, OfflineNetwork
 
 app = typer.Typer(help="Flag likely software supply chain attacks in recent npm releases.")
 ingest_app = typer.Typer(help="Stage 0: collect recent releases into Change records.")
@@ -1586,6 +1590,15 @@ def live_eval(
         typer.Option(help="NAME:YYYY-MM-DD:YYYY-MM-DD (end exclusive). Default: A and B."),
     ] = None,
     ledger: Annotated[bool, typer.Option(help="Write missing ledgers first.")] = True,
+    osv_text: Annotated[
+        Path | None,
+        typer.Option(
+            exists=True,
+            file_okay=False,
+            help="Raw OSV records (MAL-....json), for a label set synced before `labels sync` "
+            "kept which records describe a behaviour.",
+        ),
+    ] = None,
 ) -> None:
     """Join the ledgers with labels, takedowns and verdicts; write the live dataset, the
     confusion matrices (LIVE/reports/) and a results-log line (LIVE/log.jsonl)."""
@@ -1601,7 +1614,7 @@ def live_eval(
             backfill(data.root / "runs", live)
         try:
             report, line, path = run_live_eval(
-                LiveSources(data.root, live),
+                LiveSources(data.root, live, osv_text=osv_text),
                 built_at=datetime.now(UTC),
                 label_set_id=labels,
                 windows=windows,
@@ -1618,6 +1631,12 @@ def live_eval(
                 f"  {name:9s} TP {m.tp:,} FP {m.fp:,} FN {m.fn:,} TN {m.tn:,} "
                 f"recall {_rate(m.recall.value)} precision {_rate(m.precision.value)}"
             )
+            if w.described is not None:
+                typer.echo(
+                    f"  {'':9s} on records that describe a behaviour: "
+                    f"{fraction(w.described.by_version)}; unresolved: "
+                    f"{fraction(w.described.unresolved_by_version)}"
+                )
     typer.echo(
         f"{line.newly_labeled} newly labeled malicious; {live_paths(live, report.dataset)[1]}"
     )
@@ -1728,6 +1747,60 @@ def live_verdict(
     typer.echo(
         f"{record.name}@{record.version}: {verdict_label(record)}{tags} (by {by}, "
         f"rank {record.rank})"
+    )
+
+
+@live_app.command("quote")
+def live_quote(
+    run_id: str,
+    name: str,
+    version: str,
+    file: Annotated[str, typer.Argument(help="Path in the tarball, without `package/`.")],
+    line: Annotated[int, typer.Argument(help="Line number, from 1.")],
+    quote: Annotated[str, typer.Argument(help="The words on that line that are the payload.")],
+    note: Annotated[str, typer.Option(help="What they do.")] = "",
+    by: Annotated[str, typer.Option(help="Who records it (a-z, 0-9, _ and -).")] = OWNER,
+    withdraw: Annotated[
+        bool, typer.Option("--withdraw", help="Take the release's earlier quote back.")
+    ] = False,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    live_dir: LiveDirOption = None,
+) -> None:
+    """Confirm a labelled release's payload by quoting it (decision 0050). The words must be at
+    that line of the tarball the run captured, whose SHA-256 is recorded with them. Appends to
+    LIVE/payload-quotes.jsonl; `live eval` counts the release as confirmed from the next label
+    set on, caught or missed."""
+    data = DataDir(data_dir)
+    live, _ = _live(data, live_dir)
+    try:
+        if not REVIEWER.fullmatch(by):
+            raise ValueError("a reviewer name is 1-32 of a-z, 0-9, _ and -")
+        header, row = find_row(live, run_id, name, version)
+        if not withdraw:
+            if row.tarball is None or not data.blobs.exists(row.tarball):
+                raise LookupError(f"no stored tarball of {name}@{version}: it stays unresolved")
+            check_quote(data.blobs.get(row.tarball), file, line, quote)
+        record = PayloadQuote(
+            ecosystem=header.ecosystem,
+            name=name,
+            version=version,
+            run_id=run_id,
+            tarball=row.tarball or "",
+            file=file,
+            line=line,
+            quote=quote,
+            by=by,
+            at=datetime.now(UTC),
+            note=note.strip()[:MAX_NOTE_CHARS],
+            withdrawn=withdraw,
+        )
+    except (LookupError, ValueError, FetchError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    append_quote(live, record)
+    typer.echo(
+        f"{name}@{version}: {file!r} line {line} {'withdrawn' if withdraw else 'quoted'} "
+        f"(by {by}, tarball {record.tarball[:16]})"
     )
 
 

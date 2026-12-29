@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 
 import pytest
 
+from embedded_fixtures import png as whole_png
 from kitsunox.core.models import (
     Candidate,
     Change,
@@ -178,13 +179,13 @@ def test_source_maps_give_nothing() -> None:
 
 
 def test_images_fonts_and_markup_give_nothing() -> None:
-    png = b"\x89PNG\r\n\x1a\n" + noise(30_000)
-    woff2 = b"wOF2" + noise(30_000)
+    png = whole_png(30_000)
+    mp4 = b"\x00\x00\x00\x18ftypisom" + noise(30_000)
     svg = b'<svg xmlns="http://www.w3.org/2000/svg">' + b"<path d='M0 0'/>" * 2000 + b"</svg>"
     text = "\n".join(
         [
             f'a = "data:image/png;base64,{b64(png)}";',
-            f'b = "{b64(woff2)}";',
+            f'b = "{b64(mp4)}";',
             f'c = "{b64(svg)}";',
         ]
     )

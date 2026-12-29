@@ -221,6 +221,9 @@ against either. Definitions are in [evaluation.md](evaluation.md#live-evaluation
   older report: the funnel steps it recorded), why the misses were missed (`gate-caused`,
   `rule-caused`, `operational`, `unknown`; [evaluation](evaluation.md)), every rule that fired on a reported version with its TP, FP and
   precision (most FP first), and the rule sets.
+- **Recall by unit**, and under it, when the label set's text was kept, the recall on records that
+  describe a behaviour, also without the largest campaign, with the number of unresolved releases
+  ([decision 0050](decisions/0050-second-recall-and-widened-records.md)); the Markdown names them.
 - **Label timing** and the **review sample's upper bounds**, as in the Markdown. The funnel's
   per-gate loss, labelled positives by exit and enforce cost tables are in the Markdown report
   only (`data/eval/live/reports/live-<id>.md`).

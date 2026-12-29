@@ -6,6 +6,7 @@ from hypothesis import strategies as st
 
 from conftest import PUBLISHED, Router, mal, osv_zip
 from kitsunox.core.run import DataDir
+from kitsunox.evaluation.confirmed import label_text_store
 from kitsunox.evaluation.harness import sync_labels
 from kitsunox.evaluation.labels import (
     OSV_EXPORT_URL,
@@ -103,7 +104,16 @@ def test_parse_osv_export_keeps_only_valid_npm_malware() -> None:
 def test_sync_labels_saves_hash_pinned_set(tmp_path, router: Router) -> None:  # type: ignore[no-untyped-def]
     router.add_bytes(
         OSV_EXPORT_URL.format(ecosystem="npm"),
-        osv_zip({"MAL-2026-1.json": mal("MAL-2026-1", "evil-pkg", **ALL_VERSIONS)}),
+        osv_zip(
+            {
+                "MAL-2026-1.json": mal("MAL-2026-1", "evil-pkg", **ALL_VERSIONS),
+                "MAL-2026-2.json": {
+                    **mal("MAL-2026-2", "told", **ALL_VERSIONS),
+                    "details": "On load, index.js posts the user's token file to a fixed host. "
+                    * 2,
+                },
+            }
+        ),
     )
     data = DataDir(tmp_path)
     fetched = datetime(2026, 10, 27, 21, tzinfo=UTC)
@@ -115,6 +125,11 @@ def test_sync_labels_saves_hash_pinned_set(tmp_path, router: Router) -> None:  #
     assert labels.match("evil-pkg-not", "1.0.0") == ()
     assert label_store(data).load("npm", labels.id, sha256=sha) == labels
     assert not (tmp_path / "blobs").exists()
+    # Next to the set: which records' text says what the malware does (`confirmed`).
+    text = label_text_store(data).load("npm", labels.id)
+    assert text.described == ("MAL-2026-2",)
+    assert (text.label_set, text.source_sha256) == (labels.id, labels.source_sha256)
+    assert label_store(data).latest_id("npm") == labels.id
 
 
 JSON = st.recursive(

@@ -25,6 +25,7 @@ from kitsunox.core.retention import (
     prune,
 )
 from kitsunox.core.run import (
+    CAPTURE_LARGE_SNAPSHOT,
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
     RESCORE_ORIGINALS,
@@ -108,6 +109,9 @@ CLASSES = [
     ("tarball", STATIC_SNAPSHOT, TARBALL, MIB + 1, 7),
     ("small-tarball", CAPTURE_SNAPSHOT, TARBALL, MIB, 30),  # dropped versions (decision 0024)
     ("tarball", CAPTURE_SNAPSHOT, TARBALL, MIB + 1, 7),
+    # Dropped versions of 1 to 16 MiB declared: 7 days whatever is stored (0023 addendum).
+    ("tarball", CAPTURE_LARGE_SNAPSHOT, TARBALL, 10, 7),
+    ("tarball", CAPTURE_LARGE_SNAPSHOT, TARBALL, MIB + 1, 7),
     ("archive", CORRELATE_SNAPSHOT, ARCHIVE, 10, 1),
     ("other", CORRELATE_SNAPSHOT, API, 10, 7),
     ("other", CORRELATE_SNAPSHOT, PACKUMENT, 10, 7),  # Stage 4's metadata lookups
@@ -134,6 +138,25 @@ def test_each_class_lives_its_lifetime(
     assert report.freed == {data_class: ClassBytes(blobs=1, bytes=size)}
     assert (report.blobs_deleted, report.bytes_freed) == (1, size)
     assert f"freed: {data_class} " in report.describe()
+
+
+def test_a_large_capture_another_snapshot_or_a_hold_keeps_lives_longer(tmp_path: Path) -> None:
+    """The large band's lifetime is a floor, not a cap: a small blob Stage 2 or the small
+    capture fetched too keeps its 30 days (from that run), and a held one stays."""
+    data = DataDir(tmp_path)
+    shared, alone, kept = (
+        f"{REGISTRY_URL}/kx-{n}/-/kx-{n}-1.0.0.tgz" for n in ("shared", "alone", "held")
+    )
+    make_run(data, "r1", AS_OF, {STATIC_SNAPSHOT: [entry(shared)]})
+    later = AS_OF + timedelta(days=1)
+    captured = [entry(u) for u in (shared, alone, kept)]
+    make_run(data, "r2", later, {CAPTURE_LARGE_SNAPSHOT: captured})
+    paths = {u: blob(data, sha(u), 10) for u in (shared, alone, kept)}
+    report = prune_at(data, AS_OF + timedelta(days=30), held=frozenset({sha(kept)}))
+    assert {u for u, p in paths.items() if p.exists()} == {shared, kept}
+    assert set(report.kept) == {"small-tarball", "held"}
+    prune_at(data, AS_OF + timedelta(days=30) + SECOND, held=frozenset({sha(kept)}))
+    assert {u for u, p in paths.items() if p.exists()} == {kept}
 
 
 def test_runs_are_pruned_at_the_packument_lifetime(tmp_path: Path) -> None:

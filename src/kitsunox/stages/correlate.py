@@ -218,6 +218,11 @@ class KnownRecord(Protocol):
     @property
     def published(self) -> datetime: ...
 
+    @property
+    def versions(self) -> tuple[str, ...]:
+        """The versions the record lists by number (none for a record of ranges alone)."""
+        ...
+
     def observes(self, version: str, published_at: datetime | None, /) -> bool:
         """Whether the record is evidence about this release (it names it, or a bounded range
         holds it, or it was published before the record), not only a projection of an

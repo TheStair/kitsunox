@@ -694,6 +694,9 @@ def every_intel_rule(router: Router) -> list[Candidate]:
 
 # Stage 4's rule list before decision 0029: the intel rules in their old places (the npm
 # correlation rules, with `npm.undeclared.missing` between `missing` and `name-embeds-popular`).
+# `npm.known-malware.previous` (decision 0049), after them, was never Stage 4's.
+MOVED = INTEL_RULES[:7]
+MOVED_IDS = frozenset(r.id for r in MOVED)
 OLD_STAGE4: tuple[CorrelationRule, ...] = (
     *INTEL_RULES[:6],
     CORRELATION_RULES[0],
@@ -714,7 +717,8 @@ def test_old_stage4_is_the_moved_rules_in_their_old_order() -> None:
         "npm.undeclared.missing",
         "npm.dependency.name-embeds-popular",
     ]
-    assert {r.id for r in INTEL_RULES} == INTEL_RULE_IDS and len(INTEL_RULES) == 7
+    assert {r.id for r in INTEL_RULES} == INTEL_RULE_IDS
+    assert {"npm.known-malware.previous"} == INTEL_RULE_IDS - MOVED_IDS and len(INTEL_RULES) == 8
 
 
 def test_stage4_no_longer_runs_the_intel_rules() -> None:
@@ -754,7 +758,7 @@ def test_each_moved_rule_gives_identical_findings_in_stage_1(
             d.model_copy(update={"would_compare": None}) for d in before.history
         ]
         fired.update(f.rule_id for f in moved)
-    assert fired == INTEL_RULE_IDS  # every moved rule was compared on a version it fires on
+    assert fired == MOVED_IDS  # every moved rule was compared on a version it fires on
     assert any(f.rule_id == "npm.undeclared.missing" for f in new[-1].findings)
 
 
@@ -794,7 +798,9 @@ def test_intel_adds_findings_and_keeps_stage1_decisions(tmp_path: Path, router: 
     fetcher.close()
     assert [f.rule_id for f in out.findings] == ["npm.dependency.fresh-foreign"]
     assert out.history == (decision,)
-    assert set(info) == {"as_of", "known_bad", "watchlist", "rules", "dependency_lookups"}
+    assert set(info) == {
+        "as_of", "known_bad", "watchlist", "rules", "known_previous", "dependency_lookups"
+    }  # fmt: skip
     assert info["known_bad"] is None and info["watchlist"] is None
 
 

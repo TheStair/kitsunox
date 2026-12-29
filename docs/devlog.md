@@ -186,6 +186,195 @@ scripts before a change, every fix test-first.
   program neither checked nor written, and a first reported release more than 2 days after the
   package's first release remain open; each needs cross-file or cross-package facts.
 
+## 2026-12-29: What two reviewers broke in the miss-hunt rules
+
+**Stage(s):** Stage 1 (`npm.known-malware.previous`), Stage 2 (partial reads,
+`static.encoded-blob` v8, `static.embedded-program`, `static.channel-follow-on-connect` v3,
+`static.html-redirector` v8) and evaluation. Corrections to decisions
+[0048](decisions/0048-large-passive-files.md#after-the-reviews-2026-12-29),
+[0049](decisions/0049-channel-redirect-after-labelled.md#after-the-reviews-2026-12-29) and
+[0050](decisions/0050-second-recall-and-widened-records.md#4-campaigns-and-what-quotes-can-do).
+**Context:** two reviews (evasion and evidence; robustness) with 21 findings. All 21 were reproduced
+and fixed. The rule versions stay: none of them has run outside this branch.
+
+### Decisions
+- **A file is text by its name too.** 3 KB of NUL bytes in an SVG's comment had turned off
+  decision 0048 completely. Under a text's name only a binary format's magic number makes a file
+  binary.
+- **Where a limit is reached, the rule asks less, not nothing.** The channel rule follows 2 MiB of
+  code a package; past that a connect listener anywhere in the file is enough, so padding a file
+  hides nothing.
+- **An address that starts on the page's own site is not "chosen by the server".** A docs page that
+  goes to its latest version was reported, with an explanation that was false.
+- **A click anywhere on the page isn't a visitor's choice**, unless the handler looks at what was
+  clicked.
+- **Provenance on the next release excuses nothing by itself.** Any account can have it. The named
+  release must have come from CI too.
+- **Both recalls are printed without the largest campaign**, and reviewers' quotes get a line of their
+  own, because only releases we stored can be quoted.
+
+### Challenges
+- **The channel rule took 99 s for an 18 KB file**, although this log said it was bounded. The limits
+  counted steps, but one step up a tree-sitter tree walks down from its root, and each function name
+  cost a search of the whole file.
+  - **Resolution:** read the file once, then follow from the listeners towards the call instead of from
+    the call upwards.
+  - **Why it worked:** nothing depends on the depth or the number of names any more. The worst files we
+    could write take 3 s, and the 22 known releases are reported at the same lines.
+- **A re-pack its own reader refused.** The excerpts added entries that the reader's limit didn't count,
+  so one large file in a package of 50,000 hid all of it. The limit now comes from the packer's own
+  numbers, and a test packs that many files.
+- **A magic number explained anything behind it**, the very flaw v8 was written for. Only a structure
+  that reaches an end explains bytes now. An older test had used a magic number with noise as its
+  "image", so it had to become a real one.
+
+### Evaluation snapshot
+- **Headline recall 54.0% (122/226) is 44.4% (83/187) without one series** of 39 packages from four
+  accounts, all caught. On described records: 65.5% by version is 55.6%, 81.1% by record is 66.7%.
+- Benign cost, on samples nobody had used: 0 new findings of `static.encoded-blob` v8 in 9,728 packages,
+  0 fires of the channel rule and of the redirect rule's new shape in 14,325. While `window.open` was
+  being added, the sample showed a command-line login that would have matched in a smaller package; an
+  address that names its own host no longer counts.
+
+### Open questions / next steps
+- `npm.known-malware.previous` may cost 0.5 review items a day instead of 0.3: whether the releases
+  before the two empty CI ones came from CI can't be read any more.
+- A page that asks its own API where to sign in is still reported. The code of both cases is the same.
+
+## 2026-12-29: A second recall under the headline, and records widened after a release
+
+**Stage(s):** Evaluation only.
+[Decision 0050](decisions/0050-second-recall-and-widened-records.md).
+**Context:** the miss hunt's two evaluation proposals. One recall figure mixed releases whose record
+says what the malware does with releases whose record says nothing, and it left out three releases
+that OSV widened a record to later.
+
+### Decisions
+- **A second recall on records that describe a behaviour**, under the headline and never instead of
+  it. Only OSV's text or a reviewer's checked quote confirms a payload. The hunt also wanted our own
+  MEDIUM findings to count; the skeptic showed that this can only add catches.
+- **Unresolved releases are named, caught and missed in one list**, with the lowest value the second
+  number could have.
+- **A widened record counts for releases that were out by the last label set without the range**, not
+  by the first set with it, which can be days later.
+- **The record texts' answers get their own file.** A new field in the label set would have made an
+  older build refuse the set after a rollback, and Stage 1 loads it on every run.
+
+### Challenges
+- **"Any text from another source than GitHub" is not a description.** The hunt's test was right on
+  its 267 records. OSV's full export has about 45,000 one-line "was found to contain malicious code"
+  texts and 5,300 from a sandbox's template.
+  - **Resolution:** a list of standard sentences, taken out before asking what is left.
+  - **Why it worked:** the live figures equal the hunt's plus the three widened releases, and a
+    sample of 12 short accepted texts all name a behaviour or a known campaign.
+- **A more exact test would have flattered us.** Counting a description only for the versions its
+  source names gives 84.9% instead of 66.1%, by dropping 44 misses. We keep the record as the unit.
+- **A label set without the record looks like one without the range.** OSV dates a record before its
+  export has it, so that would have counted projections. The record must be there, without the range.
+
+### Evaluation snapshot
+- Headline: 121/223 = 54.3% -> **122/226 = 54.0%** by version, 66.7% -> 65.5% by record. Slightly
+  worse and more honest.
+- On records that describe a behaviour: **114/174 = 65.5%** by version, 73/90 = 81.1% by record.
+  52 releases are unresolved (8 caught).
+- Decisions made live, nearly all with step 3's rules. Today's code was not measured here.
+
+### Open questions / next steps
+- Nobody has quoted a payload yet. 26 of the 52 unresolved releases have a tarball to read.
+- The daily evaluation says "not measured" until the first label sync after the deploy.
+
+## 2026-12-29: Channel follows through helpers, server-chosen redirects, the release after a named one
+
+**Stage(s):** Stage 1 (`npm.known-malware.previous` v1) and Stage 2
+(`static.channel-follow-on-connect` v3, `static.html-redirector` v8).
+[Decision 0049](decisions/0049-channel-redirect-after-labelled.md).
+**Context:** three more proposals of the miss hunt. Two unlabelled releases have a confirmed
+behaviour that no rule reported: `@gwnshop/zapo@1.1.0` follows three fixed WhatsApp channels, and
+`z123-gate@1.0.4` sends visitors wherever its server says.
+
+### Decisions
+- **A follow counts when a connect listener or a timer starts it**, however far away it is in the
+  file. The skeptic asked only that one be in the file. Both agree on all 24 stored releases, and
+  this form doesn't fire on a helper that shares a file with an unrelated timer.
+- **The redirect rule follows the whole behaviour, and drops the manifest condition.** This departs
+  from the skeptic, who wanted "no entry, no dependencies" kept. One line in `package.json` avoids
+  it, and the case it was for (`buy-relay-widget`, a checkout button) is separated by asking
+  whether the page or a click starts the navigation.
+- **The release after a named one is MEDIUM**, once per package and at most 5 packages a run.
+  Watched packages and CI releases are only noted: after a compromise those are the repairs.
+- **That rule never counts as recall against OSV**, because it reads OSV.
+- Whether a channel-following fork is malware stays the owner's question. Only detection changed.
+
+### Challenges
+- **A payment component fired** (`@tap-payments/connect-v2`, in a second sample of updates). In its
+  minified build a one-letter name belongs to many functions, so it looked started at load.
+  - **Resolution:** in a script that exports something, names of one or two letters start nothing.
+  - **Why it worked:** it no longer fires, `z123-gate`'s minified scripts (no exports) still do, and
+    the 22,000 updates of that sample, read again, have 0 fires.
+- **Crafted files ran for minutes** in the first build of both readers: a script nested 20,000
+  levels deep, and 3,000 helpers that each follow a channel. Found with a set of hostile inputs,
+  after the benign scans had shown nothing.
+  - **Resolution:** at most 200 levels of nesting for the redirect (ordinary scripts reach 75), and
+    limits per file, with one parse and a memory of dead ends, for the channel rule.
+  - **Why it worked:** the same inputs now take 2.5 s at most, and the finds are the same.
+- **Three older tests failed on purpose.** They had a page that fetches an address and goes there
+  without decrypting it, which used to be a listed gap. The rule now reports it.
+- **Scoring the labels with hindsight is easy.** The hunt's list for the third rule had releases
+  whose predecessor OSV named only later. The replay loads the label set each run really had.
+
+### Evaluation snapshot
+- `@gwnshop/zapo@1.1.0`: not reported -> score 7. `z123-gate@1.0.4`: not reported -> score 6.
+  OSV recall doesn't move: neither release is a labelled positive.
+- Benign: 0 fires in 37,236 stored tarballs (new packages after the hunt's window, and random
+  updates). About 0.3 new review items a day, all in packages OSV names; the WhatsApp ones are
+  benign under decision 0031.
+- The redirect zeros are weak evidence: only 154 files in 76,409 tarballs both send a request and
+  navigate.
+
+### Open questions / next steps
+- The owner's: does a fork that forces channel follows count as malware (decision 0031) or not?
+- The days after a mass compromise are not measured. Look at `known_previous.over` in
+  `triage.json` when one happens.
+
+## 2026-12-29: A look inside large passive files
+
+**Stage(s):** Stage 2 (partial reads, `static.embedded-program` v1, `static.encoded-blob` v8).
+[Decision 0048](decisions/0048-large-passive-files.md).
+**Context:** the miss hunt's second proposal. `termtint` (3 releases) and `raster-svg` hid a
+Windows program in an 82-86 MB SVG. Decision 0043 lets the packages in, then drops the SVG.
+
+### Decisions
+- **Search what isn't kept, while it streams by**, for a native program's header, raw and in
+  base64. Keeping such files instead would need the memory the budget protects.
+- **Decode at all four base64 alignments** after dropping every other byte. Following runs from
+  their start needs rules for wrapping and quoting, which are what an attacker would vary.
+- **An embedded image is read whole**, not explained by its first bytes.
+- **Part (c) as the skeptic changed it:** no "or the package is new"; a cipher's attributes, or
+  much unexplained binary data outside C2PA's element. I added a 100,000-character floor to the
+  second case.
+
+### Challenges
+- **A PE needs its `MZ` header's offset, and searching back for it invites decoys.**
+  - **Resolution:** match the `PE\0\0` header and the fields after it; `MZ` isn't asked for.
+  - **Why it worked:** it found all 473 programs in the sample and nothing in 412,575 texts, and
+    decoys in every position cost at most 2.8 s for 137 MiB.
+- **14 MiB of `import ` after a one-pixel PNG took 8.8 s**, because what follows an image was
+  classified outside the file's decoding budget.
+  - **Resolution:** it now spends that budget. 3.9 s, and other hostile files 1.4 s at most.
+- **An empty `<metadata />` read as an open element**, so a font after it could have counted as
+  hidden data. Found by reading a sample hit (an Excalidraw drawing). Fixed, with a test.
+
+### Evaluation snapshot
+- Benign: 0 new findings in 16,000 random packages, 600 random partial reads, the 601 largest
+  ones and 5,000 packages searched whole.
+- Recall: `termtint`'s and `raster-svg`'s shapes are reported from inert copies at their real
+  size. **Unproven on the real packages:** no tarball was ever stored.
+
+### Open questions / next steps
+- `PARTIAL_POLICY` 5 is a new request key, so runs recorded before have no partial read for an
+  offline replay. Merge it together with other policy changes, not one at a time.
+- Compressed or encrypted programs in other large files are still missed.
+
 ## 2026-12-29: M4, an account made to follow a server's list, and npm as a program host
 
 **Stage(s):** Stage 2 (artifact rule `static.binary-drop`), Stage 3 (`lang.engagement`,
@@ -244,6 +433,65 @@ that runs them.
 ### Open questions / next steps
 - A hard-coded target list, a single fetched id followed without a loop, and a list fetched in
   one file and followed in another are not covered.
+
+## 2026-12-29: Size caps raised where it pays
+
+**Stage(s):** Stage 1 (the wide-read mark), Stage 2, the capture, retention. Addenda to decisions
+[0043](decisions/0043-wide-hookless-reads.md), [0024](decisions/0024-capture-dropped-tarballs.md)
+and [0023](decisions/0023-retention-by-data-class.md).
+**Context:** 42 OSV-labelled live misses were never captured, so there is nothing to learn from
+them: 1 of up to 1 MiB declared, 14 of 1 to 16 MiB, 16 of 16 to 32 MiB, 11 over 32 MiB. Partial
+reads store only 13-15% of what a package declares, so higher caps looked cheap.
+
+### Decisions
+- **A known route's condition gives the wide read, whichever route gate 1 recorded.** The mark
+  read only the recorded route. Making the known routes come first in gate 1 instead would have
+  changed what `grown` or `young` count.
+- **A second capture band, 1 to 16 MiB declared, that yields:** 8 GiB declared a run, smallest
+  first, versions before bases; 300 s; 100 GiB free. Skips are counted in `capture.json`.
+- **Its own snapshot, so its own lifetime.** Its tarballs are the `tarball` class whatever their
+  stored size: at 30 days for the small blobs the versions alone take about 211 GB, not 80.
+- **No higher cap for every hookless package:** 2,400 to 3,000 more reads and 24 to 31 GB stored
+  a day for one known miss (`social-dl@2.4.7`).
+
+### Challenges
+- **`opencode-skills-collection@5.0.14`, with an OSV record since October, was refused for its
+  size** by the code written to read such packages.
+  - **Resolution:** its live reason was `unpacked size grew by 588088 bytes`; the known routes
+    are tried last, so nobody asked about the record. `wide_reason` now asks.
+  - **Why it worked:** on that run's real candidates the marked packages go from 58 to 59, the
+    new one being this package, and the replay now asks for the partial read. Whether a rule
+    would report it is unproven: npm has deleted the tarball (404).
+- **Bases ate the budget.** The band's bases are nearly as many bytes as its versions (14.0
+  against 18.9 GiB in the 49-hour catch-up slice), so in 4-hour runs versions left almost no
+  room for them.
+  - **Resolution:** a tarball stored already costs no budget; most bases are a release captured
+    a run or a day earlier.
+  - **Why it worked:** over 3.6 days of recorded runs replayed in order, no run of up to 3.3 hours
+    skips anything, and the 4-hour ones skip at most 39 versions.
+
+- **Review found four holes in the band**, all reproduced first.
+  - **Resolution:** the disk estimate ignored the 30-day class, which is still filling, so the
+    projection is redone (0023 addendum); stored tarballs are recorded whatever the disk and the
+    clock; an unreadable blob fails its own target and any other error ends the band only;
+    packages take turns of ten versions.
+  - **Why it worked:** the tests that failed now pass, and on the recorded catch-up runs the turns
+    cost 0 to 13 versions a run.
+
+### Evaluation snapshot
+- No rule or score changed. Of the 42, the band would have captured the 14 of 1 to 16 MiB; the 16
+  of 16 to 32 MiB are read by routes and partial reads added since.
+- Capture, estimated from a measured eighth of the largest plan (13.0 s, 316 MB): about 24 GB a
+  day, 30 to 45 s more an hourly run, about 105 s at most from the budget. Steady state about 100
+  to 120 GB (4 days on the VM). Wide read: about 56 more versions a day, 1.4 GB downloaded.
+
+### Open questions / next steps
+- Not measured: reports among the 56 extra wide reads (mostly watched packages with an old OSV
+  record). Watch `wide_reads` against the reports in the first days.
+- Watch `large.skipped` and the free space once deployed; the first ticks are the backlog's.
+- The owner's choice before mid-January: delete the step 4 replay copy (191 GB) or shorten a
+  lifetime. Otherwise the band pauses for part of each day (reason `disk`). `replay copy` needs a
+  lower `--min-free-gb` in any case.
 
 ## 2026-12-29: A Stage 4 that hung for 47 hours: a leak fixed, and a stall guard
 

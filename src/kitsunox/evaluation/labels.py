@@ -3,7 +3,8 @@
 `kitsunox labels sync` downloads the OSV export for an ecosystem (npm: ~220 MB zip, ~223k MAL
 records on 2026-10-27), keeps only malware records, and saves a compact, hash-pinned `LabelSet`.
 Labels are evaluation ground truth and, later, a known-bad lookup for Stage 4. Record contents are
-untrusted data: only the fields below are kept, and only after type checks.
+untrusted data: only the fields below are kept, and only after type checks. Which records'
+text describes a behaviour is kept in a file of its own (`confirmed.LabelText`).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from kitsunox.core.models import Persisted, Record
 from kitsunox.core.run import DataDir
 from kitsunox.core.store import RecordStore, timestamp_id
 from kitsunox.ecosystems.npm import semver
+from kitsunox.evaluation.confirmed import LabelText, describes_behaviour
 from kitsunox.util.archive import ExtractLimits, extract_zip
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.http import FetchError, HttpFetcher
@@ -147,23 +149,38 @@ def label_store(data: DataDir) -> RecordStore[LabelSet]:
     return RecordStore(data.root / "labels", LabelSet)
 
 
-def fetch_label_set(fetcher: HttpFetcher, *, ecosystem: str, fetched_at: datetime) -> LabelSet:
+def fetch_label_set(
+    fetcher: HttpFetcher, *, ecosystem: str, fetched_at: datetime
+) -> tuple[LabelSet, LabelText]:
     url = OSV_EXPORT_URL.format(ecosystem=OSV_ECOSYSTEM_NAMES[ecosystem])
     response = fetcher.get(url)
     if not response.ok:
         raise FetchError(f"GET {url}: HTTP {response.status}")
-    return LabelSet(
+    described: set[str] = set()
+    labels = LabelSet(
         ecosystem=ecosystem,
         source=url,
         fetched_at=fetched_at,
         source_sha256=sha256_hex(response.body),
-        labels=parse_osv_export(response.body, ecosystem=OSV_ECOSYSTEM_NAMES[ecosystem]),
+        labels=parse_osv_export(
+            response.body, ecosystem=OSV_ECOSYSTEM_NAMES[ecosystem], described=described
+        ),
     )
+    text = LabelText(
+        ecosystem=ecosystem,
+        label_set=labels.id,
+        source_sha256=labels.source_sha256,
+        described=tuple(sorted(described)),
+    )
+    return labels, text
 
 
-def parse_osv_export(data: bytes, *, ecosystem: str) -> dict[str, tuple[MalwareLabel, ...]]:
+def parse_osv_export(
+    data: bytes, *, ecosystem: str, described: set[str] | None = None
+) -> dict[str, tuple[MalwareLabel, ...]]:
     """Malware labels by package name. Withdrawn records and records that fail type checks are
-    skipped; the result is sorted so identical input gives an identical LabelSet."""
+    skipped; the result is sorted so identical input gives an identical LabelSet. `described`
+    gets the ids of the records whose text describes a behaviour."""
     tree = extract_zip(data, limits=OSV_LIMITS)
     by_name: dict[str, list[MalwareLabel]] = {}
     for path in tree:
@@ -175,6 +192,8 @@ def parse_osv_export(data: bytes, *, ecosystem: str) -> dict[str, tuple[MalwareL
             continue
         for name, label in _labels_from_record(record, ecosystem):
             by_name.setdefault(name, []).append(label)
+            if described is not None and describes_behaviour(record.get("details")):
+                described.add(label.id)
     return {
         name: tuple(sorted(labels, key=lambda label: label.id))
         for name, labels in sorted(by_name.items())

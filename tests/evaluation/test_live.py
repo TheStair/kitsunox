@@ -1,18 +1,27 @@
 import json
+from compression import zstd
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from conftest import REPORT_AS_OF, LiveVersion, write_live_run
+from conftest import REPORT_AS_OF, LiveVersion, TarEntry, make_tar_gz, write_live_run
 from kitsunox.cli import app
 from kitsunox.core.models import Severity
+from kitsunox.core.run import DataDir
 from kitsunox.evaluation import live as E
 from kitsunox.evaluation.confirmations import Takedown, TakedownLog, takedowns_path
+from kitsunox.evaluation.confirmed import (
+    LabelText,
+    PayloadQuote,
+    append_quote,
+    label_text_store,
+    read_quotes,
+)
 from kitsunox.evaluation.intervals import wilson, zero_bound
 from kitsunox.evaluation.labels import AffectedRange, LabelSet, MalwareLabel
-from kitsunox.evaluation.ledger import backfill
+from kitsunox.evaluation.ledger import backfill, ledgers
 from kitsunox.reporting.verdicts import VerdictRecord, append_verdict
 
 R1 = "20261029T210500Z-npm"
@@ -458,6 +467,7 @@ def test_strict_headline_behaviour_and_bounds_add_up() -> None:
 
 
 SELF = "npm.known-malware.self@1:high"
+PREVIOUS = "npm.known-malware.previous@1:medium"
 
 
 @pytest.mark.parametrize(
@@ -471,6 +481,11 @@ SELF = "npm.known-malware.self@1:high"
         ((SELF, "code.capability-gained@2:high"), 9.0, 1, False),  # HIGH: severe even if weak
         (("npm.install-script-code@4:medium",), 3.0, 1, False),  # not the rule
         ((SELF,), 5.0, None, False),  # not reported
+        # decision 0049: the release after a named one reads OSV too
+        ((PREVIOUS,), 3.0, 1, True),
+        ((PREVIOUS, "static.network@2:low"), 5.0, 1, True),
+        ((PREVIOUS, "static.html-redirector@8:medium"), 6.0, 1, False),
+        (("npm.known-malware.previous@1:info",), 0.0, 1, False),
     ],
 )
 def test_self_known_only(
@@ -537,8 +552,8 @@ def test_self_known_reports_count_only_where_a_verdict_decides() -> None:
     assert "own OSV record (flagged only where a verdict decides): 4." in (
         E.render_live_markdown(report)
     )
-    # Misses stay "not reported": these were in the queue for review.
-    assert not report.misses
+    # The missed list has what the matrix counts as missed, though it was in the review queue.
+    assert [m.name for m in report.misses] == ["osv-only"]
 
 
 SHADOW = "20261029T210500Z-npm"
@@ -701,7 +716,9 @@ def _enforce(samples: list[E.LiveSample], funnel: str = "enforce") -> E.WindowRe
     return _evaluate(samples, funnel).windows[E.ALL]
 
 
-def _evaluate(samples: list[E.LiveSample], funnel: str = "enforce") -> E.LiveReport:
+def _evaluate(
+    samples: list[E.LiveSample], funnel: str = "enforce", text: str | None = None
+) -> E.LiveReport:
     run = E.RunInfo(
         as_of=REPORT_AS_OF,
         window_hours=1,
@@ -720,6 +737,7 @@ def _evaluate(samples: list[E.LiveSample], funnel: str = "enforce") -> E.LiveRep
         verdict_lines=0,
         verdict_lines_total=0,
         ledgers={},
+        osv_text=text,
     )
     header = E.LiveDatasetHeader(
         name="t",
@@ -887,3 +905,251 @@ def test_funnel_window_and_old_ledgers() -> None:
     assert (window.start, window.end) == (run.as_of, datetime(2026, 12, 19, tzinfo=UTC))
     assert not window.contains(old.as_of)
     assert E.funnel_window(header.model_copy(update={"runs": {"a": old}})) is None
+
+
+# --- widened records and the second recall (decision 0050) ------------------------------------
+
+EVERY = (AffectedRange(introduced="0"),)
+OUT = REPORT_AS_OF - timedelta(hours=1)  # when the releases below were published
+HOUR = timedelta(hours=1)
+
+
+def widening(tmp_path: Path, sets: list[tuple[datetime, MalwareLabel | None]]) -> E.LiveSample:
+    """The one release `w@1.0.1`, evaluated with the last of `sets`."""
+    root = tmp_path / "data"
+    write_live_run(root / "runs", R1, [LiveVersion("w", published=OUT)])
+    for fetched, record in sets:
+        save_labels(root, fetched, {} if record is None else {"w": (record,)})
+    live = tmp_path / "live"
+    backfill(root / "runs", live)
+    _, path, _ = E.build_live_dataset(E.LiveSources(root, live))
+    (sample,) = E.read_live_dataset(path)[1]
+    return sample
+
+
+def test_a_record_widened_after_the_release_counts(tmp_path: Path) -> None:
+    listed = label("MAL-1", published=OUT - 90 * HOUR, versions=("1.0.0",))
+    wide = label("MAL-1", published=OUT - 90 * HOUR, versions=("1.0.0",), ranges=EVERY)
+    sample = widening(
+        tmp_path,
+        [
+            (OUT - 24 * HOUR, listed),
+            (OUT + 2 * HOUR, listed),
+            (OUT + 24 * HOUR, wide),
+            (LABELS_AT, wide),
+        ],
+    )
+    assert sample.osv == ("MAL-1",) and not sample.projected
+    assert sample.osv_widened == sample.osv_published == OUT + 2 * HOUR
+    assert sample.osv_first_set == f"{OUT + 24 * HOUR:%Y%m%dT%H%M%SZ}"
+    assert E.truth(sample, "strict", settle_by=LABELS_AT) == "M"
+
+
+def test_a_widening_first_seen_in_the_chosen_set_counts(tmp_path: Path) -> None:
+    listed = label("MAL-1", published=OUT - 90 * HOUR, versions=("1.0.0",))
+    wide = label("MAL-1", published=OUT - 90 * HOUR, ranges=EVERY)
+    sample = widening(tmp_path, [(OUT, listed), (LABELS_AT, wide)])  # out by that very set
+    assert sample.osv_widened == OUT
+    assert sample.osv_first_set == f"{LABELS_AT:%Y%m%dT%H%M%SZ}"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["in the gap", "always wide", "record not exported yet", "wide, narrowed, wide", "one set"],
+)
+def test_a_projection_stays_one(tmp_path: Path, case: str) -> None:
+    listed = label("MAL-1", published=OUT - 90 * HOUR, versions=("1.0.0",))
+    wide = label("MAL-1", published=OUT - 90 * HOUR, ranges=EVERY)
+    sets: dict[str, list[tuple[datetime, MalwareLabel | None]]] = {
+        # The next set came after the release, but the widening may have come before it.
+        "in the gap": [(OUT - HOUR, listed), (OUT + 24 * HOUR, wide)],
+        "always wide": [(OUT - 48 * HOUR, wide), (OUT + 24 * HOUR, wide)],
+        # OSV dates the record before the release; that our set lacked it proves no widening.
+        "record not exported yet": [(OUT + HOUR, None), (OUT + 24 * HOUR, wide)],
+        "wide, narrowed, wide": [
+            (OUT - 24 * HOUR, wide),
+            (OUT + 2 * HOUR, listed),
+            (OUT + 24 * HOUR, wide),
+        ],
+        "one set": [],
+    }
+    sample = widening(tmp_path, [*sets[case], (LABELS_AT, wide)])
+    assert sample.osv == () and sample.projected and sample.osv_widened is None
+    assert sample.osv_first_set is None
+    assert E.truth(sample, "strict", settle_by=LABELS_AT) == "projected"
+
+
+def test_a_widened_placeholder_stays_out() -> None:
+    sample = E.LiveSample(
+        name="w", version="0.0.1-security", run_id=R1, placeholder=True, osv=("MAL-1",)
+    )
+    assert E.truth(sample, "strict", settle_by=LABELS_AT) == "placeholder"
+
+
+def keep_text(data: Path, *described: str) -> None:
+    ident = f"{LABELS_AT:%Y%m%dT%H%M%SZ}"
+    text = LabelText(ecosystem="npm", label_set=ident, source_sha256="0", described=described)
+    label_text_store(DataDir(data)).save("npm", ident, text)
+
+
+def test_second_recall_leaves_the_headline_alone(data: Path) -> None:
+    before, _ = build(data)
+    assert before.windows[E.ALL].described is None and before.unresolved == ()
+    assert "describe a behaviour: not measured" in E.render_live_markdown(before)
+
+    keep_text(data, "MAL-1", "MAL-6")  # not MAL-2, the missed evil-b's
+    report, _ = build(data)
+    a = report.windows[E.ALL]
+    assert a.matrices == before.windows[E.ALL].matrices
+    assert a.recall_by_record == before.windows[E.ALL].recall_by_record
+    headline = a.matrices[E.HEADLINE]
+    assert a.described is not None
+    d = a.described
+    assert (d.by_version.k, d.by_version.n) == (1, 1)  # evil-a
+    assert (d.by_record.k, d.by_record.n) == (1, 1)
+    assert (d.unresolved_by_version.k, d.unresolved_by_version.n) == (1, 2)
+    assert (d.lowest.k, d.lowest.n) == (1, 2)
+    # Confirmed and unresolved together are the headline, release for release.
+    assert d.by_version.k + d.unresolved_by_version.k == headline.tp
+    assert d.by_version.n + d.unresolved_by_version.n == headline.tp + headline.fn
+    # A reported release (a `malicious` verdict quotes nothing) is unresolved like a missed one.
+    assert [(u.name, u.reported, u.why) for u in report.unresolved] == [
+        ("evil-b", False, "standard text"),
+        ("verd-mal", True, "verdict only"),
+    ]
+    md = E.render_live_markdown(report)
+    assert md.index("Headline: every labelled release** | 2/3") < md.index("| On records that")
+    plain = md.replace("\\", "")  # package text is escaped
+    assert "| evil-b | 1.0.1 | no | standard text | not captured | MAL-2 |" in plain
+    assert "| verd-mal | 1.0.1 | yes | verdict only | captured | - |" in plain
+
+
+def test_a_reviewers_quote_confirms_only_that_tarball(data: Path) -> None:
+    keep_text(data)
+    row = next(r for r in ledgers(_ledgers(data))[0].rows() if r.name == "evil-a")
+    assert row.tarball is not None
+    quote = PayloadQuote(
+        ecosystem="npm",
+        name="evil-a",
+        version="1.0.1",
+        run_id=R1,
+        tarball="f" * 64,
+        file="index.js",
+        line=1,
+        quote="inert words",
+        by="claude",
+        at=LABELS_AT - timedelta(days=1),
+    )
+    live = data.parent / "live"
+    append_quote(live, quote)
+    other = build(data)[0].windows[E.ALL].described
+    assert other is not None and other.confirmed_by == {}
+    append_quote(live, quote.model_copy(update={"tarball": row.tarball}))
+    report, _ = build(data)
+    described = report.windows[E.ALL].described
+    assert described is not None and described.confirmed_by == {"reviewer": (1, 0)}
+    assert described.by_record.n == described.by_version.n == 0  # OSV's text describes nothing
+    # evil-b was missed and never stored, so nobody can quote it: a miss beside the quotes
+    assert described.uncaptured == (0, 1) and described.with_quotes is not None
+    assert (described.with_quotes.k, described.with_quotes.n) == (1, 2)
+    assert "the 1 unresolved misses that were never stored" in E.render_live_markdown(report)
+
+
+def _ledgers(data: Path) -> Path:
+    live = data.parent / "live"
+    backfill(data / "runs", live)
+    return live
+
+
+def test_osvs_own_rule_is_no_catch_by_record_either() -> None:
+    known = _seen(None, osv=True).model_copy(update={"rules": (SELF,), "score": 5.0})
+    a = _evaluate([known]).windows[E.ALL]
+    assert (a.matrices[E.HEADLINE].fn, a.recall_by_record.k, a.recall_by_record.n) == (1, 0, 1)
+
+
+def test_osvs_own_rule_is_no_catch_by_account_or_in_the_missed_list() -> None:
+    known = _seen(None, osv=True).model_copy(update={"rules": (PREVIOUS,), "score": 3.0})
+    known = known.model_copy(update={"publisher": "mallory", "s2": "flagged", "s3": "clear"})
+    report = _evaluate([known], funnel="shadow")
+    a = report.windows[E.ALL]
+    assert (a.recall_by_account.k, a.recall_by_account.n, a.self_known_only) == (0, 1, 1)
+    assert a.miss_causes == {"rule-caused": {"update": 1}}
+    assert [(m.name, m.cause) for m in report.misses] == [("a", "rule-caused")]
+    assert [c.reported for c in a.positives_by_exit.values()] == [0]
+
+
+def test_the_largest_campaign_is_taken_out_beside_the_recall() -> None:
+    def one(name: str, publisher: str | None, record: str, *, caught: bool) -> E.LiveSample:
+        return _seen(None, osv=True, rank=1 if caught else None).model_copy(
+            update={"name": name, "publisher": publisher, "osv": (record,),
+                    "osv_described": (record,)}
+        )  # fmt: skip
+
+    series = [one(f"s{i}", f"kxf9d6{'abcd'[i % 4]}", f"MAL-{i}", caught=True) for i in range(8)]
+    rest = [
+        one("p", "GitHub Actions", "MAL-20", caught=False),
+        one("q", "GitHub Actions", "MAL-21", caught=True),
+        one("r", None, "MAL-22", caught=False),
+    ]
+    a = _evaluate([*series, *rest], text="sync").windows[E.ALL]
+    assert a.described is not None and a.described.largest is not None
+    largest = a.described.largest
+    assert (largest.name, largest.accounts, largest.described.n) == ("kxf9d6", 4, 8)
+    assert (a.described.by_record.k, a.described.by_record.n) == (9, 11)
+    assert (largest.described_by_record.k, largest.described_by_record.n) == (1, 3)
+    assert (largest.described_by_version.k, largest.described_by_version.n) == (1, 3)
+    assert (largest.headline_by_version.k, largest.headline_by_record.n) == (1, 3)
+    assert (a.described.by_account.k, a.described.by_account.n) == (5, 6)
+    # nothing to take out when every campaign has one record
+    b = _evaluate(rest, text="sync").windows[E.ALL].described
+    assert b is not None and b.largest is None
+
+
+@pytest.mark.parametrize(
+    ("publisher", "campaign"),
+    [("tpflagf9d6a", "tpflagf9d6"), ("Acme12", "acme"), ("jonas", "jonas"), ("123", "123"),
+     ("GitHub Actions", "a"), (None, "a")],
+)  # fmt: skip
+def test_campaign_of(publisher: str | None, campaign: str) -> None:
+    sample = _seen(None).model_copy(update={"publisher": publisher})
+    assert E.campaign_of(sample) == campaign
+
+
+def test_cli_quote_and_raw_records(data: Path, tmp_path: Path) -> None:
+    live = _ledgers(data)
+    tgz = make_tar_gz([TarEntry("package/index.js", b"one\nconst p = 'inert words';\n")])
+    sha = DataDir(data).blobs.put(tgz)
+    records = tmp_path / "osv"
+    records.mkdir()
+    runner = CliRunner()
+    where = ["--data-dir", str(data), "--live-dir", str(live)]
+    ask = ["live", "quote", R1, "evil-a", "1.0.1", "index.js"]
+    gone = runner.invoke(app, [*ask, "2", "inert words", *where])
+    assert gone.exit_code == 2 and "no stored tarball" in gone.output
+    # The fixture's tarball digest is its URL's: point the ledger at the real one.
+    ledger = live / "ledger" / f"{R1}.jsonl.zst"
+    raw = zstd.decompress(ledger.read_bytes()).decode()
+    row = next(r for r in ledgers(live)[0].rows() if r.name == "evil-a")
+    ledger.write_bytes(zstd.compress(raw.replace(str(row.tarball), sha).encode()))
+    wrong = runner.invoke(app, [*ask, "1", "inert words", *where])
+    assert wrong.exit_code == 2 and "have that text" in wrong.output
+    bad = runner.invoke(app, [*ask, "2", "inert words", "--by", "A B", *where])
+    assert bad.exit_code == 2
+    good = runner.invoke(app, [*ask, "2", "inert words", "--by", "claude", *where])
+    assert good.exit_code == 0 and "line 2 quoted (by claude" in good.output
+    now = datetime.now(UTC) + HOUR
+    assert read_quotes(live, "npm", now)[0]["evil-a", "1.0.1"].tarball == sha
+    back = runner.invoke(app, [*ask, "2", "inert words", "--withdraw", *where])
+    assert back.exit_code == 0 and read_quotes(live, "npm", now)[0] == {}
+
+    body = {"id": "MAL-1", "modified": "2026-11-01T00:00:00Z", "details": "It does this. " * 9}
+    (records / "MAL-1.json").write_text(json.dumps(body))
+    result = runner.invoke(app, ["live", "eval", *where, "--osv-text", str(records)])
+    assert result.exit_code == 0, result.output
+    assert "on records that describe a behaviour: 1/1 = 100.0%" in result.output
+    report = E.LiveReport.load_json(next((live / "reports").glob("*.json")).read_bytes())
+    # evil-b's record is not in the directory: unknown, so unresolved, never dropped.
+    assert [(u.name, u.why) for u in report.unresolved] == [
+        ("evil-b", "text not kept"),
+        ("verd-mal", "verdict only"),
+    ]

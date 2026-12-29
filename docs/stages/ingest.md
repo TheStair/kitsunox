@@ -63,7 +63,10 @@ label hold keeps both for a labelled version. Measured on two copied runs of 202
 (`/srv/kitsunox/notes/step3/w10-capture-bases.json`): 85% of the captured versions are updates
 with a small base; the bases add 85% to the capture's fetched bytes (~2.0 GB a day on top of
 ~2.4 GB) and ~60% to its new storage (~1.5 GB a day: 22-32% of the bases are already kept,
-captured or read in an earlier run).
+captured or read in an earlier run). Since 2026-12-29 versions of 1 to 16 MiB follow, within a
+budget a run, a time limit and a disk floor, in `capture-large-snapshot.json` (0024 addendum 2;
+about 24 GB a day, 30 to 45 s an hourly run); the log line then ends with
+`; N of M of 1 to 16 MiB (B of C bases, X MB), K skipped (budget K)`.
 
 **Scheduling.** On the VM, collection runs as an isolated **system** service since step 2
 (decision [0027](../decisions/0027-isolated-deployment-and-storage-tiers.md),

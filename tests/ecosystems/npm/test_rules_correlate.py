@@ -14,17 +14,19 @@ from kitsunox.core.models import (
     Severity,
     VersionSnapshot,
 )
+from kitsunox.core.watchlist import WatchEntry, Watchlist
 from kitsunox.ecosystems.npm.rules.correlate import (
     INTEL_RULES,
     PROJECTION_DAYS,
     GitHeadDropped,
     KnownMalwareDependency,
+    KnownMalwarePrevious,
     KnownMalwareSelf,
     RevivedWithNewDependency,
 )
 from kitsunox.evaluation.labels import AffectedRange, LabelSet, MalwareLabel, parse_osv_export
 from kitsunox.stages.correlate import CorrelationContext, correlate
-from kitsunox.stages.intel import with_intel
+from kitsunox.stages.intel import MAX_KNOWN_PREVIOUS, limit_known_previous, with_intel
 from kitsunox.stages.review import CORRELATION_RULES
 
 T0 = datetime(2026, 10, 28, tzinfo=UTC)
@@ -447,3 +449,136 @@ def test_known_malware_self_is_deterministic() -> None:
     first = self_findings(own("kx", "1.0.0"), labels)
     assert first == self_findings(own("kx", "1.0.0"), labels)
     assert "MAL-2, MAL-1" in first[0].explanation  # in the label set's order
+
+
+# --- npm.known-malware.previous (decision 0049) -------------------------------------------------
+
+
+def after(name: str, previous: str = "1.0.0", version: str = "1.0.1", **publish: Any) -> Candidate:
+    """`version` of `name`, released right after `previous`."""
+    change = own(name, version, **publish).change
+    return Candidate(change=change.model_copy(update={"previous": own(name, previous).change.new}))
+
+
+def previous_findings(
+    candidate: Candidate, as_of: datetime = T0, watchlist: Watchlist | None = None
+) -> list[Finding]:
+    ctx = CorrelationContext(as_of=as_of, known_bad=SELF_LABELS, watchlist=watchlist)
+    return list(KnownMalwarePrevious().evaluate_candidate(candidate, ctx))
+
+
+def test_the_release_after_a_named_one() -> None:
+    (found,) = previous_findings(after("listed", publisher="someone"))
+    assert (found.rule_id, found.severity, found.weight) == (
+        "npm.known-malware.previous",
+        Severity.MEDIUM,
+        3.0,
+    )
+    assert "1.0.0, as malware (MAL-1," in found.explanation
+    assert found.evidence[0].path == "osv:MAL-1"
+    ctx = CorrelationContext(as_of=T0, known_bad=SELF_LABELS)
+    candidate = with_intel(after("listed"), ctx, INTEL_RULES)
+    assert [f.rule_id for f in candidate.findings] == ["npm.known-malware.previous"]
+    decision = correlate(candidate, ctx, CORRELATION_RULES).history[-1]
+    assert decision.forwarded and "npm.known-malware.previous" in decision.reason
+
+
+def test_not_the_release_after_that_nor_one_a_record_speaks_of() -> None:
+    assert not previous_findings(after("listed", "1.0.1", "1.0.2"))  # one later
+    assert not previous_findings(own("listed", "1.0.1"))  # no release before it
+    assert not previous_findings(after("other"))
+    # a range, not a version by number: it ends before 2.0.2, which OSV calls fixed
+    assert not previous_findings(after("real", "2.0.1", "2.0.2"))
+    # `known-malware.self`'s: the record covers the release too, recent or an old projection
+    assert not previous_findings(after("kx"))
+    both = label(
+        datetime(2025, 1, 1, tzinfo=UTC), AffectedRange(introduced="0"), versions=("1.0.0",)
+    )
+    labels = SELF_LABELS.model_copy(update={"labels": {"kx": (both,)}})
+    ctx = CorrelationContext(as_of=T0, known_bad=labels)
+    assert not KnownMalwarePrevious().evaluate_candidate(after("kx"), ctx)
+    # npm's own placeholders
+    assert not previous_findings(after("listed", version="0.0.1-security", publisher="npm"))
+
+
+def test_only_records_known_at_the_run_s_as_of() -> None:
+    before = datetime(2024, 12, 31, tzinfo=UTC)
+    assert not previous_findings(after("listed"), as_of=before)
+    ctx = CorrelationContext(as_of=T0, known_bad=None)
+    assert not KnownMalwarePrevious().evaluate_candidate(after("listed"), ctx)
+
+
+def from_ci(candidate: Candidate) -> Candidate:
+    """`candidate` with the release before it published by CI too."""
+    previous = candidate.change.previous
+    assert previous is not None
+    publish = previous.publish.model_copy(update={"has_provenance": True})
+    change = {"previous": previous.model_copy(update={"publish": publish})}
+    return Candidate(change=candidate.change.model_copy(update=change))
+
+
+def test_provenance_that_starts_after_the_named_release_excuses_nothing() -> None:
+    """Any account can publish with provenance from a repository of its own."""
+    for publish in ({"has_provenance": True}, {"trusted_publisher": "github"}):
+        (found,) = previous_findings(after("listed", **publish))
+        assert (found.severity, found.weight) == (Severity.MEDIUM, 3.0)
+
+
+def test_a_likely_repair_is_only_noted() -> None:
+    watchlist = Watchlist(
+        ecosystem="npm",
+        source="t",
+        built_at=T0,
+        min_monthly_downloads=1,
+        entries={"listed": WatchEntry(monthly_downloads=80_000_000)},
+    )
+    cases = [
+        (previous_findings(after("listed"), watchlist=watchlist), "widely used"),
+        (
+            previous_findings(from_ci(after("listed", trusted_publisher="github"))),
+            "its CI published",
+        ),
+        (previous_findings(from_ci(after("listed", has_provenance=True))), "its CI published"),
+    ]
+    for findings, why in cases:
+        (found,) = findings
+        assert (found.severity, found.weight) == (Severity.INFO, 0.0)
+        assert found.explanation.startswith("Not counted:") and why in found.explanation
+
+
+def test_a_run_counts_each_package_once_and_few_packages() -> None:
+    labels = SELF_LABELS.model_copy(
+        update={
+            "labels": {
+                f"p{i}": (label(RECORD_AT, versions=("1.0.0",)),)
+                for i in range(MAX_KNOWN_PREVIOUS + 2)
+            }
+        }
+    )
+    ctx = CorrelationContext(as_of=T0, known_bad=labels)
+    names = ["p0", "p0", *(f"p{i}" for i in range(1, MAX_KNOWN_PREVIOUS + 2)), "clean"]
+    given = [
+        with_intel(after(name, version=f"1.0.{i + 1}"), ctx, INTEL_RULES)
+        for i, name in enumerate(names)
+    ]
+    out, info = limit_known_previous(given)
+    assert [[f.severity.value for f in c.findings] for c in out] == [
+        ["medium"],
+        ["info"],
+        *[["medium"]] * (MAX_KNOWN_PREVIOUS - 1),
+        ["info"],
+        ["info"],
+        [],
+    ]
+    assert info == {
+        "limit": MAX_KNOWN_PREVIOUS,
+        "counted": MAX_KNOWN_PREVIOUS,
+        "repeated": 1,
+        "over": ["p5@1.0.7", "p6@1.0.8"],
+    }
+    assert "an earlier release of the package" in out[1].findings[0].explanation
+    assert "for 5 other packages" in out[-2].findings[0].explanation
+    assert "OSV lists the release before this one" in out[-2].findings[0].explanation
+    # nothing else of a version changes, and a run without the finding is as it was
+    assert [c.change for c in out] == [c.change for c in given]
+    assert limit_known_previous(given[-1:])[0] == given[-1:]

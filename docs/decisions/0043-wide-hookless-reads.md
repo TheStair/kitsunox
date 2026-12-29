@@ -81,3 +81,38 @@ days, `@veynode/*` 110, `clockgrove` 82).
   above it, or past 14 days without a route, it still can (threat-model row 1 and the static
   doc's known limits).
 - `triage.json` gains `wide_reads`; a run from before this has none and reads as before.
+
+## Addendum (2026-12-29): a known route's condition counts whichever route was recorded
+
+**Context.** `opencode-skills-collection@5.0.14` (130.5 MiB, no hook; its package has the OSV
+record MAL-2026-18193 since October) was still refused for its size in a `funnel replay` with
+this decision's code. Cause: `wide_reason` looked only at the route in Stage 1's reason. Gate 1
+tries the known routes last (0042), and this release had grown (`unpacked size grew by 588088
+bytes`), so the route was `grown` and nobody asked about the record. The same holds for any
+route or signal that comes first: a watched package, a batch sibling, a MEDIUM finding.
+
+**Decision.** For a hookless version in the 32 to 137 MiB band that nothing else marks,
+`wide_reason` also asks the known routes' conditions (`KnownRoutes.condition`: the same lookup,
+without counting a route). `triage.json` `wide_reads` then gives the condition's code
+(`labelled`, `labelled-name`, `labelled-account`, `reported`) as the package's reason. What gate 1
+passes, the reason and code it records, and `known.routed` are unchanged; account lookups made
+for the mark are in `known.account_lookups`. `funnel replay` does the same. `GATES_VERSION` 14.
+
+**Measured.** In the run of the miss (`20261226T044130Z`, 828 versions over 32 MiB; without the
+link store and the earlier reports) the marked packages go from 58 to 59: the one added is
+`opencode-skills-collection`. Over the ledgers of 9.9 days, about **56 more versions and 4.2 GB
+declared a day** (50 by an OSV record: `@system-inc/cohere-darwin-arm64`, `@uipath/maestro-tool`,
+`@builder.io/dev-tools`, `mastra`; 6 by the account), mostly watched packages: at this
+decision's rates about 1.4 GB downloaded and 6 CPU minutes of Stage 2 a day, and about 0.6 GB
+stored. The replay now asks for the partial read; the live run never fetched it and npm has
+since deleted the tarball (404 on 2026-12-29), so **whether the rules would report it is not
+known**. Reports on the 56 were not measured either.
+
+**Considered and rejected: a higher cap for every hookless package.** Raising
+`HOOKLESS_STREAM_MAX` from 32 to 137 MiB for all would cover the one known miss left out,
+`social-dl@2.4.7`. Partial reads store only the text and code kept (0.148 of the declared size
+for 744 stored ones of 32 to 137 MiB), and it still costs about **2,400 more reads and 24 GB
+stored a day** (a recount on 2026-12-29 that can't see all young packages gives up to 3,000
+reads, 208 GB declared and 31 GB stored), about 70 GB a day downloaded and, at 6 s a read,
+4 to 5 CPU hours a day on two vCPUs. For one version in 8 days, whose next release the
+`labelled-account` route reads, that is not worth it.

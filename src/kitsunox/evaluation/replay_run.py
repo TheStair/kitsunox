@@ -54,6 +54,7 @@ from kitsunox.collect import rescore_run
 from kitsunox.core.models import Persisted
 from kitsunox.core.run import (
     AUDIT_SALT,
+    CAPTURE_LARGE_SNAPSHOT,
     CAPTURE_SNAPSHOT,
     RESCORE_INFO,
     STATIC_SNAPSHOT,
@@ -72,7 +73,7 @@ REPLAY_LOG: Final = "replay.jsonl"
 WORKSPACE: Final = "workspace.json"
 INDEXED: Final = "indexed-runs.json"  # in `http-immutable/`: the runs its entries come from
 LINKED: Final = ("blobs", LABELS, WATCHLISTS)
-INDEX_SNAPSHOTS: Final = (STATIC_SNAPSHOT, CAPTURE_SNAPSHOT)
+INDEX_SNAPSHOTS: Final = (STATIC_SNAPSHOT, CAPTURE_SNAPSHOT, CAPTURE_LARGE_SNAPSHOT)
 # The workspaces' audit salt: fixed and public, `AUDIT_SALT_BYTES` long (not the deployment's).
 REPLAY_SALT: Final = hashlib.sha256(b"kitsunox offline replay audit salt, public").digest()
 

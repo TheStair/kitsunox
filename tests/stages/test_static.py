@@ -840,8 +840,8 @@ def test_what_a_partial_read_keeps_first(path: str, rank: int) -> None:
 
 
 def test_source_files_are_always_text() -> None:
-    assert PARTIAL_POLICY.text("a/b.JS") and PARTIAL_POLICY.text("binding.gyp")
-    assert not PARTIAL_POLICY.text("a.node") and not PARTIAL_POLICY.text("Makefile")
+    assert PARTIAL_POLICY.text("a/b.JS", b"") and PARTIAL_POLICY.text("binding.gyp", b"")
+    assert not PARTIAL_POLICY.text("a.node", b"") and not PARTIAL_POLICY.text("Makefile", b"")
 
 
 def test_a_partial_read_says_what_it_did_not_read() -> None:

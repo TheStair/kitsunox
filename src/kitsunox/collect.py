@@ -9,9 +9,9 @@ Each tick, in order:
    then Stage 4 (correlation, repository comparison, score) and the run's report. Stage 2 is
    what captures tarballs: npm deletes malicious ones, often within hours, so they are fetched
    in the same tick. Right after Stage 2, the tarballs of the small versions Stage 1 dropped
-   (declared unpacked size at most 1 MiB) are captured as data, unread, for labels that arrive
-   later, with the diff bases of those that are updates (`stages/capture.py`, decision 0024
-   and its W10 addendum). Runs from the last `STAGES_CATCH_UP` with
+   (declared unpacked size at most 1 MiB; up to 16 MiB within a budget a run) are captured as
+   data, unread, for labels that arrive later, with the diff bases of those that are updates
+   (`stages/capture.py`, decision 0024 and its addenda). Runs from the last `STAGES_CATCH_UP` with
    unfinished stages are resumed first, oldest first, from the first stage whose output is
    missing (from Stage 1 if Stage 2 hit network failures; cached tarballs and results make
    this cheap). A catch-up whose stages hit the blob store's floor is given up (`GIVEN_UP` in
@@ -89,6 +89,7 @@ from kitsunox.core.retention import (
     update_hold,
 )
 from kitsunox.core.run import (
+    CAPTURE_LARGE_SNAPSHOT,
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
     RESCORE_INFO,
@@ -488,7 +489,8 @@ def run_stages(
         parts.append("capture skipped (offline)")
     elif start <= 2 or (start <= 4 and not (run_dir / CAPTURE_SNAPSHOT).exists()):
         clock = time.monotonic()
-        parts.append(_capture(data, run_id, targets, client, seed(CAPTURE_SNAPSHOT)))
+        seeds = (seed(CAPTURE_SNAPSHOT), seed(CAPTURE_LARGE_SNAPSHOT))
+        parts.append(_capture(data, run_id, targets, client, *seeds))
         timings["capture"] = time.monotonic() - clock
     if start <= 3:
         clock = time.monotonic()
@@ -598,14 +600,17 @@ def _capture(
     targets: tuple[CaptureTarget, ...] | None,
     client: Callable[[], httpx.Client | None],
     seed: Snapshot | None,
+    large_seed: Snapshot | None,
 ) -> str:
-    """Capture the tarballs of the small versions Stage 1 dropped (`stages/capture.py`).
+    """Capture the tarballs of the versions Stage 1 dropped (`stages/capture.py`).
     `targets` None: read them from `triage.jsonl`. Best-effort within the stages: a failure
     other than a full disk is logged and Stages 3-4 still run."""
     try:
         if targets is None:
             targets = capture_targets(read_triage(data.run_dir(run_id)))
-        return capture_run(data, run_id, targets, client=client(), seed=seed).describe()
+        return capture_run(
+            data, run_id, targets, client=client(), seed=seed, large_seed=large_seed
+        ).describe()
     except DiskSpaceError:
         raise
     except Exception as exc:  # the stages that score matter more than the capture
@@ -620,7 +625,8 @@ RESCORED_OUTPUTS: Final = (
     "batches.jsonl",
     "static.jsonl",
     STATIC_SNAPSHOT,
-    CAPTURE_SNAPSHOT,  # a re-score's capture adds to it (seeded); the ledger reads the tick's
+    CAPTURE_SNAPSHOT,  # a re-score's capture adds to them (seeded); the ledger reads the tick's
+    CAPTURE_LARGE_SNAPSHOT,
     "ast.jsonl",
     "correlate.jsonl",
     "correlate.json",

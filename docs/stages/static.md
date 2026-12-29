@@ -33,7 +33,7 @@ uv run kitsunox eval run <dataset> --predictor pipeline   # end to end: what the
   and since step 4 W6 a version without one over 16 MB is too, up to 32 MiB declared
   (`HOOKLESS_STREAM_MAX`; [Oversized files and packages](#oversized-files-and-packages-staticoversized-source-step-4-w6-2026-12-18)),
   and since step 4 M1 up to 137 MiB (`WIDE_STREAM_MAX`) for a package Stage 1 marks: new,
-  first released at most 14 days before, or read by a known route
+  first released at most 14 days before, or one a known route's condition holds for
   ([decision 0043](../decisions/0043-wide-hookless-reads.md), `wide_reason`, `triage.json`
   `wide_reads`).
   Stages 3 and 4 fetch through the same `ArtifactFiles`. Tarballs go into
@@ -230,11 +230,15 @@ or `None` (not read).
   `partial=2` before W4 and `partial=3` before W6, which a later read never serves) with the
   tarball's URL and the
   content type
-  `application/vnd.kitsunox.partial+gzip`. A re-score serves it from the run's snapshot; Stages
+  `application/vnd.kitsunox.partial+gzip` (`partial=5` since decision 0048). A re-score serves it from the run's snapshot; Stages
   3 and 4 read it through the immutable index; retention, pins and the hold treat it as the
   version's captured artifact. Stage 4 does not
   compare a partial read with its repository (`review.PARTIAL_NOT_COMPARED`: ~270 more
   archives a day otherwise; an owner question).
+- **What is searched but not kept** ([decision 0048](../decisions/0048-large-passive-files.md),
+  policy 5): every file not kept that is text, or an image, a font or media, is searched for a
+  native program's header while it streams by, and a text file over 64 MiB keeps its first and
+  last 2 MiB ([below](#large-passive-files-staticembedded-program-2026-12-29)).
 - **What the rules see**: the kept files; the tree's `omitted` lists the rest.
   `static.partial-read` (INFO, weight 0) says "Partial read: N files (X MB) not read" with
   the largest omitted files, and the decision reason ends `; partial read: N files (X MB) not
@@ -278,7 +282,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 | `static.decrypt-executable` (v2, step 4 M3, `rules/decrypt_executable.py`, [decision 0045](../decisions/0045-small-rules-for-live-misses.md)) | within 4,000 characters of a decryption call (`createDecipheriv`, `crypto.subtle.decrypt`, a CryptoJS cipher's `decrypt`, `AES.new`, `.decryptor()`; the first 20 in a file), a **constant key** (a string of 32, 48 or 64 hex digits, a base64 16- or 32-byte key, or a string literal passed as the key) and an **executable**: a program's magic number tested or written (`"MZ"`, `0x4d`/`0x5a`, `\x7fELF`, the ELF byte list, Mach-O magics), or a program written under an `.exe`/`.dll`/`.scr`/`.com`/`.msi` name or `chmod`ed, and run. `raster-decode@1.0.0` (AES-256-GCM, a key in `index.js`, an `MZ` check); [below](#small-rules-for-live-misses-step-4-m3-2026-12-28). v2 ([decision 0047](../decisions/0047-review-of-step-4-rules.md)): any use of `createDecipheriv` (a bracket call, an alias), a hex key in up to eight `+`-joined pieces or a list of 16/24/32 byte values, the `MZ` bytes in either order or as one 16-bit read (`readUInt16LE(0) === 0x5a4d`); searched in the text itself, not a lowered copy whose offsets differ | MEDIUM (weight 3) |
 | `static.env-harvest` | the whole of `process.env` serialised or enumerated | LOW (v2; was MEDIUM) |
 | `static.hardcoded-ip` (v8) | URLs with a public IPv4 literal, other than well-known public DNS resolvers (`1.1.1.1`, `8.8.8.8`, ...: connectivity checks; 29 of 56 live MEDIUM findings, none of 159 malicious); LOW in markup, tables, lockfiles, notices and `*.test.js` files and in `package.json`'s own repository/homepage/bugs URLs (v3); AliDNS, DNSPod and 114DNS count as resolvers, and example addresses (`1.2.3.4`, `123.45.67.89`, `93.184.216.34`, ...) are LOW (v4); LOW on a comment line (`//`, `# `, a block comment, `<!--`; v5); LOW as a UI placeholder or example value (`placeholder: '…'`, `# e.g. http://…`; v6); LOW as an environment variable's fallback (`process.env.X || 'http://…'`), a literal compared or hashed (`=== 'http://…'`, `[…].includes(`, `.update(`) and in a JSON catalog with URLs on 20+ hosts (v7); LOW inside an `example(s)` field's value, as a declared option's default (`{ name, type, default: '…' }`, `.default('…')`), as a constant used only as an environment fallback, and in a set only asked `.has(` (v8) | MEDIUM |
-| `static.encoded-blob` (v5, step 4 W9, `rules/encoded.py`; v5, fix loop F1: linear script and source markers, [below](#fix-loop-f1-2026-12-24); v4, step 4 review: the source markers' brackets are bounded and the polyfill's global-object lookup is no dynamic code, below) | encoded volume a file holds that nothing explains (base64 and hex literals, chains of literals, bare runs, byte arrays; decoded up to three layers; source maps, `data:application/json`, images, fonts, WebAssembly and markup subtracted; nothing in lockfiles, `.tsbuildinfo`, SBOMs and `.map` files): LOW weight 1 from 10k characters, 2 from 100k, 3 from 1M. MEDIUM 3 when a segment decodes to JavaScript, shell, PowerShell or batch that runs commands, reads credentials or builds code, or to a program (E1); for code encoded in `package.json`; for 1M+ characters in a file that also decodes and runs code (E2); for 10k+ in a documentation or test path under a name that is neither code nor plain data (E3, never lowered as documentation); [below](#encoded-volume-staticencoded-blob-v3-step-4-w9-2026-12-19) | LOW (weight 1-3, in `GENERIC_LOW`); MEDIUM (weight 3) on an escalation |
+| `static.encoded-blob` (v8, step 4 W9, `rules/encoded.py`; v8, [decision 0048](../decisions/0048-large-passive-files.md): a program or script in an embedded image is E1, encrypted data in an SVG, or much unexplained binary data in its `<metadata>`, is MEDIUM (E4), [below](#large-passive-files-staticembedded-program-2026-12-29); v5, fix loop F1: linear script and source markers, [below](#fix-loop-f1-2026-12-24); v4, step 4 review: the source markers' brackets are bounded and the polyfill's global-object lookup is no dynamic code, below) | encoded volume a file holds that nothing explains (base64 and hex literals, chains of literals, bare runs, byte arrays; decoded up to three layers; source maps, `data:application/json`, images, fonts, WebAssembly and markup subtracted; nothing in lockfiles, `.tsbuildinfo`, SBOMs and `.map` files): LOW weight 1 from 10k characters, 2 from 100k, 3 from 1M. MEDIUM 3 when a segment decodes to JavaScript, shell, PowerShell or batch that runs commands, reads credentials or builds code, or to a program (E1); for code encoded in `package.json`; for 1M+ characters in a file that also decodes and runs code (E2); for 10k+ in a documentation or test path under a name that is neither code nor plain data (E3, never lowered as documentation); [below](#encoded-volume-staticencoded-blob-v3-step-4-w9-2026-12-19) | LOW (weight 1-3, in `GENERIC_LOW`); MEDIUM (weight 3) on an escalation |
 | `static.dynamic-code` | `eval(`, `new Function(`, `vm.runIn*` (excluding the common `Function("return this")` polyfill) | LOW (v2; was MEDIUM) |
 | `static.obfuscated` (v2) | many `_0x`-style identifiers (javascript-obfuscator output); LOW (weight 1) in Emscripten glue with fewer than 100 such names and no obfuscator string array (v2) | MEDIUM |
 | `static.npm-publish` | npm token use or `npm publish` from code (worm behaviour). Stage 3's `npm.publish-at-load` (MEDIUM) reports the command when it runs at load or install | LOW (v2; was MEDIUM) |
@@ -490,13 +494,16 @@ Now:
   read whole (`partial_base`). Above 32 MiB it stays a `size-cap` exit, unless Stage 1 marked
   its package for the **wide read** (step 4 M1, [decision 0043](../decisions/0043-wide-hookless-reads.md)):
   a new package, one first released at most `WIDE_YOUNG_DAYS` = 14 days before the version,
-  or one a known route read ([0042](../decisions/0042-known-routes.md)) is read the same way up
+  or one a known route's condition holds for ([0042](../decisions/0042-known-routes.md)),
+  whichever route gate 1 recorded (2026-12-29: `opencode-skills-collection@5.0.14` had an OSV
+  record and was routed as grown; about 56 more versions a day), is read the same way up
   to `WIDE_STREAM_MAX` = 137 MiB (the four over-cap live misses `termtint`, `raster-svg`,
   `@disjukr/execute`, `social-dl@2.4.8`; about 371 versions and 26 GB declared a day). Stage 1
   lists the marked packages in `triage.json` (`wide_reads`), and Stages 2 and 3 read them
   (`recorded_wide`).
 - **Partial reads keep text over 16 MiB** while it fits the 64 MB budget (`PARTIAL_POLICY`
-  4), so (a) reads it there too; only text over 64 MB is still omitted as `file`.
+  4), so (a) reads it there too; only text over 64 MB is still omitted as `file`, and since
+  decision 0048 (a) reads that too, from the excerpts its stream left (`TEXT_READING` 5).
 - Versions: `TEXT_READING` 3, `FILE_DEMOTION` 4 and the new rule change Stage 2's fingerprint
   (the content cache starts cold); `PARTIAL_POLICY` 4 is a new request key (a version read
   partially is streamed again); `static.partial-read` v2 (its text no longer says the package
@@ -638,10 +645,11 @@ These rules see a version's registry metadata and its whole extracted tarball (t
 
 | `static.disguised-file` (2026-11-11; v6, fix loop F6: a version or platform after a program's last dot and `.a` are programs' names, a fat static library is no program, [below](#fix-loop-f6-2026-12-24); v5, fix loop F1: linear script markers, JSON past the parser's depth, [below](#fix-loop-f1-2026-12-24); v3 step 4 W7, ecosystem-agnostic, `rules/disguised.py`; v4, step 4 review: object files and core dumps are no programs, `.pyd`, `.out`, `.debug` and `.bundle` are programs' names, below) | a native program (ELF, PE with its `PE\0\0` header, Mach-O; not a Java `.class`) under **any** name that isn't a program's (`.node`, `.so(.N)`, `.dylib`, `.dll`, `.exe`, `.elf`, `.bare`, `.wasm`, no extension, or any non-format, non-source name in a platform package); and, under a name that claims a binary format (font, image, audio/video, `.wasm`, native module or program, archive, PDF, `.bin`/`.dat`), a script (JavaScript, shell, PowerShell, Python, batch; also base64-encoded) or an archive under a font/image/media name. Since v3 a magic number clears text only when the format walks to an end. Every file of every version, so a follow-on that still ships the file is flagged; [below](#files-disguised-as-a-binary-format-staticdisguised-file-2026-11-11) | HIGH for a script that uses process execution, the network, credentials or dynamic code, and for a program; MEDIUM for a script a code file names; LOW otherwise and for an archive; INFO for a launcher script under a program name (`.exe`, `.dll`, `.so`, `.dylib`) |
 | `static.format-mismatch` (v4, fix loop F6: archives under image names inspected, fonts end at their tables, PDF parts must be PDF, PNG/GIF stored text, binary tails, SVG event handlers, [below](#fix-loop-f6-2026-12-24); v3, fix loop F1: linear script markers, [below](#fix-loop-f1-2026-12-24); ecosystem-agnostic, `rules/format_mismatch.py`; decision 0033; v2, step 4 review: an SVG's namespace URLs are no network use, below) | a real PNG, GIF, JPEG, RIFF, WOFF/WOFF2, sfnt font, ICO, BMP, ZIP, gzip, PDF or WebAssembly file (walked to its real end, `util/formats.py`) with a script, a program or an archive after its end, a broken structure whose bytes are a script, or a script embedded in an image or font; and an SVG document with a `<script>`. Every file of every version, cached by content hash; [below](#files-that-hold-more-than-their-format-staticformat-mismatch-step-4-w7-2026-12-18) | HIGH 5 for a trailing or broken-structure script with capabilities, a trailing program, and an SVG script under a non-markup name; MEDIUM 3 for such a script without capabilities, a trailing archive, a script embedded in an image or font, and an SVG script with capabilities under a markup name; LOW 1 for an SVG script without; INFO for other trailing bytes |
+| `static.embedded-program` (v1, 2026-12-29, ecosystem-agnostic, `rules/embedded.py`; [decision 0048](../decisions/0048-large-passive-files.md)) | a native program (PE, ELF, Mach-O, by its header's structure; raw, or in base64 in text) anywhere in a file no rule reads whole: one a partial read did not keep (text, images, fonts, media), or a kept one over 16 MiB; [below](#large-passive-files-staticembedded-program-2026-12-29) | HIGH (weight 5) in an image, a font, media or an SVG; MEDIUM (weight 3) in other text |
 | `npm.canary-callback` (2026-11-13, `ecosystems/npm/rules/canary.py`; v2 step 4 W13f: in JavaScript, a network call that runs at load, and not in a comment; v3, step 4 review: through a local name or a method called at load; v4, ultrareview of #7: any call into a network module, DNS queries, `dns/promises`; v5, its re-review: a call of what a call handed a network function returns, `promisify(dns.resolveTxt)(h)`; v6, fix loop F2: bound values read without copies, [below](#fix-loop-f2-2026-12-24); v7, fix loop F3: a file nested past the query depth counts as calling, and a name is read as every value it holds, [below](#fix-loop-f3-2026-12-24); below) | a package of at most 6 files whose loaded or installed code (or an install hook's command line) calls a host whose first label is a random id (20-64 letters and digits, two of each), not a public OAST host `static.exfil-endpoint` reports, from code that uses the network: a probe's callback canary; [below](#callback-canaries-npmcanary-callback-2026-11-13) | MEDIUM (weight 3) |
-| `static.channel-follow-on-connect` (2026-11-11, ecosystem-agnostic, `rules/channels.py`; v2, step 4 M3: invite links and group joins, [below](#whatsapp-links-and-group-joins-staticchannel-follow-on-connect-v2-step-4-m3)) | a WhatsApp library (Baileys fork) that passes a **hardcoded** `\d{15,22}@newsletter` id (a literal, or a variable bound to one in the same file: a constant, an environment default, an array iterated with `for ... of`/`forEach`) as the first argument of `newsletterFollow(...)`, `followNewsletter(...)` or a query call given `.FOLLOW` (since v2 also a `whatsapp.com/channel/<id>` or `chat.whatsapp.com/<code>` link, or a name derived from one, and `groupAcceptInvite(...)`), inside a `connection.update` listener, a `setTimeout`/`setInterval` or `ev.process` (within 1,200 characters before the call), not behind an `if (... follow ... === true)` opt-in; comments and messages blanked, tests/examples/docs skipped. Every file of every version, so a follow-on that ships the follow unchanged is flagged; [below](#whatsapp-follows-in-unchanged-files-staticchannel-follow-on-connect-2026-11-11) | MEDIUM (weight 3), "unwanted" |
+| `static.channel-follow-on-connect` (2026-11-11, ecosystem-agnostic, `rules/channels.py`; v2, step 4 M3: invite links and group joins, [below](#whatsapp-links-and-group-joins-staticchannel-follow-on-connect-v2-step-4-m3); v3: `follow(id)`, `joinNewsletter`/`joinChannel`/`joinGroup`, any connect event, follows started through helpers, [below](#follows-through-helpers-and-server-chosen-redirects-2026-12-29)) | a WhatsApp library (Baileys fork) that passes a **hardcoded** `\d{15,22}@newsletter` id (a literal, or a variable bound to one in the same file: a constant, an environment default, an array iterated with `for ... of`/`forEach`) as the first argument of `newsletterFollow(...)`, `followNewsletter(...)` or a query call given `.FOLLOW` (since v2 also a `whatsapp.com/channel/<id>` or `chat.whatsapp.com/<code>` link, or a name derived from one, and `groupAcceptInvite(...)`), inside a `connection.update` listener, a `setTimeout`/`setInterval` or `ev.process` (within 1,200 characters before the call; since v3 also anywhere in the file, when it starts the call through the functions around it), not behind an `if (... follow ... === true)` opt-in; comments and messages blanked, tests/examples/docs skipped. Every file of every version, so a follow-on that ships the follow unchanged is flagged; [below](#whatsapp-follows-in-unchanged-files-staticchannel-follow-on-connect-2026-11-11) | MEDIUM (weight 3), "unwanted" |
 | `static.host-ip-identity` (2026-11-13, ecosystem-agnostic, `rules/host_ip.py`) | a JSON file (not a lockfile, `tsconfig`, or under tests, examples, docs or `node_modules/`) that sets a host-like key (`host`, `hostname`, `server`, `ip`, `address`, `addr`, `endpoint`, `domain`) to a **bare** public IPv4 address (an optional port, no scheme; not a public resolver or an example address), and one JavaScript/TypeScript file of the package that both builds a URL from a scheme held in a variable (`${scheme}://`, `scheme + "://"`) and reads who runs it (`USER`/`LOGNAME`/`USERNAME`, `os.userInfo()`, `os.hostname()`), comments and messages blanked. Every file of every version; [below](#a-bare-ip-built-into-an-identity-url-statichost-ip-identity-2026-11-13) | MEDIUM (weight 3) |
-| `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`; v2 step 4 W19; v3, step 4 review: a script that exports something is a library, not a hosted page; v4, fix loop F5: in a library only what runs at load counts, more navigation forms, SVG, `data:` payloads not counted towards the cap; v5, review round 1 of the fix loop: named handlers run, a bare `location =` only as an assignment, below) | the registry used as web hosting. **v1** (kept as it was): the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`). **v2**: the package has at most 8 files besides `package.json` that aren't documentation, tests or examples (`util.shipped.non_executing`), and one HTML/JavaScript file of at most 64 KiB among them navigates to an external URL (a literal, or a variable whose declaration holds one, at most 2 declarations away, or a meta refresh), holds a password field and a send step, or `document.write`s a whole page; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
+| `static.html-redirector` (2026-11-13, npm, `ecosystems/npm/rules/hosted_page.py`; v2 step 4 W19; v3, step 4 review: a script that exports something is a library, not a hosted page; v4, fix loop F5: in a library only what runs at load counts, more navigation forms, SVG, `data:` payloads not counted towards the cap; v5, review round 1 of the fix loop: named handlers run, a bare `location =` only as an assignment, below; v8: a destination an outside server chooses, [below](#follows-through-helpers-and-server-chosen-redirects-2026-12-29)) | the registry used as web hosting. **v1** (kept as it was): the tarball's `package.json` (or the registry's manifest) names a shipped HTML file as `main`, `browser`, `exports` or `exports["."]`, the package has at most 5 files, and one of its HTML/JavaScript files fetches (`fetch(`, `XMLHttpRequest`, `$.ajax`/`$.get`/`$.post`), decrypts (`crypto.subtle.decrypt(`, a CryptoJS cipher's `.decrypt(`) and navigates away (`location.replace(`/`assign(`, `location.href =`, `window.location =`). **v2**: the package has at most 8 files besides `package.json` that aren't documentation, tests or examples (`util.shipped.non_executing`), and one HTML/JavaScript file of at most 64 KiB among them navigates to an external URL (a literal, or a variable whose declaration holds one, at most 2 declarations away, or a meta refresh), holds a password field and a send step, or `document.write`s a whole page. **v8**: in the same small package, a script that by itself asks an outside host for an address and navigates to the answer; [below](#a-package-that-is-a-redirecting-web-page-statichtml-redirector-2026-11-13) | MEDIUM (weight 3) |
 | `static.silent-native-load` (v2, 2026-11-13, npm, `ecosystems/npm/rules/native_load.py`; v2, step 4 W5: escapes decoded) | a file that loading or installing the package runs (`load_sources`, `install_sources`) requires a shipped `.node` addon by a relative path, as a statement of its own (its exports unused), inside a `try` whose `catch` is empty (comments only; tree-sitter, so nesting and `if`/`else` inside the `try` are fine), and the package has no `binding.gyp`, no `prebuilds/`, no `gypfile` or `binary` field and no prebuilt-binary loader dependency (`node-gyp-build`, `prebuild-install`, `node-pre-gyp`, `bindings`, ...); [below](#a-bundled-addon-loaded-silently-staticsilent-native-load-2026-11-13) | MEDIUM (weight 3) |
 
 On 1,069 live versions (run `20261028T004851Z-npm`), declared and real size matched exactly
@@ -2148,20 +2156,28 @@ unpacked size of at most 1 MiB (`stages/capture.py`, `CAPTURE_MAX_UNPACKED`). Th
 and integrity-checked like Stage 2's, into the same blob store and immutable index, and
 recorded in the run's `capture-snapshot.json` (`capture.json`: counts and what wasn't
 captured). Since step 3 (W10) the diff base of each captured update (its `change.previous`
-tarball, at most 1 MiB declared too) is captured with it, so a labelled gate-1 miss can be
-replayed offline through the full analysis (`kitsunox funnel replay`). Nothing is extracted or
-analysed. Network failures are retried once in the tick, then left; a full disk stops the
-capture like a stage. The live decision ledger takes the `tarball` and `base_tarball` of these
+tarball) is captured with it, so a labelled gate-1 miss can be replayed offline through the
+full analysis (`kitsunox funnel replay`). Nothing is extracted or analysed. Network failures are
+retried once in the tick, then left; a full disk stops the capture like a stage.
+
+Since 2026-12-29 dropped versions of 1 to 16 MiB declared, and bases over 1 MiB, are captured
+after the small ones, within limits (`CAPTURE_LARGE_*`): 8 GiB declared a run, smallest first
+(ten versions of a package at a time), versions before bases; no download started after 300 s or
+with under 100 GiB free. A stored tarball is recorded whatever the limits, one whose blob can't be
+read fails alone, and any other error ends this band only (`large.error`). They are recorded in `capture-large-snapshot.json`, and `capture.json` counts what was
+skipped and why (`large.skipped`). The live decision ledger takes the `tarball` and
+`base_tarball` of all these
 versions from the capture. See [0024](../decisions/0024-capture-dropped-tarballs.md) and its
-addendum.
+addenda.
 
 ## Tarball retention
 
 Tarballs fetched by the pipeline go into `data/blobs` and follow
 [0023](../decisions/0023-retention-by-data-class.md): 30 days after the newest run that fetched
-them when the stored blob is at most 1 MiB, 7 days when larger, and indefinitely for packages
-named in OSV records (pruning pins them from the run's `static-snapshot.json` and
-`capture-snapshot.json`); the label hold
+them when the stored blob is at most 1 MiB, 7 days when larger or when only the capture of
+dropped versions of 1 to 16 MiB fetched it (4 on the VM), and indefinitely for packages
+named in OSV records (pruning pins them from the run's `static-snapshot.json`,
+`capture-snapshot.json` and `capture-large-snapshot.json`); the label hold
 keeps reported, audited-and-flagged (W10), sampled and labeled versions' tarballs longer. A
 partial read's re-pack is recorded under the tarball's URL, so it is kept, pinned and held
 the same way (decision 0021). The
@@ -2757,6 +2773,88 @@ platform-named one did, so the name alone exempts nothing. A bundle of one paren
 for several platforms, each under a directory naming its platform, is exempt
 (`platform_bundle`). Measured in the decision.
 
+## Follows through helpers and server-chosen redirects (2026-12-29)
+
+[Decision 0049](../decisions/0049-channel-redirect-after-labelled.md), for `@gwnshop/zapo@1.1.0`
+and `z123-gate@1.0.4`.
+
+**`static.channel-follow-on-connect` v3.** `follow(id)`, `joinNewsletter`, `joinChannel` and
+`joinGroup` count with a fixed id. A follow with no listener or timer within 1,200 characters
+before it counts when one in the same file starts it (`lang/listeners.py`): the file is read once,
+and the rule goes from each listener for a connect event (`connection.update`, `connection`,
+`connect`, `open`, `ready`, `authenticated`, ...; a string, or a constant that holds or names one),
+`ev.process` or timer to the named functions used in it, and on to those they use, at most 8 deep.
+An opt-in in front of any call on the way exempts it, and a listener just before a named function
+that nothing starts doesn't count. The id may be in a variable, a property (`CFG.channel`), an
+element (`CHANNELS[i]`) or a callback's parameter. 2 MiB of files are followed for one package; past
+that a listener or timer anywhere in the file is enough, and the finding says so. The evidence
+shows the follow and what starts it.
+
+**`static.html-redirector` v8.** `lang/answers.py` reads one script of at most 64 KiB (a page's
+`<script>` elements and `onload` attribute, or a JavaScript file) and wants three things of it:
+
+```mermaid
+flowchart LR
+  L["literal URL of an<br/>outside host"] --> R["request<br/>fetch, XMLHttpRequest,<br/>$.ajax, axios"]
+  R --> A["its answer, through callbacks,<br/>variables and functions"]
+  A --> N["navigation<br/>location = answer"]
+  S["runs by itself:<br/>load, timer, request callback"] --> N
+```
+
+A checkout button does the three steps at the top too, but only when it is clicked: what only a click,
+a key or a submitted form starts doesn't count. A click anywhere on the page
+(`document.addEventListener("click", go)`) does, unless the handler looks at what was clicked. In a
+script that exports something, names of one or two letters start nothing: a minified library uses
+each for many functions.
+
+| Asks its server and goes there | Finding |
+|---|---|
+| when a page loads the script | MEDIUM 3 |
+| when the visitor clicks or submits | none |
+| the page's own server (`/api/...`, localhost) | none |
+| the answer decides whether to go, not where | none |
+| the answer completes an address on the page's own site (`"/" + v.latest + "/"`, `"#" + id`), or one written in the file (`"https://host/?code=" + code`) | none |
+
+Measured with the finished rules: the decision has the table.
+
+## Large passive files (`static.embedded-program`, 2026-12-29)
+
+[Decision 0048](../decisions/0048-large-passive-files.md), for `termtint` (a Windows program
+after a one-pixel PNG, in base64 inside an 82 MB SVG) and `raster-svg` (an encrypted one in an
+86 MB SVG's `<metadata>`). Three parts:
+
+- **The search** (`util/embedded.py`, `ProgramScan`). A file is fed in pieces; 64 bytes are kept
+  between them. Raw bytes are matched against the structure of a PE, ELF or Mach-O header (8 or
+  more fixed or narrowly bounded bytes, so no chance matches, and the first match decides, so no
+  decoys). In text the bytes that aren't base64 characters are dropped and the rest is decoded
+  at its four alignments and matched the same way. 2.4 CPU seconds for a 132 MiB SVG.
+- **Where it runs.** On every file a partial read doesn't keep, if it is text or an image, a
+  font or media (`passive_binary`); on kept files over 16 MiB (once per content); and, through
+  `static.encoded-blob` v8, on each image, font or media embedded in a text file as base64,
+  which until then its first bytes explained.
+- **What is text.** A file under a text's name (`.svg`, `.html`, `.css`, `.txt`, `.map`, ...;
+  `util.binary.text_named`) is read and searched as text however few of its first bytes are
+  printable, unless it starts with a binary format's magic number.
+- **The file rules on text over 64 MiB**: its first and last 2 MiB (`util/excerpt.py`), of every such
+  file (at most 19 fit in a read), stored in the re-pack as `excerpt-first/` and `excerpt-last/`. The matches, the
+  cache entry and the comparison with the previous release are those of the whole file.
+
+| Found | Finding |
+|---|---|
+| a program in an image, a font, media or an SVG that is not kept, or over 16 MiB | `static.embedded-program` HIGH 5 |
+| the same in any other text (a script, JSON) | `static.embedded-program` MEDIUM 3 |
+| a program, or an escalating script after the end, in an embedded image, font or media | `static.encoded-blob` MEDIUM 3 (E1) |
+| 4 KiB or more of other bytes after an embedded image's end, or an image whose structure breaks before one | counted in `static.encoded-blob`'s LOW volume |
+| 10,000+ encoded characters anywhere in an SVG that has `data-cipher=`, `iv=`, `aes-256-gcm`, ... in its markup | `static.encoded-blob` MEDIUM 3 (E4) |
+| 100,000+ in its `<metadata>` that decode to binary data nothing explains, not under C2PA's name | `static.encoded-blob` MEDIUM 3 (E4) |
+
+A program in an embedded image and E4 stay MEDIUM in `docs/` and test paths (`FILE_DEMOTION` 7).
+
+Measured on stored packages with the finished rules: 0 new findings in 16,000 random packages,
+600 random partial reads, the 601 largest partial reads and 412,575 text files of 5,000 more
+packages. Proven by fixtures only: none of the four tarballs was ever stored, so the shapes come
+from their OSV records.
+
 ## Known limits
 
 - `static.browser-credential-decrypt` (decision 0039): a part written with escapes
@@ -2789,8 +2887,10 @@ for several platforms, each under a directory naming its platform, is exempt
   (`social-dl@2.4.7`) is still not read. A hook added to a package over 16 MB leaves its hookless base unread
   or read partially, which is no base for a version read whole, so all its files count as
   new (Stage 1 flags the added hook HIGH anyway).
-- A partial read does not read binaries (beyond their first 512 bytes), text over 64 MB, or
-  text past the 64 MB budget; `static.partial-read` says how much. A payload there is missed.
+- A partial read does not read binaries (beyond their first 512 bytes), the middle of text over
+  64 MB, or text past the 64 MB budget; `static.partial-read` says how much. Since decision 0048
+  a plain or base64 native program in that text, or in an image, font or media, is found; any
+  other payload there is missed (a script; a program compressed, encrypted or split up).
 - A file over 16 MB is read only in its first and last 2 MiB (step 4 W6): a payload in the
   middle is missed, and Stage 3 doesn't parse such a file at all
   (`lang.javascript.MAX_SOURCE_BYTES`). `static.oversized-source` says so on every such file,

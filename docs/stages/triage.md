@@ -85,7 +85,7 @@ uv run kitsunox eval run <dataset> --predictor stage1         # full forward pol
   package per run. It holds every version of that package in the run, oldest first, plus the
   base (the earliest version's previous version). Unflagged sibling versions are included too.
 - **Dropped versions** (no batch holds them) are not read, but since 2026-12-17 `collect`
-  captures the tarball of each one that declares at most 1 MiB unpacked, as data, after
+  captures the tarball of each one that declares at most 1 MiB unpacked (up to 16 MiB within a budget), as data, after
   Stage 2 ([0024](../decisions/0024-capture-dropped-tarballs.md)): a late label can then still
   be read.
 
@@ -94,7 +94,8 @@ uv run kitsunox eval run <dataset> --predictor stage1         # full forward pol
 Since step 3 W4 ([decision 0029](../decisions/0029-intel-in-stage-1.md)), `triage_run` runs
 `stages/intel.py` on the triaged candidates before it forms the batches and writes anything. It
 runs seven of the npm correlation rules, which need only the change, Stage 1's own findings and
-outside data, in the order they had in Stage 4, with their code, ids and versions unchanged:
+outside data, in the order they had in Stage 4, with their code, ids and versions unchanged, and
+one new rule (`npm.known-malware.previous`, [decision 0049](../decisions/0049-channel-redirect-after-labelled.md)):
 
 | Rule | Reads |
 |---|---|
@@ -105,6 +106,7 @@ outside data, in the order they had in Stage 4, with their code, ids and version
 | `npm.dependency.fresh-foreign` | the registry records of added dependencies |
 | `npm.dependency.missing` | the same records (a 404; since v5 also only registry placeholders, unpublished, or no version in the range) |
 | `npm.dependency.name-embeds-popular` | the run's watchlist (and a record when looked up) |
+| `npm.known-malware.previous` | the same label set, the watchlist and how the release was published. After the rules have run, it is counted once per package and for at most 5 packages a run; `triage.json` records the rest (`known_previous`) |
 
 The rules are described in [correlate.md](correlate.md#rules), and the lookups (which names,
 updates first, 1,000 names a started day and 40 a package, retry passes and the outage guard,

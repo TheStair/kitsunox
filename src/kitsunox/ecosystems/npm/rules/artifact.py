@@ -34,6 +34,7 @@ from kitsunox.ecosystems.npm.rules.native_load import SilentNativeLoad
 from kitsunox.ecosystems.npm.rules.probes import ManifestMarkup, PathTraversal
 from kitsunox.rules.channels import ChannelFollowOnConnect
 from kitsunox.rules.disguised import DisguisedFile
+from kitsunox.rules.embedded import EmbeddedProgram
 from kitsunox.rules.format_mismatch import FormatMismatch
 from kitsunox.rules.host_ip import HostIpIdentity
 from kitsunox.rules.partial import PartialRead, omitted_files
@@ -421,9 +422,10 @@ def platform_package(snapshot: VersionSnapshot) -> bool:
     return any(snapshot.manifest.get(field) for field in ("os", "cpu"))
 
 
-# `static.disguised-file`, `static.format-mismatch`, `static.channel-follow-on-connect` and
-# `static.host-ip-identity` (ecosystem-agnostic, `rules/disguised.py`, `rules/format_mismatch.py`,
-# `rules/channels.py`, `rules/host_ip.py`) run here
+# `static.disguised-file`, `static.format-mismatch`, `static.embedded-program`,
+# `static.channel-follow-on-connect` and `static.host-ip-identity` (ecosystem-agnostic,
+# `rules/disguised.py`, `rules/format_mismatch.py`, `rules/embedded.py`, `rules/channels.py`,
+# `rules/host_ip.py`) run here
 # because they read every file of every version, not only the contents an update adds; so do
 # the npm rules in their own modules (`static.html-redirector`,
 # `hosted_page.py`; `static.silent-native-load`, `native_load.py`); `npm.canary-callback`
@@ -440,6 +442,7 @@ RULES: Final = (
     InstallStub(),
     DisguisedFile(platform=platform_package),
     FormatMismatch(),
+    EmbeddedProgram(),
     ChannelFollowOnConnect(),
     HostIpIdentity(),
     HtmlRedirector(),

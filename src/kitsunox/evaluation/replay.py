@@ -62,6 +62,7 @@ from kitsunox.core.models import Candidate, Change, Entered, Persisted
 from kitsunox.core.rules import RuleContext
 from kitsunox.core.run import (
     AUDIT_SALT,
+    CAPTURE_LARGE_SNAPSHOT,
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
     STATIC_SNAPSHOT,
@@ -123,7 +124,13 @@ REPLAYS_FILE: Final = "replays.jsonl"
 # version's files were not there to read (and nothing else reported it).
 ReplayOutcome = Literal["reported", "not-reported", "no-files"]
 # The stage snapshots a replay serves requests from, in order (the first answer wins).
-REPLAY_SNAPSHOTS: Final = (STATIC_SNAPSHOT, CAPTURE_SNAPSHOT, TRIAGE_SNAPSHOT, CORRELATE_SNAPSHOT)
+REPLAY_SNAPSHOTS: Final = (
+    STATIC_SNAPSHOT,
+    CAPTURE_SNAPSHOT,
+    CAPTURE_LARGE_SNAPSHOT,
+    TRIAGE_SNAPSHOT,
+    CORRELATE_SNAPSHOT,
+)
 
 
 class ReplayRecord(Persisted):
@@ -370,7 +377,8 @@ def replay_version(data: DataDir, run_id: str, name: str, version: str) -> Repla
             candidate = with_intel(candidate, intel_ctx, INTEL_RULES)
             (candidate,) = gated((candidate,), salt)
             files = ArtifactFiles(
-                NpmEcosystem(fetcher), wide=wide_packages((candidate,), first_release)
+                NpmEcosystem(fetcher),
+                wide=wide_packages((candidate,), first_release, known.condition),
             )
             new = files(change.new)
             base: Tree | Unavailable = NO_BASE

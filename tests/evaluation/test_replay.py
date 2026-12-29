@@ -28,6 +28,7 @@ from kitsunox.core.models import (
 )
 from kitsunox.core.run import (
     AUDIT_SALT,
+    CAPTURE_LARGE_SNAPSHOT,
     CAPTURE_SNAPSHOT,
     STATIC_SNAPSHOT,
     TRIAGE_SNAPSHOT,
@@ -147,9 +148,12 @@ def write_run(
     return change
 
 
-def test_a_gate1_drop_that_full_analysis_reports_is_gate_caused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("snapshot", [CAPTURE_SNAPSHOT, CAPTURE_LARGE_SNAPSHOT])
+def test_a_gate1_drop_that_full_analysis_reports_is_gate_caused(
+    tmp_path: Path, snapshot: str
+) -> None:
     data = DataDir(tmp_path)
-    write_run(data, DROPPER)
+    write_run(data, DROPPER, snapshot=snapshot)
     before = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
 
     record = replay_version(data, RUN, "qd", "1.0.1")

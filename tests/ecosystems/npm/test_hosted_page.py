@@ -86,9 +86,20 @@ def test_other_forms_of_each_step() -> None:
     assert _fire(files) == ["static.html-redirector"]
 
 
+def _decrypting(files: dict[str, bytes]) -> bool:
+    """Whether version 1's template is what is found (v8 finds the same page as one that asks
+    a server for its destination, whatever its manifest says)."""
+    found = HtmlRedirector().evaluate_artifact(SNAP, files)
+    return any("decrypts it" in f.explanation for f in found)
+
+
 def test_each_step_is_needed_in_one_file() -> None:
+    assert _decrypting(FILES)
     for step in (b"fetch(", b"subtle.decrypt(", b"window.location.replace("):
-        assert _fire({**FILES, "index.html": PAGE.replace(step, b"noop(")}) == [], step
+        files = {**FILES, "index.html": PAGE.replace(step, b"noop(")}
+        assert not _decrypting(files), step
+        # v8: the page still asks a server where to go without the decrypting
+        assert bool(_fire(files)) is (step == b"subtle.decrypt("), step
     split = {
         "package.json": _manifest(main="index.html"),
         "index.html": b"<script>fetch(u); location.replace(t);</script>",
@@ -98,18 +109,22 @@ def test_each_step_is_needed_in_one_file() -> None:
 
 
 def test_a_page_that_is_not_the_package_s_entry_or_a_bigger_package() -> None:
-    assert _fire({**FILES, "package.json": _manifest(main="index.js")}) == []
-    assert _fire({**FILES, "package.json": _manifest(main="missing.html")}) == []
+    assert not _decrypting({**FILES, "package.json": _manifest(main="index.js")})
+    assert not _decrypting({**FILES, "package.json": _manifest(main="missing.html")})
     bigger = {**FILES, **{f"dist/chunk-{i}.js": b"x" for i in range(3)}}
-    assert _fire(bigger) == []
-    assert _fire({**FILES, "package.json": b"not json"}) == []
+    assert not _decrypting(bigger)
+    assert _fire({**bigger, **{f"dist/more-{i}.js": b"x" for i in range(6)}}) == []
+    assert not _decrypting({**FILES, "package.json": b"not json"})
 
 
 def test_the_registry_manifest_is_used_without_a_packed_one() -> None:
     files = {"index.html": PAGE}
-    assert _fire(files) == []
     snapshot = SNAP.model_copy(update={"manifest": {"main": "./index.html"}})
-    assert _fire(files, snapshot) == ["static.html-redirector"]
+    (finding,) = HtmlRedirector().evaluate_artifact(snapshot, files)
+    assert "decrypts it" in finding.explanation
+    # v8: a page that is no entry, but asks a server for its destination
+    (finding,) = HtmlRedirector().evaluate_artifact(SNAP, files)
+    assert "asks `kv.example.invalid` where to go" in finding.explanation
 
 
 def test_html_entries() -> None:
@@ -120,9 +135,9 @@ def test_html_entries() -> None:
 
 
 def test_version_2() -> None:
-    assert HtmlRedirector.version == 7
+    assert HtmlRedirector.version == 8
     (finding,) = HtmlRedirector().evaluate_artifact(SNAP, FILES)
-    assert finding.rule_version == 7
+    assert finding.rule_version == 8
     assert "unwanted" not in finding.explanation.lower()
 
 
@@ -356,7 +371,8 @@ def test_version_1_s_template_is_kept() -> None:
     whose navigation target is decrypted, not a literal)."""
     (finding,) = HtmlRedirector().evaluate_artifact(SNAP, FILES)
     assert "fetches a value, decrypts it" in finding.explanation
-    assert hosted_page("index.html", PAGE.decode()) == ()
+    (asked,) = hosted_page("index.html", PAGE.decode())  # v8's shape, none of version 2's
+    assert asked.says.startswith("asks `kv.example.invalid` where to go")
 
 
 def test_credential_sends_that_count() -> None:

@@ -230,8 +230,11 @@ class _Flow:
             if kind in _WRAPS:
                 if kind == "ternary_expression" and parent.child_by_field_name("condition") == node:
                     return None
+                if kind == "template_string" and not self.joined(parent):
+                    return None
             elif kind == "binary_expression":
-                if _text(parent.child_by_field_name("operator")) not in _FLOW_OPERATORS:
+                operator = _text(parent.child_by_field_name("operator"))
+                if operator not in _FLOW_OPERATORS or (operator == "+" and not self.joined(parent)):
                     return None
             elif kind in ("member_expression", "subscript_expression"):
                 if parent.child_by_field_name("object") != node or not self.member(parent):
@@ -290,6 +293,8 @@ class _Flow:
                     outer, self.entry = self.entry, self.leaving()
                     self.bind_function(name)
                     self.entry = outer
+                elif function is not None:
+                    self.returned(path, function)
                 return None
             elif kind == "for_in_statement":
                 if parent.child_by_field_name("right") == node:
@@ -311,6 +316,11 @@ class _Flow:
         `lang.taint` follows the object, and no property by name)."""
         return False
 
+    def joined(self, whole: ts.Node) -> bool:
+        """Whether a template or a `+` with the value in it carries it on (here: always;
+        `lang.answers` drops an address whose site is fixed)."""
+        return True
+
     def member(self, member: ts.Node) -> bool:
         """Whether a property of the value carries it (here: always; `lang.taint` drops an
         environment variable read from the whole environment)."""
@@ -320,6 +330,10 @@ class _Flow:
         """The value is the callee, or what a method is called on (`value.on("data", cb)`):
         nothing to follow here; a subclass may follow the callbacks the call is given
         (`lang.taint`)."""
+
+    def returned(self, path: str, function: ts.Node) -> None:
+        """The value is returned by a function without a name: nothing to follow here
+        (`lang.answers` follows it to where the function is called)."""
 
     def call(self, call: ts.Node, index: int) -> str:
         """What a call does with its argument at `index`: "write", "stop", "container" (it

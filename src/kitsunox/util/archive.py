@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import io
+import itertools
 import posixpath
 import tarfile
 import zipfile
@@ -27,7 +28,9 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import IO, Any, Final, Literal
 
-from kitsunox.util.binary import SNIFF_BYTES, looks_binary
+from kitsunox.util.binary import SNIFF_BYTES, TEXT_NAMES, extension, looks_binary
+from kitsunox.util.embedded import Embedded, ProgramScan
+from kitsunox.util.excerpt import Excerpt, ExcerptReader
 from kitsunox.util.text import scrub_surrogates
 
 
@@ -72,7 +75,10 @@ class OmittedFile:
     """A regular file a partial read (`stream_tar_gz`) did not keep: `binary` (its first bytes
     look binary, `util.binary.looks_binary`), `file` (over the per-file limit) or `budget`
     (the kept bytes were used up by more important files). `head` holds a binary's first
-    bytes, enough to tell its format; empty for text."""
+    bytes, enough to tell its format; empty for text. Since decision 0048 the file is also
+    searched as it goes by (`KeepPolicy.passive`): `program`, the first native program's header
+    in a text, image, font or media file; `excerpt`, the first and last bytes of a text file
+    over the per-file limit."""
 
     path: str
     size: int
@@ -80,6 +86,8 @@ class OmittedFile:
     mode: int
     reason: OmitReason
     head: bytes = b""
+    program: Embedded | None = None
+    excerpt: Excerpt | None = None
 
 
 @dataclass(frozen=True)
@@ -129,6 +137,7 @@ def extract_tar_gz(
     skipped: list[SkippedEntry] = []
     duplicates: list[str] = []
     lenient_count = 0
+    declared = 0
     try:
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:", ignore_zeros=True) as tar:
             for count, member in enumerate(tar, start=1):
@@ -149,6 +158,7 @@ def extract_tar_gz(
                 if member.size > limits.max_file_bytes:
                     message = f"{path}: {member.size} bytes exceeds per-file limit"
                     raise ArchiveLimitError(message, "file")
+                declared = _declared(declared, member, limits)
                 handle = tar.extractfile(member)
                 if handle is None:
                     skipped.append(SkippedEntry(path, "unreadable"))
@@ -176,6 +186,17 @@ def extract_tar_gz(
         anomalies=tuple(anomalies),
         modes=modes,
     )
+
+
+def _declared(before: int, member: tarfile.TarInfo, limits: ExtractLimits) -> int:
+    """The sizes the files declare so far, with `member`'s. The bytes that come out of gzip don't
+    bound them: a sparse entry (GNU tar's) declares the holes too, which `tarfile` fills with
+    zeros, so 108 bytes of archive can hold a file of any size."""
+    declared = before + max(member.size, 0)
+    if declared > limits.max_total_bytes:
+        message = f"files of {declared} declared bytes exceed {limits.max_total_bytes}"
+        raise ArchiveLimitError(message, "total")
+    return declared
 
 
 def _strict_member_count(raw: bytes) -> int:
@@ -307,7 +328,7 @@ def _entry_kind(member: tarfile.TarInfo) -> str:
 
 # A partial read's bounds (decision 0021): 1 GiB of declared package plus tar headers. The
 # compressed stream is bounded by the same number; neither is ever held whole. The per-file
-# limit is the total: an omitted file is only hashed, never held.
+# limit is the total: an omitted file is hashed and searched in pieces, never held.
 PARTIAL_LIMITS: Final = ExtractLimits(
     max_compressed_bytes=1 << 30,
     max_total_bytes=(1 << 30) + (1 << 28),
@@ -324,19 +345,35 @@ _TAIL_BYTES: Final = 1024
 class KeepPolicy:
     """What a partial read keeps. A file is binary when its first `SNIFF_BYTES` look binary
     (`util.binary.looks_binary`: a binary format's magic number, or under 70% printable;
-    before step 4 W3, one NUL byte), unless `text(path)` (a source or script extension: always
+    before step 4 W3, one NUL byte), unless `text(path, head)` (a source or script name: always
     text). Binaries are never
     kept; their first `head_bytes` are. Text is kept up to `max_file_bytes` a file and
     `max_kept_bytes` in all; when the budget is full, a file of a lower `rank(path, head)`
     evicts kept files of a higher rank, highest rank and largest first. `version` names the
-    policy in request keys: a different policy never serves an older subset."""
+    policy in request keys: a different policy never serves an older subset.
+
+    With `passive` (decision 0048), a file that isn't kept is searched for a native program
+    (`util.embedded.ProgramScan`): text raw and in base64, a binary for which
+    `passive(path, head)` holds (an image, a font, media) raw, and in base64 too under a
+    text's name (`util.binary.TEXT_NAMES`: an "SVG" that starts as a PNG). With `excerpt_bytes`
+    the first and last that many bytes of a text file over `max_file_bytes` are kept too
+    (`OmittedFile.excerpt`), for the first `MAX_EXCERPTS` such files of the archive."""
 
     version: int
     max_file_bytes: int
     max_kept_bytes: int
-    text: Callable[[str], bool]
+    text: Callable[[str, bytes], bool]
     rank: Callable[[str, bytes], int]
     head_bytes: int = 512
+    passive: Callable[[str, bytes], bool] | None = None
+    excerpt_bytes: int = 0
+
+
+# The excerpts one partial read keeps, on top of `KeepPolicy.max_kept_bytes`: each twice
+# `excerpt_bytes` (76 MiB at most with Stage 2's policy: only a file over 64 MiB has one, and
+# `PARTIAL_LIMITS` lets 19 such files through). So every such file has one: with a smaller number, a
+# few large files of filler before a script used it up and hid the script (decision 0048).
+MAX_EXCERPTS: Final = 20
 
 
 @dataclass(frozen=True)
@@ -476,7 +513,7 @@ class _Selection:
             self.duplicates.append(path)
             self._drop(path)
         policy = self.policy
-        binary = not policy.text(path) and looks_binary(head[:SNIFF_BYTES])
+        binary = not policy.text(path, head) and looks_binary(head[:SNIFF_BYTES])
         reason: OmitReason | None = "binary" if binary else None
         if reason is None and size > policy.max_file_bytes:
             reason = "file"
@@ -486,17 +523,7 @@ class _Selection:
             if not self._room(size, rank):
                 reason = "budget"
         if reason is not None:
-            digest = hashlib.sha256(head)
-            for chunk in rest:
-                digest.update(chunk)
-            self.omitted[path] = OmittedFile(
-                path=path,
-                size=size,
-                sha256=digest.hexdigest(),
-                mode=mode,
-                reason=reason,
-                head=head[: policy.head_bytes] if binary else b"",
-            )
+            self._omit(path, size, mode, reason, head, rest)
             return
         content = head + b"".join(rest)
         self._evict_for(len(content), rank)
@@ -506,6 +533,45 @@ class _Selection:
         self.used += len(content)
         self.used_by_rank[rank] = self.used_by_rank.get(rank, 0) + len(content)
         heapq.heappush(self._heaps.setdefault(rank, []), (-len(content), path))
+
+    def _omit(
+        self,
+        path: str,
+        size: int,
+        mode: int,
+        reason: OmitReason,
+        head: bytes,
+        rest: Iterable[bytes],
+    ) -> None:
+        """List a file that isn't kept: hashed, and read as `KeepPolicy.passive` says, one
+        piece at a time."""
+        policy = self.policy
+        binary = reason == "binary"
+        scan = excerpt = None
+        if policy.passive is not None and (not binary or policy.passive(path, head)):
+            scan = ProgramScan(text=not binary or extension(path) in TEXT_NAMES)
+        if policy.excerpt_bytes and reason == "file" and self._excerpts() < MAX_EXCERPTS:
+            excerpt = ExcerptReader(policy.excerpt_bytes)
+        digest = hashlib.sha256()
+        for piece in itertools.chain((head,), rest):
+            digest.update(piece)
+            if scan is not None:
+                scan.feed(piece)
+            if excerpt is not None:
+                excerpt.feed(piece)
+        self.omitted[path] = OmittedFile(
+            path=path,
+            size=size,
+            sha256=digest.hexdigest(),
+            mode=mode,
+            reason=reason,
+            head=head[: policy.head_bytes] if binary else b"",
+            program=scan.found if scan is not None else None,
+            excerpt=excerpt.excerpt() if excerpt is not None else None,
+        )
+
+    def _excerpts(self) -> int:
+        return sum(1 for o in self.omitted.values() if o.excerpt is not None)
 
     def _room(self, size: int, rank: int) -> bool:
         """Whether `size` bytes fit, once every kept file of a higher rank is evicted."""
@@ -528,13 +594,7 @@ class _Selection:
                     continue  # dropped as a duplicate since (and perhaps kept again)
                 mode = self.modes[path]
                 self._drop(path)
-                self.omitted[path] = OmittedFile(
-                    path=path,
-                    size=len(content),
-                    sha256=hashlib.sha256(content).hexdigest(),
-                    mode=mode,
-                    reason="budget",
-                )
+                self._omit(path, len(content), mode, "budget", content, ())
 
     def _drop(self, path: str) -> None:
         self.omitted.pop(path, None)
@@ -563,13 +623,14 @@ def stream_tar_gz(
     entries are `skipped`, entries a strict reader would not see are an anomaly (found by their
     offsets: an entry that does not start where the previous one ended), and so are non-zero
     bytes after the last entry. `limits.max_file_bytes` is not checked per file: an omitted
-    file is only hashed, and kept ones are bounded by the policy."""
+    file is only hashed and searched in pieces, and kept ones are bounded by the policy."""
     raw = _Gunzip(chunks, limits)
     selection = _Selection(policy)
     skipped: list[SkippedEntry] = []
     strict_count: int | None = None
     count = 0
     expected = 0
+    declared = 0
     try:
         with tarfile.open(fileobj=raw, mode="r|", ignore_zeros=True) as tar:
             for count, member in enumerate(tar, start=1):
@@ -587,6 +648,7 @@ def stream_tar_gz(
                 if not member.isfile():
                     skipped.append(SkippedEntry(path, _entry_kind(member)))
                     continue
+                declared = _declared(declared, member, limits)
                 handle = tar.extractfile(member)
                 if handle is None:
                     skipped.append(SkippedEntry(path, "unreadable"))

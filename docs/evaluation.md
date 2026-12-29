@@ -25,6 +25,8 @@ uv run kitsunox eval links <name> [--pass] [--code-medium] --osv-labels <id> --i
   `{package → (id, published, versions, ranges)}` and saved under
   `data/labels/npm/<id>.json`. Withdrawn records are dropped. Matching is exact: explicit version
   lists, or SEMVER ranges (`introduced`/`fixed`/`last_affected`). The parser is fuzzed.
+  `data/labels/text/npm/<id>.json` holds the ids of the records whose text describes a behaviour
+  ([0050](decisions/0050-second-recall-and-widened-records.md)); the text itself isn't kept.
 - **Dataset** (`evaluation/dataset.py`): every `Change` from recorded runs is matched
   against the labels.
   - **Malicious samples:** releases a record *observes*: the version is listed explicitly, or
@@ -175,7 +177,8 @@ without waiting for ticks ([0032](decisions/0032-step4-evaluation-protocol.md#th
    and the small files a re-score reads, every blob its snapshots name, and the label sets and
    watchlist it used (plus the newest label set). Read-only on `DATA`: copies, never links. It
    refuses to run during a tick and stops before writing if it would leave under 300 GB free
-   (`--min-free-gb`). `COPY/copy-log.jsonl` records the GB each run added.
+   (`--min-free-gb`; the live disk itself comes near that since the capture of 1 to 16 MiB,
+   [0023 addendum](decisions/0023-retention-by-data-class.md#addendum-2026-12-29-the-large-captures-lifetime)). `COPY/copy-log.jsonl` records the GB each run added.
 2. **`replay run --copy COPY --to WORKSPACE --label NAME --tier sample --next 1`** re-scores
    the next copied run of the tier offline (`rescore --offline`: every request the recorded
    inputs can't answer is refused and counted as not evaluated) in a workspace of its own (one
@@ -228,6 +231,7 @@ owner's decisions are [0019](decisions/0019-live-evaluation.md).
 uv run kitsunox live ledger                       # backfill: a ledger for every finished run
 uv run kitsunox live eval                         # dataset + matrices -> data/eval/live/reports/
 uv run kitsunox live misses                       # labeled-malicious versions not reported
+uv run kitsunox live quote RUN_ID NAME VERSION FILE LINE "words"   # confirm a payload (decision 0050)
 uv run kitsunox live sample                       # draw due daily samples, list the newest
 uv run kitsunox live verdict <run_id> <name> <version> benign --by claude   # sampled / missed
 ```
@@ -256,7 +260,7 @@ Then one row per version:
 | `s2`, `s3` | Stages 2 and 3: `unread`, `no-files` (size cap or fetch error), `clear`, `flagged` |
 | `score`, `forwarded`, `rank` | Stage 4's score and decision; the rank in the run's report (empty: not reported) |
 | `rules` | `rule_id@version:severity` of every finding above INFO |
-| `tarball`, `tarball_size`, `base_tarball`, `base_tarball_size` | SHA-256 and size of the tarballs Stage 2 captured; since 2026-12-17 also, for a version Stage 2 didn't read, the tarball captured for a small dropped version (`capture-snapshot.json`, decision 0024) and, since W10, its diff base (the 0024 addendum) |
+| `tarball`, `tarball_size`, `base_tarball`, `base_tarball_size` | SHA-256 and size of the tarballs Stage 2 captured; since 2026-12-17 also, for a version Stage 2 didn't read, the tarball captured for a small dropped version (`capture-snapshot.json`, decision 0024; since 2026-12-29 also one of 1 to 16 MiB, `capture-large-snapshot.json`) and, since W10, its diff base (the 0024 addendum) |
 | `exit`, `exit_code`, `stratum` | Where the funnel stops the version: the first gate that drops it (`g1`, `g2`, `g3`) or `no-files` (gate 2's exit without files), with that gate's code and stratum (`g1`, `no-signal`, `low`). Set even when an audit, a git dependency or the follow-on pass still carries it into Stage 4; empty when it passed every gate |
 | `entered` | How enforce mode would let it into Stage 4: `gates`, `git-dependency`, `follow-on`, `audit`; empty: it would not |
 | `batch_sibling` | Read only as a sibling in a forwarded package's batch (`s1_forwarded` is then false: Stage 1 didn't route it) |
@@ -316,7 +320,9 @@ re-scores, for recall.
 matrices are graded with. A version it alone reports (`LiveSample.self_known_only`) is
 flagged only where a reviewer verdict decides the truth. "Alone" means that without its finding
 no other MEDIUM-or-above finding outside `WEAK_ALONE` is left, and the score less 5 is under
-`REPORT_SCORE`; it is read from the ledger's `rule@version:severity` entries.
+`REPORT_SCORE`; it is read from the ledger's `rule@version:severity` entries. Since
+2026-12-29 the same holds for `npm.known-malware.previous` (weight 3), which reports the release
+after one OSV names, and for a version both rules report ([decision 0049](decisions/0049-channel-redirect-after-labelled.md)).
 
 | Matrix | A version the rule alone reports |
 |---|---|
@@ -349,6 +355,35 @@ records, which it counts as positives.
 | none of these, released ≥ D days before `as_of` | benign | benign | benign | benign |
 | none of these, younger | excluded (provisional) | same | same | same |
 
+**Widened records** ([0050](decisions/0050-second-recall-and-widened-records.md)). OSV sometimes
+widens an old record to every version. For a release that was already out, that is evidence, so it
+counts as observed: it must have been published by the time we fetched the last label set that had
+the record without that range (`LiveSample.osv_widened`). A release from after that date stays
+projected, and so does one whose record always had the range in our sets.
+
+**Recall on records that describe a behaviour**
+([0050](decisions/0050-second-recall-and-widened-records.md)). Under the headline each window has a
+second recall (`WindowReport.described`), over the headline's positives whose OSV text describes a
+behaviour (more than the sources' standard sentences):
+
+- **Quoted:** a reviewer quoted file, line and tarball hash (`kitsunox live quote`). Quotes have a line
+  of their own (`with_quotes`), in which the unresolved misses whose tarball was never stored count as
+  misses: nobody can quote those, so left out they would keep the number above the headline for good.
+  Nothing is ever confirmed because a rule of ours fired.
+- **Campaigns:** both recalls are also given by publisher account and without the largest campaign
+  (`campaign_of`: accounts whose names differ only in a last number or letter). One attacker's series is
+  caught or missed together, so the intervals are too narrow for it. On 2026-12-29 one series was 39 of
+  the 73 described records caught.
+- **Unresolved:** everything else, in the headline as before. The report gives the reason
+  (`standard text`, `text not kept`, `verdict only`), counts them caught and missed, and lists them
+  by name.
+- **Lowest:** the value if every unresolved miss had a payload and no unresolved catch did. If all
+  unresolved releases had one, the recall is the headline's.
+
+It isn't recall on "real" malware: being described may go with being easy to find, and a
+description may be about another version of the package. For a label set synced before 2026-12-29
+give raw OSV records with `live eval --osv-text DIR`; without them the report says "not measured".
+
 **Cells.** TP = flagged and malicious; FP = flagged and benign (`fp_unreviewed`: of those, how
 many have no verdict, so they are *presumed* benign); FN = not flagged and malicious; TN = not
 flagged and benign. Recall = TP / (TP + FN), precision = TP / (TP + FP), FP rate = FP / (FP +
@@ -368,8 +403,8 @@ headline's; `LogLine.headline` names the truth (`strict`, or `behaviour` for a l
 before decision 0031).
 
 **Also per window:** the matrix by shape (A = update, B = new package); recall by **OSV record**
-(a record counts as caught if any of its malicious versions was reported) and by **publisher
-account**; the D = 3 and 14 rows and how many OSV labels came more than 3 / 7 / 14 days after
+(a record counts as caught if any of its malicious versions was, as the headline counts it) and by **publisher
+account**, counted the same way; the D = 3 and 14 rows and how many OSV labels came more than 3 / 7 / 14 days after
 the release; the **gate steps** for malicious and benign versions (below); **why each miss
 happened** (below), by new package or update; **rule firing** on TP vs FP (headline reports); how many verdicts were
 recorded after an OSV record or takedown was public; and the **rule sets** that scored it (Stage
@@ -716,5 +751,9 @@ Target sizes for the first iteration: ~500 known-bad (with as many shape A as we
 | 2026-10-27 | Phase 3 label fixes | `first-24h` | baseline `popularity-only` | n/a | n/a | 13.5% weighted (A 14.0%, B 0%; raw sample 33.3%) | 14,743 of 105,350 shape-A releases are watched. Before the fixes, this row read "recall 0/29", every one a label artifact |
 | 2026-12-28 | Stages 2-4 (step 4 M3, [decision 0045](decisions/0045-small-rules-for-live-misses.md): `npm.manifest.markup` v1, `npm.artifact.path-traversal` v1, `agent.package-instructions` v1, `static.decrypt-executable` v1, `static.channel-follow-on-connect` v2, extractor v34 (`lang.fold` numbers into an IPv4 address), `STAGE_VERSION` 34) | the 12 OSV-labelled live misses of fixes 2, 5, 6, 7 (`funnel replay`, `--no-record`); every npm tarball of step 4's replay copy (55 runs, 50.5 feed-hours, 140,819 tarballs) as a new package through each rule's own check, every fire read; the live ledgers of 2026-12-17..27 for the follow-on carry | Stages 2-4 (rule level) | 12 of 12 misses reported (bebiks x6, `mzazibaileys` 2.3.0-2.3.2, `forge-webapp-helpers@1.0.6`, `license-update-checker@1.0.0`, `raster-decode@1.0.0`) | n/a | first build: 17 benign fires (markup 8 in 4 packages, agent text 9 in 3); as shipped **0 benign** (each narrowing a test; tuned on the same copy); 26 probe or miss fires (markup 17: bebiks and `@c0r73xxnpm01/h331-probe`, ~8 versions a day; traversal 2; channel v2 6 known forks; fold 1; decrypt 1) | Carry: 0 extra follow-ons live (every follower was already reported). Tick: ~9 s a feed-hour (decrypt 2.96 ms a tarball after finding calls from the gate words; first build ~50 ms a MiB). Not covered: `raster-svg` (86.4 MB, not captured), bebiks' `readmeFilename` and PAX link probes. Devlog 2026-12-28 (M3) |
 | 2026-12-29 | Stages 2-3 (step 4 M4, [decision 0046](decisions/0046-engagement-hijack-and-binary-drop.md): `code.engagement-hijack` v1 (extractor v35, `lang.engagement`), `static.binary-drop` v1) | the 28 OSV-labelled live misses of fixes 1b and 4 (`funnel replay`, `--no-record`); every npm tarball of step 4's replay copy (55 runs, 50.5 feed-hours, 142,895 tarballs) as a new package through each rule's own check, every fire read | Stages 2-3 (rule level) | 24 of 24 captured misses reported (`ionic-insta-api-wrapper` 1.4.1-1.4.23, `@cynb666/taffy-ver` 1.0.8, 1.0.9; score 3); the 4 uncaptured taffy releases by fixture | n/a | first build: 2 benign fires (`concos-mcp-shim@1.0.0`, `@intempt-technologies/mcp@2.0.0`); as shipped **0 benign** (each narrowing a test; tuned on the same copy); 4 fires on unlabelled `@cynb666/taffy-ver` releases (~2 a day while it publishes) | Engagement follower 7-10 CPU-s a feed-hour (upper bound), joint-walk member +8 ms a MiB. `@tfnb666/taffy-ver@1.0.34` (captured, unlabelled) reported. Not covered: hard-coded target lists, a single fetched id, cross-file lists. Devlog 2026-12-29 (M4) |
+| 2026-12-29 | Stage 2 (miss hunt, [decision 0048](decisions/0048-large-passive-files.md): `static.embedded-program` v1, `static.encoded-blob` v8, `static.partial-read` v3, `PARTIAL_POLICY` 5, `TEXT_READING` 5, `FILE_DEMOTION` 7) | stored tarballs, one a package: 16,000 random (outside the design's sample), 600 random partial reads, the 601 partial reads of 4 MB or more, 5,000 more searched whole; inert copies of `termtint` and `raster-svg` at their real size | Stage 2 (rule level) | fixtures only: no tarball of the four misses was ever stored | n/a | **0** new findings | Header patterns found 473 of 473 shipped programs. 132 MiB SVG: 2.4 CPU s (0.7 before), 67 MB peak. Files a partial read omits were never stored, so not measured. Devlog 2026-12-29 |
+| 2026-12-29 | Stages 1-2 (miss hunt, [decision 0049](decisions/0049-channel-redirect-after-labelled.md): `static.channel-follow-on-connect` v3, `static.html-redirector` v8, `npm.known-malware.previous` v1) | 37,236 stored tarballs (new packages after the hunt's window and random updates, 4% also in the hunt's samples) and the hunt's own 39,173 new packages; 3,217 releases of WhatsApp-type packages; 1,001,561 updates in 220 ledgers with the label set each run had; `funnel replay` of 4 releases | Stages 1-2 (rule level) | `@gwnshop/zapo@1.1.0` and `z123-gate@1.0.4` reported (neither counts as recall against OSV: 1.0.4 is unlabelled, zapo projected) | n/a | **0** benign in the random tarballs; about 0.3 new review items a day, all in packages OSV names | `npm.known-malware.previous` reads OSV: a version it alone reports is `self_known_only`. A mass compromise is not measured. Devlog 2026-12-29 |
+| 2026-12-29 | Live evaluation ([decision 0050](decisions/0050-second-recall-and-widened-records.md): widened records count, second recall) | 220 ledgers of 2026-12-17 to 12-27 01:40Z (1,025,657 versions), label set `20261229T054328Z`, text from OSV's npm export of the same day | the decisions made live (nearly all step 3 rules) | Headline: 121/223 = 54.3% -> **122/226 = 54.0%** by version, 76/114 = 66.7% -> **76/116 = 65.5%** by record. On records that describe a behaviour: **114/174 = 65.5%** by version, **73/90 = 81.1%** by record. Without the largest campaign (4 accounts, 39 records, all caught): headline 83/187 = 44.4% and 37/77 = 48.1%, described 75/135 = 55.6% and 34/51 = 66.7% | 3,417 of 463,342 settled benign (0.74%), unchanged | Unresolved 52 releases (8 caught), listed by name in the report; the second number is at least 114/218 = 52.3%. 3 releases added by widening: 1 caught, 2 missed. No reviewer quotes yet. Devlog 2026-12-29 |
+| 2026-12-29 | Stages 1-2 after two reviews (corrections to [0048](decisions/0048-large-passive-files.md#after-the-reviews-2026-12-29) and [0049](decisions/0049-channel-redirect-after-labelled.md#after-the-reviews-2026-12-29); same rule versions) | stored tarballs, one a package, outside the hunt's and decision 0049's samples: 9,728 (`static.encoded-blob` v8: 7.2 GB of text, 16,381 SVGs), 14,325 (channel v3, redirect v8), 3,000 searched whole for programs; the 3,217 WhatsApp-type releases again | Stages 1-2 (rule level) | the 22 known channel releases and `z123-gate@1.0.4` still reported; the reviewers' variants by fixtures only | n/a | **0** new findings; `npm.known-malware.previous` may cost 0.5 review items a day instead of 0.3 | Channel rule: 18 KB crafted file 99 s -> 0.02 s, worst found 3 s. Devlog 2026-12-29 |
 | 2026-12-29 | Stages 2-4 (review of step 4, [decision 0047](decisions/0047-review-of-step-4-rules.md): `npm.manifest.markup` v2, `static.binary-drop` v2, `code.engagement-hijack` v2 (extractor v36), `agent.package-instructions` v2, `static.decrypt-executable` v2, `lang.fold` linear, `STAGE_VERSION` 35) | the ten step-4 misses (`funnel replay`, `--no-record`); every npm tarball of step 4's replay copy (55 runs, 50.5 feed-hours, 140,819 tarballs), old and new rule side by side, every fire read; the M4 census's 3,677 hookless program tarballs and 13,634 engagement-call files; the 925 every-package follow-on extras of decision 0044 | Stages 2-4 (rule level) | 10 of 10 still reported, each by its v2 (`void-lang@1.0.8` by the carry); the reviewer's rewrites caught but a renamed method and a two-platform bundle | n/a | markup 16 → 16, agent 0 → 0 (first build +1 benign, `prompt-protection@4.5.0`, removed), decrypt 1 → 1, binary-drop 4 → 5 (**+1 benign**, `@duanz/pi-d-deck@1.0.15`, ~0.5 a day), engagement 0 → 0; carry at most +6 versions a day (upper bound), the same 10 malicious | Crafted 400-512 KiB readmes and nested arithmetic: seconds to tens of minutes → 1-100 ms. Markup 74.5 → 34.5 CPU-s over the copy. Tuned on the copy. Not covered: renamed engagement method, drops dressed as platform packages, runtime-built keys. Devlog 2026-12-29 (review of step 4) |
 | 2026-12-28 | Stages 1-4 at `7530494` (the live-miss fixes, decisions [0042](decisions/0042-known-routes.md)-[0047](decisions/0047-review-of-step-4-rules.md): known routes, wide hookless read, follow-on carry, M3/M4 rules, review v2s; extractor v36, `GATES_VERSION` 13, `STAGE_VERSION` 35) | all 93 OSV-labelled live misses of 2026-12-17..27 (`live-20261226T112248Z`), `funnel replay` one at a time into the copy `scratch-step4/live-misses2`; `analyse_source` on the 1,017-file profile set at `d5b3fb3` against `7530494` | Stages 1-4 (funnel, offline) | **48 of 93 now reported** (rule gap 46/51, read-policy 1/20, operational 0/13, other 0/5, label-only 0/3, already caught 1/1). Window by version 100/187 = 53.5% → **146/187 = 78.1%**, by record and package 68/97 = 70.1% → **77/97 = 79.4%** | n/a | Benign figures come from each fix's own measurement: about 0.5 benign review items a day measured (binary-drop), about 8 registry-probe versions a day (markup), and follow-on extras that join their parents' items. The 527 route reads a day had 0 of 68 sampled reported (95% upper bound about 23 a day) | Of the 45 still missed, 27 have no tarball but now pass gate 1 (outcome unknown), 10 are still not read, and 8 are read but not reported (label-only, `dsh-*`, `terafactory`). Stage 3 cost +3.1% (34.03 → 35.09 s). Downloads up about 10 GB a day. Devlog 2026-12-28 (fixes for the live misses) |
