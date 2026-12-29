@@ -31,7 +31,7 @@ uv run kitsunox eval run <dataset> --predictor stage1         # full forward pol
   finding records the rule id and version. `triage()` is a pure function of the change,
   `as_of` and the lookups reasons 7 and 8 read (step 4 W22, M1). The intel rules after it are not (see [Intel](#intel-decision-0029)), so Stage 1 as a
   whole is no longer a pure function of `changes.jsonl` and `as_of` since decision 0029.
-- **In a tick** it runs in a process of its own, for at most 2 hours ([decision 0053](../decisions/0053-stages-in-their-own-processes.md), [ingest.md](ingest.md#in-a-tick-a-process-of-its-own)).
+- **In a tick** it runs in a process of its own, ended after 2 hours without a dependency lookup or a piece of a download ([decision 0053](../decisions/0053-stages-in-their-own-processes.md), [ingest.md](ingest.md#in-a-tick-a-process-of-its-own)).
 - **Forward policy** (the reason is recorded, first match wins):
   1. `rules: ...`: any finding is MEDIUM or above. The change is *flagged*: Stage 1 alone would
      report it.

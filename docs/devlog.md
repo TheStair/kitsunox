@@ -2,6 +2,41 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: Review of the stages' own processes: the prune, a slow outage, leftovers
+
+**Stage(s):** Stages 0-3 as `collect` runs them, the prune, alerts. Branch `step4-next`. Not deployed.
+**Context:** a review of [decision 0053](decisions/0053-stages-in-their-own-processes.md) raised four points. All
+four were real, and each has a test that failed first.
+
+### Decisions
+- **The daily prune waits for a run whose Stage 2 is not finished.** Alternative: have Stage 2 save its
+  list of blobs as it goes. That rewrites a large file over and over, and waiting is bounded anyway: the
+  run is resumed or given up within 48 hours, and below 60 GB free the prune runs regardless.
+- **Stage 1 reports its registry lookups,** so its 2 hours are now a limit on silence, not on its length.
+  It stays at 2 hours, not 30 minutes: its other work reports nothing, and a throttled tick runs it
+  several times slower.
+
+### Challenges
+- **Surviving a killed Stage 2 made it possible to lose its tarballs.** The tick used to die with it.
+  Now it went on to the prune, which deletes every blob no snapshot names, and Stage 2 writes its
+  snapshot last. npm removes malicious tarballs within hours, so they could be gone for good.
+  - **Resolution:** the prune is put off, and the journal names the run.
+  - **Why it worked:** in a mock tick whose Stage 2 ends just before its snapshot, the fetched blob was
+    deleted before the fix; now it is there for the next tick, which finishes the run and then prunes.
+- **An outage could end a working Stage 1.** Three lookups run at a time and a failing one takes up to
+  165 s, so 841 of them (this run's count) could need over 12 hours by calculation. It was never observed.
+- **A killed Stage 3 left its workers' answers in the run directory** for good if the run was given up.
+  They are now removed when the stage is ended and when a run is given up.
+- **The alert for an ended ingest said the rest of the tick ran** and the run would be retried. Neither
+  is true: there is no run, and the tick ends there. It now says so.
+
+### Evaluation snapshot
+- **Gates:** 6,438 passed, 1 skipped (needs shellcheck), 1 deselected; ruff, format and mypy clean. On
+  `503742a` with only the two code commits: 5,881 passed.
+
+### Open questions / next steps
+- A prune forced by a low disk still deletes what a killed Stage 2 fetched, as before.
+
 ## 2026-12-29: Stages 0 to 3 give their memory back
 
 **Stage(s):** Stages 0-3 as `collect` runs them, Stage 2's reading. Branch `step4-next`. Not deployed.

@@ -248,7 +248,7 @@ of it behind (extrapolated from an eighth of one). Outputs are the same.
 | Stage | Ended after | Counts as progress |
 |---|---|---|
 | 0 (ingest) | 30 minutes without progress | a package done, also one that failed; a piece of a download |
-| 1 | 2 hours in all | (reports none) |
+| 1 | 2 hours without progress | a dependency lookup done, also one that failed; a piece of a download |
 | 2 | 30 minutes without progress | a version, also one whose files failed; a piece of a download |
 | 3 | 4 hours without progress | a batch done, in the run's order |
 
@@ -257,6 +257,11 @@ A stage that is ended, or whose process dies, is logged, recorded and alerted as
 partial output. The next tick resumes the run; an ended ingest recorded nothing, so the next tick
 covers its range. There is no limit on attempts here: a run not done after 48 hours is given up.
 The capture after Stage 2 runs in the tick's own process.
+
+**The prune waits for Stage 2.** Its snapshot, written when it ends, is what tells the prune which
+tarballs the run needs. While a run's Stage 2 is still to be finished, the daily prune is put off (the
+journal says `prune: put off, Stage 2 of <run> is not finished`); the caches are pruned as usual. Below
+60 GB free it prunes anyway.
 
 ## Safety
 

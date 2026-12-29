@@ -114,8 +114,8 @@ process and its children together:
   now at most 4. A tick with every stage apart writes the same six JSONL outputs as one in a single
   process, and the same log line.
 
-- **On `503742a` alone** (the Stage 4 fix without step 4's rules) this commit applies without conflicts
-  and all gates pass: 5,875 tests.
+- **On `503742a` alone** (the Stage 4 fix without step 4's rules) the two code commits (this one and its
+  review's) apply without conflicts and all gates pass: 5,881 tests.
 
 ## Consequences
 
