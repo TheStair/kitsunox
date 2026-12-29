@@ -39,6 +39,11 @@ uv run kitsunox eval run <dataset> --predictor pipeline   # end to end: what the
   Stages 3 and 4 fetch through the same `ArtifactFiles`. Tarballs go into
   `data/blobs` (immutable, so each is downloaded once) and are recorded in the run's
   `static-snapshot.json`.
+- **Memory:** a batch holds the files of at most four of its versions at once: the base, the version
+  being read, its previous release and the version read before it. Until 2026-12-29 it kept every
+  version's until the package was done (57 versions of `@jsprismarine/prismarine`: 1.7 GB). In a tick
+  the stage has a process of its own, whose C library gives freed file contents back at once
+  ([decision 0053](../decisions/0053-stages-in-their-own-processes.md)).
 - **Unavailable files** (too large, fetch or integrity failure, no artifact): the version gets
   no Stage 2 findings, and its decision says why (`files unavailable: ...`). An unavailable base
   counts as empty, so every file is new; the decision notes it (`base unavailable: ...`).

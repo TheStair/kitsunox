@@ -117,7 +117,9 @@ in a separate process (`run_correlate_guarded`, `util/guarded.py`). The output i
   whose Stage 4 isn't done 48 hours after its ingest, however many attempts it had: the next tick
   logs it and alerts ([decision 0052](../decisions/0052-going-back-and-held-out-review.md)).
 - **In the journal:** `memory: X resident before Stage 4, Y once released` is the tick's own
-  process, before Stage 4 starts. If Y is over 3.5 GiB (`STAGE4_ROOM`), a run whose Stages 1-3
+  process, before Stage 4 starts. Since
+  [decision 0053](../decisions/0053-stages-in-their-own-processes.md) Stages 0 to 3 have processes
+  of their own too, so Y should be small. If Y is over 3.5 GiB (`STAGE4_ROOM`), a run whose Stages 1-3
   ran in this tick has its Stage 4 left to the next one, which starts with it.
 
 `kitsunox correlate`, `run` and `rescore` run Stage 4 in their own process, without the guard.

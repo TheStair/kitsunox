@@ -238,6 +238,26 @@ sequenceDiagram
    normalized to `https://github.com/<owner>/<repo>` where possible, dropping any monorepo
    sub-path.
 
+### In a tick: a process of its own
+
+`collect` runs the ingest and Stages 1 to 3 each in a process of its own (`stages/steps.py`,
+[decision 0053](../decisions/0053-stages-in-their-own-processes.md)), as Stage 4 already was. Python keeps
+most of the memory a stage has freed, and the ingest of a 78,000-change slice leaves about 2.6 GB
+of it behind (extrapolated from an eighth of one). Outputs are the same.
+
+| Stage | Ended after | Counts as progress |
+|---|---|---|
+| 0 (ingest) | 30 minutes without progress | a package done, also one that failed; a piece of a download |
+| 1 | 2 hours in all | (reports none) |
+| 2 | 30 minutes without progress | a version, also one whose files failed; a piece of a download |
+| 3 | 4 hours without progress | a batch done, in the run's order |
+
+A stage that is ended, or whose process dies, is logged, recorded and alerted as an ended Stage 4 is
+([correlate.md](correlate.md#in-a-tick-a-process-of-its-own-ended-if-it-stalls)), and leaves no
+partial output. The next tick resumes the run; an ended ingest recorded nothing, so the next tick
+covers its range. There is no limit on attempts here: a run not done after 48 hours is given up.
+The capture after Stage 2 runs in the tick's own process.
+
 ## Safety
 
 - Packuments are untrusted. Every field is type-checked, and wrong types are ignored instead of

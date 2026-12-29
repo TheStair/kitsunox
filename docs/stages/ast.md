@@ -70,6 +70,8 @@ damaged database is a miss, never an error).
 
 ## Contract
 
+- **In a tick** the stage, with its worker processes, runs in a process of its own, ended after
+  4 hours without finishing the next batch in order ([decision 0053](../decisions/0053-stages-in-their-own-processes.md), [ingest.md](ingest.md#in-a-tick-a-process-of-its-own)).
 - **Input:** the batches Stage 2 wrote (`static.jsonl`). Stage 3 reads the same versions;
   narrowing to Stage 2's flags would repeat the recall loss measured in
   [0008](../decisions/0008-stage2-routing-and-tarball-capture.md).

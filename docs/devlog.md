@@ -2,6 +2,47 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: Stages 0 to 3 give their memory back
+
+**Stage(s):** Stages 0-3 as `collect` runs them, Stage 2's reading. Branch `step4-next`. Not deployed.
+**Context:** the tick on `20261229T153945Z-npm` (78,242 changes, the largest run so far) reached
+`MemoryHigh=11G` in Stage 2 and was throttled to about a seventh of its speed for some 25 minutes. It
+recovered, but stays just under the limit. If it ends, the next tick resumes the same run. Details and measurements:
+[decision 0053](decisions/0053-stages-in-their-own-processes.md).
+
+### Decisions
+- **Stage 2 holds the files of at most four versions of a package at once,** not of all of them.
+- **Stages 0 to 3 each run in a process of their own,** as Stage 4 has since decision 0047, with the
+  same guard against stalls. This bound holds whatever the exact split of the 11 GB was, which nobody
+  could measure.
+- **The C library returns large freed blocks at once** in those processes and in the tick's own.
+- **Stage 2 and 3 still hold their finished results** (about 2.3 GB for this run). Streaming them is a
+  larger change and isn't needed to fit.
+
+### Challenges
+- **Stage 0 was a part nobody had measured.** The diagnosis started at Stage 1.
+  - **Resolution:** a replay of an eighth of the run's packages. Afterwards 17 MB were in use, but
+    Python kept 296 MB, about 2.6 GB for the whole run, under every later stage. So the ingest got a
+    process too.
+  - **Why it worked:** the tick's own process stays at 57 MB on a slice where it kept 691 MB before. At
+    full size it is unproven.
+- **My first offline comparison was not fully offline.** Stage 3's worker processes made their own HTTP
+  client, which my harness hadn't replaced, so a few public tarballs were requested from npm. Storing
+  them in the live blob store was refused by its permissions, and nothing there was changed.
+  - **Resolution:** the workers got a refusing client, and a dead proxy was set as a second barrier. The
+    results in the decision note are from after that, or from stages without workers.
+
+### Evaluation snapshot
+- No finding changes: Stage 1-3 outputs are byte-identical on every slice both versions finished.
+- `@jsprismarine`, 457 versions: 408 → 81 MB. 860 versions: killed at 900 MB → 146 MB.
+- **Gates:** 6,432 passed, 1 skipped (needs shellcheck), 1 deselected; ruff, format and mypy clean.
+
+### Open questions / next steps
+- The live tick still runs the old code, and Stage 3 will start its workers beside a process of over
+  10 GiB. Whether to stop it is the owner's decision: its run resumes at Stage 1, with every tarball it
+  fetched already stored.
+- The first large run after the deploy should show the `memory:` line before Stage 4 well under 1 GB.
+
 ## 2026-12-29: The review of `step4-next`: going back, a silent loss, two rules
 
 **Stage(s):** Stages 1-4, deploy, docs. Branch `step4-next`. Not deployed.
