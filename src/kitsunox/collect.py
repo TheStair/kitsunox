@@ -26,7 +26,9 @@ Each tick, in order:
    up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), after the cache
    rows unused for `CACHE_KEEP_DAYS` (`prune_caches`, SQLite, decision 0025; a step of its
    own, which no unreadable manifest stops), if the last prune is older than `PRUNE_EVERY`
-   or free disk space is below `PRUNE_BELOW`.
+   or free disk space is below `PRUNE_BELOW`. While a run's Stage 2 is still to be finished,
+   only the low disk makes it prune: nothing names the tarballs that stage fetched yet
+   (`_unread`, decision 0053).
 5b. Live evaluation (decision 0019), before the prune: each run whose stages ran this tick
    gets its decision ledger (`evaluation/ledger.py`) with this process's rule versions; once
    every `LIVE_EVAL_EVERY`, missing ledgers are backfilled, the due review samples drawn, and
@@ -74,7 +76,7 @@ import shutil
 import sqlite3
 import time
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -133,6 +135,7 @@ from kitsunox.notify import Tick
 from kitsunox.reporting.publish import publish_report
 from kitsunox.reporting.queue import build_queue, write_queue
 from kitsunox.reporting.report import REPORT_DIR, Report
+from kitsunox.stages.ast import remove_answers
 from kitsunox.stages.capture import CaptureTarget, capture_run, capture_targets, read_triage
 from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.correlate import CORRELATE_INFO, repo_network_failures, repo_over_budget
@@ -256,13 +259,20 @@ def collect(
             failed.append("disk")
         return False
 
-    def prune_now(why: str) -> None:
+    def prune_now(why: str, unread: Sequence[str] = ()) -> None:
+        """`unread`: the runs the prune waits for (`_unread`). The caches never wait."""
         nonlocal pruned
         pruned = True
         # The caches first, as a step of their own: they depend on no run, label set or
         # manifest, so nothing that stops the run prune (`ManifestUnreadableError`) leaves
         # them to fill the NVMe (~15 GB/day).
         best_effort(f"cache-prune{why}", lambda: prune_caches(data, now=now).describe())
+        if unread:
+            log(
+                f"prune: put off, Stage 2 of {', '.join(unread)} is not finished: only its "
+                "snapshot says which tarballs it fetched"
+            )
+            return
         best_effort(f"prune{why}", lambda: _prune(data, now, policy))
 
     def finish(manifest: RunManifest | None) -> Tick:
@@ -369,7 +379,8 @@ def collect(
 
         return bounded
 
-    for run_id, start in _stages_pending(data, now, exclude=manifest.run_id, log=log):
+    pending = _stages_pending(data, now, exclude=manifest.run_id, log=log)
+    for run_id, start in pending:
         if not room(f"stages of {run_id}"):
             break
         resume = f"from Stage {start}" if start < REPORT_ONLY else "from the report"
@@ -392,7 +403,7 @@ def collect(
     if free < PRUNE_BELOW:
         prune_now(f" (disk low, {gib(free)} free)")
     elif not pruned and (last_prune is None or now - last_prune > PRUNE_EVERY):
-        prune_now("")
+        prune_now("", _unread(data, [*(run_id for run_id, _ in pending), manifest.run_id]))
     best_effort("takedowns", lambda: _takedowns(data))
     best_effort("queue", lambda: _queue(data, max(policy.other_days, QUEUE_DAYS)))
     tick = finish(manifest)
@@ -854,8 +865,23 @@ def _stages_pending(
     return pending
 
 
+def _unread(data: DataDir, run_ids: Iterable[str]) -> list[str]:
+    """Those of the tick's runs whose Stage 2 is not done and will be resumed. It saves its
+    snapshot when it ends, so what one that was killed had fetched is in none: a prune would
+    delete it, and npm may no longer have it (malicious tarballs go within hours). Such a run is
+    resumed or given up within `STAGES_CATCH_UP`, so a prune never waits longer for it
+    (decision 0053)."""
+    return [
+        run_id
+        for run_id in run_ids
+        if not (data.run_dir(run_id) / "static.jsonl").exists()
+        and not (data.run_dir(run_id) / GIVEN_UP).exists()
+    ]
+
+
 def _give_up(run_dir: pathlib.Path, now: datetime, exc: Exception) -> None:
     """Mark a catch-up run's stages as given up, so later ticks don't resume them."""
+    remove_answers(run_dir)  # a tick killed in Stage 3 left them, and no Stage 3 comes
     record = {"given_up_at": now.isoformat(), "reason": str(exc)}
     atomic_write(run_dir / GIVEN_UP, json.dumps(record, indent=2).encode() + b"\n")
 

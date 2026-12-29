@@ -551,7 +551,8 @@ def render_crash(exc: BaseException, where: str, *, started: datetime) -> Messag
 
 
 def render_stopped(tick: Tick, *, started: datetime) -> Message:
-    """A tick that had to end a step (`Tick.stopped`). Posted like a crash, and always when it
+    """A tick that had to end a step (`Tick.stopped`). An ended ingest ends the tick (there is
+    no run, and no stage or catch-up ran). Posted like a crash, and always when it
     gave a run up: those versions are lost, and only this says so."""
     lost = ", ".join(f"`{escape(run_id)}`" for run_id in tick.given_up)
     after = (
@@ -561,11 +562,16 @@ def render_stopped(tick: Tick, *, started: datetime) -> Message:
         else "The run is tried again on the next ticks (a stopped Stage 4 at most three times in "
         "all, and only until the run is 48 hours old)."
     )
+    after = (
+        "The tick ended there: no run was recorded, and no earlier run was resumed. The next tick "
+        "covers the same changes."
+        if tick.manifest is None
+        else f"The rest of the tick ran. {after}"
+    )
     return [
         _embed(
             f"🛑 Kitsunox stage stopped · {started:%Y-%m-%d %H:%M} UTC",
-            f"{_lines([escape(step, 200) for step in tick.stopped])}\nThe rest of the tick ran. "
-            f"{after}",
+            f"{_lines([escape(step, 200) for step in tick.stopped])}\n{after}",
             RED,
             [],
             footer=LOG_HINT,

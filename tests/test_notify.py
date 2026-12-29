@@ -577,12 +577,20 @@ def test_a_shadow_mode_gate_loss_counts_in_items_severity_top_items_and_colour()
 
 def test_a_stopped_stage_says_whether_it_is_tried_again() -> None:
     stopped = ("StalledError in stages (catch-up r1 from Stage 4)",)
-    retried = str(render_stopped(Tick(manifest=None, stopped=stopped), started=T0))
+    retried = str(render_stopped(Tick(manifest=manifest(), stopped=stopped), started=T0))
     assert "tried again" in retried and "given up" not in retried
-    lost = Tick(manifest=None, stopped=stopped, given_up=("20261227T043947Z-npm",))
+    lost = Tick(manifest=manifest(), stopped=stopped, given_up=("20261227T043947Z-npm",))
     text = str(render_stopped(lost, started=T0))
     assert "given up" in text and "20261227T043947Z" in text and "tried again" not in text
     assert "48 hours" in text and "48 hours" in retried  # the other way to lose a run
+
+
+def test_a_stopped_ingest_says_the_tick_ended_there() -> None:
+    """No run exists to be tried again, and no stage or catch-up ran after it."""
+    ended = Tick(manifest=None, failed=("ingest",), stopped=("StalledError in ingest",))
+    text = str(render_stopped(ended, started=T0))
+    assert "StalledError in ingest" in text and "The tick ended there" in text
+    assert "rest of the tick ran" not in text and "tried again" not in text
 
 
 def test_a_killed_tick_is_the_one_that_never_recorded(tmp_path: Path) -> None:

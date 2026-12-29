@@ -10,7 +10,7 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
-from conftest import AS_OF, Router
+from conftest import AS_OF, Router, run_manifest
 from kitsunox import __version__, cli
 from kitsunox.cli import app
 from kitsunox.core import run as run_module
@@ -517,7 +517,8 @@ def test_collect_alerts_a_stopped_stage_like_a_crash(
     monkeypatch.setattr(cli, "post_update", post)
     monkeypatch.setenv("KITSUNOX_DISCORD_WEBHOOK", "https://discord.com/api/webhooks/1/x")
     stopped = ("StalledError in stages (catch-up r1 from Stage 4)",)
-    monkeypatch.setattr(cli, "collect", lambda data, **_: Tick(manifest=None, stopped=stopped))
+    tick = Tick(manifest=run_manifest(), stopped=stopped)
+    monkeypatch.setattr(cli, "collect", lambda data, **_: tick)
     args = ["collect", "--data-dir", str(tmp_path)]
     result = runner.invoke(app, args)
     assert result.exit_code == 1 and "collect: done" in result.output
@@ -527,7 +528,7 @@ def test_collect_alerts_a_stopped_stage_like_a_crash(
     result = runner.invoke(app, args)
     assert result.exit_code == 1 and len(posted) == 1  # a crash's limit: once a day
     assert "notify: alert not posted, one was in the last 24 hours" in result.output
-    given_up = Tick(manifest=None, stopped=stopped, given_up=("r1",))
+    given_up = Tick(manifest=run_manifest(), stopped=stopped, given_up=("r1",))
     monkeypatch.setattr(cli, "collect", lambda data, **_: given_up)
     result = runner.invoke(app, args)
     assert len(posted) == 2 and "given up" in posted[1]  # said whatever was posted before

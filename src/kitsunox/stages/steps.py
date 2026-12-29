@@ -20,6 +20,7 @@ from typing import Final
 from kitsunox.core.models import Candidate, PackageBatch
 from kitsunox.core.run import DataDir, IngestRequest, RunManifest, record_ingest
 from kitsunox.ecosystems.npm.registry import NpmEcosystem
+from kitsunox.stages.ast import remove_answers
 from kitsunox.stages.capture import CaptureTarget, capture_targets
 from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.funnel import FunnelMode
@@ -31,8 +32,9 @@ from kitsunox.util.guarded import Progress, limit_malloc, run_guarded
 # Stages 0 and 2 are ended after this long without finishing one package or version, or receiving
 # any of a download, on any thread (as `review.STALL_LIMIT`). A failed request counts as finished.
 STALL_LIMIT: Final = 30 * 60.0
-# Stage 1 reports no progress, so this is all the time it has: 4.5 minutes for 78,242 changes.
-STAGE1_DEADLINE: Final = 2 * 3600.0
+# Stage 1 reports only its registry lookups and their downloads. All the rest it does in silence:
+# 4.5 minutes for 78,242 changes, more when the unit is throttled.
+STAGE1_STALL_LIMIT: Final = 2 * 3600.0
 # Stage 3 reports only whole batches, in order, and one can hold hundreds of versions at about
 # 1.6 s each (two processes, 2026-12-29).
 STAGE3_STALL_LIMIT: Final = 4 * 3600.0
@@ -91,7 +93,7 @@ def triage_apart(data: DataDir, run_id: str, *, funnel: FunnelMode) -> Triaged:
         partial(_triage, data.root, run_id, funnel),
         ("triage.jsonl", "batches.jsonl"),
         "Stage 1",
-        STAGE1_DEADLINE,
+        STAGE1_STALL_LIMIT,
     )
 
 
@@ -120,6 +122,7 @@ def _stage[T](
     except BaseException:
         for name in outputs:  # a killed process can't
             output_temp(data.run_dir(run_id) / name).unlink(missing_ok=True)
+        remove_answers(data.run_dir(run_id))  # Stage 3's workers'
         raise
 
 
@@ -133,7 +136,7 @@ def _ingest(root: Path, request: IngestRequest, progress: Progress) -> RunManife
 
 def _triage(root: Path, run_id: str, funnel: FunnelMode, progress: Progress) -> Triaged:
     limit_malloc()
-    candidates, _ = run_triage_stage(DataDir(root), run_id, funnel=funnel)
+    candidates, _ = run_triage_stage(DataDir(root), run_id, funnel=funnel, progress=progress)
     return Triaged.of(candidates)
 
 
