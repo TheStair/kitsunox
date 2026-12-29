@@ -24,10 +24,11 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
+from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from multiprocessing.context import SpawnProcess
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 Progress = Callable[[], None]
 
@@ -35,6 +36,13 @@ Progress = Callable[[], None]
 REPORT_EVERY: Final = 1.0
 # How long a step that has answered may take to exit before it is ended.
 EXIT_GRACE: Final = 60.0
+
+
+# glibc's `mallopt` parameters (malloc.h) and what `limit_malloc` sets them to.
+M_MMAP_THRESHOLD: Final = -3
+M_ARENA_MAX: Final = -8
+MMAP_THRESHOLD: Final = 64 * 1024
+ARENAS: Final = 2
 
 
 class StepStoppedError(RuntimeError):
@@ -55,11 +63,19 @@ class ProcessDiedError(StepStoppedError):
     systemd leaves the rest of the unit running: `OOMPolicy=continue`, `deploy.py`)."""
 
 
-def run_guarded(
-    step: Callable[[Progress], None], *, limit: float, what: str, deadline: float = math.inf
-) -> None:
-    """Run `step(progress)` in a new process and return once it has. `step` must pickle (a
-    module-level function or a dataclass of plain data); its result is what it wrote. `limit`:
+@dataclass(frozen=True)
+class _Returned:
+    """The child's last message: what the step returned."""
+
+    value: Any
+
+
+def run_guarded[T](
+    step: Callable[[Progress], T], *, limit: float, what: str, deadline: float = math.inf
+) -> T:
+    """Run `step(progress)` in a new process and return what it returned. `step` must pickle (a
+    module-level function or a dataclass of plain data), and so must its result: a small one,
+    since what a step makes belongs in the files it writes. `limit`:
     the longest it may go without progress; `deadline`: the longest it may take. However this
     returns or raises, the step's process and the worker processes it started are gone."""
     context = multiprocessing.get_context("spawn")  # nothing of this process's memory
@@ -83,9 +99,10 @@ def run_guarded(
             if message is None:
                 continue
             finished = True
-            if isinstance(message, Exception):
-                raise message
-            return
+            if isinstance(message, _Returned):
+                result: T = message.value
+                return result
+            raise message
     finally:
         reports.close()
         if process.pid is not None:
@@ -106,7 +123,7 @@ def _end(process: SpawnProcess, pid: int, grace: float) -> None:
     process.join()
 
 
-def _child(answer: Connection, step: Callable[[Progress], None]) -> None:
+def _child(answer: Connection, step: Callable[[Progress], object]) -> None:
     os.setpgid(0, 0)  # its workers join the group, so `_end` reaches them all
     threading.Thread(target=_follow_parent, daemon=True).start()
     lock = threading.Lock()
@@ -120,9 +137,9 @@ def _child(answer: Connection, step: Callable[[Progress], None]) -> None:
                 last = now
                 answer.send(None)
 
-    message: object = "done"
+    message: object
     try:
-        step(progress)
+        message = _Returned(step(progress))
     except Exception as exc:
         traceback.print_exc()  # the parent only has the type and the text
         message = _picklable(exc)
@@ -154,6 +171,17 @@ def release_memory() -> None:
         trim = getattr(ctypes.CDLL(None), "malloc_trim", None)  # glibc only
         if trim is not None:
             trim(0)
+
+
+def limit_malloc() -> bool:
+    """Have the C library give large freed blocks (a tarball, a file's contents) back to the
+    system at once, instead of keeping them for reuse in one arena per thread, where they
+    fragment (decision 0053). For this process only, and best called before it starts threads.
+    Whether both settings were accepted; False where there is no glibc."""
+    mallopt = getattr(ctypes.CDLL(None), "mallopt", None) if sys.platform == "linux" else None
+    if mallopt is None:
+        return False
+    return bool(mallopt(M_MMAP_THRESHOLD, MMAP_THRESHOLD)) & bool(mallopt(M_ARENA_MAX, ARENAS))
 
 
 def resident_bytes() -> int | None:

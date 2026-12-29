@@ -20,6 +20,7 @@ import kitsunox.stages.ast
 import kitsunox.stages.code
 import kitsunox.stages.review
 import kitsunox.stages.static
+import kitsunox.stages.steps
 import kitsunox.stages.triage
 from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
 from kitsunox.cli import app
@@ -75,7 +76,7 @@ from kitsunox.util.http import (
     TransientFetchError,
     request_key,
 )
-from stage4_workers import RaisesStep, Served
+from stage4_workers import RaisesStep, Served, mocked_guard
 
 
 def save_labels(data: DataDir) -> None:
@@ -691,7 +692,7 @@ def pending(
     tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[DataDir, Path]:
     """A data directory with one run whose Stage 4 is missing, and `collect`'s ticks set up to
-    run Stage 4 guarded although their clients are the mock registry's."""
+    run the stages guarded although their clients are the mock registry's."""
     data = DataDir(tmp_path)
     save_watchlist(data, AS_OF - timedelta(hours=1))
     save_labels(data)
@@ -708,6 +709,7 @@ def pending(
 
     monkeypatch.setattr(kitsunox.collect, "run_stages", guarded)
     monkeypatch.setattr(kitsunox.stages.review, "CorrelateStep", Served(registry.routes))
+    monkeypatch.setattr(kitsunox.stages.steps, "run_guarded", mocked_guard(registry.routes))
     return data, run_dir
 
 

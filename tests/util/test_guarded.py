@@ -4,12 +4,13 @@ import os
 import signal
 import sys
 import time
+from functools import partial
 from multiprocessing import get_context
 from pathlib import Path
 
 import pytest
 
-from guarded_steps import Step, gone, guard
+from guarded_steps import Step, freed, gone, guard
 from kitsunox.util.disk import DiskSpaceError
 from kitsunox.util.guarded import (
     OverrunError,
@@ -94,6 +95,13 @@ def test_a_step_ends_with_its_parent(tmp_path: Path) -> None:
     os.kill(parent.pid, signal.SIGKILL)
     parent.join()
     assert gone(ids(pids))
+
+
+def test_a_steps_result_comes_back_and_limited_malloc_returns_what_is_freed() -> None:
+    """Decision 0053: 100 MB freed, below a block that is still in use."""
+    kept = run_guarded(partial(freed, False), limit=60.0, what="test step")
+    limited = run_guarded(partial(freed, True), limit=60.0, what="test step")
+    assert limited < 20_000_000 < kept, (limited, kept)
 
 
 def test_freed_memory_goes_back_to_the_system() -> None:
