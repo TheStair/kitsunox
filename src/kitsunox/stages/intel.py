@@ -38,8 +38,7 @@ import json
 import math
 import sqlite3
 import threading
-from collections.abc import Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -73,6 +72,7 @@ from kitsunox.stages.correlate import (
     DependencyStatus,
     DependencyVersion,
     _retry_transient,
+    _StagePool,
     unevaluated,
 )
 from kitsunox.stages.funnel import FunnelMode
@@ -115,6 +115,7 @@ def intel(
     *,
     workers: int = 8,
     retry_passes: int = RETRY_PASSES,
+    progress: Callable[[], None] | None = None,
 ) -> tuple[list[Candidate], dict[str, object]]:
     """The intel rules over triaged `candidates` (in run order): the dependency lookups
     `ctx.dependencies` plans are fetched first, those that failed on the network retried in
@@ -122,13 +123,14 @@ def intel(
     each candidate gets the rules' findings, each rule seeing those before it. Returns the
     candidates and what `triage.json` records: the label set, the watchlist, the rules'
     fingerprint and, with lookups, their counts (`correlate.json`'s old `dependency_lookups`
-    block, now Stage 1's)."""
+    block, now Stage 1's). `progress` is called (from any thread) as each lookup ends, also
+    one that failed."""
     deps = ctx.dependencies
     names: list[str] = []
     records: list[DependencyRecord] = []
     network: dict[str, object] = {}
     if deps is not None:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with _StagePool(workers, progress) as pool:
             names = list(deps.plan(candidates, ctx))
             records = list(pool.map(deps, names))
             network = _retry_transient(
@@ -483,8 +485,10 @@ def run_triage_stage(
     mode: FetchMode = FetchMode.RECORD,
     workers: int = 8,
     funnel: FunnelMode = "shadow",
+    progress: Callable[[], None] | None = None,
 ) -> tuple[tuple[Candidate, ...], tuple[PackageBatch, ...]]:
-    """Stage 1 on a recorded run, with its intel: the metadata rules (`triage_run`), then the
+    """Stage 1 on a recorded run, with its intel (`progress` is called, from any thread, for each
+    dependency lookup and each piece of a download): the metadata rules (`triage_run`), then the
     intel rules with the run's label set and watchlist and the dependency lookups, recorded in
     `triage-snapshot.json`. `triage.json` and the snapshot are written before `triage.jsonl`,
     so a run that has it has them. A `seed` (a re-score: the run's own earlier snapshot) serves
@@ -504,6 +508,7 @@ def run_triage_stage(
         mode=mode,
         immutable_index=data.immutable_index,
         client=client,
+        progress=progress,
     )
     ctx = CorrelationContext(
         as_of=manifest.as_of,
@@ -517,7 +522,7 @@ def run_triage_stage(
     first_release = recorded_first_releases(data.blobs, run_dir)
 
     def step(candidates: Sequence[Candidate]) -> Sequence[Candidate]:
-        out, info = intel(candidates, ctx, INTEL_RULES, workers=workers)
+        out, info = intel(candidates, ctx, INTEL_RULES, workers=workers, progress=progress)
         info["young"] = first_release.stats() if first_release is not None else None
         info["links"] = record_links(data, manifest, run_id, out)
         atomic_write(run_dir / TRIAGE_INFO, json.dumps(info, indent=2).encode())

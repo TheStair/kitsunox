@@ -46,13 +46,18 @@ was not inspected.
    | Stage | Ended after | Why |
    |---|---|---|
    | 0, 2 | 30 minutes without a package, a version or a piece of a download | as Stage 4; a failed request counts, so an outage is recorded as before |
-   | 1 | 2 hours in all | it took 4.5 minutes for 78,242 changes; it reports no progress |
+   | 1 | 2 hours without a dependency lookup or a piece of a download | all the rest it does in silence: 4.5 minutes for 78,242 changes; a failed lookup counts |
    | 3 | 4 hours without the next batch in order | its workers answer once a batch, and one batch can hold hundreds of versions |
 
    An ended stage is recorded and alerted like an ended Stage 4, and leaves no partial output. The next
    tick resumes the run. These stages have no limit on attempts: a run not done after 48 hours is
    given up (decision [0052](0052-going-back-and-held-out-review.md)). After an ended ingest the tick
-   stops, as it does in an outage, and the next one covers its range.
+   stops, as it does in an outage, and the next one covers its range; the alert says so.
+5. **The daily prune waits for a run whose Stage 2 is still to be finished** (`collect._unread`). Stage 2
+   saves the list of what it fetched when it ends, and the prune deletes every blob no list names. Now
+   that the tick outlives a killed Stage 2, the same tick could delete its tarballs, and npm may have
+   removed the malicious ones by the next. The wait ends when the run is resumed or given up, at most
+   48 hours after its ingest. Below 60 GB free the prune runs all the same: a full disk loses more.
 
 `kitsunox run`, `rescore` and the single-stage commands run as before, in one process, with point 1.
 
@@ -69,6 +74,9 @@ and when memory is returned changed.
 - **Stream Stage 2 and 3 instead of holding their results.** They still hold every batch they have
   finished: about 2.3 GB for this run at the end of Stage 2. That fits, so it stays for later
   ([streaming-stages](../proposals/streaming-stages.md)).
+- **Save Stage 2's list as it goes, so that no prune has to wait.** It would also cover a prune forced
+  by a low disk, but writes a file of tens of thousands of entries again and again, and leaves a run
+  with a snapshot that isn't whole.
 - **The settings as environment variables in the unit.** They would need `install.sh`, and would also
   reach Stage 4's extraction workers, which nobody measured.
 
@@ -112,6 +120,8 @@ process and its children together:
 ## Consequences
 
 - A tick starts four more interpreters, a second or two each.
+- **A prune forced by a low disk, or started by hand (`kitsunox data prune`), still deletes what a killed
+  Stage 2 had fetched,** as it always did.
 - **Estimated peaks for 95,000 changes** (extrapolated from slices, not run at full size): Stage 0
   about 4 GB, Stage 1 about 4.5, Stage 2 about 4.5, Stage 3 about 3 plus its workers; the tick's own
   process under 1. The limit is 11.

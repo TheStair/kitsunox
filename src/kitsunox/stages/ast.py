@@ -906,6 +906,12 @@ def _start_worker(setup: WorkerSetup) -> None:
 ANSWERS_PREFIX: Final = ".ast-answers-"
 
 
+def remove_answers(run_dir: Path) -> None:
+    """Delete the answers a killed Stage 3 left in `run_dir`. Not while one is running."""
+    for left in run_dir.glob(ANSWERS_PREFIX + "*"):
+        shutil.rmtree(left, ignore_errors=True)
+
+
 def _analyse_in_worker(answers: str, item: tuple[int, bytes]) -> str:
     """One batch (its index and `static.jsonl` line) in a worker process: the batch analysed
     and the link records analysing it made, or the error it raised (with its traceback as a
@@ -1010,13 +1016,12 @@ def ast_run_in_processes(
     is raised here as it was raised there, and nothing is written. A worker process that dies
     is `WorkerDiedError`, also while it answers (`_analyse_in_worker`); nothing is written
     either. Answers pass through a directory in `run_dir` (`ANSWERS_PREFIX`), removed when the
-    stage ends, and by the next run of the stage if a killed tick left one."""
+    stage ends, and by `remove_answers` if it was killed."""
     if processes < 1:
         raise ValueError("processes must be at least 1")
     lines = [line for line in (run_dir / "static.jsonl").read_bytes().splitlines() if line]
     batches: list[PackageBatch] = []
-    for left in run_dir.glob(ANSWERS_PREFIX + "*"):  # a killed tick's
-        shutil.rmtree(left, ignore_errors=True)
+    remove_answers(run_dir)  # a killed tick's
     with tempfile.TemporaryDirectory(prefix=ANSWERS_PREFIX, dir=run_dir) as directory:
         answers = Path(directory)
         pool = worker_pool(processes, setup)

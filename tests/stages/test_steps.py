@@ -13,10 +13,12 @@ from typing import Any
 import httpx
 import pytest
 
+import kitsunox.collect
+import kitsunox.stages.intel
 import kitsunox.stages.review
 import kitsunox.stages.steps
-from conftest import AS_OF, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
-from kitsunox.collect import collect
+from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
+from kitsunox.collect import GIVEN_UP, collect
 from kitsunox.core.models import (
     ArtifactRef,
     Candidate,
@@ -27,20 +29,27 @@ from kitsunox.core.models import (
     StageDecision,
     VersionSnapshot,
 )
-from kitsunox.core.run import AUDIT_SALT, DataDir, IngestRequest, record_ingest
+from kitsunox.core.run import (
+    AUDIT_SALT,
+    STATIC_SNAPSHOT,
+    DataDir,
+    IngestRequest,
+    record_ingest,
+)
 from kitsunox.ecosystems.npm.registry import (
     FEED_PAGE_LIMIT,
     REGISTRY_URL,
     REPLICATE_URL,
     NpmEcosystem,
 )
+from kitsunox.ecosystems.npm.rules.correlate import AddedDependency
 from kitsunox.evaluation.labels import LabelSet, label_store
 from kitsunox.rules.static import RULES
-from kitsunox.stages.ast import CapabilityCache, ast_run, ast_run_in_processes
+from kitsunox.stages.ast import ANSWERS_PREFIX, CapabilityCache, ast_run, ast_run_in_processes
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.static import ContentCache, analyse_batch, record_static
-from kitsunox.stages.steps import Triaged, static_apart, triage_apart
-from kitsunox.util.disk import DiskSpaceError
+from kitsunox.stages.steps import Read, Triaged, code_apart, static_apart, triage_apart
+from kitsunox.util.disk import GIB, DiskSpaceError
 from kitsunox.util.guarded import ProcessDiedError, StalledError
 from stage3_workers import TreesWorker
 from stage4_workers import mocked_guard
@@ -253,6 +262,104 @@ def test_an_ingest_the_registry_refuses_ends_the_tick_as_before(
     assert any(line.startswith("ingest: OFFLINE or outage") for line in log), log
 
 
+def killed_before_its_snapshot(data: DataDir, run_id: str) -> Read:
+    """In `static_apart`'s place: Stage 2's process, killed once it has fetched everything but
+    before it saves which blobs those are."""
+    static_apart(data, run_id)
+    for name in ("static.jsonl", STATIC_SNAPSHOT):
+        (data.run_dir(run_id) / name).unlink()
+    raise ProcessDiedError("Stage 2: its process died without an answer")
+
+
+def blobs(data: DataDir) -> set[str]:
+    return {p.name for p in (data.root / "blobs").glob("??/*")}
+
+
+@linux
+def test_what_an_ended_stage_2_fetched_survives_the_ticks_prune(
+    tmp_path: Path, apart: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No snapshot names those tarballs until the run is resumed, and npm may have deleted the
+    malicious ones by then."""
+    data = data_dir(tmp_path)
+    log: list[str] = []
+    with monkeypatch.context() as patch:
+        patch.setattr(kitsunox.collect, "static_apart", killed_before_its_snapshot)
+        tick = collect(data, now=AS_OF, log=log.append)
+    assert tick.stopped == ("ProcessDiedError in stages",) and tick.manifest is not None
+    run_dir = data.run_dir(tick.manifest.run_id)
+    fetched = blobs(data)
+    prune = next(line for line in log if line.startswith("prune: "))
+    assert prune.startswith("prune: put off") and run_dir.name in prune, log
+    assert any(line.startswith("cache-prune: ") for line in log)  # it depends on no run
+
+    log.clear()
+    later = collect(data, now=AS_OF + timedelta(hours=1), log=log.append)
+    assert later.failed == ()
+    saved = json.loads((run_dir / STATIC_SNAPSHOT).read_bytes())["entries"].values()
+    stage2 = {f"{entry['sha256']}.zst" for entry in saved}
+    assert stage2 and stage2 <= fetched and stage2 <= blobs(data)
+    assert any(line.startswith("prune: 0 runs pruned") for line in log), log  # done now
+
+
+@linux
+@pytest.mark.parametrize("why", ["disk", "given up"])
+def test_an_ended_stage_2_never_holds_the_prune_for_good(
+    tmp_path: Path,
+    apart: Router,
+    monkeypatch: pytest.MonkeyPatch,
+    free_disk: Disk,
+    why: str,
+) -> None:
+    data = data_dir(tmp_path)
+    log: list[str] = []
+    if why == "disk":
+        free_disk.free = 50 * GIB  # enough to work, and low enough to prune whatever is due
+    with monkeypatch.context() as patch:
+        patch.setattr(kitsunox.collect, "static_apart", killed_before_its_snapshot)
+        first = collect(data, now=AS_OF, log=log.append)
+    assert first.manifest is not None
+    if why == "given up":
+        run_dir = data.run_dir(first.manifest.run_id)
+        answers = run_dir / f"{ANSWERS_PREFIX}killed"  # of a Stage 3 that was killed with its tick
+        answers.mkdir()
+
+        def no_room_for_it(data: DataDir, run_id: str) -> Read:
+            if run_id == run_dir.name:
+                raise DiskSpaceError("blob store: below its floor")
+            return static_apart(data, run_id)
+
+        monkeypatch.setattr(kitsunox.collect, "static_apart", no_room_for_it)
+        log.clear()
+        collect(data, now=AS_OF + timedelta(hours=1), log=log.append)
+        assert (run_dir / GIVEN_UP).exists() and not answers.exists()
+    assert any(line.startswith("prune") and "runs pruned" in line for line in log), log
+    assert not any("put off" in line for line in log)
+
+
+@linux
+def test_stage1_reports_each_lookup_also_one_that_fails(
+    tmp_path: Path, apart: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A registry outage is recorded as before, not ended as a stall: three lookups run at a
+    time and each may take minutes to fail, so a run's could need more than any fixed limit."""
+    data = data_dir(tmp_path)
+    manifest = record_ingest(data, NpmEcosystem, IngestRequest(as_of=AS_OF), client=apart.client())
+    names = ("added-one", "added-two", "added-three")
+    monkeypatch.setattr(
+        kitsunox.stages.intel,
+        "foreign_added_dependencies",
+        lambda *_: [AddedDependency(name, "1", name) for name in names],
+    )
+    apart.offline.update(f"{REGISTRY_URL}/{name}" for name in names)
+    monkeypatch.setattr(kitsunox.stages.steps, "limit_malloc", lambda: True)  # this process
+    seen: list[None] = []
+    kitsunox.stages.steps._triage(data.root, manifest.run_id, "shadow", lambda: seen.append(None))
+    info = json.loads((data.run_dir(manifest.run_id) / "triage.json").read_bytes())
+    assert info["dependency_lookups"]["failed"] == len(names)
+    assert len(seen) >= len(names)
+
+
 @pytest.mark.parametrize(
     "error", [StalledError("s"), ProcessDiedError("d"), DiskSpaceError("full")]
 )
@@ -275,6 +382,25 @@ def test_a_stage_that_is_ended_leaves_no_partial_output(
     with pytest.raises(type(error)):
         static_apart(data, "r")
     assert {p.name for p in run.iterdir()} == {"triage.jsonl.tmp", "batches.jsonl.tmp"}
+
+
+def test_an_ended_stage_3_leaves_none_of_its_workers_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = DataDir(tmp_path)
+    run = data.run_dir("r")
+    run.mkdir(parents=True)
+
+    def killed(step: Any, **_: object) -> None:
+        (run / "ast.jsonl.tmp").write_bytes(b"{")
+        (run / f"{ANSWERS_PREFIX}x").mkdir()
+        (run / f"{ANSWERS_PREFIX}x" / "0.pickle").write_bytes(b"x")
+        raise ProcessDiedError("killed")
+
+    monkeypatch.setattr(kitsunox.stages.steps, "run_guarded", killed)
+    with pytest.raises(ProcessDiedError):
+        code_apart(data, "r", funnel="shadow", processes=2)
+    assert list(run.iterdir()) == []
 
 
 def test_what_comes_back_is_small() -> None:
