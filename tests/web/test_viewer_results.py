@@ -13,11 +13,12 @@ import pytest
 from conftest import REPORT_AS_OF, assert_inert, make_report, report_entry, run_manifest
 from kitsunox.core.models import Severity
 from kitsunox.core.run import DataDir
-from kitsunox.evaluation.intervals import percent
+from kitsunox.evaluation.intervals import percent, wilson
 from kitsunox.evaluation.live import (
     GATE_STEPS,
     HEADLINE,
     MATRIX_TITLES,
+    DescribedRecall,
     LiveDatasetHeader,
     LiveInputs,
     LiveReport,
@@ -250,6 +251,21 @@ def test_results_page_shows_the_headline_grid_and_every_matrix(library: Library)
     for heading in ("Headline by shape", "Funnel", "Why missed", "Label timing", "Upper bounds"):
         assert heading in document
     assert "Recall by unit: version" in document and "Single rule version" in document
+    # The second recall (decision 0050) comes after the headline's, and only when measured.
+    assert "describe a behaviour" not in document
+    described = DescribedRecall(
+        by_version=wilson(1, 2),
+        by_record=wilson(1, 1),
+        unresolved_by_version=wilson(3, 7),
+        unresolved_by_record=wilson(0, 1),
+        lowest=wilson(1, 6),
+        confirmed_by={"osv": (1, 1)},
+        unresolved={"standard text": (3, 4)},
+    )
+    window = report.windows["all"]
+    page = results._units(window.model_copy(update={"described": described}))
+    assert page.index("Recall by unit") < page.index("On records that describe a behaviour")
+    assert "7 labelled releases have no confirmed payload (3 reported)" in page
 
 
 def test_rules_are_sorted_by_false_positives_with_precision(library: Library) -> None:

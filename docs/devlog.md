@@ -2,6 +2,48 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: A second recall under the headline, and records widened after a release
+
+**Stage(s):** Evaluation only.
+[Decision 0050](decisions/0050-second-recall-and-widened-records.md).
+**Context:** the miss hunt's two evaluation proposals. One recall figure mixed releases whose record
+says what the malware does with releases whose record says nothing, and it left out three releases
+that OSV widened a record to later.
+
+### Decisions
+- **A second recall on records that describe a behaviour**, under the headline and never instead of
+  it. Only OSV's text or a reviewer's checked quote confirms a payload. The hunt also wanted our own
+  MEDIUM findings to count; the skeptic showed that this can only add catches.
+- **Unresolved releases are named, caught and missed in one list**, with the lowest value the second
+  number could have.
+- **A widened record counts for releases that were out by the last label set without the range**, not
+  by the first set with it, which can be days later.
+- **The record texts' answers get their own file.** A new field in the label set would have made an
+  older build refuse the set after a rollback, and Stage 1 loads it on every run.
+
+### Challenges
+- **"Any text from another source than GitHub" is not a description.** The hunt's test was right on
+  its 267 records. OSV's full export has about 45,000 one-line "was found to contain malicious code"
+  texts and 5,300 from a sandbox's template.
+  - **Resolution:** a list of standard sentences, taken out before asking what is left.
+  - **Why it worked:** the live figures equal the hunt's plus the three widened releases, and a
+    sample of 12 short accepted texts all name a behaviour or a known campaign.
+- **A more exact test would have flattered us.** Counting a description only for the versions its
+  source names gives 84.9% instead of 66.1%, by dropping 44 misses. We keep the record as the unit.
+- **A label set without the record looks like one without the range.** OSV dates a record before its
+  export has it, so that would have counted projections. The record must be there, without the range.
+
+### Evaluation snapshot
+- Headline: 121/223 = 54.3% -> **122/226 = 54.0%** by version, 66.7% -> 65.5% by record. Slightly
+  worse and more honest.
+- On records that describe a behaviour: **114/174 = 65.5%** by version, 73/90 = 81.1% by record.
+  52 releases are unresolved (8 caught).
+- Decisions made live, nearly all with step 3's rules. Today's code was not measured here.
+
+### Open questions / next steps
+- Nobody has quoted a payload yet. 26 of the 52 unresolved releases have a tarball to read.
+- The daily evaluation says "not measured" until the first label sync after the deploy.
+
 ## 2026-12-29: Channel follows through helpers, server-chosen redirects, the release after a named one
 
 **Stage(s):** Stage 1 (`npm.known-malware.previous` v1) and Stage 2

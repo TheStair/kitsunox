@@ -458,6 +458,19 @@ def _shapes(window: WindowReport) -> str:
     return _table("Headline by shape", head, rows) if rows else ""
 
 
+def _described(window: WindowReport) -> str:
+    """The second recall (decision 0050): under the headline's, never instead of it."""
+    d = window.described
+    if d is None:
+        return ""
+    return (
+        f"<p>On records that describe a behaviour: version {_rate(d.by_version)}, OSV record "
+        f"{_rate(d.by_record)}. {d.unresolved_by_version.n:,} labelled releases have no "
+        f"confirmed payload ({d.unresolved_by_version.k:,} reported); they stay in the headline "
+        "and the report's Markdown names them.</p>\n"
+    )
+
+
 def _units(window: WindowReport) -> str:
     headline = window.matrices.get(HEADLINE)
     by_version = _rate(headline.recall) if headline else "n/a"
@@ -469,7 +482,8 @@ def _units(window: WindowReport) -> str:
         f"<p>Recall by unit: version {by_version}, OSV record "
         f"{_rate(window.recall_by_record)}, publisher account "
         f"{_rate(window.recall_by_account)}.</p>\n"
-        f"<p>OSV labels later than D days after the release: {late}. Verdicts recorded after "
+        + _described(window)
+        + f"<p>OSV labels later than D days after the release: {late}. Verdicts recorded after "
         f"a confirmation was public: {window.verdicts_after_confirmation:,}.</p>\n"
         f"<p>Verdicts: {verdicts}" + (f" (unverified: {why})" if why else "") + ".</p>"
     )

@@ -39,8 +39,6 @@ the viewer at once) and is listed on its verdict's page; `reopened` puts it back
 
 from __future__ import annotations
 
-import fcntl
-import os
 import re
 from collections.abc import Iterable, Mapping
 from datetime import datetime
@@ -51,6 +49,7 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 
 from kitsunox.core.models import Record
 from kitsunox.reporting.report import Report, ReportEntry
+from kitsunox.util.files import append_line
 
 VERDICTS_DIR: Final = "verdicts"
 # `unwanted` stays in the type so legacy records load; no new record can say it (RETIRED).
@@ -209,18 +208,7 @@ def verdicts_path(root: Path, ecosystem: str) -> Path:
 
 def append_verdict(root: Path, record: VerdictRecord) -> None:
     """Add `record` to its ecosystem's log (`root` is the data directory)."""
-    path = verdicts_path(root, record.ecosystem)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    line = record.model_dump_json().encode() + b"\n"
-    # 0666 less the umask, like any file, so the log stays group-writable where the data
-    # directory is shared through the kitsunox group (decision 0027).
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        os.write(fd, line)
-        os.fsync(fd)
-    finally:
-        os.close(fd)  # releases the lock
+    append_line(verdicts_path(root, record.ecosystem), record.model_dump_json().encode())
 
 
 def read_verdicts(root: Path, ecosystem: str) -> list[VerdictRecord]:

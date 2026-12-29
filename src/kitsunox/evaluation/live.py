@@ -31,6 +31,14 @@ in decision 0019. In short:
   takedowns without an OSV record count only in a sensitivity row. Everything else is benign
   once settled. Legacy `inconclusive` verdicts are `unverified` (decision 0015, addendum
   2026-11-08); new verdicts can't be `unwanted` (decision 0031).
+- **Widened records** (decision 0050): OSV sometimes widens an old record to every version.
+  Such a range is evidence about a release that was already out when it appeared: published no
+  later than the last of our label sets that had the record without it (`_label_history`). A
+  release published after that set stays "projected", even if our next set came later.
+- **Records that describe a behaviour** (decision 0050, `evaluation/confirmed.py`): a second
+  recall, printed under the headline and never instead of it, over the positives whose OSV text
+  says what the malware does or whose payload a reviewer quoted. The others are listed by name as
+  unresolved (`LiveReport.unresolved`); the headline keeps every one.
 
 **The funnel** (step 3, W6): each gate's loss of reports (exact in shadow mode, which carries
 every drop on as the pipeline did before the gates; a Horvitz-Thompson estimate from the audit
@@ -61,9 +69,16 @@ from pydantic import Field
 
 from kitsunox.core.models import Entered, Persisted, Record, Severity, Via
 from kitsunox.core.retention import HOLD_DAYS, HeldBlob, HoldReason
-from kitsunox.core.run import RunManifest
+from kitsunox.core.run import DataDir, RunManifest
 from kitsunox.ecosystems.npm.rules.correlate import KnownMalwarePrevious, KnownMalwareSelf
 from kitsunox.evaluation.confirmations import TAKEDOWNS_DIR
+from kitsunox.evaluation.confirmed import (
+    Confirmed,
+    PayloadQuote,
+    RecordTexts,
+    load_texts,
+    read_quotes,
+)
 from kitsunox.evaluation.intervals import Rate, percent, wilson, zero_bound
 from kitsunox.evaluation.labels import MalwareLabel
 from kitsunox.evaluation.ledger import (
@@ -185,6 +200,15 @@ class LiveInputs(Record):
     replays_sha256: str | None = Field(
         default=None, description="SHA-256 of `replays.jsonl` (W10), if there was one."
     )
+    osv_text: str | None = Field(
+        default=None,
+        description="Where the records' text came from: `sync` (kept with the label set) or "
+        "`records` (raw OSV records); None: not kept, so nothing is measured on it.",
+    )
+    osv_text_sha256: str | None = None
+    quotes_sha256: str | None = Field(
+        default=None, description="SHA-256 of the reviewers' payload quotes used."
+    )
 
 
 class LiveDatasetHeader(Persisted):
@@ -232,6 +256,20 @@ class LiveSample(Record):
     )
     osv_first_set: str | None = Field(
         default=None, description="First label set (by id) that observed it."
+    )
+    osv_widened: datetime | None = Field(
+        default=None,
+        description="Observed only because a record was widened to it after the release: when "
+        "the last label set without that range was fetched (`osv_published` is then this too).",
+    )
+    osv_described: tuple[str, ...] = Field(
+        default=(), description="Of `osv`, the records whose text describes a behaviour."
+    )
+    osv_text_unknown: bool = Field(
+        default=False, description="The text of a record in `osv` is not known."
+    )
+    payload_quoted: bool = Field(
+        default=False, description="A reviewer quoted its payload (`confirmed.PayloadQuote`)."
     )
     takedown: datetime | None = Field(
         default=None, description="First npm takedown after the release, by `as_of`."
@@ -319,6 +357,20 @@ class LiveSample(Record):
         return bool(fired) and self.score - known < REPORT_SCORE
 
     @property
+    def confirmed(self) -> Confirmed | None:
+        """What confirms its payload: OSV's text first, then a reviewer's quote."""
+        if self.osv_described:
+            return "osv"
+        return "reviewer" if self.payload_quoted else None
+
+    @property
+    def unresolved_why(self) -> str:
+        """Why nothing confirms its payload (`UNRESOLVED`)."""
+        if not self.osv:
+            return "verdict only"
+        return "text not kept" if self.osv_text_unknown else "standard text"
+
+    @property
     def confirmation_seen(self) -> bool:
         """The verdict was recorded after an OSV record or a takedown was public."""
         seen = [t for t in (self.osv_published, self.takedown) if t is not None]
@@ -347,11 +399,11 @@ class _Labels:
 
     def classify(
         self, name: str, version: str, published: datetime | None
-    ) -> tuple[list[MalwareLabel], bool]:
-        """(observed records, whether any record only projects onto it)."""
+    ) -> tuple[list[MalwareLabel], list[MalwareLabel]]:
+        """(records that observe it, records that only project onto it)."""
         matched = [r for r in self.records(name) if r.affects(version)]
         observed = [r for r in matched if r.observes(version, published)]
-        return observed, len(observed) < len(matched)
+        return observed, [r for r in matched if r not in observed]
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,6 +413,7 @@ class LiveSources:
     data_root: Path
     live: Path
     ecosystem: str = "npm"
+    osv_text: Path | None = None  # raw OSV records, for a label set synced without its text
 
     @property
     def labels_dir(self) -> Path:
@@ -404,11 +457,18 @@ def build_live_dataset(
             if row.name in labels:
                 wanted[row.key] = row.published_at
     del seen
-    first_set, history = _label_history(sources, [i for i in ids if i < chosen], wanted)
+    history = _label_history(sources, [i for i in ids if i < chosen], wanted, labels)
+    first_set = history.first
     first_set.update(
         {k: chosen for k, p in wanted.items() if k not in first_set and _observed(labels, k, p)}
     )
+    for name, version, _ in history.widened:
+        first_set.setdefault((name, version), chosen)
 
+    texts = load_texts(
+        DataDir(sources.data_root), sources.ecosystem, chosen, as_of, sources.osv_text
+    )
+    quotes, quotes_digest = read_quotes(sources.live, sources.ecosystem, as_of)
     takedowns, takedown_sha, scanned = _takedowns(sources, as_of)
     verdicts, verdict_digest, used, total = _verdicts(sources, as_of)
     current_reported = {
@@ -445,7 +505,8 @@ def build_live_dataset(
             if row.key in seen:
                 continue
             seen.add(row.key)
-            sample = _sample(row, lg, labels, first_set, takedowns, verdicts, reported_now)
+            sample = _sample(row, lg, labels, history, takedowns, verdicts, reported_now)
+            sample = _confirm(sample, row, texts, quotes)
             replayed = replay_for(replays, lg.header.run_id, row.name, row.version)
             if replayed is not None:
                 sample = sample.model_copy(update={"replay": replayed.outcome})
@@ -459,7 +520,7 @@ def build_live_dataset(
         inputs=LiveInputs(
             label_set=chosen,
             label_set_sha256=sha256_hex(label_bytes),
-            label_history=history,
+            label_history=history.digests,
             takedowns_sha256=takedown_sha,
             takedowns_scanned_through=scanned,
             verdicts_sha256=verdict_digest,
@@ -469,6 +530,9 @@ def build_live_dataset(
             replays_sha256=(
                 sha256_hex(replays_file.read_bytes()) if replays_file.exists() else None
             ),
+            osv_text=texts.source,
+            osv_text_sha256=texts.digest(),
+            quotes_sha256=quotes_digest,
         ),
         runs=runs,
         unfinished=unfinished,
@@ -491,16 +555,21 @@ def _sample(
     row: LedgerRow,
     lg: Ledger,
     labels: _Labels,
-    first_set: Mapping[tuple[str, str], str],
+    history: _History,
     takedowns: Mapping[str, list[datetime]],
     verdicts: Mapping[tuple[str, str], VerdictRecord],
     reported_now: set[tuple[str, str]] | None,
 ) -> LiveSample:
     observed, projected = (
-        labels.classify(row.name, row.version, row.published_at)
-        if row.name in labels
-        else ([], False)
+        labels.classify(row.name, row.version, row.published_at) if row.name in labels else ([], [])
     )
+    widened = {
+        r.id: history.widened[row.name, row.version, r.id]
+        for r in projected
+        if (row.name, row.version, r.id) in history.widened
+    }
+    since = min((r.published for r in observed), default=None)
+    late = min(widened.values(), default=None)
     after = [
         t for t in takedowns.get(row.name, ()) if row.published_at is None or t >= row.published_at
     ]
@@ -525,10 +594,11 @@ def _sample(
         rules=row.rules,
         tarball=row.tarball is not None,
         tarball_size=row.tarball_size,
-        osv=tuple(sorted(r.id for r in observed)),
-        projected=projected,
-        osv_published=min((r.published for r in observed), default=None),
-        osv_first_set=first_set.get(row.key) if observed else None,
+        osv=tuple(sorted([*(r.id for r in observed), *widened])),
+        projected=len(widened) < len(projected),
+        osv_published=late if since is None else since,
+        osv_first_set=history.first.get(row.key) if observed or widened else None,
+        osv_widened=late if since is None else None,
         takedown=min(after, default=None),
         verdict=verdict.verdict if verdict else None,
         verdict_by=verdict.by if verdict else None,
@@ -550,21 +620,89 @@ def _sample(
     )
 
 
+def _confirm(
+    sample: LiveSample,
+    row: LedgerRow,
+    texts: RecordTexts,
+    quotes: Mapping[tuple[str, str], PayloadQuote],
+) -> LiveSample:
+    """`sample` with what confirms its payload. A quote from another tarball than the one the
+    ledger has is not about this release."""
+    quote = quotes.get(row.key)
+    quoted = quote is not None and row.tarball in (None, quote.tarball)
+    if not sample.osv and not quoted:
+        return sample
+    known = {record: texts.of(record) for record in sample.osv}
+    return sample.model_copy(
+        update={
+            "osv_described": tuple(r for r, described in known.items() if described),
+            "osv_text_unknown": None in known.values(),
+            "payload_quoted": quoted,
+        }
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _History:
+    """What the label sets before the chosen one say."""
+
+    first: dict[tuple[str, str], str] = field(default_factory=dict)  # first set observing it
+    digests: dict[str, str] = field(default_factory=dict)
+    # (name, version, record id) of a release a record was widened to after it was published ->
+    # when the last set that had the record without the range was fetched.
+    widened: dict[tuple[str, str, str], datetime] = field(default_factory=dict)
+
+
 def _label_history(
-    sources: LiveSources, earlier: Sequence[str], wanted: Mapping[tuple[str, str], datetime | None]
-) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
-    """The first earlier label set that observed each wanted version, and every set's digest."""
-    first: dict[tuple[str, str], str] = {}
-    digests: dict[str, str] = {}
+    sources: LiveSources,
+    earlier: Sequence[str],
+    wanted: Mapping[tuple[str, str], datetime | None],
+    chosen: _Labels,
+) -> _History:
+    """Walk the `earlier` label sets, oldest first.
+
+    A record of the `chosen` set that only projects onto a version (`MalwareLabel.observes`: an
+    open range, a release after the record) may have been widened to it later. The first set
+    whose record covers the version dates that from above and the set before it from below; a
+    release counts only if it was out by the lower date. A set without the record says nothing
+    (OSV dates a record before its export has it), so a record that covered the version in the
+    first set that had it was never seen without the range, and the release stays projected."""
+    history = _History()
+    open_: dict[tuple[str, str, str], datetime | None] = {
+        (name, version, record.id): None
+        for (name, version), published in wanted.items()
+        if published is not None
+        for record in chosen.classify(name, version, published)[1]
+    }
+
+    def settle(key: tuple[str, str, str], label_id: str | None) -> None:
+        without, published = open_[key], wanted[key[:2]]
+        if without is not None and published is not None and published <= without:
+            history.widened[key] = without
+            if label_id is not None:
+                history.first.setdefault(key[:2], label_id)
+
     for label_id in earlier:
         data = (sources.labels_dir / f"{label_id}.json").read_bytes()
-        digests[label_id] = sha256_hex(data)
+        history.digests[label_id] = sha256_hex(data)
         labels = _Labels(data)
         for key, published in wanted.items():
-            if key not in first and key[0] in labels and _observed(labels, key, published):
-                first[key] = label_id
+            if key not in history.first and key[0] in labels and _observed(labels, key, published):
+                history.first[key] = label_id
+        for full in list(open_):
+            name, version, record_id = full
+            record = next((r for r in labels.records(name) if r.id == record_id), None)
+            if record is None:
+                continue
+            if record.affects(version):
+                settle(full, label_id)
+                del open_[full]
+            else:
+                open_[full] = labels.fetched_at
         del labels, data
-    return first, digests
+    for full in open_:
+        settle(full, None)
+    return history
 
 
 def _takedowns(
@@ -943,6 +1081,45 @@ class Census(Record):
     operated: int = Field(default=0, description="Any report, an audit's too.")
 
 
+# Why nothing confirms a labelled positive's payload: OSV's text is only a publisher's standard
+# sentences, no text was kept for its record, or only a reviewer's verdict says malicious.
+UNRESOLVED: Final = ("standard text", "text not kept", "verdict only")
+
+
+class DescribedRecall(Record):
+    """Recall on the headline's positives whose payload is confirmed (`LiveSample.confirmed`),
+    and what is left. `caught` is the headline's: a version is a TP here only if it is one there.
+    Not recall on "real" malware: a record may have a description because the malware was easy to
+    find."""
+
+    by_version: Rate
+    by_record: Rate = Field(description="A record counts as caught if any of its versions was.")
+    unresolved_by_version: Rate
+    unresolved_by_record: Rate
+    lowest: Rate = Field(
+        description="By version, if every unresolved miss had a payload and no unresolved catch "
+        "did. (If every unresolved version had one, the recall is the headline's.)"
+    )
+    confirmed_by: dict[str, tuple[int, int]] = Field(
+        description="`osv` (the record's text), `reviewer` (a quote) -> (caught, missed)."
+    )
+    unresolved: dict[str, tuple[int, int]] = Field(
+        description="Reason (`UNRESOLVED`) -> (caught, missed)."
+    )
+
+
+class Unresolved(Record):
+    """A labelled positive whose payload nothing confirms: named, and kept in the headline."""
+
+    name: str
+    version: str
+    run_id: str
+    reported: bool
+    why: str
+    osv: tuple[str, ...]
+    tarball: bool
+
+
 class WindowReport(Record):
     name: str
     start: datetime | None
@@ -956,6 +1133,16 @@ class WindowReport(Record):
     )
     recall_by_record: Rate
     recall_by_account: Rate
+    described: DescribedRecall | None = Field(
+        default=None,
+        description="Recall on records that describe a behaviour, next to the headline; None: no "
+        "record text was kept for the label set.",
+    )
+    widened: tuple[int, int] = Field(
+        default=(0, 0),
+        description="Headline positives only because OSV widened a record after the release: "
+        "(caught, missed).",
+    )
     funnel_malicious: dict[str, dict[str, int]]
     funnel_benign: dict[str, dict[str, int]]
     miss_causes: dict[str, dict[str, int]]
@@ -1004,6 +1191,11 @@ class LiveReport(Persisted):
     malicious: tuple[str, ...] = Field(
         description="`name@version` of every version labeled malicious (headline, strict "
         "truth; behaviour truth before decision 0031)."
+    )
+    unresolved: tuple[Unresolved, ...] = Field(
+        default=(),
+        description="Headline positives of the `all` window with no confirmed payload, caught "
+        "and missed, by name.",
     )
     sample_bound: dict[str, object] = Field(default_factory=dict)
     costs: dict[str, FunnelCost] = Field(
@@ -1082,13 +1274,17 @@ class _Window:
     shapes: dict[str, _Matrix] = field(default_factory=dict)
     late: Counter[str] = field(default_factory=Counter)
     records: dict[str, bool] = field(default_factory=dict)
+    confirmed: dict[str, list[int]] = field(default_factory=dict)
+    confirmed_records: set[str] = field(default_factory=set)
+    unresolved: dict[str, list[int]] = field(default_factory=dict)
+    widened: list[int] = field(default_factory=lambda: [0, 0])
     accounts: dict[str, bool] = field(default_factory=dict)
     funnel_m: dict[str, Counter[str]] = field(default_factory=dict)
     funnel_b: dict[str, Counter[str]] = field(default_factory=dict)
     causes: dict[str, Counter[str]] = field(default_factory=dict)
     misses_watched: int = 0
     rules: dict[str, list[int]] = field(default_factory=dict)
-    confirmed: int = 0
+    confirmations: int = 0
     self_known: int = 0
     verdicts: Counter[str] = field(default_factory=Counter)
     reasons: Counter[str] = field(default_factory=Counter)
@@ -1118,6 +1314,8 @@ def evaluate_live(
     settle = {c.d: header.as_of - timedelta(days=c.d) for c in configs}
     misses: list[Missed] = []
     malicious: list[str] = []
+    unresolved: list[Unresolved] = []
+    counted_by = next(c for c in configs if c.name == HEADLINE)
     timing_rows: dict[str, dict[str, datetime | None]] = {}
     for sample in samples:
         run = header.runs[sample.run_id]
@@ -1143,6 +1341,18 @@ def evaluate_live(
             _add(acc, sample, run, configs, cells, d)
         if headline == "M" and not late:
             malicious.append(f"{sample.name}@{sample.version}")
+            if sample.confirmed is None:
+                unresolved.append(
+                    Unresolved(
+                        name=sample.name,
+                        version=sample.version,
+                        run_id=sample.run_id,
+                        reported=counted_by.counted(sample),
+                        why=sample.unresolved_why,
+                        osv=sample.osv,
+                        tarball=sample.tarball,
+                    )
+                )
         if headline == "M" and not late and not sample.headline_reported:
             misses.append(
                 Missed(
@@ -1174,6 +1384,11 @@ def evaluate_live(
         pending_runs=len(header.pending),
         misses=tuple(sorted(misses, key=lambda m: (m.run_id, m.name, m.version))),
         malicious=tuple(sorted(malicious)),
+        unresolved=(
+            tuple(sorted(unresolved, key=lambda u: (u.name, u.run_id, u.version)))
+            if header.inputs.osv_text is not None
+            else ()
+        ),
         costs={r: run.cost for r, run in sorted(header.runs.items()) if run.cost is not None},
         feed_hours={
             r: run.window_hours for r, run in sorted(header.runs.items()) if run.cost is not None
@@ -1222,7 +1437,7 @@ def _add(
     for shape in (sample.shape, ALL):
         funnel.setdefault(shape, Counter()).update(funnel_steps(sample))
     if kind in SEEN and sample.confirmation_seen:
-        acc.confirmed += 1
+        acc.confirmations += 1
     if sample.headline_reported:
         column = 0 if headline == "M" else 1
         for rule_id in dict.fromkeys(r.split("@", 1)[0] for r in sample.rules):
@@ -1236,8 +1451,14 @@ def _add(
         operated=census.operated + sample.reported,
     )
     flagged = sample.headline_reported
-    for record in sample.osv:
-        acc.records[record] = acc.records.get(record, False) or flagged
+    for record in sample.osv:  # as the matrix counts it: OSV's own rule is no catch here either
+        acc.records[record] = acc.records.get(record, False) or hit
+    outcome = 0 if hit else 1
+    source = sample.confirmed
+    group = acc.unresolved if source is None else acc.confirmed
+    group.setdefault(source or sample.unresolved_why, [0, 0])[outcome] += 1
+    acc.confirmed_records.update(sample.osv if source == "reviewer" else sample.osv_described)
+    acc.widened[outcome] += sample.osv_widened is not None
     account = sample.publisher or "(unknown)"
     acc.accounts[account] = acc.accounts.get(account, False) or flagged
     if sample.osv and sample.published_at is not None and sample.osv_published is not None:
@@ -1250,6 +1471,26 @@ def _add(
         cause = miss_cause(sample, enforce=run.funnel == "enforce")
         acc.causes.setdefault(cause, Counter())[kind] += 1
         acc.misses_watched += sample.watched
+
+
+def _described(acc: _Window) -> DescribedRecall:
+    caught, missed = (sum(pair[i] for pair in acc.confirmed.values()) for i in (0, 1))
+    left, lost = (sum(pair[i] for pair in acc.unresolved.values()) for i in (0, 1))
+    inside = [hit for record, hit in acc.records.items() if record in acc.confirmed_records]
+    outside = [hit for record, hit in acc.records.items() if record not in acc.confirmed_records]
+    return DescribedRecall(
+        by_version=wilson(caught, caught + missed),
+        by_record=wilson(sum(inside), len(inside)),
+        unresolved_by_version=wilson(left, left + lost),
+        unresolved_by_record=wilson(sum(outside), len(outside)),
+        lowest=wilson(caught, caught + missed + lost),
+        confirmed_by={k: (v[0], v[1]) for k, v in sorted(acc.confirmed.items())},
+        unresolved={
+            k: (acc.unresolved[k][0], acc.unresolved[k][1])
+            for k in UNRESOLVED
+            if k in acc.unresolved
+        },
+    )
 
 
 def _freeze(acc: _Window, header: LiveDatasetHeader) -> WindowReport:
@@ -1267,6 +1508,8 @@ def _freeze(acc: _Window, header: LiveDatasetHeader) -> WindowReport:
         late_labels={f"D{d}": acc.late[f"D{d}"] for d in D_SENSITIVITY},
         recall_by_record=wilson(sum(acc.records.values()), len(acc.records)),
         recall_by_account=wilson(sum(acc.accounts.values()), len(acc.accounts)),
+        described=_described(acc) if header.inputs.osv_text is not None else None,
+        widened=(acc.widened[0], acc.widened[1]),
         funnel_malicious={
             k: {s: v[s] for s in GATE_STEPS} for k, v in sorted(acc.funnel_m.items())
         },
@@ -1276,7 +1519,7 @@ def _freeze(acc: _Window, header: LiveDatasetHeader) -> WindowReport:
         },
         misses_watched=acc.misses_watched,
         rules_tp_fp=dict(sorted(acc.rules.items())),
-        verdicts_after_confirmation=acc.confirmed,
+        verdicts_after_confirmation=acc.confirmations,
         self_known_only=acc.self_known,
         verdicts={k: acc.verdicts[k] for k in KINDS},
         unverified_reasons={k: acc.reasons[k] for k in (*REASONS, "none") if acc.reasons[k]},
@@ -1445,6 +1688,7 @@ def render_live_markdown(report: LiveReport) -> str:
             f"Recall by unit: version {percent(window.matrices[HEADLINE].recall)}, "
             f"OSV record {percent(window.recall_by_record)}, "
             f"publisher account {percent(window.recall_by_account)}.",
+            *_described_lines(window),
             "Labels later than D days after the release: "
             + ", ".join(f"{k} {v}" for k, v in window.late_labels.items())
             + f". Verdicts recorded after a confirmation was public: "
@@ -1494,6 +1738,7 @@ def render_live_markdown(report: LiveReport) -> str:
             top = sorted(window.rules_tp_fp.items(), key=lambda kv: (-kv[1][0] - kv[1][1], kv[0]))
             out += ["", "| Rule | TP | FP |", "|---|---|---|"]
             out += [f"| {text(k)} | {tp} | {fp} |" for k, (tp, fp) in top[:20]]
+    out += _unresolved_lines(report)
     out += [
         "",
         "## Label timing (per OSV record, hours)",
@@ -1512,6 +1757,69 @@ def render_live_markdown(report: LiveReport) -> str:
         "(`kitsunox live misses` lists them for adjudication).",
     ]
     return "\n".join(out) + "\n"
+
+
+def fraction(rate: Rate) -> str:
+    """`113/171 = 66.1% [58.7%-72.8%]`."""
+    return f"{rate.k}/{rate.n} = {percent(rate)}" if rate.n else "0/0"
+
+
+def _described_lines(window: WindowReport) -> list[str]:
+    """The second recall under the headline's, with the headline's own counts first."""
+    if window.described is None:
+        return [
+            "",
+            "Recall on records that describe a behaviour: not measured (no OSV text kept).",
+            "",
+        ]
+    d = window.described
+    by = ", ".join(f"{k} {v[0]} caught {v[1]} missed" for k, v in d.confirmed_by.items()) or "none"
+    why = ", ".join(f"{k} {v[0]} caught {v[1]} missed" for k, v in d.unresolved.items()) or "none"
+    return [
+        "",
+        "| Recall | By version | By OSV record |",
+        "|---|---|---|",
+        f"| **Headline: every labelled release** | {fraction(window.matrices[HEADLINE].recall)} "
+        f"| {fraction(window.recall_by_record)} |",
+        f"| On records that describe a behaviour | {fraction(d.by_version)} "
+        f"| {fraction(d.by_record)} |",
+        f"| Unresolved: payload not confirmed | {fraction(d.unresolved_by_version)} "
+        f"| {fraction(d.unresolved_by_record)} |",
+        "",
+        f"Payload confirmed by: {by}. Unresolved: {why}. If every unresolved release had a "
+        "payload the recall is the headline's; the lowest it can be (every unresolved miss had "
+        f"one, no unresolved catch did) is {fraction(d.lowest)}. A description may be about "
+        "another version of the package, and malware that gets one may be the easier kind to find.",
+        f"In the headline only because OSV widened a record after the release: "
+        f"{window.widened[0]} caught, {window.widened[1]} missed.",
+        "",
+    ]
+
+
+def _unresolved_lines(report: LiveReport) -> list[str]:
+    """Every unresolved release by name, caught and missed in one list."""
+    if not report.unresolved:
+        return []
+    groups: dict[tuple[str, bool, str, bool, tuple[str, ...]], list[str]] = {}
+    for u in report.unresolved:
+        groups.setdefault((u.name, u.reported, u.why, u.tarball, u.osv), []).append(u.version)
+    out = [
+        "",
+        f"## Unresolved: {len(report.unresolved)} labelled releases with no confirmed payload",
+        "",
+        "All of them count in the headline. A reviewer settles one with `kitsunox live quote`; go "
+        "down the list as it is, caught and missed alike.",
+        "",
+        "| Package | Versions | Reported | Why unresolved | Tarball | OSV |",
+        "|---|---|---|---|---|---|",
+    ]
+    for (name, reported, why, tarball, osv), versions in groups.items():
+        out.append(
+            f"| {text(name)} | {', '.join(text(v) for v in versions)} "
+            f"| {'yes' if reported else 'no'} | {why} "
+            f"| {'captured' if tarball else 'not captured'} | {text(', '.join(osv)) or '-'} |"
+        )
+    return out
 
 
 def _gate_lines(window: WindowReport) -> list[str]:

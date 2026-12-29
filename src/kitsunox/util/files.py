@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import stat
 import threading
@@ -61,6 +62,21 @@ def atomic_output(path: Path) -> Iterator[Path]:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def append_line(path: Path, line: bytes) -> None:
+    """Add one line to an append-only log: one `write` on a file opened `O_APPEND`, under an
+    exclusive `flock`, so several processes can write while others read. The file gets 0666 less
+    the umask, like any file, so it stays group-writable where the data directory is shared
+    through the kitsunox group (decision 0027)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, line + b"\n")
+        os.fsync(fd)
+    finally:
+        os.close(fd)  # releases the lock
 
 
 def sync_file(path: Path) -> None:

@@ -27,6 +27,7 @@ import httpx
 from kitsunox.core.run import DataDir
 from kitsunox.core.store import RecordStore
 from kitsunox.core.watchlist import Watchlist
+from kitsunox.evaluation.confirmed import label_text_store
 from kitsunox.evaluation.datadog import fetch_datadog
 from kitsunox.evaluation.dataset import (
     EvalDataset,
@@ -136,7 +137,8 @@ def _external_sets(data: DataDir, ecosystem: str) -> list[ExternalSampleSet]:
 def sync_labels(
     data: DataDir, *, ecosystem: str, fetched_at: datetime, client: httpx.Client | None = None
 ) -> tuple[LabelSet, Path, str]:
-    """Download the OSV export and save the malware labels. The raw zip is discarded."""
+    """Download the OSV export and save the malware labels, and which records' text describes a
+    behaviour (`confirmed.LabelText`). The raw zip is discarded."""
     with tempfile.TemporaryDirectory(prefix="kitsunox-labels-") as tmp:
         fetcher = HttpFetcher(
             store=BlobStore(Path(tmp)),
@@ -146,10 +148,11 @@ def sync_labels(
             max_bytes=OSV_MAX_DOWNLOAD,
         )
         try:
-            labels = fetch_label_set(fetcher, ecosystem=ecosystem, fetched_at=fetched_at)
+            labels, text = fetch_label_set(fetcher, ecosystem=ecosystem, fetched_at=fetched_at)
         finally:
             fetcher.close()
     path, sha = label_store(data).save(ecosystem, labels.id, labels)
+    label_text_store(data).save(ecosystem, labels.id, text)
     return labels, path, sha
 
 

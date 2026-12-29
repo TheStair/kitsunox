@@ -76,3 +76,10 @@ consequence, recorded: a wrapper whose own account published its dependency's on
 same-account release, and the dependency's release is read in the feed on its own. Not
 measured (npm's holders come from `npm`, so live records should not move). Details:
 [stages/correlate.md](../stages/correlate.md).
+
+## Addendum 2026-12-29: records OSV widens later
+
+The live evaluation no longer uses only the record's own date for an open range. If our stored label
+sets show that the range was added after the release, the release counts:
+[0050](0050-second-recall-and-widened-records.md). `MalwareLabel.observes`, and with it the datasets
+of `eval build`, is unchanged.
