@@ -17,7 +17,9 @@ Each tick, in order:
    this cheap). A catch-up whose stages hit the blob store's floor is given up (`GIVEN_UP` in
    its run directory): the disk can't hold it, and retrying it every tick re-fetched and
    pruned ~22 GB an hour and kept every later run's stages waiting (the last slice of the
-   4-day catch-up, 2026-11-24).
+   4-day catch-up, 2026-11-24). Stage 4 runs in a process of its own; one that stops making
+   progress is ended (`StalledError`), alerted like a crash, and retried on the next tick, and
+   a run whose Stage 4 was ended `MAX_STAGE4_ATTEMPTS` times is given up too (decision 0047).
 5. Prune by data class (`RetentionPolicy`, decision 0023: packuments 3 days, tarballs 30 days
    up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), after the cache
    rows unused for `CACHE_KEEP_DAYS` (`prune_caches`, SQLite, decision 0025; a step of its
@@ -67,7 +69,8 @@ import shutil
 import sqlite3
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Final
@@ -130,11 +133,12 @@ from kitsunox.stages.correlate import CORRELATE_INFO, repo_network_failures, rep
 from kitsunox.stages.funnel import FunnelMode
 from kitsunox.stages.intel import TRIAGE_INFO, registry_records, run_triage_stage
 from kitsunox.stages.links import KEY_DAYS, LinkStore
-from kitsunox.stages.review import run_correlate_stage
+from kitsunox.stages.review import run_correlate_guarded, run_correlate_stage
 from kitsunox.stages.static import WILL_RETRY, needs_retry, record_static
 from kitsunox.util.disk import GIB, DiskSpaceError, free_bytes, gib
 from kitsunox.util.env import env_value
 from kitsunox.util.files import atomic_write, share_with_group
+from kitsunox.util.guarded import StepStoppedError, release_memory, resident_bytes
 from kitsunox.util.http import FetchError, OfflineNetwork, Snapshot
 
 WATCHLIST_MAX_AGE = timedelta(days=7)
@@ -152,7 +156,13 @@ STOP_BELOW: Final = 25 * GIB
 QUEUE_DAYS: Final = 7
 # Tarballs of malicious packages are usually deleted within a day or two; later retries are moot.
 STAGES_CATCH_UP = timedelta(hours=48)
-# In a run directory: its stages hit the blob floor as a catch-up and won't be resumed. Its
+# In a run directory: how many times its Stage 4 was started in the tick and did not end by
+# itself (stalled, or its process or the whole tick was killed). At `MAX_STAGE4_ATTEMPTS` the
+# run is given up: retried first on every tick, it would keep later runs waiting (0047).
+STAGE4_ATTEMPTS: Final = "stage4-attempts.json"
+MAX_STAGE4_ATTEMPTS: Final = 3
+# In a run directory: its stages hit the blob floor as a catch-up, or its Stage 4 stopped
+# `MAX_STAGE4_ATTEMPTS` times, and won't be resumed. Its
 # versions are an operational loss, like a run left unfinished past STAGES_CATCH_UP.
 GIVEN_UP: Final = "stages-given-up.json"
 DEFAULT_KEEP_DAYS: Final = DEFAULT_RETENTION.other_days  # `--keep-days`: 7
@@ -186,6 +196,7 @@ def collect(
         return clients() if clients else None
 
     failed: list[str] = []
+    stopped: list[str] = []
     reports: list[Report] = []
 
     def best_effort(step: str, action: Callable[[], str]) -> None:
@@ -194,6 +205,8 @@ def collect(
         except Exception as exc:  # unattended: keep collecting with the previous data
             log(f"{step}: FAILED ({type(exc).__name__}: {exc}) at {where(exc)}; continuing")
             failed.append(step)
+            if isinstance(exc, StepStoppedError):
+                stopped.append(f"{type(exc).__name__} in {step}")
 
     lowest = free_bytes(data.root)
     pruned = False
@@ -228,6 +241,7 @@ def collect(
             disk_free=free,
             disk_lowest=min(lowest, free),
             disk_low="disk" in failed,
+            stopped=tuple(stopped),
         )
 
     log(f"disk: {gib(lowest)} free")
@@ -269,7 +283,14 @@ def collect(
     def stages(run_id: str, start: int = 1) -> Callable[[], str]:
         def action() -> str:
             summary, report = run_stages(
-                data, run_id, client, start, funnel=funnel, stage3_processes=stage3_processes
+                data,
+                run_id,
+                client,
+                start,
+                funnel=funnel,
+                stage3_processes=stage3_processes,
+                guarded=clients is None,
+                log=log,
             )
             reports.append(report)
             staged.append(run_id)
@@ -279,16 +300,20 @@ def collect(
 
     def catch_up(run_id: str, start: int) -> Callable[[], str]:
         action = stages(run_id, start)
+        run_dir = data.run_dir(run_id)
 
-        def give_up_on_the_floor() -> str:
+        def bounded() -> str:
             try:
+                if start <= 4 and _stage4_spent(run_dir):  # the last one ended the whole tick
+                    raise StepStoppedError(f"Stage 4 was ended {MAX_STAGE4_ATTEMPTS} times")
                 return action()
-            except DiskSpaceError as exc:
-                _give_up(data.run_dir(run_id), now, exc)
-                exc.args = (f"{exc}; stages given up ({GIVEN_UP})",)  # keeps `where(exc)`
+            except (DiskSpaceError, StepStoppedError) as exc:
+                if isinstance(exc, DiskSpaceError) or _stage4_spent(run_dir):
+                    _give_up(run_dir, now, exc)
+                    exc.args = (f"{exc}; stages given up ({GIVEN_UP})",)  # keeps `where(exc)`
                 raise
 
-        return give_up_on_the_floor
+        return bounded
 
     for run_id, start in _stages_pending(data, now, exclude=manifest.run_id, log=log):
         if not room(f"stages of {run_id}"):
@@ -347,6 +372,8 @@ def run_stages(
     funnel: FunnelMode = "shadow",
     offline: OfflineNetwork | None = None,
     stage3_processes: int = 1,
+    guarded: bool = False,
+    log: Log | None = None,
 ) -> tuple[str, Report]:
     """Stages 1-4 and the report on one run, from Stage `start` (a catch-up resumes where
     outputs are missing; `REPORT_ONLY` redoes just the report), with the capture of dropped
@@ -371,7 +398,13 @@ def run_stages(
     (offline it could only re-record its seed), and Stage 4 runs without a GitHub token (the
     live ticks have none, and an offline replay can't ask the API).
 
-    `stage3_processes`: Stage 3's worker processes (`collect`; decision 0041)."""
+    `stage3_processes`: Stage 3's worker processes (`collect`; decision 0041). `guarded`
+    (`collect`'s ticks): Stage 4 runs in a process of its own, ended if it stalls
+    (`run_correlate_guarded`), and its attempts are counted (`_stage4_attempt`); only with
+    the default client and no seed, which can't cross to another process. `log` then gets
+    this process's memory before it."""
+    if guarded and (seeded or offline is not None):
+        raise ValueError("a guarded Stage 4 takes no seed and no offline client")
     run_dir = data.run_dir(run_id)
     timings: dict[str, float] = {}
 
@@ -447,15 +480,23 @@ def run_stages(
         parts.append(f"{stage3} flagged by Stage 3")
     if start <= 4:
         # A `CandidateFile`: Stage 4's versions are read from disk on each pass, never held.
-        versions = run_correlate_stage(
-            data,
-            run_id,
-            client=client(),
-            seed=seed(CORRELATE_SNAPSHOT),
-            github_token=None if offline else env_value(TOKEN_ENV),
-            funnel=funnel,
-            timings=timings,
-        )
+        token = None if offline else env_value(TOKEN_ENV)
+        if guarded:
+            _release_memory(log)
+            with _stage4_attempt(run_dir):
+                versions = run_correlate_guarded(
+                    data, run_id, github_token=token, funnel=funnel, timings=timings
+                )
+        else:
+            versions = run_correlate_stage(
+                data,
+                run_id,
+                client=client(),
+                seed=seed(CORRELATE_SNAPSHOT),
+                github_token=token,
+                funnel=funnel,
+                timings=timings,
+            )
         compared = sum(
             any(
                 f.rule_id == "repo.compared" and "No comparison" not in f.explanation
@@ -478,6 +519,48 @@ def run_stages(
     if offline is not None:
         parts.append(offline.describe())
     return "; ".join(parts), report
+
+
+def _stage4_attempts(run_dir: pathlib.Path) -> int:
+    try:
+        return int(json.loads((run_dir / STAGE4_ATTEMPTS).read_bytes())["attempts"])
+    except OSError, ValueError, TypeError, KeyError:
+        return 0
+
+
+def _stage4_spent(run_dir: pathlib.Path) -> bool:
+    return _stage4_attempts(run_dir) >= MAX_STAGE4_ATTEMPTS
+
+
+@contextmanager
+def _stage4_attempt(run_dir: pathlib.Path) -> Iterator[None]:
+    """Count one start of the run's Stage 4, before it: a tick killed with it runs no handler.
+    One that ends by itself doesn't count: it finished, or raised an error with a meaning of
+    its own (the network or the disk, retried as before)."""
+    path, before = run_dir / STAGE4_ATTEMPTS, _stage4_attempts(run_dir)
+
+    def write(attempts: int) -> None:
+        atomic_write(path, json.dumps({"attempts": attempts}).encode() + b"\n")
+
+    write(before + 1)
+    try:
+        yield
+    except StepStoppedError:
+        raise
+    except Exception:
+        write(before)
+        raise
+    path.unlink(missing_ok=True)
+
+
+def _release_memory(log: Log | None) -> None:
+    """Before Stage 4: what Stages 1-3 freed goes back to the system, since it counts towards
+    the unit's memory all the same. The log line says what is left (decision 0047)."""
+    before = resident_bytes()
+    release_memory()
+    after = resident_bytes()
+    if log is not None and before is not None and after is not None:
+        log(f"memory: {gib(before)} resident before Stage 4, {gib(after)} once released")
 
 
 def _capture(
@@ -689,7 +772,7 @@ def _stages_pending(
     return pending
 
 
-def _give_up(run_dir: pathlib.Path, now: datetime, exc: DiskSpaceError) -> None:
+def _give_up(run_dir: pathlib.Path, now: datetime, exc: Exception) -> None:
     """Mark a catch-up run's stages as given up, so later ticks don't resume them."""
     record = {"given_up_at": now.isoformat(), "reason": str(exc)}
     atomic_write(run_dir / GIVEN_UP, json.dumps(record, indent=2).encode() + b"\n")

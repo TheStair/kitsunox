@@ -132,6 +132,7 @@ from kitsunox.notify import (
     render_crash,
     render_daily,
     render_disk,
+    render_stopped,
     render_tick,
     render_unmounted,
     save_state,
@@ -1287,7 +1288,7 @@ def collect_cmd(
     one is due, and push the daily summaries to the private reports repository if
     KITSUNOX_REPORTS_REPO (environment or .env) names a clone of it. Exits 0 without doing
     anything (and without posting) if another tick is running; exits 1 if a --require-mount
-    path is not mounted."""
+    path is not mounted, or if a stage had to be ended (it stalled, or its process died)."""
 
     def log(message: str) -> None:
         typer.echo(f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ} {message}")
@@ -1338,11 +1339,15 @@ def collect_cmd(
             _record_tick(data, record, log)
             if notify_each_tick:
                 post_update(webhook, render_tick(tick, started=started, elapsed=elapsed), log)
+            if tick.stopped:
+                _post_crash(data, webhook, render_stopped(tick, started=started), log)
             if tick.disk_low:
                 _post_disk(data, webhook, render_disk(tick, started=started), log)
             _post_daily(data, webhook, log)
             _publish_daily(data, log)
             log("collect: done")
+            if tick.stopped:  # the unit shows as failed (`systemctl --failed`), as a crash does
+                raise typer.Exit(code=1)
     except DataDirBusyError as exc:
         log(f"collect: skipped, {exc}")
 

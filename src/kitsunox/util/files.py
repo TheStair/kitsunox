@@ -40,6 +40,11 @@ def atomic_write(path: Path, data: bytes) -> None:
     raise OSError(f"{path}: written bytes did not read back intact")
 
 
+def output_temp(path: Path) -> Path:
+    """The temp file `atomic_output` writes for `path`."""
+    return path.with_name(f"{path.name}.tmp")
+
+
 @contextmanager
 def atomic_output(path: Path) -> Iterator[Path]:
     """`atomic_write` for an output written as a stream, too large to hold in memory: yields
@@ -53,7 +58,7 @@ def atomic_output(path: Path) -> Iterator[Path]:
     never resumed is deleted when the run is pruned (`core.retention`, `TEMP_SUFFIX`). The
     file is not read back."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp")
+    tmp = output_temp(path)
     try:
         yield tmp
         sync_file(tmp)

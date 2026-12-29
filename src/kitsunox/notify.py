@@ -130,6 +130,9 @@ class Tick:
     disk_free: int | None = None  # bytes free at the end of the tick
     disk_lowest: int | None = None  # the least free during the tick
     disk_low: bool = False  # the tick skipped work for lack of space
+    # Steps ended for making no progress, or whose process died ("<exception type> in <step>",
+    # decision 0047): the tick went on, but it is recorded and alerted like a crash.
+    stopped: tuple[str, ...] = ()
 
 
 TICKS_FILE: Final = "ticks.jsonl"  # in data/state/
@@ -158,7 +161,7 @@ class TickRecord(Record):
     transient_skipped: int = 0
     reports: tuple[str, ...] = ()  # run ids whose report this tick wrote (catch-ups first)
     failed: tuple[str, ...] = ()
-    crashed: str | None = None  # "<exception type> at <where>"
+    crashed: str | None = None  # "<exception type> at <where>", or a tick's `stopped` steps
     disk_free_gb: float | None = None
     disk_lowest_gb: float | None = None
     disk_low: bool = False
@@ -192,6 +195,7 @@ def tick_record(
         transient_skipped=manifest.transient_skipped if manifest else 0,
         reports=tuple(r.run_id for r in tick.reports),
         failed=tick.failed,
+        crashed="; ".join(tick.stopped) or None,
         disk_free_gb=_gb(tick.disk_free),
         disk_lowest_gb=_gb(tick.disk_lowest),
         disk_low=tick.disk_low,
@@ -513,6 +517,20 @@ def render_crash(exc: BaseException, where: str, *, started: datetime) -> Messag
         _embed(
             f"🛑 Kitsunox tick crashed · {started:%Y-%m-%d %H:%M} UTC",
             f"**{escape(type(exc).__name__)}** at {escape(where, 300)}",
+            RED,
+            [],
+            footer=LOG_HINT,
+        )
+    ]
+
+
+def render_stopped(tick: Tick, *, started: datetime) -> Message:
+    """A tick that had to end a step (`Tick.stopped`). Posted like a crash."""
+    return [
+        _embed(
+            f"🛑 Kitsunox stage stopped · {started:%Y-%m-%d %H:%M} UTC",
+            f"{_lines([escape(step, 200) for step in tick.stopped])}\nThe rest of the tick ran. "
+            "The run is tried again on the next tick, a few times at most.",
             RED,
             [],
             footer=LOG_HINT,

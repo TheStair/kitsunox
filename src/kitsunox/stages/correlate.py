@@ -47,7 +47,7 @@ import time
 from array import array
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -1239,6 +1239,7 @@ def correlate_run(
     mode: FunnelMode = "shadow",
     timings: Mapping[str, float] | None = None,
     campaign: CampaignLookup | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> CandidateFile:
     """Stage 4 over a run Stage 3 has processed. Reads every triaged version
     (`triage.jsonl`), taking Stages 2-3's version of those routed to them (`ast.jsonl`); writes
@@ -1299,6 +1300,9 @@ def correlate_run(
     repository comparisons (`SourceDependencyLookup.plan` first, with every version), retried
     the same way, and handed to the rules as `ctx.source_dependencies`; `correlate.json` counts
     them under `git_dependencies`.
+
+    `progress` is called (from any thread) whenever a lookup, comparison or version is done:
+    a caller can tell a slow Stage 4 from one that has stopped (decision 0047).
 
     Versions are read from disk when needed (`RunVersions`) and written as they are
     correlated, never all held at once: a 110k-version run's candidates take ~4 GB as objects,
@@ -1460,7 +1464,7 @@ def correlate_run(
     output = run_dir / "correlate.jsonl"
     with atomic_output(output) as tmp:
         try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+            with _StagePool(workers, progress) as pool:
                 planning = versions if enforced is None else _Subset(versions, enforced.order)
                 names = list(deps.plan(planning, ctx)) if deps is not None else []
                 records = list(pool.map(deps, names)) if deps is not None else []
@@ -1606,6 +1610,22 @@ def correlate_run(
         if finish is not None:
             finish()
     return CandidateFile(output)
+
+
+class _StagePool(ThreadPoolExecutor):
+    """Stage 4's threads, calling `progress` as each task ends: all its lookups, retries and
+    correlated versions go through them."""
+
+    def __init__(self, workers: int, progress: Callable[[], None] | None) -> None:
+        super().__init__(max_workers=workers)
+        self._progress = progress
+
+    def submit[**P, R](self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
+        future = super().submit(fn, *args, **kwargs)
+        progress = self._progress
+        if progress is not None:
+            future.add_done_callback(lambda _: progress())
+        return future
 
 
 # Versions correlated per batch of the final pass: what is held in memory before writing.

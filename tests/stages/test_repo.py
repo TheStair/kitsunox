@@ -1,15 +1,19 @@
 """Tarball-vs-repo comparison: locating the commit, comparing trees, and the rules over it."""
 
+import gc
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
+import kitsunox.stages.repo
 from conftest import Router, TarEntry, make_tar_gz
 from kitsunox.core.models import (
     Candidate,
@@ -35,10 +39,12 @@ from kitsunox.stages.repo import (
     compare,
     compare_pool,
     compare_trees,
+    unpacked_size,
     with_trust,
 )
 from kitsunox.util.archive import ArtifactTree
 from kitsunox.util.http import BlobStore, FetchMode, HttpFetcher, Snapshot
+from stage4_workers import Marked
 
 A, T = "a" * 40, "c" * 40
 REFS_URL = "https://github.com/o/r.git/info/refs?service=git-upload-pack"
@@ -312,6 +318,134 @@ def test_archives_are_extracted_a_few_at_a_time_and_a_bad_one_once(
     )
     assert first.unavailable == second.unavailable == "archive: archive too large"
     assert calls == 1
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("why", ["over the size limit", "not found", "unreadable"])
+def test_a_failed_archive_keeps_nothing_but_its_text(
+    tmp_path: Path, router: Router, monkeypatch: pytest.MonkeyPatch, why: str, pooled: bool
+) -> None:
+    """Decision 0047: `RepoMemory` kept the exception itself, and with its traceback every
+    frame it passed through: the release's files, and for an archive over the fetcher's limit
+    the ~256 MB downloaded so far, once per commit until Stage 4 ended."""
+    router.add_bytes(REFS_URL, pkt(f"{T} refs/tags/v1.2.3\n") + b"0000")
+    url = f"https://codeload.github.com/o/r/tar.gz/{T}"
+    if why != "not found":  # the router answers anything else with a 404
+        router.add_bytes(url, b"x" * 4096)
+    client = github(tmp_path, router)
+    monkeypatch.setattr(Marked, "alive", {})
+    if why == "over the size limit":
+        client.fetcher.max_bytes = 2048
+        real = httpx.Response.iter_bytes
+
+        def chunks(self: httpx.Response, chunk_size: int | None = None) -> Iterator[bytes]:
+            return (Marked(chunk, "downloaded") for chunk in real(self, 1024))
+
+        monkeypatch.setattr(httpx.Response, "iter_bytes", chunks)
+    package = {"a.js": Marked(b"a", "release")}
+    with ExitStack() as held:
+        memory = RepoMemory(pool=held.enter_context(compare_pool()) if pooled else None)
+        first = compare(change(), package, NpmLocator(), client, memory=memory)
+        again = compare(change(), package, NpmLocator(), client, memory=memory)
+    assert first == again and (first.unavailable or "").startswith("archive: ")
+    del package
+    gc.collect()
+    assert Marked.alive == {"release": 0} | (
+        {"downloaded": 0} if why == "over the size limit" else {}
+    )
+
+
+def test_an_archive_waiting_for_a_slot_is_not_held(
+    tmp_path: Path, router: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Decision 0047: eight threads each held a downloaded archive while three extracted. Now a
+    body is read (from the blob store) only with an extraction slot in hand."""
+    router.add_bytes(REFS_URL, b"0000")
+    commits = [f"{i:040x}" for i in range(8)]
+    for commit in commits:
+        router.add_bytes(
+            f"https://codeload.github.com/o/r/tar.gz/{commit}",
+            make_tar_gz(
+                [
+                    TarEntry(f"r-{commit}/package.json", b"{}"),
+                    TarEntry(f"r-{commit}/a.js", commit.encode()),
+                ]
+            ),
+        )
+    client = github(tmp_path, router)
+    lock = threading.Lock()
+    monkeypatch.setattr(Marked, "alive", {})
+    most = 0
+    real_body, real_extract = GitHub.archive_body, GitHub.extract
+
+    def body(self: GitHub, repo: GitHubRepo, commit: str) -> bytes:
+        return Marked(real_body(self, repo, commit), "body")
+
+    def extract(self: GitHub, body: bytes, *, directory: str = "") -> ArtifactTree:
+        nonlocal most
+        time.sleep(0.05)  # the other threads have fetched theirs by now
+        with lock:
+            most = max(most, Marked.alive["body"])
+        return real_extract(self, body, directory=directory)
+
+    monkeypatch.setattr(GitHub, "archive_body", body)
+    monkeypatch.setattr(GitHub, "extract", extract)
+    memory = RepoMemory()
+
+    def one(commit: str) -> RepoComparison:
+        tree = {"a.js": commit.encode()}
+        return compare(change(git_head=commit), tree, NpmLocator(), client, memory=memory)
+
+    for commit in commits:  # in the blob store already: no download holds one
+        real_body(client, GitHubRepo("o", "r"), commit)
+    with ThreadPoolExecutor(max_workers=8) as threads:
+        results = list(threads.map(one, commits))
+    assert all(r.identical == 1 for r in results), results
+    assert most <= ARCHIVES_IN_MEMORY
+
+
+def test_large_archives_are_extracted_one_at_a_time(
+    tmp_path: Path, router: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Decision 0047: three slots can each hold an archive that unpacks to 1 GB, more than the
+    unit has. Two large ones never overlap; small ones still run beside a large one."""
+    router.add_bytes(REFS_URL, b"0000")
+    commits = [f"{i:040x}" for i in range(6)]
+    for i, commit in enumerate(commits):
+        body = b"a" * (4_000 if i % 2 else 40_000)
+        router.add_bytes(
+            f"https://codeload.github.com/o/r/tar.gz/{commit}",
+            make_tar_gz([TarEntry(f"r-{commit}/a.js", body)]),
+        )
+    monkeypatch.setattr(kitsunox.stages.repo, "LARGE_ARCHIVE_BYTES", 30_000)
+    monkeypatch.setattr(kitsunox.stages.repo, "RELEASE_ARCHIVE_BYTES", 30_000)
+    released: list[None] = []
+    monkeypatch.setattr(kitsunox.stages.repo, "release_memory", lambda: released.append(None))
+    client = github(tmp_path, router)
+    lock = threading.Lock()
+    inside = {True: 0, False: 0}
+    most = {True: 0, False: 0}
+
+    def job(body: bytes) -> int:
+        large = unpacked_size(body) > 30_000
+        with lock:
+            inside[large] += 1
+            most[large] = max(most[large], inside[large])
+        time.sleep(0.05)
+        with lock:
+            inside[large] -= 1
+        return len(body)
+
+    with ThreadPoolExecutor(max_workers=8) as threads, ThreadPoolExecutor(3) as pool:
+        memory = RepoMemory(pool=pool)
+
+        def one(commit: str) -> int:
+            return memory.compared_in_pool(client, GitHubRepo("o", "r"), commit, "", job)
+
+        assert all(threads.map(one, commits))
+    assert most[True] == 1 and most[False] >= 1
+    assert len(released) == 3  # after each large one, in the worker
+    assert unpacked_size(b"") == unpacked_size(b"abc") == 0  # not an archive: not large
 
 
 def test_a_hook_the_previous_release_shipped_too_is_low() -> None:

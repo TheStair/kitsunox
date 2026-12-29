@@ -128,6 +128,10 @@ writable path is optional (`-`), so the missing SSD reaches `collect --require-m
 posts the alert (data directory on the missing disk: every tick) and exits 1. An `OnFailure=`
 unit would not have helped: it doesn't fire on a dependency failure.
 
+**A tick has a time limit** (2026-12-29, [0047](0047-stage4-memory-and-stall-guard.md)):
+`TimeoutStartSec=24h`. Between `MemoryHigh` and `MemoryMax` the kernel only throttles, and one
+tick stayed there for 47 hours.
+
 Ticks that never ran or never recorded (a tick killed at `MemoryMax`, the machine down, the
 data directory busy, the SSD missing without a webhook) are noticed without a webhook too:
 the daily summaries (`latest.md`, each day's file, `kitsunox report daily`) and the Discord

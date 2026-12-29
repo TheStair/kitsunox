@@ -9,6 +9,8 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Executor
+from concurrent.futures.process import BrokenProcessPool
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
@@ -61,6 +63,8 @@ from kitsunox.stages.repo import (
 )
 from kitsunox.stages.static import ArtifactFiles, Unavailable
 from kitsunox.stages.triage import FirstRelease, at_least, recorded_first_releases
+from kitsunox.util.files import output_temp
+from kitsunox.util.guarded import ProcessDiedError, Progress, run_guarded
 from kitsunox.util.http import FetchError, FetchMode, HttpFetcher, Snapshot, TransientFetchError
 
 CORRELATION_RULES: Final[tuple[CorrelationRule, ...]] = (
@@ -322,6 +326,7 @@ def run_correlate_stage(
     github_token: str | None = None,
     funnel: FunnelMode = "shadow",
     timings: Mapping[str, float] | None = None,
+    progress: Progress | None = None,
 ) -> CandidateFile:
     """Stage 4 on a run Stage 3 has processed, with the run's watchlist. Repository and
     dependency requests are recorded in `correlate-snapshot.json` next to the run (saved
@@ -336,8 +341,8 @@ def run_correlate_stage(
     intel (written before decision 0029) is refused: Stage 4 no longer runs those rules, so it
     would lose their findings (`collect` resumes such a run from Stage 1). `funnel` is the
     funnel's mode and `timings` the earlier stages' seconds, both for `correlate.json`'s
-    `funnel` block, with the deployment's audit salt's SHA-256 (decision 0030). The caller
-    holds the lock."""
+    `funnel` block, with the deployment's audit salt's SHA-256 (decision 0030). `progress`:
+    `correlate_run`'s. The caller holds the lock."""
     run_dir = data.run_dir(run_id)
     intel = intel_info(run_dir)
     if intel is None:
@@ -387,7 +392,60 @@ def run_correlate_stage(
                     recorded_first_releases(data.blobs, run_dir),
                     lambda: run_labels(data, manifest),
                 ),
+                progress=progress,
             )
     finally:
         fetcher.close()
     return candidates
+
+
+# Stage 4 is ended after this long without finishing one lookup, comparison or version on any
+# of its threads. The slowest single one is an archive's download with its retries, a few
+# minutes; a whole Stage 4 takes 5 to 12 (decision 0047).
+STALL_LIMIT: Final = 30 * 60.0
+
+
+@dataclass(frozen=True)
+class CorrelateStep:
+    """`run_correlate_stage` with its default client, as a step for `run_guarded`."""
+
+    root: Path
+    run_id: str
+    github_token: str | None = field(default=None, repr=False)
+    funnel: FunnelMode = "shadow"
+    timings: Mapping[str, float] = field(default_factory=dict)
+
+    def __call__(self, progress: Progress) -> None:
+        try:
+            run_correlate_stage(
+                DataDir(self.root),
+                self.run_id,
+                github_token=self.github_token,
+                funnel=self.funnel,
+                timings=self.timings,
+                progress=progress,
+            )
+        except BrokenProcessPool as exc:
+            raise ProcessDiedError(f"Stage 4: a comparison worker process died ({exc})") from exc
+
+
+def run_correlate_guarded(
+    data: DataDir,
+    run_id: str,
+    *,
+    github_token: str | None = None,
+    funnel: FunnelMode = "shadow",
+    timings: Mapping[str, float] | None = None,
+) -> CandidateFile:
+    """`run_correlate_stage` in a process of its own (decision 0047): it starts without what
+    Stages 1-3 left in this one, gives all its memory back when it ends, and is ended with a
+    `StepStoppedError` if it makes no progress for `STALL_LIMIT` or dies. The output is the
+    same; an ended Stage 4 leaves no partial one."""
+    step = CorrelateStep(data.root, run_id, github_token, funnel, dict(timings or {}))
+    output = data.run_dir(run_id) / "correlate.jsonl"
+    try:
+        run_guarded(step, limit=STALL_LIMIT, what="Stage 4")
+    except BaseException:
+        output_temp(output).unlink(missing_ok=True)  # a killed process can't
+        raise
+    return CandidateFile(output)

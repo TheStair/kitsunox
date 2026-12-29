@@ -1,0 +1,90 @@
+"""A step in a process of its own, ended when it stops making progress (decision 0047)."""
+
+import os
+import signal
+import sys
+import time
+from multiprocessing import get_context
+from pathlib import Path
+
+import pytest
+
+from guarded_steps import Step, gone, guard
+from kitsunox.util.disk import DiskSpaceError
+from kitsunox.util.guarded import (
+    ProcessDiedError,
+    StalledError,
+    release_memory,
+    resident_bytes,
+    run_guarded,
+)
+from kitsunox.util.http import TransientFetchError
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+
+
+def ids(path: Path) -> list[int]:
+    return [int(pid) for pid in path.read_text().split()]
+
+
+def test_a_step_that_reports_progress_outlives_the_limit(tmp_path: Path) -> None:
+    pids = tmp_path / "pids"
+    started = time.monotonic()
+    run_guarded(Step("finish", pids, reports=6, every=1.5), limit=8.0, what="test step")
+    assert time.monotonic() - started > 8.0  # longer than the limit, never without progress
+    assert os.getpid() not in ids(pids) and gone(ids(pids))
+
+
+def test_a_stalled_step_is_ended_with_its_workers(tmp_path: Path) -> None:
+    pids = tmp_path / "pids"
+    with pytest.raises(StalledError, match=r"test step: no progress for 0\.1 minutes"):
+        run_guarded(Step("hang", pids, reports=1), limit=6.0, what="test step")
+    assert len(ids(pids)) == 2 and gone(ids(pids))
+
+
+def test_a_step_that_never_starts_is_ended(tmp_path: Path) -> None:
+    """Killed before it made its process group."""
+    with pytest.raises(StalledError):
+        run_guarded(Step("hang", tmp_path / "pids"), limit=0.0, what="test step")
+
+
+def test_a_killed_step_takes_its_workers_with_it(tmp_path: Path) -> None:
+    pids = tmp_path / "pids"
+    with pytest.raises(ProcessDiedError, match="died without an answer"):
+        run_guarded(Step("die", pids), limit=60.0, what="test step")
+    assert gone(ids(pids))  # a pool's workers wait forever for a parent that is gone
+
+
+@pytest.mark.parametrize(
+    ("does", "error", "text"),
+    [
+        ("disk", DiskSpaceError, "disk full"),
+        ("fetch", TransientFetchError, "network down"),
+        ("odd", RuntimeError, "ArchiveLimitError: too big"),  # doesn't survive pickling
+    ],
+)
+def test_an_error_keeps_its_type(
+    tmp_path: Path, does: str, error: type[Exception], text: str
+) -> None:
+    with pytest.raises(error, match=text) as raised:
+        run_guarded(Step(does, tmp_path / "pids"), limit=60.0, what="test step")
+    assert type(raised.value) is error
+
+
+def test_a_step_ends_with_its_parent(tmp_path: Path) -> None:
+    pids = tmp_path / "pids"
+    parent = get_context("spawn").Process(target=guard, args=(Step("hang", pids), 60.0))
+    parent.start()
+    deadline = time.monotonic() + 30
+    while not pids.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert parent.pid is not None
+    os.kill(parent.pid, signal.SIGKILL)
+    parent.join()
+    assert gone(ids(pids))
+
+
+def test_freed_memory_goes_back_to_the_system() -> None:
+    before = resident_bytes()
+    release_memory()
+    assert before is not None and before > 0 and (resident_bytes() or 0) > 0

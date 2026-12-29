@@ -235,7 +235,7 @@ stays pending (`STAGES_CATCH_UP`).
   `correlate.json`, the follow-on index and `correlate-snapshot.json`. A run that has it has
   all of Stage 4's outputs.
 - **JSON files** (`manifest.json`, the stage snapshots, `correlate.json`, `capture.json`,
-  `rescore.json`, `stages-given-up.json`, the report) are written whole with `atomic_write`.
+  `rescore.json`, `stages-given-up.json`, `stage4-attempts.json`, the report) are written whole with `atomic_write`.
   The file that marks a step as done is written last: `triage.jsonl` after `triage.json` and
   `triage-snapshot.json` (Stage 1's intel, decision 0029), `static.jsonl` after Stage 2's
   snapshot, `capture-snapshot.json` (which `collect` takes as "captured") after

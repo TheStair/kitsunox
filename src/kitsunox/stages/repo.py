@@ -24,7 +24,7 @@ import multiprocessing
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Executor, ProcessPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -40,6 +40,7 @@ from kitsunox.githost.github import (
 )
 from kitsunox.lang.javascript import language_for
 from kitsunox.util.archive import ExtractLimits
+from kitsunox.util.guarded import release_memory
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.http import FetchError, TransientFetchError
 
@@ -267,9 +268,21 @@ def _archive_url(repo: GitHubRepo, commit: str) -> str:
 
 
 ARCHIVES_IN_MEMORY: Final = 3
+# An archive that unpacks to more than this is extracted alone (`RepoMemory`): a worker holds
+# the raw tar and its files, 1.1 GB for a 415 MB one, and `REPO_LIMITS` allows 1 GB.
+LARGE_ARCHIVE_BYTES: Final = 256 * 1024 * 1024
+# After an archive that unpacks to more than this, a pool worker gives what it freed back to the
+# system (0.1-0.2 s): it kept 270-440 MB after ones of 160-320 MB, and it lives for 25 more.
+RELEASE_ARCHIVE_BYTES: Final = 64 * 1024 * 1024
 # A pool worker is replaced after this many comparisons, so the memory one large repository
 # left fragmented is given back.
 COMPARISONS_PER_WORKER: Final = 25
+
+
+def unpacked_size(body: bytes) -> int:
+    """The size a gzip body says it unpacks to (its last four bytes), 0 if it isn't gzip. Only
+    decides what runs beside what, so a wrong one costs memory, never a result."""
+    return int.from_bytes(body[-4:], "little") if body[:2] == b"\x1f\x8b" else 0
 
 
 def compare_pool() -> ProcessPoolExecutor:
@@ -302,14 +315,19 @@ class RepoMemory:
       response (a body over its size limit, a bad redirect) or whose archive can't be read
       raises the same `FetchError` or `ValueError` text for every version that needs it, instead
       of each downloading or extracting it again. Those are permanent, so a retry pass doesn't
-      repeat them.
+      repeat them. Only the type and text are kept, never the exception: its traceback holds
+      every frame it passed through, with the release's files and, for a body over the size
+      limit, all of it that was downloaded (~256 MB a commit, decision 0047).
     - **At most `ARCHIVES_IN_MEMORY` archives extracted at once**, across threads: an
       extracted repository can hold up to 1 GB (`REPO_LIMITS`), and eight workers each
       holding one, with allocator fragmentation on top, took Stage 4 on a 110k-version run to
-      18 GB on 2026-10-30. Downloads stay parallel; `archive` holds a slot from extraction
-      until the caller is done with the tree.
+      18 GB on 2026-10-30. Downloads stay parallel, but a downloaded archive waits for its slot
+      in the blob store, not in memory; `archive` holds a slot from reading it until the
+      caller is done with the tree.
     - **With a `pool`** (`compare_pool`), extraction and the comparison run in its worker
-      processes (`compared_in_pool`), still one slot each; without one, in the thread.
+      processes (`compared_in_pool`), still one slot each; without one, in the thread. There,
+      an archive over `LARGE_ARCHIVE_BYTES` unpacked also waits for any other such one: three
+      at once could take more than the whole tick may use.
     """
 
     def __init__(
@@ -324,9 +342,10 @@ class RepoMemory:
         self._request_locks: dict[_Request, threading.Lock] = {}
         self._sent: set[_Request] = set()
         self._failed: dict[_Request, str] = {}
-        self._rejected: dict[_Request, FetchError | ValueError] = {}
-        self._unreadable: dict[tuple[_Request, str], ValueError] = {}
+        self._rejected: dict[_Request, tuple[type[FetchError | ValueError], str]] = {}
+        self._unreadable: dict[tuple[_Request, str], str] = {}
         self._slots = threading.BoundedSemaphore(ARCHIVES_IN_MEMORY)
+        self._large = threading.Lock()  # taken with a slot in hand, never the other way round
         self._api_locks: dict[str, threading.Lock] = {}
         self._api: dict[str, object] = {}  # API answers (or the FetchError text) for the run
 
@@ -361,19 +380,19 @@ class RepoMemory:
     ) -> Iterator[Tree]:
         """The tree at `commit` (under `directory`), held in one of the extraction slots
         until the `with` block ends."""
-        url = _archive_url(repo, commit)
         request = _Request(repo, commit)
-        body = self._archive_body(github, url, request)
+        self._fetch_archive(github, repo, commit)
         with self._lock:
             unreadable = self._unreadable.get((request, directory))
         if unreadable is not None:
-            raise ValueError(str(unreadable))  # the same text for every version
+            raise ValueError(unreadable)  # the same text for every version
         with self._slots:
+            body = github.archive_body(repo, commit)
             try:
                 tree = github.extract(body, directory=directory)
             except ValueError as exc:
                 with self._lock:
-                    self._unreadable[(request, directory)] = exc
+                    self._unreadable[(request, directory)] = str(exc)
                 raise
             del body
             yield tree
@@ -393,21 +412,22 @@ class RepoMemory:
         pool = self.pool
         if pool is None:
             raise RuntimeError("compared_in_pool needs a RepoMemory with a pool")
-        url = _archive_url(repo, commit)
         request = _Request(repo, commit)
-        body = self._archive_body(github, url, request)
+        self._fetch_archive(github, repo, commit)
         with self._lock:
             unreadable = self._unreadable.get((request, directory))
         if unreadable is not None:
-            raise ValueError(str(unreadable))  # the same text for every version
+            raise ValueError(unreadable)  # the same text for every version
         with self._slots:
-            outcome = pool.submit(job, body).result()
+            body = github.archive_body(repo, commit)
+            alone = self._large if unpacked_size(body) > LARGE_ARCHIVE_BYTES else nullcontext()
+            with alone:
+                outcome = pool.submit(_in_worker, job, body).result()
         del body
         if isinstance(outcome, str):
-            error = ValueError(outcome)
             with self._lock:
-                self._unreadable[(request, directory)] = error
-            raise error
+                self._unreadable[(request, directory)] = outcome
+            raise ValueError(outcome)
         return outcome
 
     def api[T](self, key: str, fetch: Callable[[], T]) -> T:
@@ -435,15 +455,14 @@ class RepoMemory:
                 raise FetchError(str(answer))
             return answer  # type: ignore[return-value]
 
-    def _archive_body(self, github: GitHub, url: str, request: _Request) -> bytes:
-        def fetch() -> bytes:
-            return github.archive_body(request.repo, request.commit or "")
-
+    def _fetch_archive(self, github: GitHub, repo: GitHubRepo, commit: str) -> None:
+        """Have the fetcher hold the archive (its snapshot and blob store), once per request; the
+        caller then reads it with `GitHub.archive_body`, once it has a slot to extract it."""
+        url, request = _archive_url(repo, commit), _Request(repo, commit)
         if github.fetcher.needs_network(url, immutable=True):
             with self._request_lock(request):
                 if github.fetcher.needs_network(url, immutable=True):  # nobody fetched it since
-                    return self._send(request, fetch)
-        return fetch()  # from the fetcher's snapshot or immutable index, in parallel
+                    self._send(request, lambda: github.archive_body(repo, commit))
 
     def _request_lock(self, request: _Request) -> threading.Lock:
         with self._lock:
@@ -459,7 +478,8 @@ class RepoMemory:
         if refused:
             raise RepoNetworkError(request)
         if rejected is not None:
-            raise type(rejected)(str(rejected))  # the same text for every version
+            kind, text = rejected
+            raise kind(text)  # the same text for every version
         try:
             return fetch()
         except TransientFetchError as exc:
@@ -468,7 +488,7 @@ class RepoMemory:
             raise RepoNetworkError(request) from exc
         except (FetchError, ValueError) as exc:
             with self._lock:
-                self._rejected[request] = exc
+                self._rejected[request] = (type(exc), str(exc))
             raise
 
 
@@ -607,6 +627,14 @@ def with_history(
         except FetchError:
             history = history.model_copy(update={"unavailable": API_FAILED})
     return comparison.model_copy(update={"history": history})
+
+
+def _in_worker[T](job: Callable[[bytes], T], body: bytes) -> T:
+    try:
+        return job(body)
+    finally:
+        if unpacked_size(body) > RELEASE_ARCHIVE_BYTES:
+            release_memory()
 
 
 # The work `compared_in_pool` sends: the archive's body in, a comparison or the text of why

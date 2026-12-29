@@ -98,6 +98,25 @@ uv run kitsunox eval run <dataset> --predictor funnel       # enforce mode, from
   `correlate-snapshot.json`, so a run that has it has finished Stage 4 (see
   [architecture](../architecture.md#stage-outputs-are-atomic)).
 
+## In a tick: a process of its own, ended if it stalls
+
+Since [decision 0047](../decisions/0047-stage4-memory-and-stall-guard.md) `collect` runs Stage 4
+in a separate process (`run_correlate_guarded`, `util/guarded.py`). The output is the same.
+
+- **Progress:** `correlate_run` calls `progress` whenever a lookup, a comparison or a version is
+  done. After 30 minutes without any (`STALL_LIMIT`), the process and its workers are killed and
+  the stage fails with `StalledError`. If the process or a comparison worker dies, the error is
+  `ProcessDiedError`.
+- **After that:** no partial output is left, the tick carries on, and it is recorded, alerted and
+  exits 1 like a crash. The next tick tries the run's Stage 4 again.
+- **Three attempts** (`MAX_STAGE4_ATTEMPTS`), counted in the run's `stage4-attempts.json` before
+  each one, so a kill of the whole tick counts too. Then the run is given up
+  (`stages-given-up.json`), an operational loss. Network and disk errors don't count.
+- **In the journal:** `memory: X resident before Stage 4, Y once released` is the tick's own
+  process, before Stage 4 starts.
+
+`kitsunox correlate`, `run` and `rescore` run Stage 4 in their own process, without the guard.
+
 ## The funnel in shadow mode (decision 0030; stage version 31)
 
 Since step 3 W5 ([decision 0030](../decisions/0030-funnel-gates-and-audit-sample.md)) Stages 1-3
@@ -242,6 +261,13 @@ the [0010 addendum](../decisions/0010-stage4-correlation-and-repo-comparison.md#
   stay in the threads. Results are the same either way (`test_a_pool_compares_exactly_as_
   threads_do`); without a pool (tests, evaluation) it all runs in the thread. GitHub archives
   also skip the strict second tar pass that looks for hidden entries.
+- **Memory bounds** ([decision 0047](../decisions/0047-stage4-memory-and-stall-guard.md)): a
+  downloaded archive waits for its extraction slot in the blob store, not in memory. One that
+  unpacks to more than 256 MiB (`LARGE_ARCHIVE_BYTES`) is extracted while no other such one is.
+  After one over 64 MiB a worker gives its freed memory back to the system. A failed request is
+  remembered as its type and text, never as the exception: the traceback kept the downloaded
+  bytes, about 256 MB for each commit whose archive is over the fetcher's limit. None of this
+  changes a comparison's result.
 - **One explanation per failed request:** every version whose comparison failed on a request
   reads the same, whichever thread sent it: "No comparison: network: o/r refs unavailable." or
   "... network: o/r@<12-char commit> archive unavailable." (`RepoNetworkError`). The fetcher's

@@ -23,6 +23,10 @@ sandbox systemd builds from the unit:
   `kitsunox` group) can read everything and record verdicts in the same data directory;
 - memory is capped below the VM's 16 GB (`MemoryHigh=11G`, `MemoryMax=13G`: the kernel kills a
   runaway tick before the machine runs out), CPU and I/O priority are low;
+- a tick is ended after 24 hours (`TimeoutStartSec=`; `RuntimeMaxSec=` does nothing for a
+  oneshot unit): between the two memory limits the kernel only slows the tick down, without
+  end if nothing can be freed, and no other tick starts meanwhile (decision 0047). The next
+  one resumes its runs. Stage 4 has its own, much shorter guard (`stages/review.py`);
 - it runs only when both data disks are mounted: without them a tick would fill the OS disk or
   lose its cache directory. `collect --require-mount PATH` checks each one first, and if one
   is missing it does nothing else and fails loudly: it records the tick as crashed (when the
@@ -76,6 +80,11 @@ ENV_FILE: Final = Path("/etc/kitsunox/env")
 NVME_UNIT: Final = "kitsunox-nvme.service"
 MEMORY_HIGH: Final = "11G"
 MEMORY_MAX: Final = "13G"
+# A oneshot unit has no start timeout by default, and the timer starts no tick while one runs:
+# a tick stuck in any stage would stop collection for good, as one did for 47 hours (decision
+# 0047). The longest tick so far took 3.9 hours; one that resumes runs after an outage takes
+# several times that.
+TICK_TIMEOUT: Final = "24h"
 
 _SAFE_PATH: Final = re.compile(r"/[A-Za-z0-9._+/-]*")
 _SAFE_ARG: Final = re.compile(r"[A-Za-z0-9._+/=-]+")
@@ -197,6 +206,7 @@ def system_units(service: SystemService) -> dict[str, str]:
             "\n",
             "[Service]\n",
             "Type=oneshot\n",
+            f"TimeoutStartSec={TICK_TIMEOUT}\n",
             f"User={user}\n",
             f"Group={user}\n",
             "UMask=0002\n",

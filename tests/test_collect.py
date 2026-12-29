@@ -5,6 +5,7 @@ import json
 import os
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures.process import BrokenProcessPool
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, NoReturn
@@ -17,13 +18,16 @@ import kitsunox.cli
 import kitsunox.collect
 import kitsunox.stages.ast
 import kitsunox.stages.code
+import kitsunox.stages.review
 import kitsunox.stages.static
 import kitsunox.stages.triage
 from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
 from kitsunox.cli import app
 from kitsunox.collect import (
     GIVEN_UP,
+    MAX_STAGE4_ATTEMPTS,
     REPORT_ONLY,
+    STAGE4_ATTEMPTS,
     _before_funnel,
     _resume_from,
     collect,
@@ -53,6 +57,7 @@ from kitsunox.ecosystems.npm.registry import (
     packument_url,
 )
 from kitsunox.evaluation.labels import LabelSet, label_store
+from kitsunox.notify import Tick
 from kitsunox.reporting.report import REPORT_DIR, Report
 from kitsunox.stages.capture import read_triage
 from kitsunox.stages.funnel import FunnelMode, GateDecision
@@ -62,7 +67,9 @@ from kitsunox.stages.static import STAGE_ID as STATIC_STAGE
 from kitsunox.stages.static import WILL_RETRY
 from kitsunox.util import disk
 from kitsunox.util.disk import GIB, DiskSpaceError
-from kitsunox.util.http import Snapshot, SnapshotEntry, request_key
+from kitsunox.util.guarded import ProcessDiedError
+from kitsunox.util.http import Snapshot, SnapshotEntry, TransientFetchError, request_key
+from stage4_workers import RaisesStep, Served
 
 
 def save_labels(data: DataDir) -> None:
@@ -636,14 +643,12 @@ def test_a_catch_up_stopped_by_the_blob_floor_is_given_up(
         run_id: str,
         client: Callable[[], httpx.Client | None],
         start: int = 1,
-        *,
-        funnel: FunnelMode = "shadow",
-        stage3_processes: int = 1,
+        **options: Any,
     ) -> tuple[str, Report]:
         too_big[:] = too_big or [run_id]  # the first run's tarballs don't fit (250k changes)
         if run_id == too_big[0]:
             raise disk.DiskSpaceError("blob store: 10.0 GB free, below the 10.0 GB floor")
-        return real(data, run_id, client, start, funnel=funnel, stage3_processes=stage3_processes)
+        return real(data, run_id, client, start, **options)
 
     monkeypatch.setattr(kitsunox.collect, "run_stages", floor_for_the_first_run)
     log: list[str] = []
@@ -673,6 +678,134 @@ def test_a_catch_up_stopped_by_the_blob_floor_is_given_up(
     assert third.failed == ()
     assert not any(first.run_id in line for line in log if line.startswith("stages")), log
     assert not (run_dir / "static.jsonl").exists()
+
+
+@pytest.fixture
+def pending(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> tuple[DataDir, Path]:
+    """A data directory with one run whose Stage 4 is missing, and `collect`'s ticks set up to
+    run Stage 4 guarded although their clients are the mock registry's."""
+    data = DataDir(tmp_path)
+    save_watchlist(data, AS_OF - timedelta(hours=1))
+    save_labels(data)
+    feed_from(registry, 0)
+    feed_from(registry, 200)
+    first = collect(data, now=AS_OF, log=lambda _: None, clients=registry.client).manifest
+    assert first is not None
+    run_dir = data.run_dir(first.run_id)
+    (run_dir / "correlate.jsonl").unlink()
+    real = kitsunox.collect.run_stages
+
+    def guarded(*args: Any, **options: Any) -> tuple[str, Report]:
+        return real(*args, **{**options, "guarded": True})
+
+    monkeypatch.setattr(kitsunox.collect, "run_stages", guarded)
+    monkeypatch.setattr(kitsunox.stages.review, "CorrelateStep", Served(registry.routes))
+    return data, run_dir
+
+
+def next_tick(data: DataDir, registry: Router, hours: int) -> tuple[Tick, list[str]]:
+    log: list[str] = []
+    now = AS_OF + timedelta(hours=hours)
+    return collect(data, now=now, log=log.append, clients=registry.client), log
+
+
+def test_a_stalled_stage4_is_ended_retried_and_then_given_up(
+    pending: tuple[DataDir, Path], registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Decision 0047: a run's Stage 4 stopped making progress and held the tick for 47 hours."""
+    data, run_dir = pending
+    monkeypatch.setattr(
+        kitsunox.stages.review, "CorrelateStep", Served(registry.routes, run_dir.name)
+    )
+    monkeypatch.setattr(kitsunox.stages.review, "STALL_LIMIT", 12.0)
+    (run_dir / STAGE4_ATTEMPTS).write_text(json.dumps({"attempts": MAX_STAGE4_ATTEMPTS - 2}))
+    for attempt in (MAX_STAGE4_ATTEMPTS - 1, MAX_STAGE4_ATTEMPTS):
+        tick, log = next_tick(data, registry, attempt)
+        step = f"stages (catch-up {run_dir.name} from Stage 4)"
+        (line,) = [line for line in log if line.startswith(step)]
+        assert "FAILED (StalledError: Stage 4: no progress for" in line, line
+        assert tick.stopped == (f"StalledError in {step}",) and step in tick.failed
+        # The tick went on: the run it recorded is finished.
+        assert tick.manifest is not None and "stages" not in tick.failed
+        assert (data.run_dir(tick.manifest.run_id) / "correlate.jsonl").exists()
+        assert not (data.run_dir(tick.manifest.run_id) / STAGE4_ATTEMPTS).exists()
+        # Nothing partial is left.
+        assert not list(run_dir.glob("correlate.jsonl*"))
+        assert json.loads((run_dir / STAGE4_ATTEMPTS).read_bytes()) == {"attempts": attempt}
+        assert (run_dir / GIVEN_UP).exists() is (attempt == MAX_STAGE4_ATTEMPTS)
+        assert ("stages given up" in line) is (attempt == MAX_STAGE4_ATTEMPTS)
+    assert "Stage 4: no progress" in json.loads((run_dir / GIVEN_UP).read_bytes())["reason"]
+    tick, log = next_tick(data, registry, MAX_STAGE4_ATTEMPTS + 1)
+    assert tick.failed == () and tick.stopped == ()
+    assert not any(run_dir.name in line for line in log if line.startswith("stages")), log
+
+
+def test_a_stage4_that_ended_the_whole_tick_each_time_is_given_up(
+    pending: tuple[DataDir, Path], registry: Router
+) -> None:
+    """An out-of-memory kill of the unit runs no handler: the attempts were counted first."""
+    data, run_dir = pending
+    (run_dir / STAGE4_ATTEMPTS).write_text(json.dumps({"attempts": MAX_STAGE4_ATTEMPTS}))
+    tick, log = next_tick(data, registry, 1)
+    (line,) = [line for line in log if f"catch-up {run_dir.name}" in line]
+    assert "FAILED (StepStoppedError: Stage 4 was ended 3 times; stages given up" in line, line
+    assert len(tick.stopped) == 1 and (run_dir / GIVEN_UP).exists()
+
+
+@pytest.mark.parametrize("error", [DiskSpaceError("full"), TransientFetchError("down")])
+def test_a_stage4_that_raises_is_not_an_ended_one(
+    pending: tuple[DataDir, Path], monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """The network and the disk keep their own retries: neither counts as an attempt."""
+    data, run_dir = pending
+    monkeypatch.setattr(kitsunox.stages.review, "CorrelateStep", RaisesStep(error))
+    (run_dir / STAGE4_ATTEMPTS).write_text(json.dumps({"attempts": 1}))
+    with pytest.raises(type(error), match=str(error)):
+        kitsunox.collect.run_stages(data, run_dir.name, lambda: None, 4)
+    assert json.loads((run_dir / STAGE4_ATTEMPTS).read_bytes()) == {"attempts": 1}
+
+
+def test_a_guarded_stage4_writes_what_an_unguarded_one_does(
+    pending: tuple[DataDir, Path], registry: Router
+) -> None:
+    data, run_dir = pending
+    kept = ("correlate.jsonl", "follow-on.jsonl", "follow-on-history.jsonl")
+
+    def written() -> dict[str, object]:
+        info = json.loads((run_dir / "correlate.json").read_bytes())
+        del info["funnel"]["timings"]
+        requests = Snapshot.load(run_dir / CORRELATE_SNAPSHOT).entries
+        answers = {key: (entry.status, entry.sha256) for key, entry in requests.items()}
+        return {"correlate.json": info, "requests": answers} | {
+            n: (run_dir / n).read_bytes() for n in kept
+        }
+
+    kitsunox.stages.review.run_correlate_stage(data, run_dir.name, client=registry.client())
+    plain = written()
+    (run_dir / "correlate.jsonl").unlink()
+    log: list[str] = []
+    summary, _ = kitsunox.collect.run_stages(data, run_dir.name, lambda: None, 4, log=log.append)
+    assert plain["requests"] and written() == plain and "compared with their repository" in summary
+    assert not (run_dir / STAGE4_ATTEMPTS).exists()
+    assert len(log) == 1 and "resident before Stage 4" in log[0]
+
+
+def test_a_comparison_worker_that_dies_is_the_stages_own_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def broken(*_: object, **__: object) -> NoReturn:
+        raise BrokenProcessPool("a child process terminated abruptly")
+
+    monkeypatch.setattr(kitsunox.stages.review, "run_correlate_stage", broken)
+    with pytest.raises(ProcessDiedError, match="a comparison worker process died"):
+        kitsunox.stages.review.CorrelateStep(tmp_path, "r")(lambda: None)
+
+
+def test_a_guarded_stage4_takes_no_seed(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no seed"):
+        run_stages(DataDir(tmp_path), "r", lambda: None, 4, seeded=True, guarded=True)
 
 
 def test_the_blob_floor_stops_an_ingest_without_skipping_packages(

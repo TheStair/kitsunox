@@ -2,6 +2,52 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: A Stage 4 that hung for 47 hours: a leak fixed, and a stall guard
+
+**Stage(s):** Stage 4 (repository comparison), the collection tick, the system unit. No rule or
+stage version changed. Not deployed.
+**Context:** the tick of 2026-12-27 04:39Z sat in Stage 4 until it was stopped on 12-29 at 05:42Z.
+No tick ran in between and no alert went out. Decision
+[0047](decisions/0047-stage4-memory-and-stall-guard.md) has the details.
+
+### Decisions
+- **Fix the leak and bound the rest**, because the leak alone is not proven to explain the
+  8.3 GB. Archives wait in the blob store, large ones are extracted one at a time, and workers
+  give freed memory back.
+- **Stage 4 gets its own process in a tick, with a stall guard:** 30 minutes without progress
+  ends it as `StalledError`. Three attempts, then the run is given up. A thread watching from
+  inside was rejected: Python can't stop a stuck thread.
+- **`TimeoutStartSec=24h` in the unit** for the other stages. `RuntimeMaxSec`, which decision
+  0041 discussed, does nothing for a oneshot unit (tried on a throwaway one).
+
+### Challenges
+- **The kernel never ended it.** Memory sat between `MemoryHigh` (11 GB) and `MemoryMax` (13 GB)
+  with no swap, where the kernel only throttles: 92% full memory stall, one archive stored in 47
+  hours.
+- **Remembering a failure kept its download.** `RepoMemory` stored the exception, whose traceback
+  held the frame with ~256 MB of chunks.
+  - **Resolution:** store the type and the text.
+  - **Why it worked:** with the real limit, three such commits took the process from 42 to 854 MB
+    before, and to 44 MB after.
+- **A leak test that passed on leaking code.** The first version counted live objects in one
+  shared table, and each case's leaked objects were freed during the next case, which hid that
+  case's leak. Each test now has its own table, and all six cases failed before the fix.
+- **A pool's workers outlive a killed parent**, waiting for work forever. The guard kills the
+  whole process group.
+
+### Evaluation snapshot
+- 760 versions of a real run, offline: `correlate.jsonl` byte-identical before, after, and in the
+  guarded process.
+
+### Open questions / next steps
+- The new journal line (`memory: X resident before Stage 4, Y once released`) will show how much
+  Stages 1-3 really leave behind.
+- Run `20261227T043947Z-npm` was 49 hours old at the next tick, past the 48-hour catch-up limit,
+  so it needs `kitsunox correlate` and `kitsunox report` by hand, soon: packuments are kept for 3
+  days.
+- Runs past that limit are still skipped without a log line, and nothing off the VM notices a
+  tick that never ends.
+
 ## 2026-12-27: Stage 3's worker answers through files
 
 **Stage(s):** Stage 3 (worker processes, decision 0041 addendum). Not deployed; off by default.

@@ -504,6 +504,30 @@ def test_collect_posts_a_daily_summary_and_a_crash_once_a_day(
     assert posted == []  # a skipped tick is silent
 
 
+def test_collect_alerts_a_stopped_stage_like_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Decision 0047: the tick went on, but the unit fails and the alert goes out."""
+    posted: list[str] = []
+
+    def post(url: str | None, message: Message, log: object) -> bool:
+        posted.append(str(message))
+        return True
+
+    monkeypatch.setattr(cli, "post_update", post)
+    monkeypatch.setenv("KITSUNOX_DISCORD_WEBHOOK", "https://discord.com/api/webhooks/1/x")
+    stopped = ("StalledError in stages (catch-up r1 from Stage 4)",)
+    monkeypatch.setattr(cli, "collect", lambda data, **_: Tick(manifest=None, stopped=stopped))
+    args = ["collect", "--data-dir", str(tmp_path)]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 1 and "collect: done" in result.output
+    (content,) = posted
+    assert "stage stopped" in content and "StalledError" in content
+    assert read_ticks(tmp_path / "state")[-1].crashed == stopped[0]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 1 and len(posted) == 1  # a crash's limit: once a day
+
+
 def test_run_does_the_whole_pipeline(
     tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
 ) -> None:
