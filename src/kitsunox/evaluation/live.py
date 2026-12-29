@@ -17,10 +17,10 @@ in decision 0019. In short:
   figure), reached the way enforce mode would reach it (`via` `funnel` or `follow-on`, decision
   0030): a report only an audit draw would make is left out of the headline and counted in
   the `operated` matrix, which has every report. A version reported only because its
-  package's own OSV record covers it (`npm.known-malware.self`, `self_known_only`) is
-  flagged only where a reviewer verdict decides its truth: never in the OSV matrices, and not
-  where strict or behaviour truth falls back to the OSV record (or its absence). Otherwise OSV
-  labels would grade themselves.
+  package's own OSV record covers it, or the release before it (`npm.known-malware.self` and
+  `.previous`, `self_known_only`), is flagged only where a reviewer verdict decides its
+  truth: never in the OSV matrices, and not where strict or behaviour truth falls back to the
+  OSV record (or its absence). Otherwise OSV labels would grade themselves.
 - **Truth:** *strict* (the headline, decision 0031): a reviewer verdict wins (`malicious` is
   the positive, `benign` and a legacy `unwanted` negative, `unverified` left out), then an OSV
   record; *behaviour* (secondary, kept only for continuity with window B): the same with a
@@ -62,7 +62,7 @@ from pydantic import Field
 from kitsunox.core.models import Entered, Persisted, Record, Severity, Via
 from kitsunox.core.retention import HOLD_DAYS, HeldBlob, HoldReason
 from kitsunox.core.run import RunManifest
-from kitsunox.ecosystems.npm.rules.correlate import KnownMalwareSelf
+from kitsunox.ecosystems.npm.rules.correlate import KnownMalwarePrevious, KnownMalwareSelf
 from kitsunox.evaluation.confirmations import TAKEDOWNS_DIR
 from kitsunox.evaluation.intervals import Rate, percent, wilson, zero_bound
 from kitsunox.evaluation.labels import MalwareLabel
@@ -100,9 +100,11 @@ from kitsunox.util.hashing import sha256_hex
 DEFAULT_D: Final = 7
 D_SENSITIVITY: Final = (3, 7, 14)
 CATCH_UP_SPAN: Final = timedelta(hours=6)  # capture (the run's as_of) minus publish
-# The rule that reads OSV labels about the package itself, and what its finding adds to a score.
-SELF_KNOWN: Final = KnownMalwareSelf.id
-SELF_KNOWN_WEIGHT: Final = KnownMalwareSelf.weight
+# The rules that read OSV labels about the package itself, and what each adds to a score.
+SELF_KNOWN: Final = {
+    KnownMalwareSelf.id: KnownMalwareSelf.weight,
+    KnownMalwarePrevious.id: KnownMalwarePrevious.weight,
+}
 _SEVERE: Final = frozenset({Severity.MEDIUM.value, Severity.HIGH.value, Severity.CRITICAL.value})
 
 Truth = Literal["behaviour", "strict", "osv", "osv-only"]
@@ -296,23 +298,25 @@ class LiveSample(Record):
 
     @property
     def self_known_only(self) -> bool:
-        """Reported, and only because of `npm.known-malware.self`: without its finding no
-        rule reports the version (`correlate.decide`: no other MEDIUM-or-above finding outside
-        `WEAK_ALONE`, and the score less its weight under `REPORT_SCORE`). Read from the
-        ledger's `rule@version:severity` entries, so it works on any ledger."""
+        """Reported, and only because of `npm.known-malware.self` or (decision 0049)
+        `npm.known-malware.previous`: without their findings no rule reports the version
+        (`correlate.decide`: no other MEDIUM-or-above finding outside `WEAK_ALONE`, and the score
+        less their weight under `REPORT_SCORE`). Read from the ledger's `rule@version:severity`
+        entries, so it works on any ledger."""
         if not self.reported:
             return False
-        fired = False
+        fired: set[str] = set()
         for entry in self.rules:
             rule, _, rest = entry.partition("@")
             severity = rest.rpartition(":")[2]
             if severity not in _SEVERE:
                 continue
-            if rule == SELF_KNOWN:
-                fired = True
+            if rule in SELF_KNOWN:
+                fired.add(rule)
             elif rule not in WEAK_ALONE or severity != Severity.MEDIUM.value:
                 return False
-        return fired and self.score - SELF_KNOWN_WEIGHT < REPORT_SCORE
+        known = sum(SELF_KNOWN[rule] for rule in fired)
+        return bool(fired) and self.score - known < REPORT_SCORE
 
     @property
     def confirmation_seen(self) -> bool:
@@ -960,7 +964,8 @@ class WindowReport(Record):
     verdicts_after_confirmation: int
     self_known_only: int = Field(
         default=0,
-        description="Versions reported only by `npm.known-malware.self` (`self_known_only`).",
+        description="Versions reported only by `npm.known-malware.self` or `.previous` "
+        "(`self_known_only`).",
     )
     verdicts: dict[str, int] = Field(
         default_factory=dict,

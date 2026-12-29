@@ -56,6 +56,13 @@ files and scripts that export nothing count every site. More navigation forms (`
 `location["href"] =`, `window.open(url, "_self")`), joined, `atob`-decoded and partly built
 URLs, SVG files, and the size cap counted without inline `data:` payloads.
 
+**Version 8 (2026-12-29, decision 0049), the destination the server chooses.** `z123-gate@1.0.4` (a
+script for pages; a comment in it says its server counts the visits of each "anti-ban entry") holds
+no address: it asks that server for one and goes there. A file with none of version 2's shapes
+counts when `lang.answers.server_chosen` finds the whole behaviour in it: a request to an outside
+host, its answer in a navigation, and that navigation started by the script itself, not by a
+visitor's click.
+
 MEDIUM, weight 3, one finding per version. The harm is to whoever opens the page, not to
 whoever installs it; the explanation says so.
 """
@@ -76,6 +83,7 @@ import tree_sitter as ts
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity, VersionSnapshot
 from kitsunox.core.rules import BaseRule
+from kitsunox.lang.answers import REQUESTS, server_chosen
 from kitsunox.lang.at_load import load_reach
 from kitsunox.lang.cursor import too_deep
 from kitsunox.lang.javascript import _language, _parser, language_for
@@ -733,10 +741,68 @@ SHAPES: Final = (navigation, credential_form, page_writer)
 def hosted_page(path: str, text: str) -> tuple[Shape, ...]:
     """Version 2's shapes found in one HTML, SVG or JavaScript file's text (its declarations
     indexed once for all of them, `Values`; in a library, only sites that run at load,
-    `library_keep`)."""
+    `library_keep`); without any, v8's (`answered_navigation`)."""
     values = Values(text)
     keep = library_keep(path, text)
-    return tuple(shape for find in SHAPES if (shape := find(path, text, values, keep)) is not None)
+    shapes = tuple(
+        shape for find in SHAPES if (shape := find(path, text, values, keep)) is not None
+    )
+    if not shapes and (asked := answered_navigation(path, text)) is not None:
+        return (asked,)
+    return shapes
+
+
+# What makes a page run code by itself besides its scripts: `<body onload="start()">`.
+_ONLOAD: Final = re.compile(r"""(?i)\bonload\s*=\s*(["'])((?:(?!\1).){1,2000})\1""", re.DOTALL)
+
+
+def page_script(text: str) -> str:
+    """The JavaScript a page runs, at its place in the page (v8): the bodies of its `<script>`
+    elements and its `onload` attributes, everything else blanked but for line breaks, with a
+    `;` after each."""
+    spans = []
+    markup = _Markup(text)
+    for start, end in zip(markup.bodies, markup.ends, strict=True):
+        spans.append((start, end))
+    scripts = list(spans)
+    for match in _ONLOAD.finditer(text):
+        if not any(a <= match.start() < b for a, b in scripts):
+            spans.append(match.span(2))
+    out = []
+    at = 0
+    for start, end in sorted(spans):
+        out.append(re.sub(r"[^\n]", " ", text[at:start]))
+        out.append(text[start:end])
+        at = end
+        if at < len(text):
+            out.append(";" if text[at] != "\n" else "\n")
+            at += 1
+    return "".join((*out, re.sub(r"[^\n]", " ", text[at:])))
+
+
+def answered_navigation(path: str, text: str) -> Shape | None:
+    """v8 (decision 0049): the script asks an outside server for an address when a page loads
+    it, and sends the visitor to the answer (`lang.answers.server_chosen`)."""
+    if not REQUESTS.search(text) or ("location" not in text and "window" not in text):
+        return None
+    script = page_script(text) if path.lower().endswith(_MARKUP) else text
+    content = script.encode("utf-8", "replace")
+    language = language_for(path) or "javascript"
+    library = library_keep(path, text) is not None
+    found = server_chosen(content, language, external_host, library=library)
+    if found is None:
+        return None
+
+    def evidence(span: tuple[int, int]) -> Evidence:
+        start, end = (len(content[:at].decode("utf-8", "replace")) for at in span)
+        return _evidence(path, text, start, end)
+
+    return Shape(
+        f"asks `{found.host}` where to go when a page loads it, and sends the visitor to the "
+        "address in the answer: the package holds no destination, and the server can choose a "
+        "different one for each visitor",
+        tuple(evidence(s) for s in (found.literal, found.request, found.navigation)),
+    )
 
 
 def shape_text(content: bytes) -> str | None:
@@ -796,7 +862,9 @@ class HtmlRedirector(BaseRule):
     # navigates nowhere. In a page script a function kept in an object or a name that is only
     # exported (`const auth = { login }; export default auth`, `window.GhAuth = {...}`)
     # doesn't run, and a wrapper counts only from its library (`lang.at_load`).
-    version = 7
+    # v8 (decision 0049): a page script that asks an outside server for the address and goes
+    # there by itself (`answered_navigation`).
+    version = 8
     severity = Severity.MEDIUM
     weight = 3.0
     title = "The package is a web page that sends its visitors elsewhere or collects passwords"

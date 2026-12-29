@@ -2,6 +2,59 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: Channel follows through helpers, server-chosen redirects, the release after a named one
+
+**Stage(s):** Stage 1 (`npm.known-malware.previous` v1) and Stage 2
+(`static.channel-follow-on-connect` v3, `static.html-redirector` v8).
+[Decision 0049](decisions/0049-channel-redirect-after-labelled.md).
+**Context:** three more proposals of the miss hunt. Two unlabelled releases have a confirmed
+behaviour that no rule reported: `@gwnshop/zapo@1.1.0` follows three fixed WhatsApp channels, and
+`z123-gate@1.0.4` sends visitors wherever its server says.
+
+### Decisions
+- **A follow counts when a connect listener or a timer starts it**, however far away it is in the
+  file. The skeptic asked only that one be in the file. Both agree on all 24 stored releases, and
+  this form doesn't fire on a helper that shares a file with an unrelated timer.
+- **The redirect rule follows the whole behaviour, and drops the manifest condition.** This departs
+  from the skeptic, who wanted "no entry, no dependencies" kept. One line in `package.json` avoids
+  it, and the case it was for (`buy-relay-widget`, a checkout button) is separated by asking
+  whether the page or a click starts the navigation.
+- **The release after a named one is MEDIUM**, once per package and at most 5 packages a run.
+  Watched packages and CI releases are only noted: after a compromise those are the repairs.
+- **That rule never counts as recall against OSV**, because it reads OSV.
+- Whether a channel-following fork is malware stays the owner's question. Only detection changed.
+
+### Challenges
+- **A payment component fired** (`@tap-payments/connect-v2`, in a second sample of updates). In its
+  minified build a one-letter name belongs to many functions, so it looked started at load.
+  - **Resolution:** in a script that exports something, names of one or two letters start nothing.
+  - **Why it worked:** it no longer fires, `z123-gate`'s minified scripts (no exports) still do, and
+    the 22,000 updates of that sample, read again, have 0 fires.
+- **Crafted files ran for minutes** in the first build of both readers: a script nested 20,000
+  levels deep, and 3,000 helpers that each follow a channel. Found with a set of hostile inputs,
+  after the benign scans had shown nothing.
+  - **Resolution:** at most 200 levels of nesting for the redirect (ordinary scripts reach 75), and
+    limits per file, with one parse and a memory of dead ends, for the channel rule.
+  - **Why it worked:** the same inputs now take 2.5 s at most, and the finds are the same.
+- **Three older tests failed on purpose.** They had a page that fetches an address and goes there
+  without decrypting it, which used to be a listed gap. The rule now reports it.
+- **Scoring the labels with hindsight is easy.** The hunt's list for the third rule had releases
+  whose predecessor OSV named only later. The replay loads the label set each run really had.
+
+### Evaluation snapshot
+- `@gwnshop/zapo@1.1.0`: not reported -> score 7. `z123-gate@1.0.4`: not reported -> score 6.
+  OSV recall doesn't move: neither release is a labelled positive.
+- Benign: 0 fires in 37,236 stored tarballs (new packages after the hunt's window, and random
+  updates). About 0.3 new review items a day, all in packages OSV names; the WhatsApp ones are
+  benign under decision 0031.
+- The redirect zeros are weak evidence: only 154 files in 76,409 tarballs both send a request and
+  navigate.
+
+### Open questions / next steps
+- The owner's: does a fork that forces channel follows count as malware (decision 0031) or not?
+- The days after a mass compromise are not measured. Look at `known_previous.over` in
+  `triage.json` when one happens.
+
 ## 2026-12-29: A look inside large passive files
 
 **Stage(s):** Stage 2 (partial reads, `static.embedded-program` v1, `static.encoded-blob` v8).

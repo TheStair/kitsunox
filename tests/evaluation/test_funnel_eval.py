@@ -207,6 +207,9 @@ def test_self_known_only() -> None:
     assert self_known_only([known, finding("x", Severity.LOW)])
     assert not self_known_only([known, HIGH])
     assert not self_known_only([HIGH])
+    previous = finding("npm.known-malware.previous", Severity.MEDIUM, 3.0)
+    assert self_known_only([previous]) and self_known_only([known, previous])
+    assert not self_known_only([previous, HIGH])
 
 
 def test_deciding_stages_follow_the_stage_slices() -> None:

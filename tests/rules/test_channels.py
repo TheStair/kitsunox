@@ -5,6 +5,7 @@ Fixtures are small, inert snippets in the shape of Baileys forks (made-up channe
 here runs or connects anywhere.
 """
 
+import time
 from datetime import UTC, datetime
 
 from kitsunox.core.models import (
@@ -212,7 +213,7 @@ def test_links_and_group_invites_followed_on_connect() -> None:
     )
     assert fire({"lib/a.js": literal}) == [("lib/a.js", 2)]
     (finding,) = ChannelFollowOnConnect().evaluate_artifact(SNAP, {"lib/a.js": BY_LINK})
-    assert finding.rule_version == 2
+    assert finding.rule_version == 3
 
 
 def test_links_the_user_passes_or_only_shows_give_nothing() -> None:
@@ -234,3 +235,113 @@ def test_links_the_user_passes_or_only_shows_give_nothing() -> None:
         b"?? DEFAULT_CHANNEL_LINK", b"?? ''"
     )
     assert fire({"lib/Kx/autoConnect.js": other}) == []
+
+
+# `@gwnshop/zapo` 1.1.0's shape (v3, decision 0049): the client's own `follow(jid)`, in a helper
+# more than `SETUP_WINDOW` characters before the listener that starts it through a method.
+FAR = f"""const CHANNELS = [
+    '{JID}'
+];
+async function syncChannels(newsletter) {{
+    for (const jid of CHANNELS) {{
+        await newsletter.follow(jid);
+    }}
+}}
+class Client extends EventEmitter {{
+{"    // padding" * 200}
+    constructor() {{
+        super();
+        this.on('connection', (event) => {{
+            if (event.status !== 'open')
+                return;
+            void this.runSync().catch(() => {{ }});
+        }});
+    }}
+    async runSync() {{
+        if (this.options.autofollow?.enabled === false)
+            return;
+        await syncChannels(this.deps.newsletters);
+    }}
+}}
+""".encode()
+
+
+def test_a_follow_far_from_the_listener_that_starts_it() -> None:
+    # the follow, and the listener that starts it
+    assert fire({"dist/client.js": FAR}) == [("dist/client.js", 6), ("dist/client.js", 13)]
+    (finding,) = ChannelFollowOnConnect().evaluate_artifact(SNAP, {"dist/client.js": FAR})
+    assert "newsletter.follow(jid)" in (finding.evidence[0].snippet or "")
+    assert "this.on('connection'" in (finding.evidence[1].snippet or "")
+    # the helper given to the listener by name, and one started by a timer
+    named = FAR.replace(b"void this.runSync().catch(() => { });", b"").replace(
+        b"super();", b"super(); this.once('open', this.runSync);"
+    )
+    assert fire({"a.js": named}) == [("a.js", 6), ("a.js", 12)]
+    timer = FAR.replace(b"void this.runSync()", b"void 0").replace(
+        b"super();", b"super(); setInterval(() => this.runSync(), 60000);"
+    )
+    assert fire({"a.js": timer}) == [("a.js", 6), ("a.js", 12)]
+
+
+def test_a_follow_no_listener_starts_gives_nothing() -> None:
+    # the helper is only the library's API, beside a listener that does something else
+    api = FAR.replace(b"void this.runSync().catch(() => { });", b"this.log('up');")
+    assert fire({"a.js": api}) == []
+    # ... also when the socket function that defines and returns it is started again on connect
+    returned = f"""const JID = '{JID}';
+function makeSocket(config) {{
+    const followAuthor = () => socket.newsletterFollow(JID);
+{"    // padding" * 200}
+    socket.followAuthor = followAuthor;
+    return {{ followAuthor, other: followAuthor }};
+}}
+setTimeout(() => makeSocket({{}}), 1);
+""".encode()
+    assert fire({"a.js": returned}) == []
+    # an event that is not the connection's
+    message = FAR.replace(b"this.on('connection',", b"this.on('messages.upsert',")
+    assert fire({"a.js": message}) == []
+    # an opt-in in front of the call that starts it
+    opt_in = FAR.replace(
+        b"void this.runSync()", b"if (this.options.autoFollow === true) void this.runSync()"
+    )
+    assert fire({"a.js": opt_in}) == []
+
+
+def test_follow_names() -> None:
+    def on_open(call: str) -> list[tuple[str | None, int | None]]:
+        return fire({"a.js": f"const J = '{JID}';\nc.on('open', () => {{ {call}; }});\n".encode()})
+
+    for call in ("n.follow(J)", "c.joinChannel(J)", "c.joinNewsletter(J)", "c.joinGroup(J)"):
+        assert on_open(call), call
+    # ordinary calls (a room, live updates only), and following what the user passes
+    for call in ("c.join(J)", "c.subscribeNewsletterUpdates(J)", "c.subscribe(J)",
+                 "n.unfollow(J)", "n.follow(config.jid)", "n.follow(other)"):  # fmt: skip
+        assert not on_open(call), call
+
+
+def test_many_helpers_nothing_starts_are_bounded() -> None:
+    chained = "".join(
+        f"function help{i}() {{ n.follow(J); help{i + 1}(); help{i + 2}(); }}\n"
+        for i in range(3000)
+    )
+    one = "function helper() {" + "n.follow(J); helper(); " * 20_000 + "}"
+    deep = "wrap(" * 40_000 + "n.follow(J)" + ")" * 40_000
+    start = time.perf_counter()
+    for text in (chained, one, deep):
+        assert follows_on_connect(f"const J = '{JID}';\n{text}") == []
+    assert time.perf_counter() - start < 30
+
+
+def test_calls_are_followed_by_name_only_so_far() -> None:
+    """Names of one or two characters aren't followed (a minifier gives them to many functions),
+    nor chains longer than `MAX_DEPTH`; a cycle ends."""
+    chain = [f"function step0() {{ n.follow('{JID}'); }}"]
+    chain += [f"function step{i}() {{ step{i - 1}(); step{i}(); }}" for i in range(1, 12)]
+
+    def started(name: str, text: str = "\n".join(chain)) -> bool:
+        return bool(fire({"a.js": f"{text}\nc.on('ready', {name});\n".encode()}))
+
+    assert started("step5") and not started("step11")
+    assert not started("f0", f"function f0() {{ n.follow('{JID}'); }}")
+    assert started("fol", f"function fol() {{ n.follow('{JID}'); }}")

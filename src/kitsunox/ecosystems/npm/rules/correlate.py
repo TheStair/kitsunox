@@ -296,6 +296,89 @@ class KnownMalwareSelf(BaseRule):
         return ()
 
 
+class KnownMalwarePrevious(BaseRule):
+    """The release before this one is known malware: an OSV `MAL-` record, published by the
+    run's `as_of`, lists that version by number and says nothing about this one (decision 0049).
+    `npm.known-malware.self` needs a record that covers the release itself, so an attacker who
+    goes on after a version-specific record is silent until OSV adds the next version:
+    `z123-gate@1.0.4` came two days after 1.0.3 was named, with the same behaviour, and
+    `@gwnshop/zapo@1.1.0` two days after 1.0.3.
+
+    MEDIUM: a reviewer should look, but the release may be the repair. Two kinds are only noted
+    (INFO), because after a compromise of real packages they are nearly always repairs: a
+    release of a **watched** (popular) package, and one **published by CI** (trusted publishing,
+    or with provenance). Both releases seen in this position with nothing malicious in them came
+    from CI, but that is two cases. The release after this one has an unnamed predecessor, so a
+    package is counted once per named version; `intel.limit_known_previous` keeps a package's
+    first in a run, and at most `MAX_KNOWN_PREVIOUS` packages.
+
+    Like `known-malware.self` it reads OSV labels, so a version it alone reports is not counted
+    as caught where OSV decides the truth (`self_known_only`).
+
+    - **Registry placeholders**, as the release or as the one before it, never fire.
+    - A record that covers this release too is `known-malware.self`'s, counted or not. A version
+      range is not a version by number: a range that ends before this release says it is clean.
+    """
+
+    id = "npm.known-malware.previous"
+    version = 1
+    severity = Severity.MEDIUM
+    weight = 3.0
+    title = "The release before this one is known malware"
+
+    def evaluate_candidate(
+        self, candidate: Candidate, ctx: CorrelationContext
+    ) -> Sequence[Finding]:
+        new, previous = candidate.change.new, candidate.change.previous
+        if ctx.known_bad is None or previous is None:
+            return ()
+        records = [
+            r
+            for r in ctx.known_bad.covering(previous.ref.name, previous.ref.version, ctx.as_of)
+            if previous.ref.version in r.versions
+        ]
+        if (
+            not records
+            or is_registry_placeholder(new)
+            or is_registry_placeholder(previous)
+            or ctx.known_bad.covering(new.ref.name, new.ref.version, ctx.as_of)
+        ):
+            return ()
+        ids = ", ".join(r.id for r in records[:3])
+        said = (
+            f"OSV lists the release before this one, {previous.ref.version}, as malware ({ids}, "
+            "published by this run's as-of time), and no record covers this one yet."
+        )
+        noted = self._expected(candidate, ctx)
+        if noted is not None:
+            return (
+                self.finding(
+                    f"Not counted: {said} But {noted}, so this is more likely the repair.",
+                    *(_record_evidence(r) for r in records[:3]),
+                    severity=Severity.INFO,
+                    weight=0.0,
+                ),
+            )
+        return (
+            self.finding(
+                f"{said} It may be the same code published again, or the repair: compare the two.",
+                *(_record_evidence(r) for r in records[:3]),
+            ),
+        )
+
+    @staticmethod
+    def _expected(candidate: Candidate, ctx: CorrelationContext) -> str | None:
+        """Why this release is more likely a real package's repair (class docstring), or None."""
+        change = candidate.change
+        if (change.popularity is not None and change.popularity.watched) or (
+            ctx.watchlist is not None and change.new.ref.name in ctx.watchlist.entries
+        ):
+            return "the package is widely used"
+        if change.new.publish.trusted_publisher is not None or change.new.publish.has_provenance:
+            return "its CI published this release"
+        return None
+
+
 def _record_evidence(record: KnownRecord) -> Evidence:
     return Evidence(
         kind=EvidenceKind.METADATA,
@@ -1491,7 +1574,8 @@ class DependencyNotInRepo(BaseRule):
 # Stage 1's intel rules (step 3 W4, decision 0029): they read only the change, Stage 1's own
 # findings and outside data (OSV records, the run's watchlist, dependencies' registry records),
 # so they run in Stage 1 after the metadata rules (`stages/intel.py`), in this order (the
-# order they had in Stage 4), with their code, ids and versions unchanged.
+# order they had in Stage 4), with their code, ids and versions unchanged. The last one is new
+# (decision 0049) and was never Stage 4's.
 INTEL_RULES: Final = (
     GitHeadDropped(),
     KnownMalwareDependency(),
@@ -1500,6 +1584,7 @@ INTEL_RULES: Final = (
     FreshForeignDependency(),
     MissingDependency(),
     NameEmbedsPopular(),
+    KnownMalwarePrevious(),
 )
 INTEL_RULE_IDS: Final = frozenset(rule.id for rule in INTEL_RULES)
 # Stage 4's: they need Stage 3's findings (`npm.undeclared.missing`) or the repository

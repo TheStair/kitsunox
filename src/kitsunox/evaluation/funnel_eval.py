@@ -78,6 +78,9 @@ ZSTD_LEVEL: Final = 10
 # The rule whose finding is the release's own OSV record (`npm.known-malware.self`): a report
 # that rests on it alone is counted apart (`Outcome.self_known_only`), since Stage 1 has it.
 SELF_KNOWN: Final = "npm.known-malware.self"
+# The rules that read OSV's records of the package itself: also the one for the release after a
+# named one (decision 0049).
+OSV_KNOWN: Final = frozenset({SELF_KNOWN, "npm.known-malware.previous"})
 STAGE_NAMES: Final = ("1", "2", "3")
 
 Variant = Literal["full", "funnel", "funnel@1", "funnel@2", "funnel@3"]
@@ -389,12 +392,12 @@ def deciding_stages(row: SampleRow, before: Candidate, after: Candidate) -> tupl
 
 
 def self_known_only(findings: Iterable[Finding]) -> bool:
-    """A report that rests on the release's own OSV record: without `SELF_KNOWN` it would not
-    be reported."""
+    """A report that rests on the package's own OSV records: without `OSV_KNOWN`'s findings it
+    would not be reported."""
     found = tuple(findings)
-    if not any(f.rule_id == SELF_KNOWN for f in found):
+    if not any(f.rule_id in OSV_KNOWN for f in found):
         return False
-    return not decide([f for f in found if f.rule_id != SELF_KNOWN]).forwarded
+    return not decide([f for f in found if f.rule_id not in OSV_KNOWN]).forwarded
 
 
 def outcome(row: SampleRow, decided: Decided, variant: Variant) -> Outcome:

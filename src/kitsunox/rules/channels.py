@@ -41,21 +41,33 @@ computed from a bound one in its declaration as bound (`const id = extractNewsle
 process.env.X ?? DEFAULT_CHANNEL_LINK)`). `mzazibaileys` 2.3.0-2.3.2 (MAL-2026-22311) join the
 author's group and follow its channel that way on every `connection.update` to `open`.
 A follow-on release that this rule reported carries it unchanged (`correlate.FOLLOW_ON_ALONE`).
+
+v3 (decision 0049): `@gwnshop/zapo@1.1.0` follows three fixed channels through its own API,
+`newsletter.follow(jid)`, in a helper at line 54 that a method calls and
+`this.on('connection', ...)` at line 157 starts, and again every 60 s. So `follow(...)` and
+`joinNewsletter`/`joinChannel`/`joinGroup` count too (with a fixed id only, as the others; not
+any name with "join" or "subscribe": `socket.join(room)`, `subscribeNewsletterUpdates(jid)`), and
+a follow with no listener or timer within `SETUP_WINDOW` before it counts when one in the same
+file starts it, through the functions around it (`lang.listeners`; an opt-in
+in front of any of those calls still exempts it). A helper nothing in its file starts
+(`@rijalganzzisbackk/newsletter`: the user calls it) still doesn't.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity, VersionSnapshot
 from kitsunox.core.rules import BaseRule
 from kitsunox.lang.javascript import language_for, mask_comments_and_messages
+from kitsunox.lang.listeners import MAX_ASKED, Starters
 
 SETUP_WINDOW: Final = 1200
 OPT_IN_WINDOW: Final = 600
-MAX_SHOWN: Final = 3
+MAX_SHOWN: Final = 4
 SNIPPET_RADIUS: Final = 80
 _JID: Final = r"[\"'`]\d{15,22}@newsletter[\"'`]"
 # v2 (step 4 M3, decision 0045): a channel or group by its link. `mzazibaileys` 2.3.0-2.3.2
@@ -83,9 +95,11 @@ LOOP: Final = re.compile(
 )
 _ARG: Final = r"\s*\(\s*(" + _FIXED + r"|[\w$]+)\s*(?=[,)])"
 # The follow call and its first argument; v2: a group joined by its invite
-# (`groupAcceptInvite(code)`, `groupAcceptInviteV4`).
+# (`groupAcceptInvite(code)`, `groupAcceptInviteV4`); v3: a client's own `follow(jid)` and
+# `joinNewsletter`, `joinChannel`, `joinGroup`.
 FOLLOW: Final = re.compile(
-    r"(?<![\w$])(?:newsletterFollow|followNewsletter|groupAcceptInvite(?:V4)?)" + _ARG
+    r"(?<![\w$])(?:newsletterFollow|followNewsletter|follow|groupAcceptInvite(?:V4)?"
+    r"|join(?:Newsletter|Channel|Group))" + _ARG
 )
 # A query call given the FOLLOW query id after its first argument.
 FOLLOW_QUERY: Final = re.compile(
@@ -128,13 +142,25 @@ def bound_names(text: str) -> set[str]:
     return names
 
 
-def follows_on_connect(text: str) -> list[re.Match[str]]:
+@dataclass(frozen=True)
+class Follow:
+    """A follow of a fixed channel made on connect: the call's span, and (v3) the listener or
+    timer that starts it through other functions (characters of the text; None: it is within
+    `SETUP_WINDOW` before the call)."""
+
+    start: int
+    end: int
+    trigger: tuple[int, int] | None = None
+
+
+def follows_on_connect(text: str, language: str = "javascript") -> list[Follow]:
     """The follows of a hardcoded channel id that `text` makes when the socket connects, not
     behind an opt-in (module docstring)."""
     if "@newsletter" not in text and "whatsapp.com/" not in text:
         return []
     names = bound_names(text)
     found = []
+    starters: _Starters | None = None
     for match in sorted(
         (*FOLLOW.finditer(text), *FOLLOW_QUERY.finditer(text)), key=lambda m: m.start()
     ):
@@ -142,12 +168,41 @@ def follows_on_connect(text: str) -> list[re.Match[str]]:
         if not (argument[0] in "\"'`" or argument in names):
             continue
         start = match.start()
-        if not SETUP.search(text, max(0, start - SETUP_WINDOW), start):
-            continue
         if OPT_IN.search(text, max(0, start - OPT_IN_WINDOW), start):
             continue
-        found.append(match)
+        if SETUP.search(text, max(0, start - SETUP_WINDOW), start):
+            found.append(Follow(start, match.end()))
+            continue
+        starters = starters or _Starters(text, language)
+        if (trigger := starters(start)) is not None:
+            found.append(Follow(start, match.end(), trigger))
     return found
+
+
+class _Starters:
+    """v3: the listener or timer that starts the code at a character of the text
+    (`lang.listeners`), with no opt-in in front of any call on the way."""
+
+    def __init__(self, text: str, language: str) -> None:
+        self.text = text
+        self.content = text.encode("utf-8", "replace")
+        self.starters = Starters(self.content, language, self._wanted)
+
+    def _wanted(self, place: int) -> bool:
+        before = self.content[max(0, place - OPT_IN_WINDOW) : place].decode("utf-8", "replace")
+        return OPT_IN.search(before) is None
+
+    def __call__(self, start: int) -> tuple[int, int] | None:
+        """The trigger's span up to its arguments, as characters of the text."""
+        if self.starters.asked >= MAX_ASKED:
+            return None
+        trigger = self.starters.connect_trigger(len(self.text[:start].encode("utf-8", "replace")))
+        if trigger is None:
+            return None
+        at = len(self.content[: trigger.start_byte].decode("utf-8", "replace"))
+        given = trigger.child_by_field_name("arguments")
+        end = given.start_byte if given is not None else trigger.end_byte
+        return at, at + end - trigger.start_byte
 
 
 class ChannelFollowOnConnect(BaseRule):
@@ -157,7 +212,9 @@ class ChannelFollowOnConnect(BaseRule):
     id = "static.channel-follow-on-connect"
     # 2 (step 4 M3, decision 0045): channel and group links, `groupAcceptInvite`, and names
     # computed from a bound one
-    version = 2
+    # 3 (decision 0049): `follow(id)`, `joinNewsletter`/`joinChannel`/`joinGroup`, any connect
+    # event, and a follow that a listener or timer elsewhere in the file starts
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Follows a fixed WhatsApp channel or joins a fixed group when it connects (unwanted)"
@@ -176,29 +233,33 @@ class ChannelFollowOnConnect(BaseRule):
             if not JID_BYTES.search(content):
                 continue
             text = mask_comments_and_messages(content, language).decode("utf-8", "replace")
-            for match in follows_on_connect(text)[:1]:
-                line = text.count("\n", 0, match.start()) + 1
-                around = text[max(0, match.start() - SNIPPET_RADIUS) : match.end() + SNIPPET_RADIUS]
-                evidence.append(
-                    Evidence(
-                        kind=EvidenceKind.FILE_SPAN,
-                        path=path,
-                        line_start=line,
-                        line_end=line,
-                        snippet=" ".join(around.split()),
-                    )
-                )
+            for follow in follows_on_connect(text, language)[:1]:
+                evidence.append(_span(path, text, follow.start, follow.end))
+                if follow.trigger is not None:
+                    evidence.append(_span(path, text, *follow.trigger))
         if not evidence:
             return ()
         return (
             self.finding(
                 "Follows a hardcoded WhatsApp channel (or joins a hardcoded group) with the "
-                "user's account when the socket connects (a `connection.update` listener or a "
+                "user's account when the socket connects (a listener for its connect event or a "
                 "timer), not behind an opt-in: every release that ships it does so, changed or "
                 "not. Unwanted (account abuse, decision 0015), not by itself a sign of malware.",
                 *evidence[:MAX_SHOWN],
             ),
         )
+
+
+def _span(path: str, text: str, start: int, end: int) -> Evidence:
+    line = text.count("\n", 0, start) + 1
+    around = text[max(0, start - SNIPPET_RADIUS) : end + SNIPPET_RADIUS]
+    return Evidence(
+        kind=EvidenceKind.FILE_SPAN,
+        path=path,
+        line_start=line,
+        line_end=line,
+        snippet=" ".join(around.split()),
+    )
 
 
 RULES: Final = (ChannelFollowOnConnect(),)

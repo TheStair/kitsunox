@@ -884,6 +884,25 @@ its truth: never in the OSV matrices, and not in the headline when there is no v
 (`LiveSample.self_known_only`;
 [evaluation](../evaluation.md#the-live-dataset-and-the-matrices-evaluationlivepy)).
 
+## The release after a named one (`npm.known-malware.previous`)
+
+Since 2026-12-29 ([decision 0049](../decisions/0049-channel-redirect-after-labelled.md)). A record
+that lists versions says nothing about the next one, so an attacker who publishes again is silent
+until OSV adds that version: `z123-gate@1.0.4` after 1.0.3, `@gwnshop/zapo@1.1.0` after 1.0.3. The
+rule reports a release when the version before it (its diff base) is listed by number in a record
+published by the run's `as_of`, and no record covers the release itself.
+
+| Release | Finding |
+|---|---|
+| after a listed version | MEDIUM 3 |
+| the same, of a watched package, or published by CI (trusted publishing, provenance) | INFO: more likely the repair |
+| the same, but the package already has one in this run, or 5 other packages have | INFO, listed in `triage.json` |
+| two releases after a listed version | none |
+| covered by any record, or after a range that ended | none (`npm.known-malware.self`'s case, or OSV says it is clean) |
+
+It is a reason to compare two versions, not a verdict. Like `npm.known-malware.self`, a version it
+alone reports is not counted as caught where OSV decides the truth (`self_known_only`).
+
 ## Decision and score
 
 - **Report** a version when any finding is MEDIUM or above, or its score reaches
@@ -1179,6 +1198,7 @@ with the candidate. Reports label them `Stage 1: intel`.
 | `npm.provenance.githead-dropped` (v2), *Stage 1* | the previous release recorded `gitHead`, this one doesn't. Weight 1 when Stage 1's `npm.publish-method.downgrade` fired on the same release: both then say it left the CI path, and given a downgrade a dropped `gitHead` is no commoner among malicious samples (34 of 149 `vm-day1` downgrades, 23%) than among live benign verdicts (81 of 273, 30%) (v2, [round 5 K](../proposals/precision-round5-K.md) G1) | LOW | 2 |
 | `npm.dependency.known-malware` (v3), *Stage 1* | an added (or re-pointed) runtime dependency, or its `npm:` alias target, is malware in every version per an OSV record published by `as_of`. LOW (weight 1) when the specifier only matches npm's empty `0.0.1-security` holding package (`fs: ^0.0.1-security`, what `npm install fs` writes), or when a Unity (UPM) package (`unity` field) depends on a `com.unity.*` built-in module, which Unity resolves from its own registry while the npm names are malware squats (v3) | HIGH | 5 |
 | `npm.known-malware.self` (v1), *Stage 1* | the package's own OSV `MAL-` record (in the run's label set, published by `as_of`) lists this version, holds it in a range, or calls every version malware; never on a registry placeholder. An all-versions record that doesn't name a release published more than 90 days after it gives an INFO note instead (The package's own record, above) | HIGH | 5 |
+| `npm.known-malware.previous` (v1), *Stage 1* | an OSV `MAL-` record (same label set) lists the version before this one by number, and no record covers this one; INFO for a watched package, one published by CI, a package's second in the run, or past 5 packages a run ([The release after a named one](#the-release-after-a-named-one-npmknown-malwareprevious)) | MEDIUM | 3 |
 | `npm.combination.revived-with-new-dependency` (v6), *Stage 1* | `npm.dormant-revived` and `npm.dependency.added` both fired, on a release (not a prerelease). LOW (weight 1) when the previous release's publisher publishes this one: the package's own maintainer coming back (v2; since v5 also when maintainers were added, none of whom published it); LOW (weight 1) too when the release carries a provenance attestation (v3) or was published through trusted publishing (v4), starts a new major version (v6), or adds only packages the previous release already declared as dev or peer dependencies (v6) | MEDIUM | 2 |
 | `npm.dependency.fresh-foreign` (v5), *Stage 1* | an added dependency (not the package, its scope or watched) was first published (earliest `time[v]` ≤ `as_of`) less than 7 days before this release, and none of its accounts (maintainers and `_npmUser` of its versions by `as_of` that aren't registry placeholders (v5), else its top-level maintainers) is a maintainer or publisher of this release or the previous one. Nothing installable by `as_of` (only placeholders, or unpublished): no finding, `npm.dependency.missing`'s case (v5). No account data on either side, or a failed lookup: INFO "not evaluated" instead; dependencies over the lookup limits: one INFO for all of them. LOW (weight 1) when this release is a prerelease, which npm installs only when asked for it (v3, [round 3](../proposals/precision-round3.md) X7), and when the dependency's npm scope also holds a package on the run's watchlist (v4, [round 4 C](../proposals/precision-round4-C.md) F1) | MEDIUM | 3 |
 | `npm.dependency.missing` (v5), *Stage 1* | an added dependency (as for `fresh-foreign`) was 404 when the run looked it up, or (v5) npm can't install it as of the run: only registry placeholders or no version by `as_of`, unpublished by then, or no version satisfying the declared range; a shared account doesn't clear it. Its name is unrelated to the release's (Missing dependencies, above). INFO, weight 0, when it looks like a sibling: exact specifier equal to the release's version, a name that extends the release's or starts with the same part, or a scope kin to the release's name (watched names never count), an alias into JSR's `@jsr/` scope (v2), and an `npm:` alias whose target is a version or range with no name, a publish bug (v4) | MEDIUM | 3 |

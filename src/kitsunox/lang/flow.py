@@ -290,6 +290,8 @@ class _Flow:
                     outer, self.entry = self.entry, self.leaving()
                     self.bind_function(name)
                     self.entry = outer
+                elif function is not None:
+                    self.returned(path, function)
                 return None
             elif kind == "for_in_statement":
                 if parent.child_by_field_name("right") == node:
@@ -320,6 +322,10 @@ class _Flow:
         """The value is the callee, or what a method is called on (`value.on("data", cb)`):
         nothing to follow here; a subclass may follow the callbacks the call is given
         (`lang.taint`)."""
+
+    def returned(self, path: str, function: ts.Node) -> None:
+        """The value is returned by a function without a name: nothing to follow here
+        (`lang.answers` follows it to where the function is called)."""
 
     def call(self, call: ts.Node, index: int) -> str:
         """What a call does with its argument at `index`: "write", "stop", "container" (it

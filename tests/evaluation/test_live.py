@@ -458,6 +458,7 @@ def test_strict_headline_behaviour_and_bounds_add_up() -> None:
 
 
 SELF = "npm.known-malware.self@1:high"
+PREVIOUS = "npm.known-malware.previous@1:medium"
 
 
 @pytest.mark.parametrize(
@@ -471,6 +472,11 @@ SELF = "npm.known-malware.self@1:high"
         ((SELF, "code.capability-gained@2:high"), 9.0, 1, False),  # HIGH: severe even if weak
         (("npm.install-script-code@4:medium",), 3.0, 1, False),  # not the rule
         ((SELF,), 5.0, None, False),  # not reported
+        # decision 0049: the release after a named one reads OSV too
+        ((PREVIOUS,), 3.0, 1, True),
+        ((PREVIOUS, "static.network@2:low"), 5.0, 1, True),
+        ((PREVIOUS, "static.html-redirector@8:medium"), 6.0, 1, False),
+        (("npm.known-malware.previous@1:info",), 0.0, 1, False),
     ],
 )
 def test_self_known_only(

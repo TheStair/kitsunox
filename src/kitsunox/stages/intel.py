@@ -4,11 +4,12 @@ outside data, run in Stage 1 right after the metadata rules (step 3 W4, decision
 - **Rules** (`ecosystems/npm/rules/correlate.INTEL_RULES`, in the order they had in Stage 4):
   `npm.provenance.githead-dropped`, `npm.dependency.known-malware`, `npm.known-malware.self`,
   `npm.combination.revived-with-new-dependency`, `npm.dependency.fresh-foreign`,
-  `npm.dependency.missing` and `npm.dependency.name-embeds-popular`. Their code, ids and
-  versions are unchanged; they run through `evaluate_candidate` with a `CorrelationContext`
-  holding the run's `as_of`, the OSV label set synced by then (`known_bad`), the run's
-  watchlist and the dependency lookups. `repo`, `follow_on` and `source_dependencies` stay
-  empty: those are Stage 4's.
+  `npm.dependency.missing` and `npm.dependency.name-embeds-popular`, with their code, ids and
+  versions unchanged, and `npm.known-malware.previous` (decision 0049), which counts for at
+  most `MAX_KNOWN_PREVIOUS` packages a run (`limit_known_previous`). They run through
+  `evaluate_candidate` with a `CorrelationContext` holding the run's `as_of`, the OSV label set
+  synced by then (`known_bad`), the run's watchlist and the dependency lookups. `repo`,
+  `follow_on` and `source_dependencies` stay empty: those are Stage 4's.
 - **Lookups** (`NpmDependencyLookup`): the registry records of the dependencies releases add
   (`foreign_added_dependencies`), planned over the whole run before any rule runs, under the
   run's caps (`MAX_DEPENDENCY_LOOKUPS` a started day of its window, `MAX_LOOKUPS_PER_RELEASE`
@@ -47,7 +48,7 @@ from typing import Final, Literal
 
 import httpx
 
-from kitsunox.core.models import Candidate, PackageBatch, Window
+from kitsunox.core.models import Candidate, Finding, PackageBatch, Severity, Window
 from kitsunox.core.rules import RuleContext, rules_fingerprint
 from kitsunox.core.run import TRIAGE_SNAPSHOT, DataDir, RunManifest
 from kitsunox.core.watchlist import Watchlist
@@ -61,6 +62,7 @@ from kitsunox.ecosystems.npm.packument import (
 from kitsunox.ecosystems.npm.registry import REGISTRY_URL, NpmEcosystem, packument_key
 from kitsunox.ecosystems.npm.rules.correlate import (
     INTEL_RULES,
+    KnownMalwarePrevious,
     foreign_added_dependencies,
     undeclared_lookups,
 )
@@ -104,6 +106,10 @@ MAX_LOOKUPS_PER_RELEASE: Final = 40
 # Packuments fetched and parsed at once by the dependency lookups (the rest wait): eight
 # workers parsing large ones at the same time took Stage 4 to 7 GB at its start on 2026-10-30.
 PACKUMENTS_IN_MEMORY: Final = 3
+# Packages one run counts `npm.known-malware.previous` for (decision 0049). The live ledgers of
+# 2026-12-17..27 have about one a day. The limit is for the days after a mass compromise: OSV
+# published 910 version-specific records on 2026-08-05 alone, and each package has a repair.
+MAX_KNOWN_PREVIOUS: Final = 5
 # Which names a `NpmDependencyLookup` plans: Stage 1's (`declared`: the dependencies releases
 # add), Stage 4's (`undeclared`: the packages Stage 3 found loaded without being declared,
 # claimed after every declared name, as one plan), or both (`all`, one stage doing both).
@@ -136,12 +142,15 @@ def intel(
             network = _retry_transient(
                 pool, deps, lambda r: r.transient, deps, names, records, retry_passes
             )
-    out = [with_intel(candidate, ctx, rules) for candidate in candidates]
+    out, known_previous = limit_known_previous(
+        [with_intel(candidate, ctx, rules) for candidate in candidates]
+    )
     info: dict[str, object] = {
         "as_of": ctx.as_of.isoformat(),
         "known_bad": ctx.known_bad.id if ctx.known_bad else None,
         "watchlist": ctx.watchlist.id if ctx.watchlist else None,
         "rules": rules_fingerprint(rules),
+        "known_previous": known_previous,
     }
     if deps is not None:
         stats = dict(deps.stats())
@@ -170,6 +179,54 @@ def with_intel(
         if found:
             candidate = candidate.model_copy(update={"findings": candidate.findings + found})
     return candidate
+
+
+def limit_known_previous(
+    candidates: Sequence[Candidate], limit: int = MAX_KNOWN_PREVIOUS
+) -> tuple[list[Candidate], dict[str, object]]:
+    """`npm.known-malware.previous` counted once per package, for its first release in run order
+    that has it, and for at most `limit` packages: the finding of any other release becomes an
+    INFO note that says so. Returns the candidates and what `triage.json` records
+    (`known_previous`): the limit, how many releases are counted, how many repeat a package, and
+    the releases over the limit by name. (The evaluation harnesses, which take one version at a
+    time, don't limit.)"""
+    counted: set[str] = set()
+    repeated = 0
+    over: list[str] = []
+    out: list[Candidate] = []
+    for candidate in candidates:
+        ref = candidate.change.new.ref
+        if any(
+            f.rule_id == KnownMalwarePrevious.id and f.severity is not Severity.INFO
+            for f in candidate.findings
+        ):
+            if ref.name in counted:
+                repeated += 1
+                why = "an earlier release of the package in this run is counted for it"
+            elif len(counted) >= limit:
+                over.append(f"{ref.name}@{ref.version}")
+                why = f"this run already counts it for {limit} other packages"
+            else:
+                counted.add(ref.name)
+                why = None
+            if why is not None:
+                candidate = candidate.model_copy(
+                    update={"findings": tuple(_noted(f, why) for f in candidate.findings)}
+                )
+        out.append(candidate)
+    return out, {"limit": limit, "counted": len(counted), "repeated": repeated, "over": over}
+
+
+def _noted(finding: Finding, why: str) -> Finding:
+    if finding.rule_id != KnownMalwarePrevious.id or finding.severity is Severity.INFO:
+        return finding
+    return finding.model_copy(
+        update={
+            "severity": Severity.INFO,
+            "weight": 0.0,
+            "explanation": f"Not counted ({why}): {finding.explanation}",
+        }
+    )
 
 
 @dataclass
