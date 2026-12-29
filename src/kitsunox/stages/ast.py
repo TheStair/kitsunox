@@ -90,6 +90,7 @@ from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.static import ArtifactFiles, Unavailable, partial_base
 from kitsunox.stages.triage import at_least
 from kitsunox.util.formats import program_format, program_roles
+from kitsunox.util.guarded import ProcessDiedError
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.http import FetchMode, HttpFetcher, Snapshot
 from kitsunox.util.sqlite_cache import SqliteCache
@@ -946,7 +947,7 @@ def _answer(answers: Path, name: str) -> tuple[PackageBatch, list[Any]]:
     return batch, records
 
 
-class WorkerDiedError(RuntimeError):
+class WorkerDiedError(ProcessDiedError):
     """A Stage 3 worker process ended without answering (killed by a signal or the OOM killer,
     or it could not start). The stage fails as a whole and writes nothing, as when the tick's
     own process is killed: the run resumes from Stage 3 on a later tick. Neither a

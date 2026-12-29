@@ -358,6 +358,7 @@ def run_correlate_stage(
         mode=FetchMode.RECORD,
         immutable_index=data.immutable_index,
         client=client,
+        progress=progress,
     )
     earlier = run_dir / TRIAGE_SNAPSHOT
     ctx = CorrelationContext(
@@ -399,10 +400,14 @@ def run_correlate_stage(
     return candidates
 
 
-# Stage 4 is ended after this long without finishing one lookup, comparison or version on any
-# of its threads. The slowest single one is an archive's download with its retries, a few
-# minutes; a whole Stage 4 takes 5 to 12 (decision 0047).
+# Stage 4 is ended after this long without finishing one lookup, comparison or version, or
+# receiving any of a download, on any of its threads. The longest silence expected is one
+# extraction, or a request's retries: a few minutes (decision 0047).
 STALL_LIMIT: Final = 30 * 60.0
+# And after this long in all: throttled, or fed by a trickling download, it can go on making some
+# progress without end. It takes 5 to 12 minutes for up to 16,000 changes; the largest slice a
+# tick ingests is about 45,000.
+STAGE4_DEADLINE: Final = 4 * 3600.0
 
 
 @dataclass(frozen=True)
@@ -439,12 +444,12 @@ def run_correlate_guarded(
 ) -> CandidateFile:
     """`run_correlate_stage` in a process of its own (decision 0047): it starts without what
     Stages 1-3 left in this one, gives all its memory back when it ends, and is ended with a
-    `StepStoppedError` if it makes no progress for `STALL_LIMIT` or dies. The output is the
-    same; an ended Stage 4 leaves no partial one."""
+    `StepStoppedError` if it makes no progress for `STALL_LIMIT`, takes `STAGE4_DEADLINE`, or
+    dies. The output is the same; an ended Stage 4 leaves no partial one."""
     step = CorrelateStep(data.root, run_id, github_token, funnel, dict(timings or {}))
     output = data.run_dir(run_id) / "correlate.jsonl"
     try:
-        run_guarded(step, limit=STALL_LIMIT, what="Stage 4")
+        run_guarded(step, limit=STALL_LIMIT, deadline=STAGE4_DEADLINE, what="Stage 4")
     except BaseException:
         output_temp(output).unlink(missing_ok=True)  # a killed process can't
         raise

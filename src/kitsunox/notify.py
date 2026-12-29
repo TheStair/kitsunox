@@ -133,9 +133,14 @@ class Tick:
     # Steps ended for making no progress, or whose process died ("<exception type> in <step>",
     # decision 0047): the tick went on, but it is recorded and alerted like a crash.
     stopped: tuple[str, ...] = ()
+    given_up: tuple[str, ...] = ()  # runs whose Stage 4 was stopped too often (0047)
 
 
 TICKS_FILE: Final = "ticks.jsonl"  # in data/state/
+# When the last tick started, written as it starts. A tick killed from outside (the unit's
+# timeout, the memory cap, a reboot) records nothing, and the next one finds this (`killed_tick`).
+TICK_STARTED: Final = "tick-started.json"
+KILLED: Final = "killed, or the machine went down"
 NOTIFY_STATE: Final = "notify.json"
 MAX_TICK_LINES: Final = 24 * 14  # two weeks of hourly ticks
 # A tick that never recorded anything (the machine down, the unit failing before `collect`
@@ -195,7 +200,7 @@ def tick_record(
         transient_skipped=manifest.transient_skipped if manifest else 0,
         reports=tuple(r.run_id for r in tick.reports),
         failed=tick.failed,
-        crashed="; ".join(tick.stopped) or None,
+        crashed="; ".join([*tick.stopped, *(f"{r} given up" for r in tick.given_up)]) or None,
         disk_free_gb=_gb(tick.disk_free),
         disk_lowest_gb=_gb(tick.disk_lowest),
         disk_low=tick.disk_low,
@@ -245,6 +250,23 @@ def read_ticks(state_dir: Path) -> list[TickRecord]:
         except ValidationError:
             continue
     return records
+
+
+def mark_started(state_dir: Path, started: datetime, interval_minutes: int) -> None:
+    marker = TickRecord(started=started, minutes=0, interval_minutes=interval_minutes)
+    atomic_write(state_dir / TICK_STARTED, marker.model_dump_json().encode() + b"\n")
+
+
+def killed_tick(state_dir: Path) -> TickRecord | None:
+    """The record of the last tick started, if it never wrote its own: it was killed. Its end is
+    unknown, so it counts from its start as time without a tick (`missed_ticks`)."""
+    try:
+        marker = TickRecord.model_validate_json((state_dir / TICK_STARTED).read_bytes())
+    except OSError, ValueError:
+        return None
+    if any(t.started >= marker.started for t in read_ticks(state_dir)):
+        return None
+    return marker.model_copy(update={"crashed": KILLED})
 
 
 def missed_ticks(
@@ -467,7 +489,10 @@ def render_tick(tick: Tick, *, started: datetime, elapsed: timedelta) -> Message
         description = f"Run `{manifest.run_id}`: {manifest.change_count:,} versions{chain}{network}"
         colour = RED if chain else AMBER if network or tick.failed else GREEN
         if current is None:
-            description += "\n⚠️ No report this tick (a stage failed, see the log)."
+            description += (
+                "\n⚠️ No report this tick (a stage failed or was left to the next tick, see the "
+                "log)."
+            )
             colour = RED
         else:
             found = reported([current])
@@ -525,12 +550,35 @@ def render_crash(exc: BaseException, where: str, *, started: datetime) -> Messag
 
 
 def render_stopped(tick: Tick, *, started: datetime) -> Message:
-    """A tick that had to end a step (`Tick.stopped`). Posted like a crash."""
+    """A tick that had to end a step (`Tick.stopped`). Posted like a crash, and always when it
+    gave a run up: those versions are lost, and only this says so."""
+    lost = ", ".join(f"`{escape(run_id)}`" for run_id in tick.given_up)
+    after = (
+        f"**{lost} is given up**: its Stage 4 was stopped too many times, so its versions have "
+        "no report and no tick will finish it."
+        if lost
+        else "The run is tried again on the next ticks (a stopped Stage 4 three times in all)."
+    )
     return [
         _embed(
             f"🛑 Kitsunox stage stopped · {started:%Y-%m-%d %H:%M} UTC",
             f"{_lines([escape(step, 200) for step in tick.stopped])}\nThe rest of the tick ran. "
-            "The run is tried again on the next tick, a few times at most.",
+            f"{after}",
+            RED,
+            [],
+            footer=LOG_HINT,
+        )
+    ]
+
+
+def render_killed(record: TickRecord) -> Message:
+    """The tick before this one never recorded itself (`killed_tick`). Posted like a crash."""
+    return [
+        _embed(
+            f"🛑 Kitsunox tick killed · {record.started:%Y-%m-%d %H:%M} UTC",
+            "It started then and never finished: it was killed (the unit's time limit, the "
+            "memory cap, or by hand) or the machine went down. Its unfinished runs under 48 hours "
+            "old are resumed now.",
             RED,
             [],
             footer=LOG_HINT,

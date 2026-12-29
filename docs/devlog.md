@@ -17,10 +17,19 @@ No tick ran in between and no alert went out. Decision
 - **Stage 4 gets its own process in a tick, with a stall guard:** 30 minutes without progress
   ends it as `StalledError`. Three attempts, then the run is given up. A thread watching from
   inside was rejected: Python can't stop a stuck thread.
-- **`TimeoutStartSec=24h` in the unit** for the other stages. `RuntimeMaxSec`, which decision
+- **`TimeoutStartSec=36h` in the unit** for the other stages (24 h at first: a catch-up tick
+  could need 23). `RuntimeMaxSec`, which decision
   0041 discussed, does nothing for a oneshot unit (tried on a throwaway one).
 
+- **After a review:** `OOMPolicy=continue`, a 4-hour deadline for Stage 4, downloads count as
+  progress, Stage 4 waits for a fresh tick if this one kept over 3.5 GiB, and a killed tick is
+  reported by the next one (points 8 to 13 of the decision).
+
 ### Challenges
+- **The guard's own promise was wrong for a memory kill.** systemd's default `OOMPolicy=stop` ends
+  the whole unit when one of its processes is killed for memory, so the handler never ran. The
+  tests killed the process by hand, outside a unit, and couldn't show it.
+  - **Resolution:** `OOMPolicy=continue`, tried with the real command in throwaway units.
 - **The kernel never ended it.** Memory sat between `MemoryHigh` (11 GB) and `MemoryMax` (13 GB)
   with no swap, where the kernel only throttles: 92% full memory stall, one archive stored in 47
   hours.
@@ -45,6 +54,7 @@ No tick ran in between and no alert went out. Decision
 - Run `20261227T043947Z-npm` was 49 hours old at the next tick, past the 48-hour catch-up limit,
   so it needs `kitsunox correlate` and `kitsunox report` by hand, soon: packuments are kept for 3
   days.
+- No webhook seems to be set on the VM, so alerts reach only the journal (which now says so).
 - Runs past that limit are still skipped without a log line, and nothing off the VM notices a
   tick that never ends.
 

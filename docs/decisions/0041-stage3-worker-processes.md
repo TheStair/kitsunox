@@ -101,7 +101,8 @@ is the same whoever computes it) and already shared by processes (SQLite in WAL 
   killer, a setup that fails) is `WorkerDiedError`: the stage fails as a whole and writes
   nothing, as when the tick's own process is killed, and the run resumes from Stage 3 on the
   next tick. Under the system service an out-of-memory kill stops the whole unit anyway
-  (`OOMPolicy=stop`), exactly as today.
+  (`OOMPolicy=stop`), exactly as today. (Since [0047](0047-stage4-memory-and-stall-guard.md)
+  the unit has `OOMPolicy=continue`: the stage fails, is alerted, and the tick goes on.)
 - **Only with the default client.** A client can't be handed to another process. `record_ast`
   keeps a given one (a test's mock, `rescore --offline`'s refusing client) in its threads,
   whatever N says; the live tick passes none. A link sink that can't collect (no `taken`/

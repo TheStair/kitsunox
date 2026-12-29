@@ -126,12 +126,15 @@ from kitsunox.notify import (
     crash_due,
     crash_record,
     disk_alert_due,
+    killed_tick,
     load_state,
+    mark_started,
     post_update,
     read_ticks,
     render_crash,
     render_daily,
     render_disk,
+    render_killed,
     render_stopped,
     render_tick,
     render_unmounted,
@@ -1311,6 +1314,10 @@ def collect_cmd(
         with data.lock():
             log("collect: start")
             started = datetime.now(UTC)
+            killed = _record_killed(data, log)
+            if killed is not None:
+                _post_crash(data, webhook, render_killed(killed), log)
+            _mark_started(data, started, interval_minutes, log)
             try:
                 tick = collect(
                     data,
@@ -1340,7 +1347,13 @@ def collect_cmd(
             if notify_each_tick:
                 post_update(webhook, render_tick(tick, started=started, elapsed=elapsed), log)
             if tick.stopped:
-                _post_crash(data, webhook, render_stopped(tick, started=started), log)
+                _post_crash(
+                    data,
+                    webhook,
+                    render_stopped(tick, started=started),
+                    log,
+                    always=bool(tick.given_up),
+                )
             if tick.disk_low:
                 _post_disk(data, webhook, render_disk(tick, started=started), log)
             _post_daily(data, webhook, log)
@@ -1372,9 +1385,12 @@ def _unmounted(
     if any(root.is_relative_to(m.resolve()) for m in missing):
         if webhook is not None:
             post_update(webhook, message, log)
+        else:
+            _not_posted(message, log)
         return
     try:
         with data.lock():
+            _record_killed(data, log)  # before a newer record hides it; the alert is the disk's
             _record_tick(
                 data,
                 TickRecord(
@@ -1397,13 +1413,47 @@ def _record_tick(data: DataDir, record: TickRecord, log: Callable[[str], None]) 
         log(f"notify: tick log not written ({type(exc).__name__})")
 
 
-def _post_crash(
-    data: DataDir, webhook: str | None, content: Message, log: Callable[[str], None]
+def _mark_started(
+    data: DataDir, started: datetime, interval_minutes: int, log: Callable[[str], None]
 ) -> None:
-    """A crash, at most once a day (`notify.CRASH_EVERY`): a crash loop posts once."""
+    try:
+        mark_started(data.root / "state", started, interval_minutes)
+    except OSError as exc:  # as `_record_tick`
+        log(f"notify: tick start not written ({type(exc).__name__})")
+
+
+def _record_killed(data: DataDir, log: Callable[[str], None]) -> TickRecord | None:
+    """Record the tick before this one, if it was killed: it couldn't itself (decision 0047)."""
+    record = killed_tick(data.root / "state")
+    if record is not None:
+        log(f"collect: the tick started {record.started:%Y-%m-%dT%H:%M:%SZ} never finished: killed")
+        _record_tick(data, record, log)
+    return record
+
+
+def _not_posted(content: Message, log: Callable[[str], None]) -> None:
+    """An alert with nowhere to go says so: without this line nobody would know it was due."""
+    title = content[0]["title"]
+    log(f"notify: alert NOT POSTED, no webhook ({WEBHOOK_ENV}): {title}")
+
+
+def _post_crash(
+    data: DataDir,
+    webhook: str | None,
+    content: Message,
+    log: Callable[[str], None],
+    *,
+    always: bool = False,
+) -> None:
+    """A crash, at most once a day (`notify.CRASH_EVERY`): a crash loop posts once. `always`:
+    whatever was posted before."""
     state_dir = data.root / "state"
     state, now = load_state(state_dir), datetime.now(UTC)
-    if webhook is None or not crash_due(state, now):
+    if webhook is None:
+        _not_posted(content, log)
+        return
+    if not always and not crash_due(state, now):
+        log("notify: alert not posted, one was in the last 24 hours")
         return
     if post_update(webhook, content, log):
         try:
@@ -1418,7 +1468,10 @@ def _post_disk(
     """Low disk space, at once but at most every `notify.DISK_ALERT_EVERY`."""
     state_dir = data.root / "state"
     state, now = load_state(state_dir), datetime.now(UTC)
-    if webhook is None or not disk_alert_due(state, now):
+    if webhook is None:
+        _not_posted(content, log)
+        return
+    if not disk_alert_due(state, now):
         return
     if post_update(webhook, content, log):
         try:

@@ -104,8 +104,9 @@ Since [decision 0047](../decisions/0047-stage4-memory-and-stall-guard.md) `colle
 in a separate process (`run_correlate_guarded`, `util/guarded.py`). The output is the same.
 
 - **Progress:** `correlate_run` calls `progress` whenever a lookup, a comparison or a version is
-  done. After 30 minutes without any (`STALL_LIMIT`), the process and its workers are killed and
-  the stage fails with `StalledError`. If the process or a comparison worker dies, the error is
+  done, and the fetcher does for each piece of a download it receives. After 30 minutes without any (`STALL_LIMIT`), the process and its workers are killed and
+  the stage fails with `StalledError`; after 4 hours in all (`STAGE4_DEADLINE`), with
+  `OverrunError`. If the process or a comparison worker dies, the error is
   `ProcessDiedError`.
 - **After that:** no partial output is left, the tick carries on, and it is recorded, alerted and
   exits 1 like a crash. The next tick tries the run's Stage 4 again.
@@ -113,7 +114,8 @@ in a separate process (`run_correlate_guarded`, `util/guarded.py`). The output i
   each one, so a kill of the whole tick counts too. Then the run is given up
   (`stages-given-up.json`), an operational loss. Network and disk errors don't count.
 - **In the journal:** `memory: X resident before Stage 4, Y once released` is the tick's own
-  process, before Stage 4 starts.
+  process, before Stage 4 starts. If Y is over 3.5 GiB (`STAGE4_ROOM`), a run whose Stages 1-3
+  ran in this tick has its Stage 4 left to the next one, which starts with it.
 
 `kitsunox correlate`, `run` and `rescore` run Stage 4 in their own process, without the guard.
 

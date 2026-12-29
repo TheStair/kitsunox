@@ -97,6 +97,9 @@ INTERMEDIATE_OUTPUTS: Final = ("triage.jsonl", "batches.jsonl", "static.jsonl", 
 # What the atomic writers (`util/files`) name their temp files with; a pruned run loses any a
 # killed write left behind.
 TEMP_SUFFIX: Final = ".tmp"
+# How old a temp file in the blob store or the immutable index is before it is taken for a killed
+# write's: a write takes seconds.
+TEMP_KEPT: Final = timedelta(days=1)
 HOLD_FILE: Final = Path("eval") / "live" / "hold.json"  # under the data directory
 HOLD_DAYS: Final = 30
 # Reported and sampled pins. The owner approved ~10 GB for the hold (decision 0019).
@@ -746,9 +749,25 @@ def _collect_garbage(
     now_us = _micros(now)
     alive: set[str] = set()
     doomed: list[tuple[Path, int, str]] = []
+
+    def leftover(path: Path) -> None:
+        """Delete the temp file of a killed `atomic_write` (a Stage 4 that was ended, decision
+        0047): no digest names it. Not a recent one, in case something writes without the lock."""
+        if not path.name.endswith(TEMP_SUFFIX):
+            return
+        try:
+            found = path.stat()
+        except FileNotFoundError:
+            return
+        if found.st_mtime < (now - TEMP_KEPT).timestamp():
+            doomed.append((path, found.st_size, UNREFERENCED))
+
     kept: dict[str, list[int]] = {}
     blob_root = data.root / "blobs"
-    for path in blob_root.glob("??/*.zst") if blob_root.exists() else ():
+    for path in blob_root.glob("??/*") if blob_root.exists() else ():
+        if path.suffix != ".zst":
+            leftover(path)
+            continue
         sha = path.name.removesuffix(".zst")
         size = path.stat().st_size
         best = deadlines.get(sha, -1)
@@ -775,7 +794,10 @@ def _collect_garbage(
         # Index entries go first: a crash then leaves an orphan blob (collected next time),
         # never an index entry pointing at a deleted blob. An entry whose blob is already
         # gone goes too: it can only be a miss.
-        for path in data.immutable_index.rglob("*.json"):
+        for path in data.immutable_index.glob("??/*"):
+            if path.suffix != ".json":
+                leftover(path)
+                continue
             try:
                 indexed = SnapshotEntry.model_validate_json(path.read_bytes()).sha256
             except ValueError:

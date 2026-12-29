@@ -38,6 +38,7 @@ from kitsunox.stages.ast import (
 from kitsunox.stages.code import CODE_RULES
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.util.disk import DiskSpaceError
+from kitsunox.util.guarded import StepStoppedError
 from kitsunox.util.http import FetchError, TransientFetchError
 from stage3_workers import DiesAnswering, GainedNetwork, ListSink, TreesWorker
 
@@ -154,6 +155,8 @@ def test_a_killed_worker_fails_the_stage_and_nothing_is_written(tmp_path: Path) 
         ast_run_in_processes(root, TreesWorker(trees=trees, fail={"p3": "kill"}), 2)
     assert not (root / "ast.jsonl").exists()
     assert not isinstance(raised.value, FetchError | DiskSpaceError)
+    # Alerted like a crash (decision 0047): the unit no longer stops when a worker is killed.
+    assert isinstance(raised.value, StepStoppedError)
 
 
 def test_a_worker_killed_while_answering_fails_the_stage(tmp_path: Path) -> None:

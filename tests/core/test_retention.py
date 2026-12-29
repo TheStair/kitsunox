@@ -1,5 +1,6 @@
 """Retention: prune old runs, pin packuments of labeled packages, collect unreferenced blobs."""
 
+import os
 import sqlite3
 from compression import zstd
 from contextlib import closing
@@ -244,6 +245,34 @@ def test_stage4_fetches_are_kept_with_the_run_and_damaged_index_entries_go(
     assert snapshot.entries
     assert all(data.blobs.get(e.sha256) for e in snapshot.entries.values())
     assert not damaged.exists()
+
+
+def test_temp_files_of_killed_writes_go_after_a_day(tmp_path: Path, registry: Router) -> None:
+    """A Stage 4 ended while it stored an archive leaves the write's temp file (decision
+    0047), in the blob store or the immutable index."""
+    data = DataDir(tmp_path)
+    run(data, registry)
+    prune_at(data, 0.1, set())
+    blobs = blob_count(data)
+    written = {
+        name: data.root / name
+        for name in (
+            f"blobs/6d/.{'6d' * 32}.zst.86.12.tmp",
+            f"blobs/6e/.{'6e' * 32}.zst.87.13.tmp",
+            f"http-immutable/6d/.{'6d' * 32}.json.86.12.tmp",
+        )
+    }
+    assert data.immutable_index == data.root / "http-immutable"
+    now = AS_OF + timedelta(days=0.1)
+    for name, path in written.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 1000)
+        age = timedelta(hours=1 if "6e" in name else 25)  # one may still be being written
+        os.utime(path, ((now - age).timestamp(),) * 2)
+    report = prune_at(data, 0.1, set())
+    assert [p.exists() for p in written.values()] == [False, True, False]
+    assert report.freed["unreferenced"].blobs == 2 and report.freed["unreferenced"].bytes == 2000
+    assert blob_count(data) == blobs
 
 
 def test_repository_archives_can_go_before_the_run(tmp_path: Path, registry: Router) -> None:

@@ -251,7 +251,10 @@ class HttpFetcher:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         monotonic: Callable[[], float] = time.monotonic,
+        progress: Callable[[], None] | None = None,
     ) -> None:
+        """`progress` is called (from any thread) for each piece of a body received: a slow
+        download is not a stalled one (`util/guarded.py`)."""
         self.store = store
         self.snapshot = snapshot
         self.mode = mode
@@ -261,6 +264,7 @@ class HttpFetcher:
         self._sleep = sleep
         self._clock = clock
         self._monotonic = monotonic
+        self._progress = progress
         self._lock = threading.Lock()
         self._pace_lock = threading.Lock()
         self._min_interval: dict[str, float] = {}
@@ -384,7 +388,7 @@ class HttpFetcher:
         def read(resp: httpx.Response) -> tuple[bytes, str | None]:
             if not 200 <= resp.status_code < 300:
                 return self._read_limited(resp), resp.headers.get("content-type")
-            return derive(_limited(resp, max_bytes)), content_type
+            return derive(self._limited(resp, max_bytes)), content_type
 
         response = self._fetch_with_retry(url, None, read)
         sha = self.store.put(response.body)
@@ -449,14 +453,17 @@ class HttpFetcher:
         )
 
     def _read_limited(self, resp: httpx.Response) -> bytes:
-        chunks: list[bytes] = []
+        return b"".join(self._limited(resp, self.max_bytes))
+
+    def _limited(self, resp: httpx.Response, max_bytes: int) -> Iterator[bytes]:
         total = 0
         for chunk in resp.iter_bytes():
             total += len(chunk)
-            if total > self.max_bytes:
-                raise FetchError(f"response from {resp.url} exceeds {self.max_bytes} bytes")
-            chunks.append(chunk)
-        return b"".join(chunks)
+            if total > max_bytes:
+                raise FetchError(f"response from {resp.url} exceeds {max_bytes} bytes")
+            if self._progress is not None:
+                self._progress()
+            yield chunk
 
     def _immutable_path(self, key: str) -> Path | None:
         if self.immutable_index is None:
@@ -498,15 +505,6 @@ def derived_key(url: str, variant: str) -> str:
     """The request key of a derived response (`HttpFetcher.get_derived`): never the plain
     `request_key` of the URL, so nothing that looks up the original response finds it."""
     return f"{request_key(url, None)} {variant}"
-
-
-def _limited(resp: httpx.Response, max_bytes: int) -> Iterator[bytes]:
-    total = 0
-    for chunk in resp.iter_bytes():
-        total += len(chunk)
-        if total > max_bytes:
-            raise FetchError(f"response from {resp.url} exceeds {max_bytes} bytes")
-        yield chunk
 
 
 def request_key(url: str, headers: Mapping[str, str] | None) -> str:

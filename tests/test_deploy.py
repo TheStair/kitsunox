@@ -31,7 +31,8 @@ def test_service_is_isolated_as_the_brief_says(tmp_path: Path) -> None:
     service = unit_lines((tmp_path / "kitsunox-collect.service").read_text())
     for line in (
         "Type=oneshot",
-        "TimeoutStartSec=24h",  # a oneshot unit's default is none (decision 0047)
+        "TimeoutStartSec=36h",  # a oneshot unit's default is none (decision 0047)
+        "OOMPolicy=continue",  # the default ends the whole tick with a killed worker
         "User=kitsunox",
         "Group=kitsunox",
         "UMask=0002",

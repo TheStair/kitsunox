@@ -17,7 +17,7 @@ from kitsunox.core import run as run_module
 from kitsunox.core.retention import DEFAULT_RETENTION, RetentionPolicy
 from kitsunox.core.run import DataDir, IngestRequest, PopularityMode, record_ingest
 from kitsunox.ecosystems.npm.registry import FEED_PAGE_LIMIT, REPLICATE_URL, NpmEcosystem
-from kitsunox.notify import Message, Tick, TickRecord, append_tick, read_ticks
+from kitsunox.notify import Message, Tick, TickRecord, append_tick, mark_started, read_ticks
 from kitsunox.stages.review import run_correlate_stage
 from kitsunox.util.disk import GIB, DiskSpaceError
 
@@ -526,6 +526,61 @@ def test_collect_alerts_a_stopped_stage_like_a_crash(
     assert read_ticks(tmp_path / "state")[-1].crashed == stopped[0]
     result = runner.invoke(app, args)
     assert result.exit_code == 1 and len(posted) == 1  # a crash's limit: once a day
+    assert "notify: alert not posted, one was in the last 24 hours" in result.output
+    given_up = Tick(manifest=None, stopped=stopped, given_up=("r1",))
+    monkeypatch.setattr(cli, "collect", lambda data, **_: given_up)
+    result = runner.invoke(app, args)
+    assert len(posted) == 2 and "given up" in posted[1]  # said whatever was posted before
+    assert "r1 given up" in str(read_ticks(tmp_path / "state")[-1].crashed)
+
+
+def test_an_alert_with_nowhere_to_go_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)  # no .env
+    monkeypatch.delenv("KITSUNOX_DISCORD_WEBHOOK", raising=False)
+    tick = Tick(manifest=None, stopped=("StalledError in stages",), disk_low=True)
+    monkeypatch.setattr(cli, "collect", lambda data, **_: tick)
+    result = runner.invoke(app, ["collect", "--data-dir", str(tmp_path)])
+    warning = "notify: alert NOT POSTED, no webhook (KITSUNOX_DISCORD_WEBHOOK): "
+    lines = [line for line in result.output.splitlines() if warning in line]
+    assert len(lines) == 2, result.output  # the stopped stage's and the disk's
+    assert "stage stopped" in lines[0] and "disk low" in lines[1]
+
+
+def test_a_tick_that_was_killed_is_reported_by_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The unit's timeout, an out-of-memory kill or a reboot: the killed tick runs no handler
+    (decision 0047)."""
+    posted: list[str] = []
+
+    def post(url: str | None, message: Message, log: object) -> bool:
+        posted.append(str(message))
+        return True
+
+    monkeypatch.setattr(cli, "post_update", post)
+    monkeypatch.setenv("KITSUNOX_DISCORD_WEBHOOK", "https://discord.com/api/webhooks/1/x")
+    args = ["collect", "--data-dir", str(tmp_path)]
+    state = tmp_path / "state"
+
+    def killed(data: DataDir, **_: object) -> Tick:
+        raise SystemExit(143)  # what no `except Exception` sees, as a signal
+
+    monkeypatch.setattr(cli, "collect", killed)
+    runner.invoke(app, args)
+    assert read_ticks(state) == [] and posted == []
+
+    monkeypatch.setattr(cli, "collect", lambda data, **_: Tick(manifest=None))
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output  # this tick is fine
+    dead, now = read_ticks(state)
+    assert dead.started < now.started and dead.minutes == 0
+    assert dead.crashed is not None and "killed" in dead.crashed and now.crashed is None
+    (content,) = posted
+    assert f"{dead.started:%Y-%m-%d %H:%M}" in content and "killed" in content
+    runner.invoke(app, args)
+    assert len(read_ticks(state)) == 3 and len(posted) == 1  # once
 
 
 def test_run_does_the_whole_pipeline(
@@ -694,3 +749,17 @@ def test_collect_posts_a_low_disk_alert_at_once_and_then_every_six_hours(
     assert len(posted) == 1  # within six hours: not again
     (record, _) = read_ticks(tmp_path / "state")
     assert record.disk_low and record.disk_lowest_gb == 9.0
+
+
+def test_a_killed_tick_is_recorded_by_one_that_finds_its_disk_missing(tmp_path: Path) -> None:
+    """A reboot kills a tick and the NVMe doesn't come back: the disk's record is newer, and
+    would hide the killed tick from every later one."""
+    started = datetime.now(UTC) - timedelta(hours=2)
+    data = tmp_path / "data"
+    mark_started(data / "state", started, 60)
+    args = ["collect", "--data-dir", str(data), "--no-notify"]
+    result = runner.invoke(app, [*args, "--require-mount", str(tmp_path / "nvme")])
+    assert result.exit_code == 1
+    dead, disk = read_ticks(data / "state")
+    assert dead.started == started and "killed" in str(dead.crashed)
+    assert "not mounted" in str(disk.crashed)

@@ -109,8 +109,9 @@ with failed steps, offline), runs and versions, what was reported as review item
 releases (M1) with the items by severity (a version two overlapping runs reported counts once;
 step 4 W16, [decision 0036](../decisions/0036-review-item-unit.md)), the top items, chain gaps
 and network skips. Each tick appends a line to `data/state/ticks.jsonl` for it;
-`data/state/notify.json` remembers the last day posted. A crash is posted right away, at most
-once a day. `--notify-each-tick` also posts the old brief update after every tick;
+`data/state/notify.json` remembers the last day posted, and `data/state/tick-started.json` when
+the last tick started, so the next one can report a tick that was killed (decision 0047). A
+crash is posted right away, at most once a day; a run given up always. `--notify-each-tick` also posts the old brief update after every tick;
 `--no-notify` turns posting off. A skipped tick posts nothing. Package names are escaped and
 mentions disabled, and the URL is never logged. See
 [0011](../decisions/0011-run-notifications.md).

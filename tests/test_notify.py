@@ -28,12 +28,15 @@ from kitsunox.notify import (
     embed_chars,
     escape,
     is_webhook,
+    killed_tick,
+    mark_started,
     missed_ticks,
     post_update,
     read_ticks,
     render_crash,
     render_daily,
     render_disk,
+    render_stopped,
     render_tick,
     send,
     summary_due,
@@ -98,7 +101,7 @@ def test_offline_unchained_and_failed_stages_are_said_plainly() -> None:
     text = "\n".join(lines(gap))
     assert "NOT chained" in text
     assert "12 skipped on the network" in text
-    assert "No report this tick (a stage failed" in text
+    assert "No report this tick (a stage failed or was left to the next tick" in text
     uncompared = report(
         manifest().run_id,
         correlation={"repo_network": {"still_failing": 7, "retry_skipped": "outage"}},
@@ -570,3 +573,27 @@ def test_a_shadow_mode_gate_loss_counts_in_items_severity_top_items_and_colour()
     assert r"Top review items: 🔴 **evil\-pkg** · score 14, HIGH" in shown
     flagged = notify._flagged("Flagged that day", reported([current]))
     assert flagged["color"] == notify.SEVERITY_COLOUR[Severity.HIGH]
+
+
+def test_a_stopped_stage_says_whether_it_is_tried_again() -> None:
+    stopped = ("StalledError in stages (catch-up r1 from Stage 4)",)
+    retried = str(render_stopped(Tick(manifest=None, stopped=stopped), started=T0))
+    assert "tried again" in retried and "given up" not in retried
+    lost = Tick(manifest=None, stopped=stopped, given_up=("20261227T043947Z-npm",))
+    text = str(render_stopped(lost, started=T0))
+    assert "given up" in text and "20261227T043947Z" in text and "tried again" not in text
+
+
+def test_a_killed_tick_is_the_one_that_never_recorded(tmp_path: Path) -> None:
+    assert killed_tick(tmp_path) is None  # no tick was ever marked
+    mark_started(tmp_path, T0, 30)
+    dead = killed_tick(tmp_path)
+    assert dead is not None and dead.started == T0 and dead.interval_minutes == 30
+    append_tick(tmp_path, TickRecord(started=T0, minutes=3))
+    assert killed_tick(tmp_path) is None  # it recorded itself
+    mark_started(tmp_path, T0 + timedelta(hours=1), 60)
+    later = TickRecord(started=T0 + timedelta(hours=2), minutes=3)
+    append_tick(tmp_path, later)  # code from before the marker ran since: nothing to say now
+    assert killed_tick(tmp_path) is None
+    (tmp_path / "tick-started.json").write_bytes(b"{")
+    assert killed_tick(tmp_path) is None

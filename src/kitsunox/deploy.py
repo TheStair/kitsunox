@@ -23,7 +23,11 @@ sandbox systemd builds from the unit:
   `kitsunox` group) can read everything and record verdicts in the same data directory;
 - memory is capped below the VM's 16 GB (`MemoryHigh=11G`, `MemoryMax=13G`: the kernel kills a
   runaway tick before the machine runs out), CPU and I/O priority are low;
-- a tick is ended after 24 hours (`TimeoutStartSec=`; `RuntimeMaxSec=` does nothing for a
+- a process killed for memory doesn't take the tick with it (`OOMPolicy=continue`; systemd's
+  default stops the whole unit): if it was Stage 4's process or a worker, that stage fails, and
+  is recorded and alerted, and the tick goes on. If it was the tick itself, the next one says so
+  (`notify.killed_tick`);
+- a tick is ended after 36 hours (`TimeoutStartSec=`; `RuntimeMaxSec=` does nothing for a
   oneshot unit): between the two memory limits the kernel only slows the tick down, without
   end if nothing can be freed, and no other tick starts meanwhile (decision 0047). The next
   one resumes its runs. Stage 4 has its own, much shorter guard (`stages/review.py`);
@@ -40,7 +44,7 @@ sandbox systemd builds from the unit:
   and nothing alerts. The unit only wants and orders itself after each disk's mount unit
   (`Wants=`, `After=`): a tick waits for a mount in progress (and starts one again if the
   disk is back), and runs whether it succeeds or not. Ticks that never ran at all (the
-  machine down, a tick killed at `MemoryMax`) show up in the next tick's daily summary as
+  machine down) show up in the next tick's daily summary as
   missed ticks (`notify.missed_ticks`);
 - it logs to the journal (`journalctl -u kitsunox-collect`; the reviewer reads it as a member of
   `adm` or `systemd-journal`), never to a file the service can write: systemd opens an
@@ -82,9 +86,10 @@ MEMORY_HIGH: Final = "11G"
 MEMORY_MAX: Final = "13G"
 # A oneshot unit has no start timeout by default, and the timer starts no tick while one runs:
 # a tick stuck in any stage would stop collection for good, as one did for 47 hours (decision
-# 0047). The longest tick so far took 3.9 hours; one that resumes runs after an outage takes
-# several times that.
-TICK_TIMEOUT: Final = "24h"
+# 0047). The longest tick so far took 3.9 hours, for 16,000 changes; at that rate one that resumes
+# a 45,000-change slice and ingests another takes about 23. Not 48: a run that old is no longer
+# resumed (`collect.STAGES_CATCH_UP`), so a tick ended then would lose its own.
+TICK_TIMEOUT: Final = "36h"
 
 _SAFE_PATH: Final = re.compile(r"/[A-Za-z0-9._+/-]*")
 _SAFE_ARG: Final = re.compile(r"[A-Za-z0-9._+/=-]+")
@@ -207,6 +212,7 @@ def system_units(service: SystemService) -> dict[str, str]:
             "[Service]\n",
             "Type=oneshot\n",
             f"TimeoutStartSec={TICK_TIMEOUT}\n",
+            "OOMPolicy=continue\n",
             f"User={user}\n",
             f"Group={user}\n",
             "UMask=0002\n",

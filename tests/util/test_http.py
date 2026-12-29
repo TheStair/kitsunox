@@ -396,3 +396,26 @@ def test_own_client_uses_the_given_read_timeout(tmp_path: Path) -> None:
     finally:
         default.close()
         slow.close()
+
+
+def test_progress_is_reported_while_a_body_arrives(tmp_path: Path) -> None:
+    """A slow download is not a stalled one (decision 0047), whole or derived."""
+    chunks = [b"a" * 10, b"b" * 10, b"c" * 10]
+    seen: list[int] = []
+
+    def body() -> Iterator[bytes]:
+        for sent, chunk in enumerate(chunks):
+            assert len(seen) == sent  # each earlier chunk was reported as it came
+            yield chunk
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=body()))
+    )
+    fetcher = make_fetcher(tmp_path, client, progress=lambda: seen.append(1))
+    assert fetcher.get(URL).body == b"".join(chunks)
+    assert len(seen) == len(chunks)
+    seen.clear()
+    derived = fetcher.get_derived(
+        URL, b"".join, variant="v", content_type="text/plain", max_bytes=100
+    )
+    assert derived.body == b"".join(chunks) and len(seen) == len(chunks)

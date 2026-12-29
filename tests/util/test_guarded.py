@@ -12,6 +12,7 @@ import pytest
 from guarded_steps import Step, gone, guard
 from kitsunox.util.disk import DiskSpaceError
 from kitsunox.util.guarded import (
+    OverrunError,
     ProcessDiedError,
     StalledError,
     release_memory,
@@ -40,6 +41,17 @@ def test_a_stalled_step_is_ended_with_its_workers(tmp_path: Path) -> None:
     with pytest.raises(StalledError, match=r"test step: no progress for 0\.1 minutes"):
         run_guarded(Step("hang", pids, reports=1), limit=6.0, what="test step")
     assert len(ids(pids)) == 2 and gone(ids(pids))
+
+
+def test_a_step_that_only_creeps_is_ended_at_its_deadline(tmp_path: Path) -> None:
+    """Throttled, a step can finish something now and then and never end."""
+    pids = tmp_path / "pids"
+    started = time.monotonic()
+    with pytest.raises(OverrunError, match=r"test step: not finished after 0\.002 hours"):
+        run_guarded(
+            Step("finish", pids, reports=400, every=0.1), limit=60.0, deadline=7.2, what="test step"
+        )
+    assert time.monotonic() - started < 30.0 and gone(ids(pids))
 
 
 def test_a_step_that_never_starts_is_ended(tmp_path: Path) -> None:

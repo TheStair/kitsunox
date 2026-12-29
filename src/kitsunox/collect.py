@@ -18,8 +18,9 @@ Each tick, in order:
    its run directory): the disk can't hold it, and retrying it every tick re-fetched and
    pruned ~22 GB an hour and kept every later run's stages waiting (the last slice of the
    4-day catch-up, 2026-11-24). Stage 4 runs in a process of its own; one that stops making
-   progress is ended (`StalledError`), alerted like a crash, and retried on the next tick, and
-   a run whose Stage 4 was ended `MAX_STAGE4_ATTEMPTS` times is given up too (decision 0047).
+   progress or takes hours is ended (`StepStoppedError`), alerted like a crash, and retried on
+   the next tick, and a run whose Stage 4 was ended `MAX_STAGE4_ATTEMPTS` times is given up
+   too (decision 0047).
 5. Prune by data class (`RetentionPolicy`, decision 0023: packuments 3 days, tarballs 30 days
    up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), after the cache
    rows unused for `CACHE_KEEP_DAYS` (`prune_caches`, SQLite, decision 0025; a step of its
@@ -161,6 +162,10 @@ STAGES_CATCH_UP = timedelta(hours=48)
 # run is given up: retried first on every tick, it would keep later runs waiting (0047).
 STAGE4_ATTEMPTS: Final = "stage4-attempts.json"
 MAX_STAGE4_ATTEMPTS: Final = 3
+# The most this process may keep resident for the new run's Stage 4 to start beside it; above it,
+# Stage 4 is left to the next tick, a fresh process that begins with it (0047). Stage 4 can hold
+# about 7.5 GiB at worst, and the unit is throttled from 11.
+STAGE4_ROOM: Final = 7 * GIB // 2
 # In a run directory: its stages hit the blob floor as a catch-up, or its Stage 4 stopped
 # `MAX_STAGE4_ATTEMPTS` times, and won't be resumed. Its
 # versions are an operational loss, like a run left unfinished past STAGES_CATCH_UP.
@@ -172,6 +177,11 @@ LIVE_STATE: Final = "live-eval.json"  # in data/state/: when live-eval last ran
 PIPELINE: Final = pipeline_fingerprints()  # the rule versions this process's stages run
 
 Log = Callable[[str], None]
+
+
+class Stage4PutOffError(Exception):
+    """Not a failure: the run's Stages 1-3 are done, and its Stage 4 is left to the next tick
+    (`STAGE4_ROOM`). The text is the run's log line."""
 
 
 def collect(
@@ -197,6 +207,7 @@ def collect(
 
     failed: list[str] = []
     stopped: list[str] = []
+    given_up: list[str] = []
     reports: list[Report] = []
 
     def best_effort(step: str, action: Callable[[], str]) -> None:
@@ -242,6 +253,7 @@ def collect(
             disk_lowest=min(lowest, free),
             disk_low="disk" in failed,
             stopped=tuple(stopped),
+            given_up=tuple(given_up),
         )
 
     log(f"disk: {gib(lowest)} free")
@@ -282,16 +294,21 @@ def collect(
 
     def stages(run_id: str, start: int = 1) -> Callable[[], str]:
         def action() -> str:
-            summary, report = run_stages(
-                data,
-                run_id,
-                client,
-                start,
-                funnel=funnel,
-                stage3_processes=stage3_processes,
-                guarded=clients is None,
-                log=log,
-            )
+            try:
+                summary, report = run_stages(
+                    data,
+                    run_id,
+                    client,
+                    start,
+                    funnel=funnel,
+                    stage3_processes=stage3_processes,
+                    guarded=clients is None,
+                    # Only the new run waits: a catch-up may be past STAGES_CATCH_UP by then.
+                    stage4_room=STAGE4_ROOM if run_id == manifest.run_id else None,
+                    log=log,
+                )
+            except Stage4PutOffError as exc:
+                return str(exc)
             reports.append(report)
             staged.append(run_id)
             return summary
@@ -311,6 +328,8 @@ def collect(
                 if isinstance(exc, DiskSpaceError) or _stage4_spent(run_dir):
                     _give_up(run_dir, now, exc)
                     exc.args = (f"{exc}; stages given up ({GIVEN_UP})",)  # keeps `where(exc)`
+                    if isinstance(exc, StepStoppedError):
+                        given_up.append(run_id)
                 raise
 
         return bounded
@@ -373,6 +392,7 @@ def run_stages(
     offline: OfflineNetwork | None = None,
     stage3_processes: int = 1,
     guarded: bool = False,
+    stage4_room: int | None = None,
     log: Log | None = None,
 ) -> tuple[str, Report]:
     """Stages 1-4 and the report on one run, from Stage `start` (a catch-up resumes where
@@ -402,7 +422,8 @@ def run_stages(
     (`collect`'s ticks): Stage 4 runs in a process of its own, ended if it stalls
     (`run_correlate_guarded`), and its attempts are counted (`_stage4_attempt`); only with
     the default client and no seed, which can't cross to another process. `log` then gets
-    this process's memory before it."""
+    this process's memory before it, and with more than `stage4_room` bytes of it left Stage 4
+    doesn't start: `Stage4PutOffError`."""
     if guarded and (seeded or offline is not None):
         raise ValueError("a guarded Stage 4 takes no seed and no offline client")
     run_dir = data.run_dir(run_id)
@@ -482,7 +503,13 @@ def run_stages(
         # A `CandidateFile`: Stage 4's versions are read from disk on each pass, never held.
         token = None if offline else env_value(TOKEN_ENV)
         if guarded:
-            _release_memory(log)
+            resident = _release_memory(log)
+            if stage4_room is not None and resident is not None and resident > stage4_room:
+                parts.append(
+                    f"Stage 4 left to the next tick: {gib(resident)} still resident here, more "
+                    f"than {gib(stage4_room)}"
+                )
+                raise Stage4PutOffError("; ".join(parts))
             with _stage4_attempt(run_dir):
                 versions = run_correlate_guarded(
                     data, run_id, github_token=token, funnel=funnel, timings=timings
@@ -553,14 +580,16 @@ def _stage4_attempt(run_dir: pathlib.Path) -> Iterator[None]:
     path.unlink(missing_ok=True)
 
 
-def _release_memory(log: Log | None) -> None:
+def _release_memory(log: Log | None) -> int | None:
     """Before Stage 4: what Stages 1-3 freed goes back to the system, since it counts towards
-    the unit's memory all the same. The log line says what is left (decision 0047)."""
+    the unit's memory all the same. The log line says what is left (decision 0047), and so
+    does the result."""
     before = resident_bytes()
     release_memory()
     after = resident_bytes()
     if log is not None and before is not None and after is not None:
         log(f"memory: {gib(before)} resident before Stage 4, {gib(after)} once released")
+    return after
 
 
 def _capture(

@@ -68,7 +68,13 @@ from kitsunox.stages.static import WILL_RETRY
 from kitsunox.util import disk
 from kitsunox.util.disk import GIB, DiskSpaceError
 from kitsunox.util.guarded import ProcessDiedError
-from kitsunox.util.http import Snapshot, SnapshotEntry, TransientFetchError, request_key
+from kitsunox.util.http import (
+    HttpFetcher,
+    Snapshot,
+    SnapshotEntry,
+    TransientFetchError,
+    request_key,
+)
 from stage4_workers import RaisesStep, Served
 
 
@@ -727,6 +733,7 @@ def test_a_stalled_stage4_is_ended_retried_and_then_given_up(
         (line,) = [line for line in log if line.startswith(step)]
         assert "FAILED (StalledError: Stage 4: no progress for" in line, line
         assert tick.stopped == (f"StalledError in {step}",) and step in tick.failed
+        assert tick.given_up == ((run_dir.name,) if attempt == MAX_STAGE4_ATTEMPTS else ())
         # The tick went on: the run it recorded is finished.
         assert tick.manifest is not None and "stages" not in tick.failed
         assert (data.run_dir(tick.manifest.run_id) / "correlate.jsonl").exists()
@@ -752,6 +759,27 @@ def test_a_stage4_that_ended_the_whole_tick_each_time_is_given_up(
     (line,) = [line for line in log if f"catch-up {run_dir.name}" in line]
     assert "FAILED (StepStoppedError: Stage 4 was ended 3 times; stages given up" in line, line
     assert len(tick.stopped) == 1 and (run_dir / GIVEN_UP).exists()
+    assert tick.given_up == (run_dir.name,)
+
+
+def test_stage4_waits_for_a_fresh_tick_when_the_earlier_stages_kept_too_much_memory(
+    pending: tuple[DataDir, Path], registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its process runs beside the tick's own (decision 0047). Only a run whose Stages 1-3 ran
+    in this tick waits, so it waits once: the next tick starts with it."""
+    data, run_dir = pending
+    monkeypatch.setattr(kitsunox.collect, "resident_bytes", lambda: 5 * GIB)
+    tick, log = next_tick(data, registry, 1)
+    assert (run_dir / "correlate.jsonl").exists()  # a catch-up never waits
+    assert tick.manifest is not None and tick.failed == () and tick.stopped == ()
+    waiting = data.run_dir(tick.manifest.run_id)
+    assert not (waiting / "correlate.jsonl").exists() and _resume_from(waiting) == 4
+    assert not (waiting / STAGE4_ATTEMPTS).exists()  # not an attempt
+    (line,) = [line for line in log if line.startswith("stages: ")]
+    assert "flagged by Stage 3" in line and "Stage 4 left to the next tick" in line
+    tick, log = next_tick(data, registry, 2)
+    assert (waiting / "correlate.jsonl").exists() and tick.failed == ()
+    assert waiting.name in [r.run_id for r in tick.reports]
 
 
 @pytest.mark.parametrize("error", [DiskSpaceError("full"), TransientFetchError("down")])
@@ -801,6 +829,28 @@ def test_a_comparison_worker_that_dies_is_the_stages_own_error(
     monkeypatch.setattr(kitsunox.stages.review, "run_correlate_stage", broken)
     with pytest.raises(ProcessDiedError, match="a comparison worker process died"):
         kitsunox.stages.review.CorrelateStep(tmp_path, "r")(lambda: None)
+
+
+def test_stage4s_downloads_report_progress(
+    pending: tuple[DataDir, Path], registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without it a slow archive that every thread waits for would look like a stall."""
+    data, run_dir = pending
+    given: list[object] = []
+
+    class Fetcher(HttpFetcher):
+        def __init__(self, **options: Any) -> None:
+            given.append(options["progress"])
+            super().__init__(**options)
+
+    def progress() -> None:
+        pass
+
+    monkeypatch.setattr(kitsunox.stages.review, "HttpFetcher", Fetcher)
+    kitsunox.stages.review.run_correlate_stage(
+        data, run_dir.name, client=registry.client(), progress=progress
+    )
+    assert given == [progress]
 
 
 def test_a_guarded_stage4_takes_no_seed(tmp_path: Path) -> None:

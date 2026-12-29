@@ -2,12 +2,12 @@
 
 **Date:** 2026-12-29
 **Status:** Accepted. Not deployed (the code with `update.sh`, the unit's timeout with
-`install.sh`).
+`install.sh`). Points 8 to 13 were added the same day, after a review.
 **Code:** `stages/repo.py` (`RepoMemory`), `util/guarded.py` (`run_guarded`, `StalledError`,
 `ProcessDiedError`, `release_memory`), `stages/review.py` (`run_correlate_guarded`,
 `STALL_LIMIT`), `stages/correlate.py` (`correlate_run(progress=...)`), `collect.py`
 (`STAGE4_ATTEMPTS`, `MAX_STAGE4_ATTEMPTS`), `notify.py` (`Tick.stopped`), `deploy.py`
-(`TICK_TIMEOUT`); tests in `tests/stages/test_repo.py`, `tests/util/test_guarded.py`,
+(`TICK_TIMEOUT`, `OOMPolicy`), `util/http.py`, `core/retention.py`; tests in `tests/stages/test_repo.py`, `tests/util/test_guarded.py`,
 `tests/test_collect.py`, `tests/test_cli.py`, `tests/test_deploy.py` (with
 `tests/stage4_workers.py`).
 
@@ -63,7 +63,7 @@ So the change fixes the leak and also bounds the rest, whichever share each had.
 4. **A stall guard.** Stage 4 reports progress whenever a lookup, a comparison or a version is
    done. After `STALL_LIMIT` (30 minutes) without any, the process and its workers are killed and
    the stage fails with `StalledError`. A process or a comparison worker that dies is
-   `ProcessDiedError`. Nothing partial is left (`correlate.jsonl.tmp` is removed), and the tick
+   `ProcessDiedError`. No partial output is left (`correlate.jsonl.tmp` is removed), and the tick
    carries on with its other runs.
 5. **Alerted like a crash.** The step goes in the tick record's `crashed` field, so the daily
    summaries count it; the crash alert is posted (at most once a day); and `collect` exits 1 at
@@ -72,9 +72,37 @@ So the change fixes the leak and also bounds the rest, whichever share each had.
    each attempt, because a kill of the whole unit runs no handler. After the third one that did
    not end by itself, the run is given up with the existing `stages-given-up.json`: an
    operational loss. Network and disk errors keep their own handling and don't count.
-7. **`TimeoutStartSec=24h` in the unit**, for a stall in any other stage. The longest recorded
-   tick took 3.9 hours, but one that resumes several runs, or a 45,000-change slice, takes
-   longer. `RuntimeMaxSec` would do nothing: systemd ignores it for a oneshot unit.
+7. **`TimeoutStartSec=36h` in the unit**, for a stall in any other stage. The longest recorded
+   tick took 3.9 hours, for 16,000 changes. At the last tick's rate (64 changes a minute), one
+   that resumes a 45,000-change slice and ingests another takes about 23 hours, so the 24 hours
+   first chosen were too close. 48 would be too long: a run that old is no longer resumed, so
+   the ended tick would lose its own. `RuntimeMaxSec` would do nothing: systemd ignores it for a
+   oneshot unit.
+8. **`OOMPolicy=continue` in the unit.** systemd's default, `stop`, ends the whole tick when the
+   kernel kills any of its processes for memory, so point 4 never ran for such a death. A Stage 3
+   worker's death (`WorkerDiedError`) now also counts as a stopped step: before, it stopped the
+   unit.
+9. **Stage 4 has a deadline too:** 4 hours (`STAGE4_DEADLINE`, `OverrunError`). Any finished item
+   restarts the 30 minutes, so a throttled Stage 4 that finishes one now and then would only have
+   ended with the unit. The recorded ones took 4 to 11 minutes for up to 16,000 changes.
+10. **A download that is receiving data is progress** (`HttpFetcher(progress=...)`). All eight
+    threads can wait for one large archive, and ending it would start it again from nothing. A
+    trickling one is ended by the deadline.
+11. **Stage 4 starts only if this process leaves it room.** Its worst case by the code's limits
+    is about 7.5 GiB, beside a tick's process nothing limits. If that still holds more than 3.5 GiB
+    (`STAGE4_ROOM`) after releasing what it can, the new run's Stage 4 is left to the next tick,
+    which starts with it in a fresh process. Only a run whose earlier stages ran in this tick
+    waits, so each waits at most once, and it is neither a failure nor an attempt.
+12. **A tick that was killed is reported by the next one.** Each tick writes
+    `state/tick-started.json` first. If the last tick marked there never recorded itself, the next
+    one records it as crashed and alerts. This covers the unit's timeout, a kill at `MemoryMax`
+    and a reboot. A SIGTERM handler would cover only the first, and not when throttled.
+13. **Alerts say what they must.** The alert for a run given up names it, says its versions are
+    lost, and is posted whatever was posted that day. An alert that is due with no webhook set
+    logs `notify: alert NOT POSTED`, and one held back by the daily limit is logged too.
+
+The prune also deletes temp files over a day old in the blob store and the immutable index: a
+Stage 4 ended while it stored an archive leaves one, as a killed tick always could.
 
 **The findings can't depend on any of this.** Memory, slots and the monotonic clock decide when
 work runs or whether the stage is ended, never what a comparison says. A run ended early has no
@@ -91,7 +119,7 @@ Stage 4 output at all.
 - **Size the pool from the memory left under `MemoryHigh`.** More to reason about, and it reacts
   to memory other things use. Fixed bounds are easier to explain.
 - **Remove `MemoryHigh`.** Then the kernel kills the unit instead of throttling it: the tick ends
-  at once but records nothing. With the guard, a throttled Stage 4 is recorded and the tick goes
+  at once but records nothing itself. With the guard, a throttled Stage 4 is recorded and the tick goes
   on. For Stages 1-3 the choice is less clear; it is left to the owner.
 - **A lower size limit for archives.** It would change the text of findings.
 
@@ -107,6 +135,11 @@ Stage 4 output at all.
 - **The guard** (`tests/util/test_guarded.py`): a step that reports progress outlives the limit;
   a stalled or killed one takes its workers with it; errors keep their type; a step ends if its
   tick is killed.
+- **Memory kills and the timeout, with the real `collect` command** and a stand-in step, in
+  throwaway user units with `MemoryMax=300M`. With `OOMPolicy=continue`, a killed step and a
+  killed worker were each handled, recorded and logged as an alert, and the tick finished. With
+  the default the tick was terminated and recorded nothing, as it was with a 6 s
+  `TimeoutStartSec`; both times the next tick recorded and reported it.
 - **The timeout,** tried on a throwaway user unit: `RuntimeMaxSec=1s` was ignored,
   `TimeoutStartSec=3s` ended it, and its `OnUnitActiveSec=` timer started the next one.
 
@@ -120,7 +153,12 @@ Stage 4 output at all.
 - **Still open:**
   - The three oversized-archive repositories still download up to 256 MB per commit before being
     refused.
-  - Stages 1-3 have only the 24-hour timeout.
+  - **No Discord webhook seems to be set on the VM** (208 finished ticks and no `notify:` line in
+    the journal), so until the owner sets `KITSUNOX_DISCORD_WEBHOOK` in `/etc/kitsunox/env` every
+    alert here is only a journal line, a failed unit and a line in the daily summary.
+  - Stages 1-3 have only the 36-hour timeout.
+  - `STAGE4_ROOM` is set from the code's limits. How much a real tick keeps is not measured yet
+    (the `memory:` line will say); if it is often over, Stage 4 often runs a tick later.
   - A run older than 48 hours with unfinished stages is still skipped without a log line. The
     interrupted run was 49 hours old when the next tick started, so no tick will finish it.
   - Every alert needs a tick that ends. Nothing outside the VM notices one that doesn't.

@@ -5,14 +5,16 @@ process, which can be killed whatever it waits for: a network read, a lock, a br
 pool, or memory the kernel never gives it. What it used goes back to the system when it ends.
 
 The child reports progress over a pipe; the parent sleeps on that pipe. `limit` seconds without
-a report ends the step with `StalledError`; a child that dies without answering is
-`ProcessDiedError`. Any other error the step raises is raised here with its type. The clock is
-the pipe's timeout (monotonic) and decides only whether the step is alive, never a result."""
+a report ends the step with `StalledError`, and `deadline` seconds in all with `OverrunError`; a
+child that dies without answering is `ProcessDiedError`. Any other error the step raises is raised
+here with its type. The clock is monotonic and decides only whether the step is ended, never a
+result."""
 
 from __future__ import annotations
 
 import ctypes
 import gc
+import math
 import multiprocessing
 import os
 import pickle
@@ -44,14 +46,22 @@ class StalledError(StepStoppedError):
     """The step made no progress for its limit, and was ended."""
 
 
+class OverrunError(StepStoppedError):
+    """The step was still making progress at its deadline, and was ended."""
+
+
 class ProcessDiedError(StepStoppedError):
-    """The step's process, or a worker process it needs, died (a signal, the OOM killer)."""
+    """The step's process, or a worker process it needs, died (a signal, or the OOM killer where
+    systemd leaves the rest of the unit running: `OOMPolicy=continue`, `deploy.py`)."""
 
 
-def run_guarded(step: Callable[[Progress], None], *, limit: float, what: str) -> None:
+def run_guarded(
+    step: Callable[[Progress], None], *, limit: float, what: str, deadline: float = math.inf
+) -> None:
     """Run `step(progress)` in a new process and return once it has. `step` must pickle (a
-    module-level function or a dataclass of plain data); its result is what it wrote. However
-    this returns or raises, the step's process and the worker processes it started are gone."""
+    module-level function or a dataclass of plain data); its result is what it wrote. `limit`:
+    the longest it may go without progress; `deadline`: the longest it may take. However this
+    returns or raises, the step's process and the worker processes it started are gone."""
     context = multiprocessing.get_context("spawn")  # nothing of this process's memory
     reports, answer = context.Pipe(duplex=False)
     process = context.Process(target=_child, args=(answer, step), name=what)
@@ -59,8 +69,12 @@ def run_guarded(step: Callable[[Progress], None], *, limit: float, what: str) ->
     try:
         process.start()
         answer.close()  # the child's end only: its death is then the end of the pipe
+        end = time.monotonic() + deadline
         while True:
-            if not reports.poll(limit):
+            left = end - time.monotonic()
+            if left <= 0 or not reports.poll(min(limit, left)):
+                if left <= limit:
+                    raise OverrunError(f"{what}: not finished after {deadline / 3600:.3g} hours")
                 raise StalledError(f"{what}: no progress for {limit / 60:g} minutes, ended")
             try:
                 message = reports.recv()

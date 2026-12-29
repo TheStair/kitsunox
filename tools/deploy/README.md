@@ -37,8 +37,9 @@ never `Requires=`, so a missing disk still reaches `collect`), with `ProtectSyst
 `ProtectHome=yes`, `ReadWritePaths=-/srv/kitsunox/data -/srv/kitsunox/reports
 -/mnt/nvme/kitsunox` (all optional, `-`: a missing one would stop the unit before `collect`
 runs), `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, the kernel
-protections, `MemoryHigh=11G`, `MemoryMax=13G`, `TimeoutStartSec=24h` (a tick still running then
-is ended, and the next one resumes its runs; decision 0047), `Nice=10`, `IOSchedulingClass=idle`, logging to
+protections, `MemoryHigh=11G`, `MemoryMax=13G`, `OOMPolicy=continue` (a worker killed for
+memory fails its stage, not the tick), `TimeoutStartSec=36h` (a tick still running then is ended,
+and the next one resumes its runs; decision 0047), `Nice=10`, `IOSchedulingClass=idle`, logging to
 the journal (`journalctl -u kitsunox-collect`). See it with `systemctl cat
 kitsunox-collect.service`.
 
@@ -50,8 +51,10 @@ kitsunox-collect.service`.
 | `/srv/kitsunox` not mounted | The tick first waits up to 60 s for the SSD's mount (its fstab `x-systemd.device-timeout`), then `collect` runs anyway: it logs `collect: FAILED, not mounted: /srv/kitsunox`, posts an alert every tick if a webhook is set (the data directory is on that disk: nothing can be recorded) and exits 1: the unit is `failed`. Missed ticks show in the summaries once the disk is back. |
 | `/srv/kitsunox/data` (the disk mounted) | `collect` can't create it (the file system is read-only outside the writable paths) and exits 1: the unit is `failed`. |
 | `/srv/kitsunox/reports` | Collection runs; each tick logs `reports repo: FAILED (...)` until the clone is there. |
-| Stage 4 stops making progress for 30 minutes, or its process dies | It is ended (`StalledError`, `ProcessDiedError`), the rest of the tick runs, and the tick is recorded and alerted as a crash and exits 1. The next tick tries that run again, three times in all (decision 0047). |
-| Any tick that never recorded (the above, a tick killed at `MemoryMax` or after 24 hours, the VM down) | The next daily summaries (`latest.md`, the day's file, the Discord summary) name the gap: "no tick for N hours (HH:MM-HH:MM UTC)". |
+| Stage 4 stops making progress for 30 minutes or takes 4 hours, or its process or a Stage 3 or 4 worker dies (killed for memory) | The stage is ended (`StalledError`, `OverrunError`, `ProcessDiedError`, `WorkerDiedError`), the rest of the tick runs, and the tick is recorded and alerted as a crash and exits 1. The next tick tries that run again, Stage 4 three times in all; then the run is given up, and the alert says so (decision 0047). |
+| An alert is due but `KITSUNOX_DISCORD_WEBHOOK` isn't set | The journal says `notify: alert NOT POSTED, no webhook`. |
+| A tick that was killed (the unit's timeout, `MemoryMax`, the VM down) | The next tick logs `never finished: killed`, records it as crashed and alerts. |
+| Any tick that never recorded (the above, a tick killed at `MemoryMax` or after 36 hours, the VM down) | The next daily summaries (`latest.md`, the day's file, the Discord summary) name the gap: "no tick for N hours (HH:MM-HH:MM UTC)". |
 
 **Root never follows a path the service can change.** The service owns the data directory, the
 reports clone and `/mnt/nvme/kitsunox`, so it could plant a symbolic link in any of them, and
@@ -126,8 +129,8 @@ it, back to threads. Because a unit without the option is the one older code wro
 code back with `update.sh` past the option needs `install.sh` first only if the unit has it
 (older code refuses an option it doesn't know: the tick fails at once, `collect` never starts).
 The workers run inside the same unit, so `MemoryMax=13G` covers them, and an out-of-memory kill
-of a worker stops the unit as a kill of the tick does (`OOMPolicy=stop`, systemd's default):
-the run resumes from Stage 3 on the next tick.
+of a worker fails Stage 3, not the unit (`OOMPolicy=continue`, decision 0047): the tick goes on,
+alerts, and the run resumes from Stage 3 on the next one.
 
 ### After installing
 
