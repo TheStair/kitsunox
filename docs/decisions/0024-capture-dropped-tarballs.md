@@ -166,13 +166,22 @@ bases of those, and a small version's base when it is over 1 MiB. The 0-1 MiB ba
 was, with its 4 MiB body limit. The large band comes after it and yields:
 
 - **A budget a run**, `CAPTURE_LARGE_RUN_BYTES` = 8 GiB declared, smallest first, all versions
-  before any base; a base is skipped with its version. A tarball stored already costs nothing:
+  before any base; a base is skipped with its version.
+- **Packages in turn**, `CAPTURE_LARGE_TURN` = 10: every package's ten smallest before any
+  package's eleventh. The declared size is the publisher's word, so one package with hundreds
+  of versions "just over 1 MiB" would otherwise come first and could take the 300 s with 20 MiB
+  bodies.
+- **A tarball stored already is outside every limit**: it needs no download and no space, and
   most bases are an earlier run's captures. They are recorded again, so they live on and the
-  ledger has them.
-- **A time limit**, `CAPTURE_LARGE_SECONDS` = 300: no fetch starts later than that. The budget
+  ledger has them, also when a run's stages are redone below the disk floor.
+- **A time limit**, `CAPTURE_LARGE_SECONDS` = 300: no download starts later than that. The budget
   should end it first; this is for a slow registry.
 - **A disk floor**, `CAPTURE_LARGE_FLOOR` = 100 GiB free, ten times the blob store's own
   (`disk.BLOB_FLOOR`). Below it the band stops; the small band, the stages and the run go on.
+- **Its errors are its own.** A stored blob that can't be read (damaged, missing) fails its
+  target only, in either band, and is left out of the snapshot. Any other unexpected error ends
+  the band (`large.error`, and `1 to 16 MiB: FAILED (...)` in the log line); the small band's
+  capture is saved.
 - **What was skipped is counted** in `capture.json` (`large.skipped`: versions, bases and
   declared bytes for each of `budget`, `time`, `disk`) and in the tick's log line.
 - **A snapshot of its own**, `capture-large-snapshot.json`, because its tarballs live as long as
@@ -192,7 +201,9 @@ was, with its 4 MiB body limit. The large band comes after it and yields:
   runs, Stages 2 and 3 of the catch-up ticks 2 to 3.5 hours.
 - *Who is left out.* None in an hourly run. Of the 4-hour catch-up runs, at most 39 of 2,149
   versions, and up to 486 bases; of the 49-hour slice of 2026-12-29, 1,183 of 4,827 versions
-  (the largest) and 2,231 bases.
+  (the largest) and 2,231 bases. Packages in turn change little of that: 3 fewer versions of
+  the 49-hour slice, 0, 0 and 13 of three catch-up runs of 3 to 4 hours, nobody in an hourly one. 3 of the
+  slice's 3,511 packages had more than ten versions, 15 at most.
 
 **Options considered.**
 
@@ -201,6 +212,11 @@ was, with its 4 MiB body limit. The large band comes after it and yields:
   catch-up slice would fetch about 25 GiB declared, over 5 minutes.
 - **No bases in this band.** Half the budget in a saturated run, but without its base a replay
   reads every file as new (the W10 addendum); in an ordinary run they add about an eighth.
+- **A hard cap of versions a package.** It would leave versions out of runs with room for them.
+- **Turns of one version.** The fairest, but it takes 2,982 of the 49-hour slice's versions
+  instead of 3,612: large first versions displace small second ones.
+- **Counting received bytes against the budget.** At 24 MB/s the 300 s end at about 7 GB, before
+  8 GiB would.
 - **Up to 32 MiB.** 16 more of the 42 misses, but Stage 2 would read all 16 now: 6 passed gate 1
   and were over the size cap deployed then (the partial read of 0021's W6 addendum takes them:
   `@vantaloom/plugin-conversations`, `sextant-cli-darwin-amd64`, ...), and 10 were gate-1 drops
@@ -211,6 +227,11 @@ was, with its 4 MiB body limit. The large band comes after it and yields:
 up to 16 MiB finds its code for the larger tarballs' lifetime, and then for good (the label
 hold). It doesn't by itself find any of the 14: it makes the next ones readable. Labels come a
 median of ~22 h after the run (evaluation.md), inside 4 days, but a later one still finds
-nothing. A run from before this has no `capture-large-snapshot.json` and is not captured again.
+nothing. From about mid-January the disk has no room for the band all day unless something else
+goes ([0023 addendum](0023-retention-by-data-class.md#addendum-2026-12-29-the-large-captures-lifetime):
+the figures and the levers, and why `replay copy` then refuses to run). Not covered: many
+packages of one account, each with a few versions declaring less than they hold, can still take
+a run's 300 s; the others are then counted as skipped (`time`), and nothing that scores changes.
+A run from before this has no `capture-large-snapshot.json` and is not captured again.
 **Rollback:** older code doesn't know the snapshot, so its next prune deletes the band's
 blobs that nothing else references (held and pinned ones stay).

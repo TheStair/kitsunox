@@ -176,5 +176,37 @@ days. The declared size in retention: not in the snapshots.
 
 **Disk.** About 24 GB a day (0024 addendum 2). A blob lives 4 days, about 0.2 more when it is a
 later version's base, and up to a day more until the daily prune: **about 100 to 120 GB** at
-steady state on the VM (estimated), about 170 to 190 GB at the default 7 days. The disk had
-395 GB free on 2026-12-29. The band stops capturing below 100 GiB free.
+steady state on the VM (estimated), about 170 to 190 GB at the default 7 days.
+
+**It does not all fit from mid-January** (corrected after review; the first version set the
+band against the 395 GB free on 2026-12-29 and left out what is still filling). The prune of
+2026-12-26 left 436.6 GiB free (the journal's `disk:` line). From there, projected:
+
+| | GiB |
+|---|---|
+| Free after the prune of 2026-12-26 | 437 |
+| `small-tarball`: +8.6 GB a day (50.09 GB kept on 12-23, 81.55 on 12-26), and none expires before 2027-01-16 | -164 |
+| Run directories kept for good: 0.8 to 1.4 GB a day once pruned | -15 to -27 |
+| The band | -93 to -112 |
+| **Free after a daily prune, about 2027-01-16** | **about 135 to 165** |
+| What a day writes before its prune (2026-12-23 to 26) | -87 to -96 |
+| **Lowest of the day** | **about 40 to 80** |
+
+So the band would reach its own floor (100 GiB) part of the way through each day and skip its
+new versions (`large.skipped`, `disk`) until the next prune; the lowest point can also pass
+`collect.PRUNE_BELOW` (60 GiB), which only brings that prune forward. The disk doesn't fill,
+and without the band the lowest would be about 150 to 170 GiB. What gives the room back, the owner's to
+choose:
+
+- the step 4 replay copy, `/srv/kitsunox/scratch-step4/replay/data`: **191 GB** on the same
+  disk (`bytes_new` in its `copy-log.jsonl`), nothing added since 2026-12-21. Without it the
+  band fits all day;
+- `--keep-small-tarball-days 21`: about 77 GB, for the late labels of days 22 to 30;
+- `--keep-tarball-days 3`: about 24 GB of the band and as much again of Stage 2's.
+
+**`kitsunox replay copy` stops working by default.** It refuses to leave less than 300 GiB free
+(`replay_copy.MIN_FREE`), and the band alone brings the disk to about that (384 GiB on
+2026-12-29); the small tarballs would have done so in January anyway. It needs a lower
+`--min-free-gb`, another disk, or the old copy gone. A copied day is also about 24 GB larger: it
+takes every `*snapshot.json`'s blobs, the band's too, which is what lets a replay read a
+version that today's gate 1 lets through and the tick's did not.

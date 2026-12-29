@@ -38,6 +38,14 @@ reads store only 13-15% of what a package declares, so higher caps looked cheap.
   - **Why it worked:** over 3.6 days of recorded runs replayed in order, no run of up to 3.3 hours
     skips anything, and the 4-hour ones skip at most 39 versions.
 
+- **Review found four holes in the band**, all reproduced first.
+  - **Resolution:** the disk estimate ignored the 30-day class, which is still filling, so the
+    projection is redone (0023 addendum); stored tarballs are recorded whatever the disk and the
+    clock; an unreadable blob fails its own target and any other error ends the band only;
+    packages take turns of ten versions.
+  - **Why it worked:** the tests that failed now pass, and on the recorded catch-up runs the turns
+    cost 0 to 13 versions a run.
+
 ### Evaluation snapshot
 - No rule or score changed. Of the 42, the band would have captured the 14 of 1 to 16 MiB; the 16
   of 16 to 32 MiB are read by routes and partial reads added since.
@@ -49,6 +57,9 @@ reads store only 13-15% of what a package declares, so higher caps looked cheap.
 - Not measured: reports among the 56 extra wide reads (mostly watched packages with an old OSV
   record). Watch `wide_reads` against the reports in the first days.
 - Watch `large.skipped` and the free space once deployed; the first ticks are the backlog's.
+- The owner's choice before mid-January: delete the step 4 replay copy (191 GB) or shorten a
+  lifetime. Otherwise the band pauses for part of each day (reason `disk`). `replay copy` needs a
+  lower `--min-free-gb` in any case.
 
 ## 2026-12-28: M3, five small rules for the live misses
 

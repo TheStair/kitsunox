@@ -33,17 +33,21 @@ bases apart.
 too (`CaptureTarget.large`), after the small ones, and must never hold up what matters more:
 
 - at most `CAPTURE_LARGE_RUN_BYTES` declared a run, smallest first, the versions before their
-  bases (a base is skipped with its version); a tarball stored already, as most bases are
-  (an earlier run captured or read them), costs nothing;
-- none is started after `CAPTURE_LARGE_SECONDS`, or with less than `CAPTURE_LARGE_FLOOR` free
-  (well above the blob store's own floor, which stops a stage);
-- what was skipped is counted by reason in `capture.json` (`large.skipped`);
+  bases (a base is skipped with its version); the declared size is the publisher's word, so a
+  package gets `CAPTURE_LARGE_TURN` of them before the other packages have had theirs;
+- no download is started after `CAPTURE_LARGE_SECONDS`, or with less than
+  `CAPTURE_LARGE_FLOOR` free (well above the blob store's own floor, which stops a stage);
+- a tarball stored already, as most bases are (an earlier run captured or read them), needs
+  neither download nor space: it is recorded whatever the limits;
+- what was skipped is counted by reason in `capture.json` (`large.skipped`), and an error the
+  band doesn't expect ends the band only (`large.error`): the small band's capture is saved;
 - they are recorded in `capture-large-snapshot.json` (`core.run.CAPTURE_LARGE_SNAPSHOT`), whose
   tarballs retention keeps for the larger tarballs' lifetime, whatever their stored size
   (decision 0023 addendum).
 
 Network failures are retried once, in a second pass after the first, then recorded in
-`capture.json` and left: a tarball not there an hour later is most likely gone. A
+`capture.json` and left: a tarball not there an hour later is most likely gone. A stored blob
+that can't be read (damaged or missing) fails its own target, unrecorded. A
 `DiskSpaceError` stops the capture and propagates, like a stage's. See decision 0024.
 """
 
@@ -51,7 +55,9 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from compression.zstd import ZstdError
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final, Literal
@@ -91,7 +97,11 @@ CAPTURE_LARGE_MAX_BYTES: Final = 20 << 20
 # about 24 MB a second (measured 2026-12-29), so ~105 s and ~2.5 GB at most. An hour of feed
 # declares ~2.5 GiB, new bases included; a catch-up slice of 49 hours 25 GiB.
 CAPTURE_LARGE_RUN_BYTES: Final = 8 * GIB
-# No fetch of it is started this long after its first ...
+# A package's versions, smallest first, are taken this many at a time, in turn with the other
+# packages'. Few packages have more in a run (3 of 3,511 in the 49 hours of 2026-12-29), so this
+# binds one that floods the feed, not the ordinary ones.
+CAPTURE_LARGE_TURN: Final = 10
+# No download of it is started this long after its first ...
 CAPTURE_LARGE_SECONDS: Final = 300.0
 # ... or with less than this free: the stages' own tarballs come first (`disk.BLOB_FLOOR`).
 CAPTURE_LARGE_FLOOR: Final = 100 * GIB
@@ -127,7 +137,7 @@ class CaptureFailure(Record):
 
 
 SkipReason = Literal["budget", "time", "disk"]
-# Asked before each fetch: why no more is started, or None.
+# Asked before each download: why no more is started, or None.
 Halt = Callable[[], SkipReason | None]
 
 
@@ -152,8 +162,13 @@ class BandCapture(Record):
     bases_bytes: int = 0
     skipped: dict[SkipReason, Skipped] = Field(default_factory=dict)
     seconds: float = 0.0
+    error: str | None = Field(
+        default=None, description="What ended the band early; its counts are then unknown."
+    )
 
     def describe(self) -> str:
+        if self.error is not None:
+            return f"1 to 16 MiB: FAILED ({self.error})"
         text = (
             f"{self.captured} of {self.targets} of 1 to 16 MiB ({self.bases_captured} of "
             f"{self.bases} bases, {self.captured_bytes / 1e6:.1f} MB)"
@@ -220,8 +235,8 @@ def capture_targets(
     declared unpacked size is known and at most `max_unpacked` too (`base_of` names the
     update), in the same order. Then the large band (`large`), up to `large_max_unpacked`: the
     other versions, then the bases of either kind not taken yet, each smallest first (then by
-    URL). Each tarball URL once (the first of these). `candidates` is read once, one at a
-    time."""
+    URL) with the packages in turn (`_in_turns`). Each tarball URL once (the first of these).
+    `candidates` is read once, one at a time."""
     forwarded: set[tuple[str, str]] = set()
     found: list[tuple[tuple[str, str], CaptureTarget, CaptureTarget | None]] = []
     for candidate in candidates:
@@ -257,8 +272,8 @@ def capture_targets(
     for target in (
         *(t for t in versions if not t.large),
         *(b for b in previous_ones if not b.large),
-        *sorted((t for t in versions if t.large), key=_smallest_first),
-        *sorted((b for b in previous_ones if b.large), key=_smallest_first),
+        *_in_turns(t for t in versions if t.large),
+        *_in_turns(b for b in previous_ones if b.large),
     ):
         if target.artifact.url not in seen:
             seen.add(target.artifact.url)
@@ -272,8 +287,16 @@ def _within(artifact: ArtifactRef, max_unpacked: int) -> bool:
     return size is not None and size <= max_unpacked
 
 
-def _smallest_first(target: CaptureTarget) -> tuple[int, str]:
-    return (target.artifact.unpacked_size or 0, target.artifact.url)
+def _in_turns(targets: Iterable[CaptureTarget]) -> list[CaptureTarget]:
+    """Smallest declared first (then by URL), but every package's first `CAPTURE_LARGE_TURN`
+    before any package's next ones."""
+    turns: list[tuple[int, CaptureTarget]] = []
+    seen: Counter[str] = Counter()
+    for target in sorted(targets, key=lambda t: (t.artifact.unpacked_size or 0, t.artifact.url)):
+        package = target.ref.rpartition("@")[0]
+        turns.append((seen[package] // CAPTURE_LARGE_TURN, target))
+        seen[package] += 1
+    return [target for _, target in sorted(turns, key=lambda turn: turn[0])]
 
 
 def read_triage(run_dir: Path) -> Iterator[Candidate]:
@@ -302,7 +325,9 @@ def capture_run(
     `capture-snapshot.json` into the run directory. A body over `max_bytes` (the large band's:
     `CAPTURE_LARGE_MAX_BYTES`) is refused unstored (a failure). A seed (the run's own earlier
     snapshot, when re-scoring) serves what it holds and keeps it. Raises `DiskSpaceError` (and
-    writes nothing) if the blob store refuses a write. The caller holds `DataDir.lock()`."""
+    writes nothing) if the blob store refuses a write; any other error in the large band is
+    recorded (`large.error`), and what was captured until then is kept. The caller holds
+    `DataDir.lock()`."""
     run_dir = data.run_dir(run_id)
 
     def recorder(earlier: Snapshot | None, limit: int) -> HttpFetcher:
@@ -327,12 +352,15 @@ def capture_run(
                 return "disk"
             return "time" if time.monotonic() - started >= large_seconds else None
 
-        taken, over = _budgeted(
-            [t for t in targets if t.large],
-            large_run_bytes,
-            lambda t: large_fetcher.needs_network(t.artifact.url, immutable=True),
-        )
-        large = _capture_band(large_fetcher, taken, workers, halt, over)
+        wide = [t for t in targets if t.large]
+        try:
+            taken, over = _budgeted(wide, large_run_bytes, lambda t: _is_new(large_fetcher, t))
+            large = _capture_band(large_fetcher, taken, workers, halt, over)
+        except DiskSpaceError:
+            raise
+        except Exception as exc:  # best-effort: the small band's capture is kept
+            error = f"{type(exc).__name__}: {exc}"[:300]
+            large = BandCapture(targets=len(wide), error=error)
         large = large.model_copy(update={"seconds": round(time.monotonic() - started, 1)})
     finally:  # only now: they share `client` when one is given
         fetcher.close()
@@ -353,6 +381,11 @@ def capture_run(
     # Last: `collect` takes a run that has the snapshot as captured.
     fetcher.snapshot.save(run_dir / CAPTURE_SNAPSHOT)
     return result
+
+
+def _is_new(fetcher: HttpFetcher, target: CaptureTarget) -> bool:
+    """Whether capturing it takes a download, and so space: False for a stored tarball."""
+    return fetcher.needs_network(target.artifact.url, immutable=True)
 
 
 def _budgeted(
@@ -390,10 +423,6 @@ def _capture_band(
         if not isinstance(outcome, str):  # not tried again: still the failure it was
             outcomes[target] = outcome
     outcomes |= dict.fromkeys(over, "budget")
-    for target, outcome in outcomes.items():
-        if isinstance(outcome, CaptureFailure) and outcome.reason.startswith("IntegrityError"):
-            # Recorded as fetched, but it is not the tarball the registry advertised.
-            fetcher.snapshot.entries.pop(request_key(target.artifact.url, None), None)
     sizes = [o for o in outcomes.values() if isinstance(o, int)]
     base_sizes = [o for t, o in outcomes.items() if t.base_of is not None and isinstance(o, int)]
     skipped: dict[SkipReason, Skipped] = {}
@@ -426,14 +455,14 @@ def _fetch_all(
     halt: Halt | None = None,
 ) -> list[int | CaptureFailure | SkipReason]:
     """Each target's outcome, in order: the tarball's size, why it wasn't captured, or why it
-    wasn't tried (`halt`, asked before each). The first `DiskSpaceError` stops the targets not
-    started yet and is raised."""
+    wasn't tried (`halt`, asked before each that needs a download). The first `DiskSpaceError`
+    stops the targets not started yet and is raised."""
     stop = threading.Event()
 
     def one(target: CaptureTarget) -> int | CaptureFailure | SkipReason:
         if stop.is_set():
             return CaptureFailure(ref=target.ref, url=target.artifact.url, reason="stopped")
-        if halt is not None and (reason := halt()) is not None:
+        if halt is not None and _is_new(fetcher, target) and (reason := halt()) is not None:
             return reason
         try:
             return _capture(fetcher, target)
@@ -462,6 +491,10 @@ def _capture(fetcher: HttpFetcher, target: CaptureTarget) -> int | CaptureFailur
         verify_integrity(response.body, integrity=artifact.integrity, shasum=artifact.shasum)
     except TransientFetchError as exc:
         return failure(f"{type(exc).__name__}: {exc}", transient=True)
-    except (FetchError, ValueError) as exc:  # ValueError: the digest doesn't match
+    except (FetchError, ValueError, OSError, ZstdError) as exc:
+        # ValueError: the digest doesn't match. The last two: the stored blob can't be read.
+        # Either may be recorded as fetched already, but it is not the tarball the registry
+        # advertised, so nothing may take it for one.
+        fetcher.snapshot.entries.pop(request_key(artifact.url, None), None)
         return failure(f"{type(exc).__name__}: {exc}")
     return len(response.body)

@@ -175,7 +175,8 @@ without waiting for ticks ([0032](decisions/0032-step4-evaluation-protocol.md#th
    and the small files a re-score reads, every blob its snapshots name, and the label sets and
    watchlist it used (plus the newest label set). Read-only on `DATA`: copies, never links. It
    refuses to run during a tick and stops before writing if it would leave under 300 GB free
-   (`--min-free-gb`). `COPY/copy-log.jsonl` records the GB each run added.
+   (`--min-free-gb`; the live disk itself comes near that since the capture of 1 to 16 MiB,
+   [0023 addendum](decisions/0023-retention-by-data-class.md#addendum-2026-12-29-the-large-captures-lifetime)). `COPY/copy-log.jsonl` records the GB each run added.
 2. **`replay run --copy COPY --to WORKSPACE --label NAME --tier sample --next 1`** re-scores
    the next copied run of the tier offline (`rescore --offline`: every request the recorded
    inputs can't answer is refused and counted as not evaluated) in a workspace of its own (one

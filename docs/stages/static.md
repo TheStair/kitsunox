@@ -2154,9 +2154,10 @@ full analysis (`kitsunox funnel replay`). Nothing is extracted or analysed. Netw
 retried once in the tick, then left; a full disk stops the capture like a stage.
 
 Since 2026-12-29 dropped versions of 1 to 16 MiB declared, and bases over 1 MiB, are captured
-after the small ones, within limits (`CAPTURE_LARGE_*`): 8 GiB declared a run, smallest first,
-versions before bases, a stored tarball free; nothing started after 300 s or with under 100 GiB
-free. They are recorded in `capture-large-snapshot.json`, and `capture.json` counts what was
+after the small ones, within limits (`CAPTURE_LARGE_*`): 8 GiB declared a run, smallest first
+(ten versions of a package at a time), versions before bases; no download started after 300 s or
+with under 100 GiB free. A stored tarball is recorded whatever the limits, one whose blob can't be
+read fails alone, and any other error ends this band only (`large.error`). They are recorded in `capture-large-snapshot.json`, and `capture.json` counts what was
 skipped and why (`large.skipped`). The live decision ledger takes the `tarball` and
 `base_tarball` of all these
 versions from the capture. See [0024](../decisions/0024-capture-dropped-tarballs.md) and its

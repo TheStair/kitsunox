@@ -27,6 +27,7 @@ from kitsunox.stages.capture import (
     CAPTURE_LARGE_MAX_BYTES,
     CAPTURE_LARGE_MAX_UNPACKED,
     CAPTURE_LARGE_RUN_BYTES,
+    CAPTURE_LARGE_TURN,
     CAPTURE_MAX_BYTES,
     CAPTURE_MAX_UNPACKED,
     NO_DIGEST,
@@ -196,6 +197,23 @@ def test_the_large_band_follows_the_small_one_smallest_first_versions_before_bas
         ("big@1.0.0", "big@1.0.1", True),
     ]
     assert capture_targets(candidates[::-1])[3:] == targets[3:]  # not the feed's order
+
+
+def test_a_package_with_many_large_versions_waits_its_turn() -> None:
+    """The declared size is the publisher's word, so many versions of one package that declare
+    little must not take the whole of the band's budget or time."""
+    one, turn = CAPTURE_MAX_UNPACKED, CAPTURE_LARGE_TURN
+    flood = [
+        candidate("flood", f"1.0.{n}", size=one + n, previous=snapshot("flood", f"0.{n}.0"))
+        for n in range(1, 2 * turn + 2)
+    ]
+    others = [candidate(n, size=9 * one, previous=snapshot(n, "1.0.0", size=8 * one)) for n in "xy"]
+    versions = [t.ref for t in capture_targets([*flood, *others]) if t.base_of is None]
+    first = [f"flood@1.0.{n}" for n in range(1, 2 * turn + 2)]
+    rest = ["x@1.0.1", "y@1.0.1"]
+    assert versions == [*first[:turn], *rest, *first[turn:]]
+    bases = [t.ref for t in capture_targets([*flood, *others]) if t.base_of is not None]
+    assert bases[turn : turn + 2] == ["x@1.0.0", "y@1.0.0"] and len(bases) == len(versions)
 
 
 def test_targets_can_be_read_back_from_stage1_output(tmp_path: Path) -> None:
@@ -429,6 +447,87 @@ def test_the_large_band_yields_to_the_disk_and_to_the_clock(
     assert capture_run(data, RUN, targets, client=router.client()).large.captured == 2
 
 
+def test_a_stored_tarball_is_recorded_whatever_the_disk_and_the_clock(
+    tmp_path: Path, router: Router, free_disk: Disk
+) -> None:
+    """It takes neither space nor a download. Skipped, it would lose its only reference when a
+    run's stages are redone from an empty snapshot, and the next prune would delete it."""
+    data, bodies = large_run(tmp_path, router, "abn")
+    stored = [target(n, bodies[n], size=2 * MIB, large=True) for n in "ab"]
+    capture_run(data, RUN, stored, client=router.client())
+    path = data.run_dir(RUN) / CAPTURE_LARGE_SNAPSHOT
+    first = Snapshot.load(path)
+    router.requests.clear()
+    targets = [target("n", bodies["n"], size=MIB + 1, large=True), *stored]
+    for free, seconds, why in ((CAPTURE_LARGE_FLOOR - 1, 300.0, "disk"), (1 << 50, 0.0, "time")):
+        free_disk.free = free
+        again = capture_run(data, RUN, targets, client=router.client(), large_seconds=seconds)
+        assert again.large.captured == 2 and router.requests == []
+        assert again.large.skipped == {why: Skipped(versions=1, bases=0, declared=MIB + 1)}
+        assert Snapshot.load(path) == first
+
+
+@pytest.mark.parametrize("damage", ["truncated", "missing"])
+def test_an_unreadable_blob_costs_only_its_own_target(
+    tmp_path: Path, router: Router, damage: str
+) -> None:
+    """In either band. It is not recorded, so nothing takes it for a captured tarball."""
+    data, bodies = large_run(tmp_path, router, "stab")
+    targets = [
+        target(n, bodies[n], size=(2 if large else 1) * MIB, large=large)
+        for n, large in (("s", False), ("t", False), ("a", True), ("b", True))
+    ]
+    run_dir = data.run_dir(RUN)
+    capture_run(data, RUN, targets, client=router.client())
+    seeds = [Snapshot.load(run_dir / n) for n in (CAPTURE_SNAPSHOT, CAPTURE_LARGE_SNAPSHOT)]
+    for name in "sa":
+        sha = hashlib.sha256(bodies[name]).hexdigest()
+        blob = data.blobs.root / sha[:2] / f"{sha}.zst"
+        if damage == "truncated":
+            blob.write_bytes(blob.read_bytes()[:-6])
+        else:
+            blob.unlink()
+    result = capture_run(
+        data, RUN, targets, client=router.client(), seed=seeds[0], large_seed=seeds[1]
+    )
+    assert (result.captured, result.large.captured) == (1, 1)
+    assert [f.ref for f in (*result.failed, *result.large.failed)] == ["s@1.0.1", "a@1.0.1"]
+    for file, kept in ((CAPTURE_SNAPSHOT, "t"), (CAPTURE_LARGE_SNAPSHOT, "b")):
+        entries = Snapshot.load(run_dir / file).entries
+        assert set(entries) == {request_key(url(kept), None)}
+
+
+def test_an_error_in_the_large_band_keeps_the_small_bands_capture(
+    tmp_path: Path, router: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data, bodies = large_run(tmp_path, router, "sab")
+    targets = [
+        target("s", bodies["s"], size=1000),
+        target("a", bodies["a"], size=2 * MIB, large=True),
+        target("b", bodies["b"], size=3 * MIB, large=True),
+    ]
+    asked: list[Path] = []
+
+    def free_bytes(path: Path) -> int:
+        if path == data.root:  # the band's own question, not the blob store's
+            asked.append(path)
+            if len(asked) == 2:
+                raise OSError("statvfs failed")
+        return 1 << 50
+
+    monkeypatch.setattr(disk, "free_bytes", free_bytes)
+    result = capture_run(data, RUN, targets, workers=1, client=router.client())
+    assert result.captured == 1 and result.large.targets == 2
+    assert result.large.error == "OSError: statvfs failed"
+    assert "; 1 to 16 MiB: FAILED (OSError: statvfs failed)" in result.describe()
+    run_dir = data.run_dir(RUN)
+    assert request_key(url("s"), None) in Snapshot.load(run_dir / CAPTURE_SNAPSHOT).entries
+    # What the band had fetched stays recorded.
+    large = Snapshot.load(run_dir / CAPTURE_LARGE_SNAPSHOT).entries
+    assert set(large) == {request_key(url("a"), None)}
+    assert CaptureResult.load_json((run_dir / CAPTURE_INFO).read_bytes()) == result
+
+
 def test_the_large_bands_size_limit_is_its_own(tmp_path: Path, router: Router) -> None:
     data, _ = large_run(tmp_path, router, "")
     body = b"b" * 4097
@@ -447,10 +546,8 @@ def test_a_large_seed_is_served_and_kept(tmp_path: Path, router: Router) -> None
     capture_run(data, RUN, targets, client=router.client())
     seed = Snapshot.load(data.run_dir(RUN) / CAPTURE_LARGE_SNAPSHOT)
     router.requests.clear()
-    again = capture_run(
-        data, RUN, targets, client=router.client(), large_seed=seed, large_seconds=0
-    )
-    assert again.large.skipped["time"].versions == 1 and router.requests == []
+    again = capture_run(data, RUN, targets, client=router.client(), large_seed=seed)
+    assert again.large.captured == 1 and router.requests == []
     assert Snapshot.load(data.run_dir(RUN) / CAPTURE_LARGE_SNAPSHOT) == seed
 
 
