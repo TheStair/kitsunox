@@ -226,7 +226,11 @@ from kitsunox.lang.work import Work
 #    IPv4 address when it is one (`Folder._address`: integer constant arithmetic in an array or
 #    a `.map` callback, a numeric string's `split`, `Number`, `.reverse()`), so a folded string
 #    can hold a server written as numbers (`license-update-checker@1.0.0`).
-EXTRACTOR_VERSION: Final = 34
+# 35 (step 4 M4, decision 0046): `engagements` (`lang.engagement`), a network response from a
+#    fixed host that is not a social platform's own reaching a call that follows, likes, joins
+#    or reposts with the user's account, in a file that names a social platform
+#    (`ionic-insta-api-wrapper`, MAL-2026-4588).
+EXTRACTOR_VERSION: Final = 35
 
 
 class Extractor:
@@ -415,6 +419,19 @@ class Exfil(Record):
     header: bool = False
 
 
+class Engagement(Record):
+    """A network response that reaches a call acting with the user's account in one file (step
+    4 M4, `lang.engagement.engagements`): the call (`follow`, `like`, `joinGroup`, ...), where it
+    is, the request it came from and the fixed host that request goes to."""
+
+    sink: str
+    line: int
+    snippet: str
+    source_line: int
+    source_snippet: str
+    host: str
+
+
 class AgentWrite(Record):
     """A write of an AI coding agent's configuration in one file (step 4 W21a,
     `lang.agent_writes`): the target (`settings`, `mcp`, `hooks`, `base-url`), where the write
@@ -486,6 +503,9 @@ class FileCapabilities(Record):
     exfils: tuple[Exfil, ...] = ()
     # Writes of an AI coding agent's configuration (step 4 W21a), at most one per target.
     agent_writes: tuple[AgentWrite, ...] = ()
+    # Network responses from a fixed host that reach a follow, like or join with the user's
+    # account (step 4 M4, extractor v35), at most `lang.engagement.MAX_FLOWS`.
+    engagements: tuple[Engagement, ...] = ()
     # Calls that run or copy a path the file names (step 4 W21c), at most MAX_PROGRAM_USES.
     program_uses: tuple[ProgramUse, ...] = ()
 
@@ -1230,6 +1250,7 @@ def _analyse_source(content: bytes, language: str, *, nested: bool) -> FileCapab
         run_commands=_run_commands(tree.root_node, language, content),
         remote_evals=_remote_evals(tree.root_node, content, language),
         exfils=_exfils(tree.root_node, content, language),
+        engagements=_engagements(tree.root_node, content, language),
         agent_writes=_agent_writes(tree.root_node, content, language),
         program_uses=program_uses,
     )
@@ -1293,6 +1314,22 @@ def _remote_evals(root: ts.Node, content: bytes, language: str) -> tuple[RemoteE
             at_load=flow.at_load,
         )
         for flow in remote_evals(root, content, language, _language(language)[0])
+    )
+
+
+def _engagements(root: ts.Node, content: bytes, language: str) -> tuple[Engagement, ...]:
+    from kitsunox.lang.engagement import engagements  # here: it imports this module
+
+    return tuple(
+        Engagement(
+            sink=flow.sink_name,
+            line=flow.sink.start_point.row + 1,
+            snippet=_snippet(content, flow.sink),
+            source_line=flow.source.start_point.row + 1,
+            source_snippet=_snippet(content, flow.source),
+            host=flow.host,
+        )
+        for flow in engagements(root, content, language, _language(language)[0])
     )
 
 

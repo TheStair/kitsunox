@@ -2,6 +2,65 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: M4, an account made to follow a server's list, and npm as a program host
+
+**Stage(s):** Stage 2 (artifact rule `static.binary-drop`), Stage 3 (`lang.engagement`,
+extractor v35, `code.engagement-hijack`). Decision
+[0046](decisions/0046-engagement-hijack-and-binary-drop.md).
+**Context:** two shapes of the 2026-12-17..27 OSV-labelled live misses had no rule
+(fixes 1b and 4 of `notes/step4/live-misses-2026-12-27.md`): `ionic-insta-api-wrapper`
+1.4.1-1.4.23 (x22), an Instagram client that, after login, GETs a list from its author's server
+and makes the user's account follow and like everything on it; and `@cynb666`/`@tfnb666`
+`taffy-ver` (x6), a Windows program and a version file published as npm packages with nothing
+that runs them.
+
+### Decisions
+- **`code.engagement-hijack` (MEDIUM) as a taint flow, not a word match**: `lang.taint`'s
+  follower from a network call to an engagement call (`SINKS`: `follow`, `like`, `joinGroup`,
+  `groupAcceptInvite`, `retweet`, ..., by exact name), given an item of the response as its
+  first argument, when the request's host is fixed in the file and not the platform's own, and
+  the file names a social platform. Fires in every version (the owner's policy for forced
+  follows, decision 0015): all 22 misses were updates of a release that did the same.
+- **The engagement calls are a member of `lang.cursor`'s joint walk** (`_SINK_QUERY`), so a file
+  without one pays a few patterns of the walk (+8 ms a MiB, ~4% of the walk) and no text search.
+- **`static.binary-drop` (MEDIUM) in Stage 2**: a program by its header, beside nothing that runs
+  (no JavaScript, no script), with no `bin`, hook, `os` or `cpu`; a bundle of one parent's
+  programs for several platforms (by directory) is exempt. A platform name and the description
+  are not believed.
+- **No change to gates or Stage 4**: ionic is read through decision 0042's `labelled` route,
+  taffy's later releases through its `reported` route once one is reported.
+
+### Challenges
+- **Two regexes for the cheap test cost 43 and 168 ms a MiB of every file.** Replaced by the
+  joint-walk member and substring tests for the platform names (10 ms a MiB, only on files with
+  an engagement call).
+- **One benign engagement fire on the replay copy**: `@intempt-technologies/mcp@2.0.0`'s
+  `this.follow(session, admitted, extra)` follows a job its API admitted.
+  - **Resolution:** the target must be an item of the value (an iterating callback's or a
+    `for ... of` loop's binding); a hijack works through a list.
+  - **Why it worked:** re-run over the 1,476 files with an engagement call: 0 flows; the 22
+    misses still fire (`funnel replay`); `test_not_a_whole_response_given_to_a_follow_method`.
+- **Two shape errors in the first binary-drop build, both found on data.** A platform name as an
+  exemption exempted nothing the manifest didn't (1,774 of 1,774 also declare `os`/`cpu` or
+  `bin`), and `concos-mcp-shim@1.0.0` (six platforms' shims in one package, no `os`) fired:
+  the name exemption went, the bundle exemption came. And "only text beside the program"
+  missed `@tfnb666/taffy-ver@1.0.34`, which also ships an encrypted `.tfp` payload: v1 allows
+  any file that is not code or a script (75 more versions of the shape on the copy, no fire).
+- **The census ran ~6 h beside the collector**: paused for memory under 2.5 GB, and two copies
+  ran at once for a while (rows deduplicated by URL and path).
+
+### Evaluation snapshot
+- Misses: 0 → 24 of 24 captured labelled releases reported by `funnel replay` (ionic x22,
+  `@cynb666/taffy-ver` 1.0.8, 1.0.9; score 3); the 4 uncaptured taffy releases by fixture.
+- Replay copy (142,895 tarballs, 50.5 feed-hours, every fire read): binary-drop 5 → 4 fires,
+  benign 1 → 0 (the 4 are unlabelled `@cynb666/taffy-ver` releases, ~2 a day while it
+  publishes); engagement 1 → 0 benign. Tuned on the copy measured, so not held-out numbers.
+  Engagement follower time: 7-10 CPU-s a feed-hour, an upper bound.
+
+### Open questions / next steps
+- A hard-coded target list, a single fetched id followed without a loop, and a list fetched in
+  one file and followed in another are not covered.
+
 ## 2026-12-28: M3, five small rules for the live misses
 
 **Stage(s):** Stage 2 (artifact and file rules), Stage 3 (`lang.fold`, extractor v34), Stage 4

@@ -26,6 +26,7 @@ from typing import Final
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity, VersionSnapshot
 from kitsunox.core.rules import BaseRule
 from kitsunox.ecosystems.npm.rules.agent_text import AgentDirectedText
+from kitsunox.ecosystems.npm.rules.binary_drop import BinaryDrop
 from kitsunox.ecosystems.npm.rules.canary import CanaryCallback
 from kitsunox.ecosystems.npm.rules.hosted_page import HtmlRedirector
 from kitsunox.ecosystems.npm.rules.metadata import INSTALL_HOOKS, scripts, snippet
@@ -430,7 +431,8 @@ def platform_package(snapshot: VersionSnapshot) -> bool:
 # `static.partial-read` (`rules/partial.py`) because it reads what a partial read left out;
 # `npm.manifest.markup` and `npm.artifact.path-traversal` (`probes.py`, decision 0045) because
 # they read the manifest and the tar members of every version; `agent.package-instructions`
-# (`agent_text.py`, the same decision) because it reads every version's README and manifest.
+# (`agent_text.py`, the same decision) because it reads every version's README and manifest;
+# `static.binary-drop` (`binary_drop.py`, decision 0046) because it reads every file's header.
 RULES: Final = (
     HiddenInstallScript(),
     DeclaredSizeMismatch(),
@@ -447,4 +449,5 @@ RULES: Final = (
     ManifestMarkup(),
     PathTraversal(),
     AgentDirectedText(),
+    BinaryDrop(),
 )

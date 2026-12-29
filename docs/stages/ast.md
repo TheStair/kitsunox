@@ -189,6 +189,7 @@ is the malicious set.
 | `npm.load-fingerprint` (v1) | one file that loading the version runs (`CodeChange.load`) reads two or more of `os.hostname()`, `os.userInfo()`, `os.networkInterfaces()`, `os.homedir()` in code that runs at load (extractor v8, `lang/at_load.py`), and the loaded files use the network; not a `bin` target's file; on an update, only if the previous version's code didn't; [below](#load-time-payloads-npmload-fingerprint-extractor-v8) | MEDIUM | `vm-day1`: 0 of 1,500; live: 4 newly reported in 33.2 h (~3 a day) | `vm-day1`: 310 of 3,444, 42 newly reported (2 new packages, 40 follow-ons); live: `archetype-index-sdk` and 2 others, reported already |
 | `npm.publish-at-load` (v1) | a command that runs at load (extractor v9, `lang.at_load.commands`: an `exec`/`spawn`/`execa` call, or a same-file wrapper of one, reached at load) in a file loading the version runs (not a `bin` target) or a file its install hooks run publishes to npm (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`); on an update, only if the previous version's code didn't; [below](#self-publishing-at-load-or-install-npmpublish-at-load-extractor-v9) | MEDIUM | `vm-day1`: 0 of 1,452; live: 0 of 37,154 versions in 33.7 h; reviewed: 0 of 1,434 | `vm-day1`: 105 of 3,444, **46 newly reported** (the `*_z3n` spam); live positives: none publishes |
 | `code.disguised-process` (v1 2026-12-26; v2 2026-12-27: the name only at the destination's end; extractor v32, v33: a destination's names by scope, `ecosystems/npm/rules/disguised_process.py`, [decision 0040](../decisions/0040-disguised-process.md), [below](#codedisguised-process-extractor-v32-2026-12-26)) | one file of load, install or `bin` code copies a program (copy, move, rename, a write of what `readFile` read, inline or through a name, a stream copy, a shell `copy`/`cp`/`Copy-Item` command) to a system process's name (`SYSTEM_PROCESSES`: `SearchApp.exe`, `SearchUI.exe`, `svchost.exe`, `explorer.exe`, `launchd`, `systemd`, `kworker`, ...) and starts that name, a program computed where it runs, or one built only from the copy's strings (`spawn`, `exec`, `execFile`, `execa`, through `cmd /c start` or another shell too; `fork` with the copy as its `execPath`). A respawn loop or a monitor naming the process alone doesn't fire. New packages count; on an update, only a name the previous release's install code or `bin` files didn't copy to | MEDIUM (weight 3) | see the section | `sysverify@2.0.10` |
+| `code.engagement-hijack` (v1, step 4 M4, extractor v35, `rules/engagement.py`, `lang/engagement.py`, [decision 0046](../decisions/0046-engagement-hijack-and-binary-drop.md), [below](#account-engagement-hijack-codeengagement-hijack-extractor-v35-step-4-m4)) | in one file that names a social platform, the response of a request to a **fixed host** that is not the platform's own (a URL literal in the request's first argument, or in what the names it is built from are given in the file, two names deep) reaches, one item at a time (a `.map`/`.forEach` callback's or a `for ... of` loop's item), as the first argument, a call that acts with the user's account (`follow`, `followUser`, `like`, `likeMedia`, `joinGroup`, `groupAcceptInvite`, `retweet`, `upvote`, `starRepo`, ...; `SINKS`, by exact name), through `JSON.parse`/`.json()`, `.map`/`.forEach` callbacks and loops. Every version that ships it, changed or not (the owner's policy for forced follows); not in documentation, tests or examples | MEDIUM (weight 3) | see the section | `ionic-insta-api-wrapper` 1.4.1-1.4.23 |
 
 New packages get no `capability-gained` finding: with no previous version everything is
 "gained", and 34% of benign new packages would fire. They are covered by what their install
@@ -3708,6 +3709,34 @@ never deployed.
 The golden set (every `FileCapabilities` of the 1,017 files and each tarball's `CodeChange`
 and `CODE_RULES` findings) is byte-identical to v30 (`60022e7`): neither the new eval forms
 nor a client under `searchParams` occurs there.
+
+## Account engagement hijack: `code.engagement-hijack` (extractor v35, step 4 M4)
+
+[Decision 0046](../decisions/0046-engagement-hijack-and-binary-drop.md). `ionic-insta-api-wrapper`
+1.4.1-1.4.23 (MAL-2026-4588), an Instagram client for Ionic apps, GETs a list from its author's
+server after the user logs in and makes the user's account follow and like everything on it
+with the user's session headers (`data.users.map(u => igService.follow(u, allHeaders))`). No
+capability rule separates that from the client's own API calls.
+
+**Extractor v35** adds `FileCapabilities.engagements` (`lang/engagement.py`): `lang.taint`'s
+follower from each network call to an **engagement call** (`SINKS`, exact names; an item of
+the value, bound by an iterating callback or a `for ... of` loop, as the first argument), with a response's parsers carrying the value (`JSON.parse` is a read to
+`lang.flow`). A flow counts when the request goes to a fixed host that is not a social
+platform's own (`fixed_hosts`: URL literals in the request's first argument and in what the
+names it uses are given, `this.backendUrl = cfg.backendUrl ?? "https://..."` included;
+`PLATFORM_DOMAINS` and local or example hosts left out) and the file names a social platform
+(`SOCIAL_WORDS`). Each record keeps the call, the request and the host.
+
+**Speed.** The engagement calls are a member of `lang.cursor`'s joint walk (`_SINK_QUERY`), so
+a file without one costs a few patterns of the walk every file makes (8 ms a MiB, ~4% of the
+walk) and no search of its text; a first build's two regexes cost 43 and 168 ms a MiB of every
+file. Only files with such a call are tested for a platform name (substring tests, 10 ms a
+MiB) and the network hint, and only then followed.
+
+**The rule** (`rules/engagement.py`, MEDIUM, weight 3) reports the first two flows of the
+version (request and call, each with its line), in every version that ships one: an update
+whose previous release did the same is still reported, as `static.channel-follow-on-connect`
+is. Measured in the decision.
 
 ## Worker processes (decision 0041, 2026-12-27)
 

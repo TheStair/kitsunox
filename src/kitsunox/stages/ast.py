@@ -65,6 +65,7 @@ from kitsunox.lang.javascript import (
     AgentWrite,
     Capability,
     DecodedPayload,
+    Engagement,
     Exfil,
     FileCapabilities,
     FoldedString,
@@ -171,6 +172,11 @@ class PathExfil(Record):
     flow: Exfil
 
 
+class PathEngagement(Record):
+    path: str
+    flow: Engagement
+
+
 class PathAgentWrite(Record):
     path: str
     write: AgentWrite
@@ -202,7 +208,9 @@ class Profile(Record):
     data reaches code that runs it (`FileCapabilities.remote_evals`, step 4 W20c), and where a
     secret reaches the network (`FileCapabilities.exfils`, step 4 W20d), and the writes of an
     AI coding agent's configuration (`FileCapabilities.agent_writes`, step 4 W21a), and the
-    paths run as programs or copied (`FileCapabilities.program_uses`, step 4 W21c)."""
+    paths run as programs or copied (`FileCapabilities.program_uses`, step 4 W21c), and the
+    network responses from a fixed host that reach a follow, like or join with the user's
+    account (`FileCapabilities.engagements`, step 4 M4)."""
 
     uses: tuple[PathUse, ...] = ()
     files_parsed: int = 0
@@ -217,6 +225,7 @@ class Profile(Record):
     remote_evals: tuple[PathRemoteEval, ...] = ()
     exfils: tuple[PathExfil, ...] = ()
     agent_writes: tuple[PathAgentWrite, ...] = ()
+    engagements: tuple[PathEngagement, ...] = ()
     program_uses: tuple[PathProgramUse, ...] = ()
     # The files not read whole (extractor v21, `FileCapabilities.unread`), for
     # `code.unanalysed`.
@@ -291,6 +300,7 @@ def profile(
     remote: list[PathRemoteEval] = []
     sent: list[PathExfil] = []
     agent: list[PathAgentWrite] = []
+    engaged: list[PathEngagement] = []
     programs: list[PathProgramUse] = []
     unread: list[PathUnread] = []
     packages: list[PathPackage] = []
@@ -317,6 +327,7 @@ def profile(
         remote.extend(PathRemoteEval(path=path, flow=f) for f in result.remote_evals)
         sent.extend(PathExfil(path=path, flow=f) for f in result.exfils)
         agent.extend(PathAgentWrite(path=path, write=w) for w in result.agent_writes)
+        engaged.extend(PathEngagement(path=path, flow=f) for f in result.engagements)
         programs.extend(PathProgramUse(path=path, use=u) for u in result.program_uses)
         if result.unread:
             unread.append(PathUnread(path=path, why=result.unread, sha256=sha256_hex(tree[path])))
@@ -336,6 +347,7 @@ def profile(
         remote_evals=tuple(remote),
         exfils=tuple(sent),
         agent_writes=tuple(agent),
+        engagements=tuple(engaged),
         program_uses=tuple(programs),
         unread=tuple(unread),
     )
