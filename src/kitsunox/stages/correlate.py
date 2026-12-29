@@ -172,7 +172,7 @@ STAGE_ID: Final = "correlate"
 # the follow-on; npm reads a hookless follow-on up to `WIDE_STREAM_MAX`.
 # 34 (step 4 M3, decision 0045): follow-ons carry `static.channel-follow-on-connect` on its own
 # (`FOLLOW_ON_ALONE`), as `static.channel-follow`: a fork's forced follow or group join by link.
-# 35 (review of step 4, decision 0047): the youth bound of `FOLLOW_ON_YOUNG_ONLY` runs to the
+# 35 (review of step 4, decision 0051): the youth bound of `FOLLOW_ON_YOUNG_ONLY` runs to the
 # reported release, not the follow-on, and a follow-on that carried such evidence passes its
 # youth on (`ReportedRelease.young`): waiting out the bound before each release kept nothing out.
 # Output without the field is 1.

@@ -230,7 +230,7 @@ from kitsunox.lang.work import Work
 #    fixed host that is not a social platform's own reaching a call that follows, likes, joins
 #    or reposts with the user's account, in a file that names a social platform
 #    (`ionic-insta-api-wrapper`, MAL-2026-4588).
-# 36 (review of step 4, decision 0047): `engagements` also finds a bracket call of an engagement
+# 36 (review of step 4, decision 0051): `engagements` also finds a bracket call of an engagement
 #    name (`svc["follow"](u)`), `groupAcceptInviteV4`, an indexed or `for ... in` loop's item
 #    (`list[i]`), and a request URL whose scheme, host or encoding is not one literal (folded:
 #    `"https://" + HOST`, a template of constants, `Buffer.from(b64, "base64")`); GitHub counts as

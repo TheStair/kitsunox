@@ -1,8 +1,11 @@
-# 0047: The review of step 4's rules: evasions, crafted-input stalls and a timing bound
+# 0051: The review of step 4's rules: evasions, crafted-input stalls and a timing bound
 
 **Date:** 2026-12-29
 **Status:** Accepted (review of decisions 0042-0046, the owner's "start fixing all of the
 misses").
+**Number:** this note was 0047 on `step4-fixes`, and the commit messages there (`7530494`) still
+say so. [0047](0047-stage4-memory-and-stall-guard.md) is Stage 4's memory and stall guard, which
+was pushed first; this one got the next free number when the branches were merged.
 **Code:** `lang/fold.py` (`_arithmetic`, `_operand`, `_value_of`), `ecosystems/npm/rules/probes.py`
 (`npm.manifest.markup` v2: `_IN_TAG`, `_MARKUP`, `_MARKUP_GATE`, `without_code`,
 `_inline_blanked`), `ecosystems/npm/rules/binary_drop.py` (`static.binary-drop` v2),

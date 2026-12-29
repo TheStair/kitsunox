@@ -2,9 +2,57 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: The two step 4 branches merged with the Stage 4 fix
+
+**Stage(s):** Stages 1-4, evaluation, docs. Branch `step4-next`, cut from `step4-rules` at
+`503742a`. Not deployed.
+**Context:** three lines of work had parted: the Stage 4 leak and stall guard (`step4-rules`), the
+live-miss fixes and their review (`step4-fixes`, `b25c61a`) and the miss hunt with the size caps
+(`step4-caps`, `561b4ef`). They were merged in that order, with merge commits.
+
+### Decisions
+- **The review of step 4's rules is now decision [0051](decisions/0051-review-of-step-4-rules.md).**
+  Two notes were numbered 0047. Stage 4's keeps the number because it was already pushed. Every
+  reference to the review in code and docs was changed, in the entries below too (only the number);
+  the commit messages of `step4-fixes` still say 0047.
+- **No version was raised for the merge.** No constant and no rule version was changed by both
+  branches after they parted, so each merged number still means one thing: `GATES_VERSION` 14,
+  `PARTIAL_POLICY` 5, `TEXT_READING` 5 and `FILE_DEMOTION` 7 from `step4-caps`, `STAGE_VERSION` 35 and
+  extractor v36 from `step4-fixes`.
+
+### Challenges
+- **A test failed that both branches had passed.** The "clean" package of decision 0048's tests
+  ships a PE and no code, which is what `static.binary-drop` (decision 0046) reports.
+  - **Resolution:** the rule is right, so the fixture got the `index.js` that loads the program; its
+    assertions are unchanged. A new test holds both rules on one partial read: the drop is
+    `static.binary-drop`'s, a program behind an image is `static.embedded-program`'s.
+  - **Why it worked:** Git saw no conflict there. Only the tests of both branches run together could.
+- **Did the merge drop anything?** For all 139 files the branches changed, the lines each one added
+  or removed were compared with the result: they agree, but for the one threat-model row (13) that
+  was joined by hand.
+
+### Evaluation snapshot
+- **Gates:** 6,399 passed, 1 skipped (needs shellcheck), 1 deselected; ruff, format and mypy clean.
+- **Eleven single versions replayed offline** (`funnel replay --no-record`), chosen to cover both
+  branches: ten are reported, with the score and rules their own branch gave them. They are `raster-decode`,
+  `@divineubg/divine`, `@cynb666/taffy-ver@1.0.8`, `ionic-insta-api-wrapper@1.4.23`,
+  `@silonxx/velo-dep-test@1.0.13`, `void-lang@1.0.8`, `forge-webapp-helpers`, `mzazibaileys@2.3.0`,
+  `@gwnshop/zapo@1.1.0` and `z123-gate@1.0.4`.
+- The eleventh, `opencode-skills-collection@5.0.14`, is no longer refused for its size: its known route's
+  condition asks for the wide read, whose bytes were never stored. So its outcome is still unknown.
+- No recall or benign rate was measured for the merged rules together: the numbers in the entries
+  below are each branch's own.
+
+### Open questions / next steps
+- **On deploy, against `d5b3fb3`:** all rows of the Stage 2 and Stage 3 caches go cold once (rules and
+  `TEXT_READING` 5; extractor v36), and partial reads are streamed again (`partial=5`). A run stopped
+  between Stages 2 and 3 fetches its partial reads again in Stage 3; those npm has deleted by then
+  are lost to Stage 3. So a deploy is best made when no run is waiting there.
+- The two branches' extra downloads and CPU time add up and were only measured apart.
+
 ## 2026-12-28: fixes for the live misses
 
-**Stage(s):** Stages 1-4 (decisions [0042](decisions/0042-known-routes.md)-[0047](decisions/0047-review-of-step-4-rules.md),
+**Stage(s):** Stages 1-4 (decisions [0042](decisions/0042-known-routes.md)-[0046](decisions/0046-engagement-hijack-and-binary-drop.md) and [0051](decisions/0051-review-of-step-4-rules.md),
 commits `5f26b17`..`7530494` on `step4-fixes`, measured at `7530494`).
 **Context:** the 93 OSV-labelled live misses of 2026-12-17..27
 (`notes/step4/live-misses-2026-12-27.md`) were fixed in five commits: M1 read routes and the
@@ -77,7 +125,7 @@ and adds up what it costs. No code changed here.
   | `g1:pass:labelled-name` | 0 | 0.2 |
   | the four routes together | 0 of 68 sampled; the 95% upper bound is about 23 reports a day | 527 (~0.9% of Stage 2) |
   | wide hookless read (137 MiB, new or 14-day young) | none measured (no rule) | 371 partial reads, 26 GB declared |
-  | follow-on carry (install code, non-registry source; youth to the reported release) | about 9 benign-looking versions a day, plus at most 6 more from 0047's youth change; each expected to join its parent's review item, so about 0 new items (inferred) | 106 tree reads |
+  | follow-on carry (install code, non-registry source; youth to the reported release) | about 9 benign-looking versions a day, plus at most 6 more from 0051's youth change; each expected to join its parent's review item, so about 0 new items (inferred) | 106 tree reads |
   | follow-on wide lookup | 0 | about 0 |
   | `npm.manifest.markup` v2 | 0 benign; about 8 registry-probe versions a day, unlabelled ones included | 0 |
   | `npm.artifact.path-traversal` | 0 (2 fires, both bebiks) | 0 |
@@ -120,7 +168,7 @@ and adds up what it costs. No code changed here.
 
 **Stage(s):** Stage 2 (`npm.manifest.markup`, `static.binary-drop`, `agent.package-instructions`,
 `static.decrypt-executable`), Stage 3 (`lang.fold`, `lang.engagement`, extractor v36), Stage 4
-(follow-on youth, `STAGE_VERSION` 35). Decision [0047](decisions/0047-review-of-step-4-rules.md).
+(follow-on youth, `STAGE_VERSION` 35). Decision [0051](decisions/0051-review-of-step-4-rules.md).
 **Context:** a review of decisions 0042-0046 ran each new rule on rewrites of its own fixtures
 and timed its patterns on crafted text: 16 findings, every one reproduced with the reviewer's
 scripts before a change, every fix test-first.
