@@ -107,6 +107,27 @@ def test_page_script_keeps_places() -> None:
     assert script.index("b()") == page.index("b()")
 
 
+def test_a_script_inside_an_onload_value_moves_no_line() -> None:
+    page = (
+        b"<html>\n<body onload='a(\"<script>"
+        + b"1;" * 150
+        + b"</script>\")'>\n<script>\n"
+        + SCRIPT
+        + b"</script>\n"
+        + b"<p>y</p>\n" * 60
+    )
+    script = page_script(page.decode())
+    assert len(script) == len(page) and script.index("fetch(") == page.index(b"fetch(")
+    assert fire({"index.html": page}) == [("index.html", n) for n in (4, 6, 9)]
+
+
+def test_a_script_that_names_no_location() -> None:
+    gate = SCRIPT.replace(b"encodeURIComponent(location.href)", b"1")
+    assert fire(
+        {"g.js": gate.replace(b"window.location.href = data.redirect_url", b"open(data.u)")}
+    )
+
+
 def test_other_shapes_come_first() -> None:
     """A file with a destination of its own keeps the finding it had."""
     both = SCRIPT + b"location.replace('https://other.example.invalid/');\n"

@@ -282,7 +282,7 @@ source file is skipped before the cache is asked, so the same bytes are still re
 | `static.decrypt-executable` (v1, step 4 M3, `rules/decrypt_executable.py`, [decision 0045](../decisions/0045-small-rules-for-live-misses.md)) | within 4,000 characters of a decryption call (`createDecipheriv`, `crypto.subtle.decrypt`, a CryptoJS cipher's `decrypt`, `AES.new`, `.decryptor()`; the first 20 in a file), a **constant key** (a string of 32, 48 or 64 hex digits, a base64 16- or 32-byte key, or a string literal passed as the key) and an **executable**: a program's magic number tested or written (`"MZ"`, `0x4d`/`0x5a`, `\x7fELF`, the ELF byte list, Mach-O magics), or a program written under an `.exe`/`.dll`/`.scr`/`.com`/`.msi` name or `chmod`ed, and run. `raster-decode@1.0.0` (AES-256-GCM, a key in `index.js`, an `MZ` check); [below](#small-rules-for-live-misses-step-4-m3-2026-12-28) | MEDIUM (weight 3) |
 | `static.env-harvest` | the whole of `process.env` serialised or enumerated | LOW (v2; was MEDIUM) |
 | `static.hardcoded-ip` (v8) | URLs with a public IPv4 literal, other than well-known public DNS resolvers (`1.1.1.1`, `8.8.8.8`, ...: connectivity checks; 29 of 56 live MEDIUM findings, none of 159 malicious); LOW in markup, tables, lockfiles, notices and `*.test.js` files and in `package.json`'s own repository/homepage/bugs URLs (v3); AliDNS, DNSPod and 114DNS count as resolvers, and example addresses (`1.2.3.4`, `123.45.67.89`, `93.184.216.34`, ...) are LOW (v4); LOW on a comment line (`//`, `# `, a block comment, `<!--`; v5); LOW as a UI placeholder or example value (`placeholder: '…'`, `# e.g. http://…`; v6); LOW as an environment variable's fallback (`process.env.X || 'http://…'`), a literal compared or hashed (`=== 'http://…'`, `[…].includes(`, `.update(`) and in a JSON catalog with URLs on 20+ hosts (v7); LOW inside an `example(s)` field's value, as a declared option's default (`{ name, type, default: '…' }`, `.default('…')`), as a constant used only as an environment fallback, and in a set only asked `.has(` (v8) | MEDIUM |
-| `static.encoded-blob` (v8, step 4 W9, `rules/encoded.py`; v8, [decision 0048](../decisions/0048-large-passive-files.md): a program or script in an embedded image is E1, encrypted or unexplained binary data in an SVG's `<metadata>` is MEDIUM (E4), [below](#large-passive-files-staticembedded-program-2026-12-29); v5, fix loop F1: linear script and source markers, [below](#fix-loop-f1-2026-12-24); v4, step 4 review: the source markers' brackets are bounded and the polyfill's global-object lookup is no dynamic code, below) | encoded volume a file holds that nothing explains (base64 and hex literals, chains of literals, bare runs, byte arrays; decoded up to three layers; source maps, `data:application/json`, images, fonts, WebAssembly and markup subtracted; nothing in lockfiles, `.tsbuildinfo`, SBOMs and `.map` files): LOW weight 1 from 10k characters, 2 from 100k, 3 from 1M. MEDIUM 3 when a segment decodes to JavaScript, shell, PowerShell or batch that runs commands, reads credentials or builds code, or to a program (E1); for code encoded in `package.json`; for 1M+ characters in a file that also decodes and runs code (E2); for 10k+ in a documentation or test path under a name that is neither code nor plain data (E3, never lowered as documentation); [below](#encoded-volume-staticencoded-blob-v3-step-4-w9-2026-12-19) | LOW (weight 1-3, in `GENERIC_LOW`); MEDIUM (weight 3) on an escalation |
+| `static.encoded-blob` (v8, step 4 W9, `rules/encoded.py`; v8, [decision 0048](../decisions/0048-large-passive-files.md): a program or script in an embedded image is E1, encrypted data in an SVG, or much unexplained binary data in its `<metadata>`, is MEDIUM (E4), [below](#large-passive-files-staticembedded-program-2026-12-29); v5, fix loop F1: linear script and source markers, [below](#fix-loop-f1-2026-12-24); v4, step 4 review: the source markers' brackets are bounded and the polyfill's global-object lookup is no dynamic code, below) | encoded volume a file holds that nothing explains (base64 and hex literals, chains of literals, bare runs, byte arrays; decoded up to three layers; source maps, `data:application/json`, images, fonts, WebAssembly and markup subtracted; nothing in lockfiles, `.tsbuildinfo`, SBOMs and `.map` files): LOW weight 1 from 10k characters, 2 from 100k, 3 from 1M. MEDIUM 3 when a segment decodes to JavaScript, shell, PowerShell or batch that runs commands, reads credentials or builds code, or to a program (E1); for code encoded in `package.json`; for 1M+ characters in a file that also decodes and runs code (E2); for 10k+ in a documentation or test path under a name that is neither code nor plain data (E3, never lowered as documentation); [below](#encoded-volume-staticencoded-blob-v3-step-4-w9-2026-12-19) | LOW (weight 1-3, in `GENERIC_LOW`); MEDIUM (weight 3) on an escalation |
 | `static.dynamic-code` | `eval(`, `new Function(`, `vm.runIn*` (excluding the common `Function("return this")` polyfill) | LOW (v2; was MEDIUM) |
 | `static.obfuscated` (v2) | many `_0x`-style identifiers (javascript-obfuscator output); LOW (weight 1) in Emscripten glue with fewer than 100 such names and no obfuscator string array (v2) | MEDIUM |
 | `static.npm-publish` | npm token use or `npm publish` from code (worm behaviour). Stage 3's `npm.publish-at-load` (MEDIUM) reports the command when it runs at load or install | LOW (v2; was MEDIUM) |
@@ -2761,12 +2761,15 @@ and `z123-gate@1.0.4`.
 
 **`static.channel-follow-on-connect` v3.** `follow(id)`, `joinNewsletter`, `joinChannel` and
 `joinGroup` count with a fixed id. A follow with no listener or timer within 1,200 characters
-before it counts when one in the same file starts it (`lang/listeners.py`): from the call, the
-rule goes to the nearest named function around it, then to each place that function is called or
-handed on, until it is inside a listener for a connect event (`connection.update`, `connection`,
-`connection.open`, `connected`, `open`, `ready`), `ev.process`, `setTimeout` or `setInterval`. At
-most 8 functions deep and 1,000 mentions a file; an opt-in in front of any call on the way exempts
-it. The evidence shows the follow and what starts it.
+before it counts when one in the same file starts it (`lang/listeners.py`): the file is read once,
+and the rule goes from each listener for a connect event (`connection.update`, `connection`,
+`connect`, `open`, `ready`, `authenticated`, ...; a string, or a constant that holds or names one),
+`ev.process` or timer to the named functions used in it, and on to those they use, at most 8 deep.
+An opt-in in front of any call on the way exempts it, and a listener just before a named function
+that nothing starts doesn't count. The id may be in a variable, a property (`CFG.channel`), an
+element (`CHANNELS[i]`) or a callback's parameter. 2 MiB of files are followed for one package; past
+that a listener or timer anywhere in the file is enough, and the finding says so. The evidence
+shows the follow and what starts it.
 
 **`static.html-redirector` v8.** `lang/answers.py` reads one script of at most 64 KiB (a page's
 `<script>` elements and `onload` attribute, or a JavaScript file) and wants three things of it:
@@ -2780,8 +2783,10 @@ flowchart LR
 ```
 
 A checkout button does the three steps at the top too, but only when it is clicked: what only a click,
-a key or a submitted form starts doesn't count. In a script that exports something, names of one or
-two letters start nothing: a minified library uses each for many functions.
+a key or a submitted form starts doesn't count. A click anywhere on the page
+(`document.addEventListener("click", go)`) does, unless the handler looks at what was clicked. In a
+script that exports something, names of one or two letters start nothing: a minified library uses
+each for many functions.
 
 | Asks its server and goes there | Finding |
 |---|---|
@@ -2789,6 +2794,7 @@ two letters start nothing: a minified library uses each for many functions.
 | when the visitor clicks or submits | none |
 | the page's own server (`/api/...`, localhost) | none |
 | the answer decides whether to go, not where | none |
+| the answer completes an address on the page's own site (`"/" + v.latest + "/"`, `"#" + id`), or one written in the file (`"https://host/?code=" + code`) | none |
 
 Measured with the finished rules: the decision has the table.
 
@@ -2799,7 +2805,7 @@ after a one-pixel PNG, in base64 inside an 82 MB SVG) and `raster-svg` (an encry
 86 MB SVG's `<metadata>`). Three parts:
 
 - **The search** (`util/embedded.py`, `ProgramScan`). A file is fed in pieces; 64 bytes are kept
-  between them. Raw bytes are matched against the structure of a PE, ELF or Mach-O header (9 or
+  between them. Raw bytes are matched against the structure of a PE, ELF or Mach-O header (8 or
   more fixed or narrowly bounded bytes, so no chance matches, and the first match decides, so no
   decoys). In text the bytes that aren't base64 characters are dropped and the rest is decoded
   at its four alignments and matched the same way. 2.4 CPU seconds for a 132 MiB SVG.
@@ -2807,8 +2813,11 @@ after a one-pixel PNG, in base64 inside an 82 MB SVG) and `raster-svg` (an encry
   font or media (`passive_binary`); on kept files over 16 MiB (once per content); and, through
   `static.encoded-blob` v8, on each image, font or media embedded in a text file as base64,
   which until then its first bytes explained.
-- **The file rules on text over 64 MiB**: its first and last 2 MiB (`util/excerpt.py`), at most 4
-  files a read, stored in the re-pack as `excerpt-first/` and `excerpt-last/`. The matches, the
+- **What is text.** A file under a text's name (`.svg`, `.html`, `.css`, `.txt`, `.map`, ...;
+  `util.binary.text_named`) is read and searched as text however few of its first bytes are
+  printable, unless it starts with a binary format's magic number.
+- **The file rules on text over 64 MiB**: its first and last 2 MiB (`util/excerpt.py`), of every such
+  file (at most 19 fit in a read), stored in the re-pack as `excerpt-first/` and `excerpt-last/`. The matches, the
   cache entry and the comparison with the previous release are those of the whole file.
 
 | Found | Finding |
@@ -2816,9 +2825,9 @@ after a one-pixel PNG, in base64 inside an 82 MB SVG) and `raster-svg` (an encry
 | a program in an image, a font, media or an SVG that is not kept, or over 16 MiB | `static.embedded-program` HIGH 5 |
 | the same in any other text (a script, JSON) | `static.embedded-program` MEDIUM 3 |
 | a program, or an escalating script after the end, in an embedded image, font or media | `static.encoded-blob` MEDIUM 3 (E1) |
-| 4 KiB or more of other bytes after an embedded image's end | counted in `static.encoded-blob`'s LOW volume |
-| 10,000+ encoded characters in an SVG's `<metadata>` beside `data-cipher=`, `iv=`, `aes-256-gcm`, ... | `static.encoded-blob` MEDIUM 3 (E4) |
-| 100,000+ there that decode to binary data nothing explains, not under C2PA's name | `static.encoded-blob` MEDIUM 3 (E4) |
+| 4 KiB or more of other bytes after an embedded image's end, or an image whose structure breaks before one | counted in `static.encoded-blob`'s LOW volume |
+| 10,000+ encoded characters anywhere in an SVG that has `data-cipher=`, `iv=`, `aes-256-gcm`, ... in its markup | `static.encoded-blob` MEDIUM 3 (E4) |
+| 100,000+ in its `<metadata>` that decode to binary data nothing explains, not under C2PA's name | `static.encoded-blob` MEDIUM 3 (E4) |
 
 A program in an embedded image and E4 stay MEDIUM in `docs/` and test paths (`FILE_DEMOTION` 7).
 

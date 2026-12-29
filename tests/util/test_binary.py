@@ -16,6 +16,7 @@ from kitsunox.util.binary import (
     printable_share,
     read_as_binary,
     source_file,
+    text_named,
     without_nul,
 )
 
@@ -137,3 +138,12 @@ def test_one_nul_byte_never_makes_printable_text_binary(text: str) -> None:
 def test_without_nul_has_the_same_length_and_no_nul(data: bytes) -> None:
     cleaned = without_nul(data)
     assert len(cleaned) == len(data) and b"\x00" not in cleaned
+
+
+def test_a_text_name_is_read_as_text_unless_it_starts_as_a_binary_format() -> None:
+    nul = b"<svg><!--" + bytes(7000)
+    assert looks_binary(nul)
+    assert text_named("a/logo.SVG", nul) and text_named("notes.txt", nul)
+    assert text_named("a.js", b"\x89PNG\r\n\x1a\n")  # a source file always is
+    assert not text_named("logo.svg", b"\x89PNG\r\n\x1a\n")  # a mislabelled image
+    assert not text_named("logo.png", nul) and not text_named("data", nul)

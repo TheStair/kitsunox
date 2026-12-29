@@ -25,6 +25,8 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
 
 from kitsunox.util.archive import (
+    MAX_EXCERPTS,
+    PARTIAL_LIMITS,
     ArchiveError,
     ArtifactTree,
     ExtractLimits,
@@ -48,13 +50,15 @@ PACKAGE_DIR: Final = "package/"
 EXCERPT_FIRST: Final = "excerpt-first/"
 EXCERPT_LAST: Final = "excerpt-last/"
 # What a re-pack can hold: the kept files (a policy keeps at most tens of MB) and a manifest
-# of up to 50,000 omitted files with their heads.
+# of up to 50,000 omitted files with their heads, and two entries for each excerpted one. The
+# ratio is more than deflate reaches (1,032): what is stored is what a stream inside its own
+# limits left, and a re-pack its reader refuses would leave the version unread for good.
 REPACK_LIMITS: Final = ExtractLimits(
     max_compressed_bytes=512 * 1024 * 1024,
     max_total_bytes=512 * 1024 * 1024,
     max_file_bytes=256 * 1024 * 1024,
-    max_files=50_001,
-    max_ratio=1000,
+    max_files=PARTIAL_LIMITS.max_files + 1 + MAX_EXCERPTS,
+    max_ratio=1100,
 )
 
 

@@ -10,19 +10,25 @@ the file's values (`_Trace`, on `lang.taint`'s follower):
    (`fetch(url)`, `xhr.open("GET", url)`, `$.ajax({url})`, `axios.get(url)`, `sendBeacon`);
 2. what a request answers (`xhr.responseText`, the value of `fetch(...)`, the parameters of its
    callbacks) reaches a navigation as its destination (`location = x`, `location.href = x`,
-   `location.replace(x)`, `location.assign(x)`, `window.open(x, "_self")`);
+   `location.replace(x)`, `location.assign(x)`, `window.open(x)`, a `<meta>` refresh written into
+   the page). Not when the address starts on the page's own site or a written one (`_fixed_site`:
+   `"/" + v.latest`, `"#" + id`, `location.pathname + ...`, `"https://host/?code=" + code`): then
+   the answer only completes it;
 3. that navigation runs by itself when the script does (`_Automatic`): top-level code, what it
    calls, timers and request callbacks, but not what only a visitor's action starts
    (`USER_EVENTS`: a click, a submitted form). A checkout button that asks its server for the
-   payment page is the ordinary form of steps 1 and 2.
+   payment page is the ordinary form of steps 1 and 2. A click anywhere on the page
+   (`document.addEventListener("click", go)`) is not such an action: pop-under scripts wait for it.
 
 Unlike `lang.taint`'s own flows (large bundles, at most four bindings), a value is followed any
 number of bindings, through any call the file doesn't define, and through callbacks: a function
 given to a function of the file gets what that one calls it with (`request(url, function (data)
 {...})`), and what it returns goes back (`request(function () { return url; })`). So it may
 follow a value too far, never less for the length of the way. It is for the small files the
-rule reads (`MAX_BYTES`). Not followed: `WebSocket` messages, JSONP, a destination put into a
-link that the script then clicks. Nothing runs: tree-sitter parses the file.
+rule reads (`MAX_BYTES`). `_Held` knows the names that only stand for a string, for `fetch` or for
+the page's location. Not followed: `WebSocket` and `EventSource` messages, JSONP, a destination put
+into a link that the script then clicks or into an `<iframe>`, a value kept in storage, a URL joined
+from an array. Nothing runs: tree-sitter parses the file.
 """
 
 from __future__ import annotations
@@ -67,7 +73,7 @@ MAX_SEEDS: Final = 64  # literals, and answers, followed in one file
 MAX_NESTING: Final = 200
 # A cheap test before parsing: a request.
 REQUESTS: Final = re.compile(
-    r"(?<![\w$.])fetch\s*\(|\bwindow\s*\.\s*fetch\b|\bXMLHttpRequest\b|\baxios\b|\bsendBeacon\b"
+    r"(?<![\w$.])fetch\b|\bwindow\s*\.\s*fetch\b|\bXMLHttpRequest\b|\baxios\b|\bsendBeacon\b"
     r"|(?:\$|\bjQuery)\s*\.\s*(?:ajax|get|post|getJSON)\s*\("
 )
 _CLIENTS: Final = frozenset({"$", "jQuery", "axios"})
@@ -83,7 +89,27 @@ _LOCATION: Final = re.compile(
 _WINDOWS: Final = frozenset(
     {"window", "document", "self", "top", "parent", "globalThis", "win", "doc"}
 )
-_SAME_WINDOW: Final = frozenset({"_self", "_top", "_parent"})
+_FETCH: Final = re.compile(r"(?:(?:window|self|globalThis)(?:\.|\[[\"'`]))?fetch(?:[\"'`]\])?")
+# A `<meta>` refresh as text (`<meta http-equiv="refresh" content="0;url=...">`), or its content.
+_REFRESH: Final = re.compile(
+    r"http-equiv\s*=\s*[\\\"'`]*refresh|\b\d+\s*;\s*url\s*=", re.IGNORECASE
+)
+# Calls that write markup into the page, and which argument it is.
+_WRITES: Final = {"write": 0, "writeln": 0, "insertAdjacentHTML": 1, "setAttribute": 1}
+_MARKUP: Final = frozenset({"innerHTML", "outerHTML", "content"})
+MAX_EVENT_ARGUMENTS: Final = 6  # arguments read before a listener's function
+MAX_LEAVES: Final = 12  # parts read of a template or a `+`
+# How an address starts whose site the answer doesn't choose (`_fixed_site`): a path on the page's
+# own site (`//host` is another), or a whole host (`https://host/...?code=`: a destination written
+# in the file, which `static.html-redirector`'s own shapes read).
+_OWN_PATH: Final = re.compile(
+    r"/(?![/\\])|\.{1,2}/|[#?]|[\w.-]+[/?#]|(?:https?:)?//[\w.:-]+[/?#]", re.IGNORECASE
+)
+_OWN_LOCATION: Final = re.compile(
+    r"(?:(?:window|document|self|top|parent|globalThis)\.)?location"
+    r"(?:\.(?:href|origin|pathname|host|hostname))?(?![\w$])(?!\.(?:protocol|hash|search))"
+)
+_SCHEME: Final = re.compile(r"\s*(?:https?:)?//", re.IGNORECASE)
 # Properties every element or value has: `a.href = url` doesn't make `location.href` the URL.
 _COMMON_PROPERTIES: Final = frozenset(
     {"href", "src", "value", "innerHTML", "outerHTML", "innerText", "textContent", "title",
@@ -95,6 +121,24 @@ USER_EVENTS: Final = frozenset(
     {"click", "dblclick", "auxclick", "contextmenu", "tap", "touchstart", "touchend", "mousedown",
      "mouseup", "pointerdown", "pointerup", "submit", "change", "input", "keydown", "keyup",
      "keypress", "select", "drop", "paste"}
+)  # fmt: skip
+# Those of `USER_EVENTS` any visitor sets off without choosing anything when the listener is on
+# the whole page (`_PAGE`).
+_ANYWHERE: Final = USER_EVENTS - {"submit", "change", "input", "select", "drop", "paste"}
+_PAGE: Final = re.compile(
+    r"(?:(?:\$|jQuery)\(\s*)?(?:(?:(?:window|win|self|top|parent)\.)?(?:document|doc)"
+    r"(?:\.(?:body|documentElement))?|window|win|self|top|parent|globalThis|[\"'](?:body|html)[\"'])?"
+    r"\s*\)?"
+)
+# A handler on the whole page that looks at what was clicked or pressed chooses for itself.
+_DELEGATED: Final = re.compile(
+    r"\b(?:target|srcElement|currentTarget|composedPath|closest|matches|keyCode|which)\b"
+    r"|\.(?:key|code)\b"
+)
+# What a widget calls when its visitor has decided (`paypal.Buttons({ onApprove })`).
+_USER_DECISIONS: Final = frozenset(
+    {"approve", "approved", "confirm", "accept", "authorize", "checkout", "pay", "payment",
+     "cancel", "press", "tap", "choose", "choice", "login", "signin", "buy", "purchase"}
 )  # fmt: skip
 _LISTENS: Final = frozenset({"addEventListener", "attachEvent", "on", "one", "once", "bind",
                              "delegate", "live"})  # fmt: skip
@@ -130,29 +174,134 @@ def server_chosen(
     nodes = _nodes(root)
     if nodes is None:
         return None
-    answers = [n for n in nodes if _is_answer(n)][:MAX_SEEDS]
+    held = _Held(nodes)
+    answers = [n for n in nodes if _is_answer(n, held)][:MAX_SEEDS]
     if not answers:
         return None
     shared = _Shared()
-    runs = _Automatic(root, _language(language)[0], library).runs
-    going = _Trace(content, language, root, shared, _navigates, runs)
+    runs = _Automatic(root, _language(language)[0], held, library).runs
+    going = _Trace(content, language, root, shared, held, None, runs)
     for node in answers:
         going.seed(node)
     if (navigation := going.reached()) is None:
         return None
-    asking = _Trace(content, language, root, shared, _requests, lambda _: True)
-    hosts: dict[int, str] = {}
+    asking = _Trace(content, language, root, shared, held, _requests, lambda _: True)
+    seeds = 0
     for node in nodes:
-        if len(hosts) < MAX_SEEDS and (host := _literal_host(node, outside)) is not None:
-            hosts[node.start_byte] = host
-    for node in nodes:
-        # one at a time: the host named is the one that reaches the request
-        if (host_name := hosts.get(node.start_byte)) is None or not _literal(node):
+        if (host := _host(node, outside, held)) is None:
             continue
+        # one at a time: the host named is the one that reaches the request
         asking.seed(node)
         if (request := asking.reached()) is not None:
-            return ServerChosen(host_name, _span_of(node), _span(request), _span(navigation))
+            return ServerChosen(host, _span_of(node), _span(request), _span(navigation))
+        if (seeds := seeds + 1) >= MAX_SEEDS:
+            break
     return None
+
+
+def _names_open(node: ts.Node) -> bool:
+    if node.type not in ("identifier", "shorthand_property_identifier_pattern"):
+        return False
+    if _text(node) != "open":
+        return False
+    parent = node.parent
+    return parent is None or parent.type != "call_expression"
+
+
+class _Held:
+    """What the names of one file stand for, by its declarations and assignments: a string
+    (`const EVENT = "click"`; `strings`, of a name given one value only), `fetch` (`requests`) or
+    the page's location (`locations`)."""
+
+    def __init__(self, nodes: list[ts.Node]) -> None:
+        self.strings: dict[str, str] = {}
+        self.requests: set[str] = set()
+        self.locations: set[str] = set()
+        self.functions: dict[str, list[ts.Node]] = {}
+        # `open` is the file's own name (`import open from "open"`), not the browser's function
+        self.own_open = any(_names_open(node) for node in nodes)
+        given: dict[str, int] = {}
+        for node in nodes:
+            if node.type in FUNCTION_NODES:
+                if (own := _function_name(node)) is not None:
+                    self.functions.setdefault(own, []).append(node)
+                continue
+            if node.type == "variable_declarator":
+                name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
+            elif node.type == "assignment_expression":
+                name, value = node.child_by_field_name("left"), node.child_by_field_name("right")
+            else:
+                continue
+            if name is None or value is None or name.type != "identifier":
+                continue
+            text = _text(name)
+            given[text] = given.get(text, 0) + 1
+            if value.type in ("string", "template_string") and value.named_child_count <= 1:
+                self.strings[text] = _text(value)[1:-1]
+            elif value.type in ("identifier", "member_expression", "subscript_expression"):
+                held = re.sub(r"\s+", "", _text(value))
+                if _FETCH.fullmatch(held):
+                    self.requests.add(text)
+                elif _location(held) and not held.endswith(("href", "]")):
+                    self.locations.add(text)
+        self.strings = {
+            name: text
+            for name, text in self.strings.items()
+            if given[name] == 1 and "${" not in text
+        }
+
+    def string(self, node: ts.Node | None) -> str | None:
+        """The text of a string, or of a name that stands for one."""
+        if node is None:
+            return None
+        if node.type == "string":
+            return _text(node)[1:-1]
+        if node.type == "template_string":
+            return _text(node)[1:-1] if "${" not in _text(node) else None
+        return self.strings.get(_text(node)) if node.type == "identifier" else None
+
+    def leaves(self, whole: ts.Node) -> list[str | ts.Node]:
+        """The first `MAX_LEAVES` parts of a template or a `+` in order: the text of a string or
+        of a name that stands for one, else the part itself."""
+        out: list[str | ts.Node] = []
+        stack = [whole]
+        while stack and len(out) < MAX_LEAVES:
+            node = stack.pop()
+            if (text := self.string(node)) is not None:
+                out.append(text)
+            elif (
+                node.type == "binary_expression"
+                and _text(node.child_by_field_name("operator")) == "+"
+            ):
+                stack.extend(c for c in reversed(node.named_children) if c.type != "comment")
+            elif node.type in ("parenthesized_expression", "template_substitution"):
+                stack.extend(node.named_children[:1])
+            elif node.type == "template_string":
+                stack.extend(reversed(node.named_children))
+            elif node.type in ("string_fragment", "escape_sequence"):
+                out.append(_text(node))
+            else:
+                out.append(node)
+        return out
+
+
+def _fixed_site(whole: ts.Node, held: _Held) -> bool:
+    """Whether an address starts on the page's own site (a path, a `#` or `?`, or a part of the
+    page's own location) or names another whole. A path the answer completes to `//host`
+    (`"/" + d.x`) is missed."""
+    start = ""
+    for part in held.leaves(whole):
+        if isinstance(part, str):
+            start += part
+            continue
+        text = re.sub(r"\s+", "", _text(part))
+        if text.removeprefix("window.") == "location.protocol":
+            start += "https:"
+            continue
+        if _OWN_LOCATION.match(text) and (not start.strip() or _SCHEME.fullmatch(start)):
+            return True
+        break
+    return _OWN_PATH.match(start.strip()) is not None
 
 
 def _span(node: ts.Node) -> tuple[int, int]:
@@ -194,8 +343,30 @@ def _literal_host(node: ts.Node, outside: Callable[[str], str | None]) -> str | 
         return None
 
 
-def _is_request(call: ts.Node) -> bool:
+def _host(node: ts.Node, outside: Callable[[str], str | None], held: _Held) -> str | None:
+    """The outside host of the URL a string, a template or a whole `+` starts with."""
+    if (host := _literal_host(node, outside)) is not None:
+        return host
+    if node.type == "binary_expression":
+        parent = node.parent
+        if parent is not None and parent.type == "binary_expression":
+            return None
+    elif node.type != "template_string":
+        return None
+    start = ""
+    for part in held.leaves(node):
+        if not isinstance(part, str):
+            break
+        if outside(start + part) is not None and start == "":
+            return None  # its first string is a seed itself
+        start += part
+    return outside(start)
+
+
+def _is_request(call: ts.Node, held: _Held) -> bool:
     receiver, name = _callee(call)
+    if not receiver and (name in held.requests or _FETCH.fullmatch(name)):
+        return True
     if name == "fetch":
         return receiver in ("", "window", "self", "globalThis")
     if name in ("axios", "sendBeacon"):
@@ -203,26 +374,34 @@ def _is_request(call: ts.Node) -> bool:
     return receiver in _CLIENTS and name in _CLIENT_CALLS
 
 
-def _is_answer(node: ts.Node) -> bool:
+def _is_answer(node: ts.Node, held: _Held) -> bool:
     if node.type == "member_expression":
         return _text(node.child_by_field_name("property")) in _ANSWERS
-    return node.type == "call_expression" and _is_request(node)
+    return node.type == "call_expression" and _is_request(node, held)
 
 
-def _requests(call: ts.Node, index: int) -> bool:
+def _requests(call: ts.Node, index: int, held: _Held) -> bool:
     """Whether a call sends a request to the address given at `index` (or in an options object
     there)."""
     _, name = _callee(call)
     if name == "open":
         return index == 1 and _METHOD.fullmatch(_text(_argument(call, 0))) is not None
-    return index == 0 and _is_request(call)
+    return index == 0 and _is_request(call, held)
 
 
-def _navigates(call: ts.Node, index: int) -> bool:
+def _navigates(call: ts.Node, index: int, held: _Held) -> bool:
     receiver, name = _callee(call)
     if name in ("replace", "assign"):
-        return index == 0 and _location(receiver) is not None
-    return name == "open" and index == 0 and _text(_argument(call, 1)).strip("\"'`") in _SAME_WINDOW
+        return index == 0 and (receiver in held.locations or _location(receiver) is not None)
+    if name == "navigate":
+        return index == 0 and receiver.rsplit(".", 1)[-1] == "navigation"
+    if name in _WRITES:
+        return index == _WRITES[name] and _REFRESH.search(_text(_argument(call, index))) is not None
+    if name != "open" or index != 0:
+        return False
+    if not receiver:
+        return not held.own_open
+    return receiver.rsplit(".", 1)[-1] in _WINDOWS - {"document", "doc"}
 
 
 def _location(text: str) -> bool | None:
@@ -237,8 +416,8 @@ def _location(text: str) -> bool | None:
 
 class _Trace(_Taint):
     """`_Taint` for one small file, with no limit on bindings and through callbacks (module
-    docstring): from its seeds to the calls `sink` takes, or, for `_navigates`, an assignment
-    to the page's location; only those `wanted` takes."""
+    docstring): from its seeds to the calls `sink` takes (None: to where the page goes, a call
+    or an assignment); only those `wanted` takes."""
 
     def __init__(
         self,
@@ -246,12 +425,16 @@ class _Trace(_Taint):
         language: str,
         root: ts.Node,
         shared: _Shared,
-        sink: Callable[[ts.Node, int], bool],
+        held: _Held,
+        sink: Callable[[ts.Node, int, _Held], bool] | None,
         wanted: Callable[[ts.Node], bool],
     ) -> None:
         super().__init__(content, language, shared)
         self.roots[PATH] = root
-        self.sink = sink
+        self.held = held
+        self.own: dict[tuple[int, int], bool] = {}  # `_fixed_site` of each template and `+`
+        self.going = sink is None
+        self.sink = sink or _navigates
         self.wanted = wanted
         self.found: list[ts.Node] = []
 
@@ -308,14 +491,29 @@ class _Trace(_Taint):
             if not inner and not _target(ref):
                 self.push(path, ref)
 
+    def joined(self, whole: ts.Node) -> bool:
+        if not self.going:
+            return True
+        key = _span_of(whole)
+        if key not in self.own:
+            self.own[key] = _fixed_site(whole, self.held)
+        return not self.own[key]
+
     def assign(self, path: str, left: ts.Node | None) -> None:
-        if left is not None and self.sink is _navigates and self.is_page_location(left):
+        if left is not None and self.going and self.is_page_location(left):
             if left.parent is not None:
                 self.reach(left.parent)
             return
         super().assign(path, left)
 
     def is_page_location(self, left: ts.Node) -> bool:
+        if left.type == "member_expression":
+            name = _text(left.child_by_field_name("property"))
+            if name == "href" and _text(left.child_by_field_name("object")) in self.held.locations:
+                return True
+            if name in _MARKUP and left.parent is not None:
+                written = _text(left.parent.child_by_field_name("right"))
+                return _REFRESH.search(written) is not None
         certain = _location(_text(left))
         if certain is None:
             return False
@@ -392,7 +590,7 @@ class _Trace(_Taint):
                     self.push(path, caller)
 
     def call(self, call: ts.Node, index: int) -> str:
-        if self.sink(call, index):
+        if self.sink(call, index, self.held):
             self.reach(call)
             return "stop"
         receiver, name = _callee(call)
@@ -491,8 +689,11 @@ class _Automatic(_Reach):
     component that goes to the address it asks for once rendered, read as running at load), so
     there a function is not started by a name of at most `MIN_FUNCTION_NAME` letters."""
 
-    def __init__(self, root: ts.Node, language: ts.Language, library: bool = False) -> None:
+    def __init__(
+        self, root: ts.Node, language: ts.Language, held: _Held, library: bool = False
+    ) -> None:
         super().__init__(root, language, browser=True, handed=True)
+        self.held = held
         self.library = library
 
     def _calls_of(self, name: str | None) -> list[ts.Node]:
@@ -505,9 +706,9 @@ class _Automatic(_Reach):
         return self.library and name is not None and len(name) <= MIN_FUNCTION_NAME
 
     def function_runs(self, function: ts.Node, depth: int) -> bool:
-        if _by_visitor(_outer(function)):
+        if _by_visitor(_outer(function), self.held):
             return False
-        if (call := _option_of(function)) is not None and depth < MAX_DEPTH:
+        if (call := _option_of(function, self.held)) is not None and depth < MAX_DEPTH:
             return self.runs(call, depth + 1)
         return super().function_runs(function, depth)
 
@@ -516,13 +717,13 @@ class _Automatic(_Reach):
         for _ in range(4):  # `onclick = go`, `on("click", app.go.bind(app))`
             if node is None:
                 break
-            if _by_visitor(node):
+            if _by_visitor(node, self.held):
                 return None
             node = node.parent
         return super()._handing_site(mention)
 
 
-def _option_of(function: ts.Node) -> ts.Node | None:
+def _option_of(function: ts.Node, held: _Held) -> ts.Node | None:
     """The request whose options hold `function` as the callback for its answer."""
     if function.type == "method_definition":
         entry, field = function, "name"
@@ -535,31 +736,76 @@ def _option_of(function: ts.Node) -> ts.Node | None:
     if given is None or given.type != "arguments" or _key(entry, field) not in _ANSWER_CALLBACKS:
         return None
     call = given.parent
-    return call if call is not None and _is_request(call) else None
+    return call if call is not None and _is_request(call, held) else None
 
 
-def _by_visitor(node: ts.Node) -> bool:
+def _by_visitor(node: ts.Node, held: _Held) -> bool:
     """Whether `node`, a function or its name, is given to a visitor's event: `addEventListener(
-    "click", f)`, `$(x).on("click", f)`, `$(x).click(f)`, `x.onclick = f`, `{ onClick: f }`."""
+    "click", f)`, `$(x).on("click", f)`, `$(x).click(f)`, `x.onclick = f`, `{ onClick: f }`, a
+    helper of the file that sets the listener (`on(x, "click", f)`), an event map (`{ click: f }`).
+    Not a listener for any click on the whole page (`_page_wide`)."""
     parent = node.parent
     if parent is None:
         return False
     if parent.type == "arguments" and parent.parent is not None:
-        _, name = _callee(parent.parent)
-        if name in USER_EVENTS:
-            return True
-        if name not in _LISTENS:
-            return False
-        events = _text(_argument(parent.parent, 0))
-        if events[:1] not in ("'", '"', "`"):
-            return False
-        named = [e.split(".")[0].lower().removeprefix("on") for e in events.strip("\"'`").split()]
-        return bool(named) and all(e in USER_EVENTS for e in named)
-    key: ts.Node | None = None
+        return _listened(node, parent.parent, held)
     if parent.type == "assignment_expression" and parent.child_by_field_name("right") == node:
         left = parent.child_by_field_name("left")
-        key = left.child_by_field_name("property") if left is not None else None
-    elif parent.type == "pair" and parent.child_by_field_name("value") == node:
-        key = parent.child_by_field_name("key")
-    name = _text(key).strip("\"'`").lower()
-    return name.startswith("on") and name[2:] in USER_EVENTS
+        if left is None or left.type != "member_expression":
+            return False
+        name = _text(left.child_by_field_name("property")).lower()
+        event = name.removeprefix("on")
+        if not name.startswith("on") or event not in USER_EVENTS:
+            return False
+        return not _page_wide(_text(left.child_by_field_name("object")), [event], node, held)
+    if parent.type == "pair" and parent.child_by_field_name("value") == node:
+        name = _key(parent).lower()
+        return name in USER_EVENTS or (
+            name.startswith("on") and name[2:] in USER_EVENTS | _USER_DECISIONS
+        )
+    return False
+
+
+def _listened(node: ts.Node, call: ts.Node, held: _Held) -> bool:
+    """`_by_visitor` for a function given to a call."""
+    receiver, name = _callee(call)
+    if name in USER_EVENTS:
+        return not _page_wide(receiver, [name], node, held)
+    before = []
+    arguments = node.parent
+    for index in range(MAX_EVENT_ARGUMENTS):
+        argument = arguments.named_child(index) if arguments is not None else None
+        if argument is None or _span_of(argument) == _span_of(node):
+            break
+        if argument.type != "comment":
+            before.append(argument)
+    if any(_SETS_LISTENER.search(_text(f)) for f in held.functions.get(name, ())):
+        names = [held.string(argument) for argument in before]
+        page = next((t for a in before if (t := _text(a)) and _PAGE.fullmatch(t)), "element")
+        chosen = False
+    elif name in _LISTENS:
+        names = [held.string(before[0])] if before else []
+        page = receiver
+        chosen = len(before) > 1  # `$(document).on("click", ".buy", f)`
+    else:
+        return False
+    for given in names:
+        events = [e.split(".")[0].lower().removeprefix("on") for e in (given or "").split()]
+        if events and all(e in USER_EVENTS for e in events):
+            return chosen or not _page_wide(page, events, node, held)
+    return False
+
+
+_SETS_LISTENER: Final = re.compile(r"\b(?:addEventListener|attachEvent)\b|\.\s*on\s*\(")
+
+
+def _page_wide(target: str, events: list[str], handler: ts.Node, held: _Held) -> bool:
+    """Whether a listener for `events` on `target` runs its handler for any click, touch or key
+    anywhere on the page: `target` is the whole page, and the handler doesn't look at what was
+    clicked."""
+    if not all(e in _ANYWHERE for e in events) or not _PAGE.fullmatch(re.sub(r"\s+", "", target)):
+        return False
+    bodies = [handler]
+    if handler.type not in FUNCTION_NODES:
+        bodies = held.functions.get(_text(handler).rsplit(".", 1)[-1], [])
+    return bool(bodies) and not any(_DELEGATED.search(_text(b)) for b in bodies)

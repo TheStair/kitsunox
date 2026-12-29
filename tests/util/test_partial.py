@@ -23,7 +23,7 @@ POLICY = KeepPolicy(
     version=3,
     max_file_bytes=1000,
     max_kept_bytes=10_000,
-    text=lambda p: p.endswith(".js"),
+    text=lambda p, _: p.endswith(".js"),
     rank=lambda p, h: 0,
 )
 URL = "https://registry.npmjs.org/x/-/x-1.0.0.tgz"

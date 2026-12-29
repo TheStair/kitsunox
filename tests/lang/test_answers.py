@@ -12,6 +12,8 @@ from kitsunox.ecosystems.npm.rules.hosted_page import external_host
 from kitsunox.lang.answers import MAX_BYTES, server_chosen
 
 API = "https://gate.example.invalid"
+JSON = f"fetch('{API}').then(r => r.json())"
+ASK = f"fetch('{API}/pay').then(r => r.json()).then(d => {{ location.href = d.url; }});"
 
 
 def spans(script: str) -> tuple[str, str, str] | None:
@@ -21,7 +23,7 @@ def spans(script: str) -> tuple[str, str, str] | None:
     if found is None:
         return None
     request, navigation = (content[a:b].decode() for a, b in (found.request, found.navigation))
-    assert external_host(content[slice(*found.literal)].decode().strip("\"'`")) or "atob" in script
+    assert found.host in script or "atob" in script
     return found.host, request, navigation
 
 
@@ -94,13 +96,40 @@ def test_the_answer_followed_through_callbacks() -> None:
         f"function ask() {{ return new Promise(function (ok) {{ fetch('{API}').then(function (r)"
         " { ok(r.text()); }); }); } ask().then(function (u) { location.href = u; });",
         # the state kept in an object, the navigation on a timer
-        f"var s = {{}}; fetch('{API}').then(r => r.json()).then(d => {{ s.target = d.target;"
+        f"var s = {{}}; {JSON}.then(d => {{ s.target = d.target;"
         " setTimeout(() => { location.href = s.target; }, 50); });",
         # when the page is ready, or on any scroll
         f"document.addEventListener('DOMContentLoaded', run); function run() {{ fetch('{API}')"
         ".then(r => r.text()).then(u => { location.href = u; }); }",
         f"window.onload = function () {{ fetch('{API}').then(r => r.text())"
         ".then(u => { location.href = u; }); };",
+        # names that stand for the location, for `fetch`, for the host
+        f"{JSON}.then(d => {{ var l = window.location; l.href = d.u; }});",
+        f"const l = location; fetch('{API}').then(r => r.text()).then(u => l.replace(u));",
+        f"var f = window.fetch; f('{API}').then(r => r.text()).then(u => {{ location = u; }});",
+        f"window['fetch']('{API}').then(r => r.text()).then(u => {{ location.href = u; }});",
+        "const h = 'gate.example.invalid'; fetch(`https://${h}/go`).then(r => r.text())"
+        ".then(u => { location.href = u; });",
+        "var h = 'gate.example.invalid', a = 'https://' + h; fetch(a + '/go').then(r => r.text())"
+        ".then(u => { location.href = u; });",
+        # a new window, the Navigation API, a `<meta>` refresh
+        f"{JSON}.then(d => window.open(d.url));",
+        f"{JSON}.then(d => open(d.url, '_blank'));",
+        f"{JSON}.then(d => navigation.navigate(d.url));",
+        f"{JSON}.then(d => {{ document.head.insertAdjacentHTML("
+        "'beforeend', '<meta http-equiv=refresh content=\"0;url=' + d.u + '\">'); });",
+        f"{JSON}.then(d => {{ m.content = '0; url=' + d.u; }});",
+        # an address the answer starts, or that names another site
+        f"{JSON}.then(d => {{ location.href = d.host + '/x?a=1'; }});",
+        f"{JSON}.then(d => {{ location.href = '//' + d.host + '/'; }});",
+        f"{JSON}.then(d => {{ location.href ="
+        " location.protocol + '//' + d.host; });",
+        # the first click or key anywhere on the page
+        f"function go() {{ {ASK} }} document.addEventListener('click', go, {{ once: true }});",
+        f"$(document.body).on('pointerdown touchstart', () => {{ {ASK} }});",
+        f"window.onclick = function () {{ {ASK} }};",
+        # a helper that runs what it is given
+        f"function run(when, f) {{ f(); }} function go() {{ {ASK} }} run('click', go);",
         # the address in base64
         "fetch(atob('aHR0cHM6Ly9nYXRlLmV4YW1wbGUuaW52YWxpZC9n')).then(r => r.text())"
         ".then(u => { location.href = u; });",
@@ -109,9 +138,6 @@ def test_the_answer_followed_through_callbacks() -> None:
 def test_forms_that_count(script: str) -> None:
     found = spans(script)
     assert found is not None and found[0] == "gate.example.invalid"
-
-
-ASK = f"fetch('{API}/pay').then(r => r.json()).then(d => {{ location.href = d.url; }});"
 
 
 @pytest.mark.parametrize(
@@ -128,7 +154,7 @@ ASK = f"fetch('{API}/pay').then(r => r.json()).then(d => {{ location.href = d.ur
         f"function pay() {{ {ASK} }}",
         f"window.Pay = {{ start: function () {{ {ASK} }} }};",
         # loaded at once, the visitor goes later
-        f"fetch('{API}').then(r => r.json()).then(d => {{ b.onclick = () => {{"
+        f"{JSON}.then(d => {{ b.onclick = () => {{"
         " location.href = d.url; }; });",
         # the page's own server
         "fetch('/api/login').then(r => r.json()).then(d => { location.href = d.url; });",
@@ -136,15 +162,44 @@ ASK = f"fetch('{API}/pay').then(r => r.json()).then(d => {{ location.href = d.ur
         # an outside URL that is not what is asked
         f"var docs = '{API}'; fetch('/me').then(r => r.json()).then(d => {{ location = d.u; }});",
         # the answer decides whether to go, not where
-        f"fetch('{API}').then(r => r.json()).then(d => {{ if (d.ok) location.href = '/home'; }});",
+        f"{JSON}.then(d => {{ if (d.ok) location.href = '/home'; }});",
         f"fetch('{API}').then(r => {{ if (r.status === 401) location.href = loginUrl; }});",
         # another object's location, and a plain variable
-        f"fetch('{API}').then(r => r.json()).then(d => {{ event.location = d.place; }});",
-        f"var location; fetch('{API}').then(r => r.json()).then(d => {{ location = d.place; }});",
+        f"{JSON}.then(d => {{ event.location = d.place; }});",
+        f"var location; {JSON}.then(d => {{ location = d.place; }});",
         # shown, not visited
-        f"fetch('{API}').then(r => r.json()).then(d => {{ link.href = d.url; }});",
+        f"{JSON}.then(d => {{ link.href = d.url; }});",
         f"fetch('{API}').then(r => r.text()).then(t => {{ box.innerHTML = t; }});",
-        f"fetch('{API}').then(r => r.json()).then(d => window.open(d.url, '_blank'));",
+        f"{JSON}.then(d => dialog.open(d.url));",
+        f"function open(u) {{ log(u); }} {JSON}"
+        ".then(d => open(d.url));",
+        f"{JSON}.then(d => {{ document.write('<b>' + d.x); }});",
+        # the page's own site: the answer only completes the address
+        f"{JSON}.then(v => {{ location.replace('/' + v.latest + '/'); }});",
+        f"{JSON}.then(t => {{ location.href = `./docs/${{t[0].name}}/`; }});",
+        f"{JSON}.then(s => {{ location.replace('#' + s.id); }});",
+        f"{JSON}.then(d => {{ var u = 'index.html?v=' + d.v;"
+        " location.href = u; });",
+        f"{JSON}.then(d => {{ location.href ="
+        " location.href.split('?')[0] + '?v=' + d.v; });",
+        f"{JSON}.then(d => {{ location.href ="
+        " location.protocol + '//' + location.host + d.path; });",
+        # a site written in the file; a command-line tool's `open`, not the browser's
+        f"{JSON}.then(d => {{ window.open(`{API}/activate?code=${{d.code}}`); }});",
+        f"const A = '{API}/a'; {JSON}.then(d => {{ location.href = A + '?c=' + d.c; }});",
+        f"import open from 'open'; {JSON}.then(d => open(d.url));",
+        f"const {{ default: open }} = await import('open'); {JSON}.then(d => open(d.url));",
+        # a listener set through a helper, a constant or an event map; a widget's callback
+        f"function on(el, ev, fn) {{ el.addEventListener(ev, fn); }} function pay() {{ {ASK} }}"
+        " on(document.getElementById('b'), 'click', pay);",
+        f"const EVT = 'click'; function pay() {{ {ASK} }} b.addEventListener(EVT, pay);",
+        f"function pay() {{ {ASK} }} var h = {{ click: pay }}; $('#b').on(h);",
+        f"function pay() {{ {ASK} }} paypal.Buttons({{ onApprove: pay }}).render('#p');",
+        # one listener on the page that looks at what was clicked
+        f"document.addEventListener('click', (e) => {{ if (e.target.id === 'pay') {{ {ASK} }} }});",
+        f"function pay() {{ {ASK} }} $(document).on('click', '.buy', pay);",
+        f"document.addEventListener('keydown', (e) => {{ if (e.key === 'p') {{ {ASK} }} }});",
+        f"document.addEventListener('submit', () => {{ {ASK} }});",
     ],
 )  # fmt: skip
 def test_what_does_not_count(script: str) -> None:
@@ -192,6 +247,12 @@ def test_it_is_bounded() -> None:
     ):
         assert spans(deep) is None
     assert spans(f"fetch('{API}')" + ".then(d => d)" * 60 + ".then(d => { location = d; });")
+    # one call given a function 20,000 times, a template of 12,000 values
+    go = f"var v = fetch('{API}'); function go() {{ location.href = v; }}"
+    start = time.process_time()
+    assert spans(go + " el.on(" + "go," * 20_000 + "1);")
+    assert spans(go + " x = `" + "${v}" * 12_000 + "`;") is None
+    assert time.process_time() - start < 5
     # many answers, names and callbacks in one file
     many = "".join(
         f"function f{i}(a, cb) {{ fetch('{API}/{i}').then(r => cb(r));"

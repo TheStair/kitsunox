@@ -15,7 +15,10 @@ release's payload is confirmed by one of two things, asked of caught and missed 
   records them.
 
 Our own rules firing never confirms a release: a release with such a finding is nearly always
-reported, so that test would add catches and no misses. Whatever is not confirmed is
+reported, so that test would add catches and no misses. A quote has the same fault in part: it
+needs a stored tarball, and nearly every catch has one while many misses were never stored. So the
+second number rests on OSV's text alone, and the quotes give a figure of their own in which those
+misses count (`live.DescribedRecall.with_quotes`). Whatever is not confirmed is
 *unresolved*, never "clean", and the report names it.
 
 OSV text is untrusted data: it is matched against fixed patterns, and only the answer is kept.

@@ -39,7 +39,7 @@ def policy(kept: int = 1 << 20, per_file: int = 1 << 20, **kwargs: object) -> Ke
         version=1,
         max_file_bytes=per_file,
         max_kept_bytes=kept,
-        text=lambda p: p.endswith((".js", ".json")),
+        text=lambda p, _: p.endswith((".js", ".json")),
         rank=rank,
         **kwargs,  # type: ignore[arg-type]
     )

@@ -95,7 +95,7 @@ from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.triage import FirstRelease, KnownRoute, at_least
 from kitsunox.util import jsonsafe
 from kitsunox.util.archive import KeepPolicy, OmittedFile
-from kitsunox.util.binary import SOURCE_EXTENSIONS, looks_binary, source_file
+from kitsunox.util.binary import SOURCE_EXTENSIONS, looks_binary, source_file, text_named
 from kitsunox.util.binary import extension as file_extension
 from kitsunox.util.excerpt import Excerpt, excerpt_of
 from kitsunox.util.hashing import sha256_hex
@@ -235,7 +235,8 @@ class TextReading:
     4 (fix loop F7, review of #6, R6-18): the last excerpt starts past a base64 run that
     crosses its start (`util.excerpt.run_end`).
     5 (decision 0048): a text file over a partial read's `PARTIAL_FILE_BYTES` is read the same
-    way, from the excerpts its stream left; until then it was not read."""
+    way, from the excerpts its stream left; until then it was not read. A file under a text's
+    name (an SVG, `util.binary.text_named`) is read however little of it is printable."""
 
     id: Final = "static.text-reading"
     version: Final = 5
@@ -269,8 +270,8 @@ class ContentCache:
     def matches(
         self, digest: str, content: Content, *, source: bool = False
     ) -> tuple[FileMatch, ...]:
-        """The file rules' matches of `content` (SHA-256 `digest`). `source`: the file is a
-        source or script file (`util.binary.source_file`), read as text even when binary. A
+        """The file rules' matches of `content` (SHA-256 `digest`). `source`: the file goes by
+        a source's or a text's name (`util.binary.text_named`), read as text even when binary. A
         file held as an `Excerpt` gives the matches the whole file would (`digest`: the
         whole file's), so both share a cache entry."""
         if not source and _skipped(content):
@@ -546,8 +547,8 @@ class BaseFiles:
         base file held only as an excerpt (decision 0048) is its path's counterpart."""
         if path in self.excerpts:
             digest, excerpt = self.excerpts[path]
-            source = source_file(path)
-            found = _scoped(cache.matches(digest, excerpt, source=source), path, source)
+            source, text = source_file(path), text_named(path, excerpt.first)
+            found = _scoped(cache.matches(digest, excerpt, source=text), path, source)
             return frozenset(_key(m) for m in found)
         name = None if path in self.tree else unhashed(path)
         if path not in self.tree and name is None:
@@ -577,10 +578,11 @@ class BaseFiles:
 
 
 def _path_matches(cache: ContentCache, path: str, content: bytes) -> tuple[FileMatch, ...]:
-    """The file rules' matches of the file at `path`: read as text when it is a source file
-    or doesn't look binary, and kept only where their rule applies (`_scoped`)."""
-    source = source_file(path)
-    return _scoped(cache.matches(sha256_hex(content), content, source=source), path, source)
+    """The file rules' matches of the file at `path`: read as text when its name is a source's
+    or a text's (`util.binary.text_named`) or it doesn't look binary, and kept only where their
+    rule applies (`_scoped`)."""
+    source, text = source_file(path), text_named(path, content)
+    return _scoped(cache.matches(sha256_hex(content), content, source=text), path, source)
 
 
 def _scoped(matches: tuple[FileMatch, ...], path: str, source: bool) -> tuple[FileMatch, ...]:
@@ -616,7 +618,8 @@ def content_matches(
     """A new content's matches as Stage 2 reports them (`_demoted` against the base).
     `loaded`: what the version's install hooks and entry points load (`LoadedFiles`)."""
     source = source_file(item.path)
-    matches = _scoped(cache.matches(item.sha256, content, source=source), item.path, source)
+    text = text_named(item.path, content.first if isinstance(content, Excerpt) else content)
+    matches = _scoped(cache.matches(item.sha256, content, source=text), item.path, source)
     matches = tuple(_oversized_loaded(m, item.path, loaded) for m in matches)
     matches = tuple(r for m in matches if (r := _encoded_by_path(m, item.path)) is not None)
     before = _base_keys(base, item.path, cache) if matches else frozenset()
@@ -1075,8 +1078,7 @@ def has_hook(snapshot: VersionSnapshot) -> bool:
     return hooked is not None and hooked(snapshot.manifest)
 
 
-# Source and script extensions a partial read always keeps as text, binary or not:
-# `util.binary.SOURCE_EXTENSIONS`.
+# What a partial read always takes for text, binary or not: `util.binary.text_named`.
 
 
 def _keep_rank(path: str, head: bytes) -> int:
@@ -1104,11 +1106,12 @@ def _keep_rank(path: str, head: bytes) -> int:
 # (`PARTIAL_FILE_BYTES`), no longer omitted as over the per-file limit.
 # Version 5 (decision 0048): what is not kept is searched for a native program
 # (`rules.embedded`), and a text file over `PARTIAL_FILE_BYTES` keeps its first and last 2 MiB.
+# A file under a text's name is text (`util.binary.text_named`), as Stage 2 reads it.
 PARTIAL_POLICY: Final = KeepPolicy(
     version=5,
     max_file_bytes=PARTIAL_FILE_BYTES,
     max_kept_bytes=PARTIAL_KEPT_BYTES,
-    text=source_file,
+    text=text_named,
     rank=_keep_rank,
     passive=passive_binary,
     excerpt_bytes=OversizedSource.excerpt_bytes,

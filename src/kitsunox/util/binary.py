@@ -18,6 +18,10 @@ still ran it. Now a file is binary when:
 A source or script file (`SOURCE_EXTENSIONS`: what the file rules, Stage 3 and the install
 rules read as code) is always read as text, binary or not, with its NUL bytes as spaces
 (`without_nul`): Node runs a `.js` file whatever bytes its comments and strings hold.
+
+A file under another text name (`TEXT_NAMES`: an SVG, markup, prose, a data table) that starts
+with no binary format's magic number is read as text too (`text_named`, decision 0048): 3 KB of
+NUL bytes in an SVG's first comment made it binary, and hid what the SVG held from every rule.
 """
 
 from __future__ import annotations
@@ -114,6 +118,13 @@ SOURCE_EXTENSIONS: Final = frozenset(
         *("gyp", "gypi"),
     }
 )
+# Other names only text goes by (`text_named`).
+TEXT_NAMES: Final = frozenset(
+    {
+        *("svg", "xml", "html", "htm", "xhtml", "css", "scss", "less", "vue", "svelte", "astro"),
+        *("txt", "md", "markdown", "csv", "tsv", "yaml", "yml", "toml", "ini", "map", "log"),
+    }
+)
 # Unprintable characters of a head read as UTF-8: C0 controls but tab, line feed, form feed
 # and carriage return; DEL and the C1 controls; the replacement character an invalid byte
 # decodes to.
@@ -129,6 +140,14 @@ def extension(path: str) -> str:
 def source_file(path: str) -> bool:
     """Whether `path` names a source or script file (`SOURCE_EXTENSIONS`)."""
     return extension(path) in SOURCE_EXTENSIONS
+
+
+def text_named(path: str, content: bytes) -> bool:
+    """Whether the file at `path` is read as text whatever share of it is printable: a source or
+    script file, or one under a text's name (`TEXT_NAMES`) that starts as no binary format."""
+    if source_file(path):
+        return True
+    return extension(path) in TEXT_NAMES and binary_format(content) is None
 
 
 def binary_format(content: bytes) -> str | None:

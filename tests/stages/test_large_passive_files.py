@@ -29,7 +29,13 @@ from kitsunox.stages.static import (
     analyse,
     analyse_batch,
 )
-from kitsunox.util.archive import MAX_EXCERPTS, ArtifactTree, KeepPolicy, stream_tar_gz
+from kitsunox.util.archive import (
+    MAX_EXCERPTS,
+    PARTIAL_LIMITS,
+    ArtifactTree,
+    KeepPolicy,
+    stream_tar_gz,
+)
 from kitsunox.util.excerpt import excerpt_of
 from kitsunox.util.partial import pack_partial, policy_fields, read_partial
 
@@ -140,6 +146,62 @@ def test_an_evicted_file_is_searched_too() -> None:
     tree = read({"logo.svg": carrier, "index.js": b"var a = 1;\n" * 80_000})
     (evicted,) = tree.omitted
     assert evicted.reason == "budget" and evicted.program is not None and evicted.excerpt is None
+
+
+NUL_COMMENT = b"<svg><!--" + b"\0" * 7000 + b"-->"
+CONTROL_COMMENT = b"<svg><!--" + b"\x01\x02" * 4000 + b"-->"
+
+
+@pytest.mark.parametrize("start", [NUL_COMMENT, CONTROL_COMMENT])
+def test_an_svg_with_an_unprintable_start_is_still_text(start: bytes) -> None:
+    """A few KB of NUL or control bytes in a comment made it binary: nothing read or searched it."""
+    large = start + svg_with_image(png() + pe(2 * MIB))
+    tree = read({"logo.svg": large})
+    assert tree.omitted[0].reason == "file" and tree.omitted[0].program is not None
+    assert {("static.embedded-program", "high"), ("static.encoded-blob", "medium")} <= found(
+        stage2(tree)
+    )
+    small = {"package.json": MANIFEST, "logo.svg": start + svg_with_image(png() + pe(9000))}
+    assert ("static.encoded-blob", "medium") in found(stage2(ArtifactTree(files=small)))
+    # kept whole over 16 MiB, its middle searched by the rule
+    kept = {
+        "package.json": MANIFEST,
+        "logo.svg": start + svg_with_image(png(9 * MIB) + pe(8 * MIB)),
+    }
+    assert ("static.embedded-program", "high") in found(stage2(ArtifactTree(files=kept)))
+
+
+def test_an_image_under_an_svgs_name_is_searched_in_base64_too() -> None:
+    tree = read({"logo.svg": png() + svg_with_image(png() + pe(2 * MIB)), "a.svg": png(2 * MIB)})
+    assert [(o.path, o.reason, o.program is not None) for o in tree.omitted] == [
+        ("a.svg", "binary", False),
+        ("logo.svg", "binary", True),
+    ]
+
+
+def test_filler_before_a_large_script_does_not_use_up_the_excerpts() -> None:
+    call = b'new Function("require", "return 1")(require);\n'
+    files = {f"a{i:02}.txt": b"%d ab\n" % i * 300_000 for i in range(18)}
+    tree = read(files | {"index.js": call + b"var a = 1;\n" * 120_000})
+    assert all(o.excerpt is not None for o in tree.omitted)
+    assert ("static.function-require", "medium") in found(stage2(tree))
+
+
+def test_every_file_over_the_limit_of_a_partial_read_has_an_excerpt() -> None:
+    most = (PARTIAL_LIMITS.max_total_bytes - 1) // (PARTIAL_POLICY.max_file_bytes + 1)
+    assert most < MAX_EXCERPTS
+
+
+def test_a_repack_of_as_many_files_as_a_read_allows_is_read_back() -> None:
+    """Two entries for each excerpted file: 50,000 files, one of them large, packed to more
+    entries than the reader took, so no rule read the package."""
+    files = {f"f/{i}.js": b"1\n" for i in range(PARTIAL_LIMITS.max_files - 2)}
+    tree = read({"big.txt": b"some text\n" * 200_000} | files)
+    assert len(tree.files) == PARTIAL_LIMITS.max_files - 1
+    # ... and one of nothing but repeated bytes, which deflate shrinks a thousandfold
+    assert read(
+        {f"{i}.txt": b"a" * (3 * MIB) for i in range(3)} | {"r.bin": noise(100_000)}
+    ).omitted
 
 
 def test_the_excerpts_of_one_read_are_bounded() -> None:

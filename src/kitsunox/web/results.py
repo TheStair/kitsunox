@@ -463,9 +463,17 @@ def _described(window: WindowReport) -> str:
     d = window.described
     if d is None:
         return ""
+    one = d.largest
+    campaign = (
+        f"Without the largest campaign ({esc(one.name)}, {one.described.n:,} records): version "
+        f"{_rate(one.described_by_version)}, OSV record {_rate(one.described_by_record)}. "
+        if one is not None
+        else ""
+    )
     return (
         f"<p>On records that describe a behaviour: version {_rate(d.by_version)}, OSV record "
-        f"{_rate(d.by_record)}. {d.unresolved_by_version.n:,} labelled releases have no "
+        f"{_rate(d.by_record)}, publisher account {_rate(d.by_account)}. {campaign}"
+        f"{d.unresolved_by_version.n:,} labelled releases have no "
         f"confirmed payload ({d.unresolved_by_version.k:,} reported); they stay in the headline "
         "and the report's Markdown names them.</p>\n"
     )

@@ -7,14 +7,16 @@ in pieces and keeps nothing of it but a few bytes between two pieces, so its mem
 times one piece whatever the file's size.
 
 **What counts as a program** is a header's structure, not its two or four magic bytes, so a
-match by chance is not to be expected (at least 9 fixed or narrowly bounded bytes; 2^-60 or less
-a position):
+match by chance is not to be expected (at least 8 fixed or narrowly bounded bytes; about 2^-59 or
+less a position):
 
 - PE: `PE\\0\\0`, a machine Windows runs on, 1 to 96 sections, an optional header of 1 to 511
   bytes that starts with its magic number. The `MZ` header before it isn't asked for: the
   first match is the finding, so decoys can't use up a budget, and a loader that puts the
   `MZ` back hides nothing.
-- ELF: the magic, a class, byte order and version that exist, an executable or shared object.
+- ELF: the magic, an executable or shared object, a machine Linux runs on, in either byte
+  order. Its class, byte order and version fields are not asked for: Linux runs a program in
+  which they are zero.
 - Mach-O: the magic, x86 or ARM, an executable, library or bundle; or a fat binary of 1 to 20
   such slices.
 
@@ -53,8 +55,8 @@ _HEADERS: Final[tuple[tuple[str, bytes, re.Pattern[bytes]], ...]] = (
         "elf",
         b"\x7fELF",
         re.compile(
-            rb"\x7fELF[\x01\x02](?:\x01\x01.{9}[\x02\x03]\x00..\x01\x00\x00\x00"
-            rb"|\x02\x01.{9}\x00[\x02\x03]..\x00\x00\x00\x01)",
+            rb"\x7fELF.{12}(?:[\x02\x03]\x00(?:[\x03\x08\x15\x28\x3e\xb7\xf3]\x00|\x02\x01)"
+            rb"|\x00[\x02\x03]\x00[\x02\x08\x14\x15\x16\x28\x2b])",
             re.DOTALL,
         ),
     ),

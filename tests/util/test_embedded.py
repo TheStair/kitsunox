@@ -99,3 +99,15 @@ def test_a_hostile_file_costs_bounded_memory_and_linear_time() -> None:
         assert scan.found is None
         assert peak < 8 * PIECE_BYTES
         assert spent < 10  # 0.5 s measured
+
+
+def test_an_elf_with_fields_linux_does_not_read_is_one() -> None:
+    """Linux runs a program whose header's class, byte order, version and ABI are zero."""
+    for places in ((4,), (5,), (6,), (20,), (4, 5, 6, 7, 20)):
+        program = bytearray(elf() + noise(100))
+        for at in places:
+            program[at] = 0
+        found = find_program(bytes(program), text=False)
+        assert found is not None and found.format == "elf", places
+    big_endian = b"\x7fELF\x02\x02\x01" + bytes(9) + b"\x00\x02\x00\x16" + bytes(44)
+    assert find_program(big_endian, text=False) is not None

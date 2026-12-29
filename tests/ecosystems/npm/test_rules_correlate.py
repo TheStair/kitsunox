@@ -508,6 +508,22 @@ def test_only_records_known_at_the_run_s_as_of() -> None:
     assert not KnownMalwarePrevious().evaluate_candidate(after("listed"), ctx)
 
 
+def from_ci(candidate: Candidate) -> Candidate:
+    """`candidate` with the release before it published by CI too."""
+    previous = candidate.change.previous
+    assert previous is not None
+    publish = previous.publish.model_copy(update={"has_provenance": True})
+    change = {"previous": previous.model_copy(update={"publish": publish})}
+    return Candidate(change=candidate.change.model_copy(update=change))
+
+
+def test_provenance_that_starts_after_the_named_release_excuses_nothing() -> None:
+    """Any account can publish with provenance from a repository of its own."""
+    for publish in ({"has_provenance": True}, {"trusted_publisher": "github"}):
+        (found,) = previous_findings(after("listed", **publish))
+        assert (found.severity, found.weight) == (Severity.MEDIUM, 3.0)
+
+
 def test_a_likely_repair_is_only_noted() -> None:
     watchlist = Watchlist(
         ecosystem="npm",
@@ -518,8 +534,11 @@ def test_a_likely_repair_is_only_noted() -> None:
     )
     cases = [
         (previous_findings(after("listed"), watchlist=watchlist), "widely used"),
-        (previous_findings(after("listed", trusted_publisher="github")), "its CI published"),
-        (previous_findings(after("listed", has_provenance=True)), "its CI published"),
+        (
+            previous_findings(from_ci(after("listed", trusted_publisher="github"))),
+            "its CI published",
+        ),
+        (previous_findings(from_ci(after("listed", has_provenance=True))), "its CI published"),
     ]
     for findings, why in cases:
         (found,) = findings

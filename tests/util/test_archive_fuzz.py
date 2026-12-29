@@ -147,7 +147,7 @@ KEEP_ALL = KeepPolicy(
     version=0,
     max_file_bytes=1 << 30,
     max_kept_bytes=1 << 30,
-    text=lambda path: True,
+    text=lambda path, _: True,
     rank=lambda path, head: 0,
 )
 STREAM_CUTS = st.sampled_from([1, 3, 64, 511, 512, 4096, 1 << 20])

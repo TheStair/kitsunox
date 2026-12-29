@@ -38,7 +38,11 @@ in decision 0019. In short:
 - **Records that describe a behaviour** (decision 0050, `evaluation/confirmed.py`): a second
   recall, printed under the headline and never instead of it, over the positives whose OSV text
   says what the malware does or whose payload a reviewer quoted. The others are listed by name as
-  unresolved (`LiveReport.unresolved`); the headline keeps every one.
+  unresolved (`LiveReport.unresolved`); the headline keeps every one. A quote needs a stored
+  tarball, which only some misses have, so quotes never enter that number alone (`with_quotes`).
+- **Campaigns** (decision 0050): one attacker's series is many releases and one finding, and the
+  intervals take every release for independent. So both recalls are also given by publisher
+  account, and without the largest campaign (`campaign_of`, `LargestCampaign`).
 
 **The funnel** (step 3, W6): each gate's loss of reports (exact in shadow mode, which carries
 every drop on as the pipeline did before the gates; a Horvitz-Thompson estimate from the audit
@@ -57,6 +61,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from compression import zstd
@@ -990,7 +995,7 @@ def miss_cause(sample: LiveSample, *, enforce: bool = False) -> str:
     wrote through was not read by every stage, so the ledger can't call it rule-caused, and
     only a replay settles it. Before the funnel and in shadow mode Stage 4 read every
     version."""
-    if sample.reported:
+    if sample.reported and not sample.self_known_only:  # else no rule but OSV's own reports it
         return "gate-caused"
     if sample.exit == "no-files" or sample.s2 == "no-files":
         return "operational"
@@ -1005,7 +1010,8 @@ def miss_cause(sample: LiveSample, *, enforce: bool = False) -> str:
 
 
 class Missed(Record):
-    """A labeled-malicious version that wasn't reported, for adjudication."""
+    """A labeled-malicious version the headline counts as missed, for adjudication: not reported,
+    or only by the rules that read OSV (`self_known_only`)."""
 
     name: str
     version: str
@@ -1086,14 +1092,34 @@ class Census(Record):
 UNRESOLVED: Final = ("standard text", "text not kept", "verdict only")
 
 
+class LargestCampaign(Record):
+    """The campaign (`campaign_of`) with the most described records, and both recalls without
+    it."""
+
+    name: str
+    accounts: int
+    described: Rate = Field(description="Its own described records.")
+    described_by_version: Rate = Field(description="The second recall without it.")
+    described_by_record: Rate
+    headline_by_version: Rate = Field(description="The headline without it.")
+    headline_by_record: Rate
+
+
 class DescribedRecall(Record):
-    """Recall on the headline's positives whose payload is confirmed (`LiveSample.confirmed`),
-    and what is left. `caught` is the headline's: a version is a TP here only if it is one there.
-    Not recall on "real" malware: a record may have a description because the malware was easy to
-    find."""
+    """Recall on the headline's positives whose OSV text describes a behaviour, and what is left.
+    `caught` is the headline's: a version is a TP here only if it is one there. Not recall on
+    "real" malware: a record may have a description because the malware was easy to find."""
 
     by_version: Rate
     by_record: Rate = Field(description="A record counts as caught if any of its versions was.")
+    by_account: Rate = Field(description="A publisher account, if any of its versions was.")
+    with_quotes: Rate | None = Field(
+        default=None,
+        description="By version, with the releases a reviewer quoted. Only a release with a stored "
+        "tarball can be quoted, so the unresolved misses that never had one count as misses here: "
+        "left out, they would keep it above the headline for good. None: nothing is quoted.",
+    )
+    largest: LargestCampaign | None = None
     unresolved_by_version: Rate
     unresolved_by_record: Rate
     lowest: Rate = Field(
@@ -1105,6 +1131,11 @@ class DescribedRecall(Record):
     )
     unresolved: dict[str, tuple[int, int]] = Field(
         description="Reason (`UNRESOLVED`) -> (caught, missed)."
+    )
+    uncaptured: tuple[int, int] = Field(
+        default=(0, 0),
+        description="Of the unresolved, those whose tarball was never stored, which nobody can "
+        "quote: (caught, missed).",
     )
 
 
@@ -1265,6 +1296,32 @@ ENTERED_OTHERWISE: Final = ("git-dependency", "follow-on")
 
 
 @dataclass
+class _Campaign:
+    """One campaign's labelled positives: (caught, all) by version, and its records and
+    accounts. A record two campaigns share is counted in both."""
+
+    versions: list[int] = field(default_factory=lambda: [0, 0])
+    described: list[int] = field(default_factory=lambda: [0, 0])
+    records: set[str] = field(default_factory=set)
+    accounts: set[str] = field(default_factory=set)
+
+
+# A numbered or lettered series of accounts: `name1`, `name2`; `namef9d6a`, `namef9d6b`.
+_SERIES: Final = re.compile(r"(?<=\d)[a-z]$|\d+$")
+_SHARED_ACCOUNTS: Final = frozenset({"GitHub Actions"})
+
+
+def campaign_of(sample: LiveSample) -> str:
+    """What a release is grouped by: its publisher account without the last number or letter of
+    a series (`tpflagf9d6a` to `d`, four accounts of one attacker), else its package's name when
+    the account is unknown or CI's own."""
+    if sample.publisher is None or sample.publisher in _SHARED_ACCOUNTS:
+        return sample.name
+    account = sample.publisher.lower()
+    return _SERIES.sub("", account) or account
+
+
+@dataclass
 class _Window:
     name: str
     start: datetime | None
@@ -1275,7 +1332,10 @@ class _Window:
     late: Counter[str] = field(default_factory=Counter)
     records: dict[str, bool] = field(default_factory=dict)
     confirmed: dict[str, list[int]] = field(default_factory=dict)
-    confirmed_records: set[str] = field(default_factory=set)
+    described_records: set[str] = field(default_factory=set)
+    described_accounts: set[str] = field(default_factory=set)
+    uncaptured: list[int] = field(default_factory=lambda: [0, 0])
+    campaigns: dict[str, _Campaign] = field(default_factory=dict)
     unresolved: dict[str, list[int]] = field(default_factory=dict)
     widened: list[int] = field(default_factory=lambda: [0, 0])
     accounts: dict[str, bool] = field(default_factory=dict)
@@ -1353,7 +1413,7 @@ def evaluate_live(
                         tarball=sample.tarball,
                     )
                 )
-        if headline == "M" and not late and not sample.headline_reported:
+        if headline == "M" and not late and not counted_by.counted(sample):
             misses.append(
                 Missed(
                     name=sample.name,
@@ -1447,26 +1507,38 @@ def _add(
     census = acc.census.get(sample.exit or PASSED, Census())
     acc.census[sample.exit or PASSED] = Census(
         positives=census.positives + 1,
-        reported=census.reported + sample.headline_reported,
+        reported=census.reported + hit,
         operated=census.operated + sample.reported,
     )
-    flagged = sample.headline_reported
-    for record in sample.osv:  # as the matrix counts it: OSV's own rule is no catch here either
+    # Everything from here on as the matrix counts it: OSV's own rules are no catch either.
+    for record in sample.osv:
         acc.records[record] = acc.records.get(record, False) or hit
     outcome = 0 if hit else 1
     source = sample.confirmed
     group = acc.unresolved if source is None else acc.confirmed
     group.setdefault(source or sample.unresolved_why, [0, 0])[outcome] += 1
-    acc.confirmed_records.update(sample.osv if source == "reviewer" else sample.osv_described)
+    acc.described_records.update(sample.osv_described)
+    if source is None and not sample.tarball:
+        acc.uncaptured[outcome] += 1
     acc.widened[outcome] += sample.osv_widened is not None
     account = sample.publisher or "(unknown)"
-    acc.accounts[account] = acc.accounts.get(account, False) or flagged
+    acc.accounts[account] = acc.accounts.get(account, False) or hit
+    campaign = acc.campaigns.setdefault(campaign_of(sample), _Campaign())
+    campaign.accounts.add(account)
+    campaign.records.update(sample.osv)
+    counts = [campaign.versions]
+    if source == "osv":
+        acc.described_accounts.add(account)
+        counts.append(campaign.described)
+    for pair in counts:
+        pair[0] += hit
+        pair[1] += 1
     if sample.osv and sample.published_at is not None and sample.osv_published is not None:
         lag = sample.osv_published - sample.published_at
         for days in D_SENSITIVITY:
             if lag > timedelta(days=days):
                 acc.late[f"D{days}"] += 1
-    if not flagged:
+    if not hit:
         kind = "new" if sample.new else "update"
         cause = miss_cause(sample, enforce=run.funnel == "enforce")
         acc.causes.setdefault(cause, Counter())[kind] += 1
@@ -1474,22 +1546,56 @@ def _add(
 
 
 def _described(acc: _Window) -> DescribedRecall:
-    caught, missed = (sum(pair[i] for pair in acc.confirmed.values()) for i in (0, 1))
+    caught, missed = acc.confirmed.get("osv", [0, 0])
+    quoted, quoted_missed = acc.confirmed.get("reviewer", [0, 0])
     left, lost = (sum(pair[i] for pair in acc.unresolved.values()) for i in (0, 1))
-    inside = [hit for record, hit in acc.records.items() if record in acc.confirmed_records]
-    outside = [hit for record, hit in acc.records.items() if record not in acc.confirmed_records]
+    inside = {r: hit for r, hit in acc.records.items() if r in acc.described_records}
+    outside = [hit for r, hit in acc.records.items() if r not in acc.described_records]
+    accounts = [hit for a, hit in acc.accounts.items() if a in acc.described_accounts]
+    with_quotes = None
+    if quoted + quoted_missed:
+        known = caught + missed + quoted + quoted_missed
+        with_quotes = wilson(caught + quoted, known + acc.uncaptured[1])
     return DescribedRecall(
         by_version=wilson(caught, caught + missed),
-        by_record=wilson(sum(inside), len(inside)),
+        by_record=wilson(sum(inside.values()), len(inside)),
+        by_account=wilson(sum(accounts), len(accounts)),
+        with_quotes=with_quotes,
+        largest=_largest_campaign(acc, inside, caught, caught + missed),
         unresolved_by_version=wilson(left, left + lost),
         unresolved_by_record=wilson(sum(outside), len(outside)),
-        lowest=wilson(caught, caught + missed + lost),
+        lowest=wilson(caught, caught + missed + quoted_missed + lost),
         confirmed_by={k: (v[0], v[1]) for k, v in sorted(acc.confirmed.items())},
         unresolved={
             k: (acc.unresolved[k][0], acc.unresolved[k][1])
             for k in UNRESOLVED
             if k in acc.unresolved
         },
+        uncaptured=(acc.uncaptured[0], acc.uncaptured[1]),
+    )
+
+
+def _largest_campaign(
+    acc: _Window, described: Mapping[str, bool], caught: int, versions: int
+) -> LargestCampaign | None:
+    """The campaign with the most described records, when it has more than one."""
+    counts = {name: len(c.records & described.keys()) for name, c in acc.campaigns.items()}
+    name = min(counts, key=lambda n: (-counts[n], n), default=None)
+    if name is None or counts[name] < 2:
+        return None
+    one = acc.campaigns[name]
+    own = [hit for r, hit in described.items() if r in one.records]
+    rest = [hit for r, hit in described.items() if r not in one.records]
+    others = [hit for r, hit in acc.records.items() if r not in one.records]
+    hits, positives = (sum(c.versions[i] for c in acc.campaigns.values()) for i in (0, 1))
+    return LargestCampaign(
+        name=name,
+        accounts=len(one.accounts),
+        described=wilson(sum(own), len(own)),
+        described_by_version=wilson(caught - one.described[0], versions - one.described[1]),
+        described_by_record=wilson(sum(rest), len(rest)),
+        headline_by_version=wilson(hits - one.versions[0], positives - one.versions[1]),
+        headline_by_record=wilson(sum(others), len(others)),
     )
 
 
@@ -1753,7 +1859,7 @@ def render_live_markdown(report: LiveReport) -> str:
     out += _cost_lines(report)
     out += [
         "",
-        f"{len(report.misses)} labeled-malicious versions were not reported "
+        f"{len(report.misses)} labeled-malicious versions were missed "
         "(`kitsunox live misses` lists them for adjudication).",
     ]
     return "\n".join(out) + "\n"
@@ -1775,25 +1881,56 @@ def _described_lines(window: WindowReport) -> list[str]:
     d = window.described
     by = ", ".join(f"{k} {v[0]} caught {v[1]} missed" for k, v in d.confirmed_by.items()) or "none"
     why = ", ".join(f"{k} {v[0]} caught {v[1]} missed" for k, v in d.unresolved.items()) or "none"
-    return [
+    out = [
         "",
-        "| Recall | By version | By OSV record |",
-        "|---|---|---|",
+        "| Recall | By version | By OSV record | By publisher account |",
+        "|---|---|---|---|",
         f"| **Headline: every labelled release** | {fraction(window.matrices[HEADLINE].recall)} "
-        f"| {fraction(window.recall_by_record)} |",
+        f"| {fraction(window.recall_by_record)} | {fraction(window.recall_by_account)} |",
         f"| On records that describe a behaviour | {fraction(d.by_version)} "
-        f"| {fraction(d.by_record)} |",
+        f"| {fraction(d.by_record)} | {fraction(d.by_account)} |",
+    ]
+    if (one := d.largest) is not None:
+        out += [
+            f"| Headline without the largest campaign | {fraction(one.headline_by_version)} "
+            f"| {fraction(one.headline_by_record)} | |",
+            f"| Described without it | {fraction(one.described_by_version)} "
+            f"| {fraction(one.described_by_record)} | |",
+        ]
+    out += [
         f"| Unresolved: payload not confirmed | {fraction(d.unresolved_by_version)} "
-        f"| {fraction(d.unresolved_by_record)} |",
+        f"| {fraction(d.unresolved_by_record)} | |",
         "",
+    ]
+    if one is not None:
+        out += [
+            f"The largest campaign is `{text(one.name)}` ({one.accounts} "
+            f"account{'s' if one.accounts != 1 else ''}): {one.described.k} of its "
+            f"{one.described.n} described records were caught, of {d.by_record.n} in all. One "
+            "attacker's releases are caught or missed together, so the intervals, which take each "
+            "release for independent, are too narrow.",
+            "",
+        ]
+    quotes = (
+        f"With the reviewers' quotes, by version: {fraction(d.with_quotes)}, the "
+        f"{d.uncaptured[1]} unresolved misses that were never stored counted as misses. "
+        if d.with_quotes is not None
+        else ""
+    )
+    out += [
         f"Payload confirmed by: {by}. Unresolved: {why}. If every unresolved release had a "
         "payload the recall is the headline's; the lowest it can be (every unresolved miss had "
         f"one, no unresolved catch did) is {fraction(d.lowest)}. A description may be about "
         "another version of the package, and malware that gets one may be the easier kind to find.",
+        f"{quotes}Of the unresolved releases, {d.uncaptured[0]} caught and {d.uncaptured[1]} "
+        "missed have no stored tarball, so no reviewer can ever quote them. Mixed into the number "
+        "on described records, quotes would leave those out for good and keep it above the "
+        "headline, so they are not part of it.",
         f"In the headline only because OSV widened a record after the release: "
         f"{window.widened[0]} caught, {window.widened[1]} missed.",
         "",
     ]
+    return out
 
 
 def _unresolved_lines(report: LiveReport) -> list[str]:
@@ -1807,8 +1944,8 @@ def _unresolved_lines(report: LiveReport) -> list[str]:
         "",
         f"## Unresolved: {len(report.unresolved)} labelled releases with no confirmed payload",
         "",
-        "All of them count in the headline. A reviewer settles one with `kitsunox live quote`; go "
-        "down the list as it is, caught and missed alike.",
+        "All of them count in the headline. A reviewer settles one that was captured with "
+        "`kitsunox live quote`; go down the list as it is, caught and missed alike.",
         "",
         "| Package | Versions | Reported | Why unresolved | Tarball | OSV |",
         "|---|---|---|---|---|---|",

@@ -23,7 +23,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final
 
-from kitsunox.core.models import Candidate, Change, Evidence, EvidenceKind, Finding, Severity
+from kitsunox.core.models import (
+    Candidate,
+    Change,
+    Evidence,
+    EvidenceKind,
+    Finding,
+    Severity,
+    VersionSnapshot,
+)
 from kitsunox.core.rules import BaseRule
 from kitsunox.core.watchlist import Watchlist
 from kitsunox.ecosystems.npm import semver
@@ -307,7 +315,9 @@ class KnownMalwarePrevious(BaseRule):
     MEDIUM: a reviewer should look, but the release may be the repair. Two kinds are only noted
     (INFO), because after a compromise of real packages they are nearly always repairs: a
     release of a **watched** (popular) package, and one **published by CI** (trusted publishing,
-    or with provenance). Both releases seen in this position with nothing malicious in them came
+    or with provenance) as the named release before it was. CI alone excuses nothing: any account
+    can publish with provenance from a repository of its own, so one flag on the next release
+    would have hidden it. Both releases seen in this position with nothing malicious in them came
     from CI, but that is two cases. The release after this one has an unnamed predecessor, so a
     package is counted once per named version; `intel.limit_known_previous` keeps a package's
     first in a run, and at most `MAX_KNOWN_PREVIOUS` packages.
@@ -374,9 +384,13 @@ class KnownMalwarePrevious(BaseRule):
             ctx.watchlist is not None and change.new.ref.name in ctx.watchlist.entries
         ):
             return "the package is widely used"
-        if change.new.publish.trusted_publisher is not None or change.new.publish.has_provenance:
-            return "its CI published this release"
+        if _from_ci(change.new) and change.previous is not None and _from_ci(change.previous):
+            return "its CI published this release and the one before it"
         return None
+
+
+def _from_ci(snapshot: VersionSnapshot) -> bool:
+    return snapshot.publish.trusted_publisher is not None or snapshot.publish.has_provenance
 
 
 def _record_evidence(record: KnownRecord) -> Evidence:

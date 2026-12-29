@@ -28,14 +28,15 @@ files, SBOMs and source-map files are explained by their path (`stages.static`,
   - **E3:** at least `VOLUME_TIERS[0]` unexplained characters in a documentation or test path
     under an extension that is neither code nor plain data (Stage 2 raises it by the path,
     `stages.static`, and never lowers it as documentation or a test);
-  - **E4** (v8, decision 0048): encoded data of at least `VOLUME_TIERS[0]` characters in an
-    SVG's `<metadata>`, beside a cipher's name or parameters (`data-cipher="aes-256-gcm"`), or
-    of at least `VOLUME_TIERS[1]` (100k) that decode to binary data nothing explains, other
-    than C2PA content credentials.
+  - **E4** (v8, decision 0048): encoded data of at least `VOLUME_TIERS[0]` characters in an SVG
+    beside a cipher's name or parameters (`data-cipher="aes-256-gcm"`); or in its `<metadata>`
+    at least `VOLUME_TIERS[1]` (100k) that decode to binary data nothing explains, other than
+    C2PA content credentials.
 
 Since v8 an image, a font or media is not explained by its first bytes alone: it is decoded
 whole, searched for a native program, and what follows its end is classified too (`termtint`: a
-`data:image/png` of one pixel, then a Windows program).
+`data:image/png` of one pixel, then a Windows program); and one whose structure breaks before
+an end is not explained.
 
 Measured before it was built (`docs/decisions/0034-encoded-volume.md`): 0 of 11,856 live
 benign tarballs escalate; +6 DataDog misses.
@@ -43,6 +44,7 @@ benign tarballs escalate; +6 DataDog misses.
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -93,10 +95,13 @@ PROGRAM_NAMES: Final = {"pe": "PE program", "elf": "ELF program", "macho": "Mach
 # Bytes after an image's or a font's end that nothing explains count as volume from this many:
 # padding and small trailers (a camera's, an editor's) don't.
 MIN_TRAILING: Final = 4096
-# An SVG's `<metadata>` holding encoded data (`_metadata_data`): the element's own text before
-# the data is read this far back.
+MAX_IMAGES: Final = 8  # images one after the other in one segment
+# An SVG's encoded data (`_hidden_data`): the markup before it is read this far back for content
+# credentials.
 METADATA_WINDOW: Final = 4096
-_METADATA: Final = re.compile(r"<(?:svg:)?metadata\b(?![^<>]*+(?<=/)>)")  # not an empty `<.../>`
+MAX_ELEMENTS: Final = 20  # `<metadata>` elements read in one file
+# Its opening and closing tags; not an empty `<metadata/>`.
+_METADATA: Final = re.compile(r"<(/?)(?:svg:)?metadata\b(?![^<>]*+(?<=/)>)")
 _CARRIED: Final = re.compile(r" (?:data|body) that holds a |\(E4\)\.$")
 _CIPHER: Final = re.compile(
     r"\b(?:data-)?(?:cipher|encryption|encrypted|enc|iv|nonce|auth-?tag)\s*=\s*[\"']"
@@ -297,10 +302,11 @@ class Survey:
         return max(rest, key=lambda r: r.segment.chars, default=None)
 
 
-def _read(segment: Segment, budget: int) -> tuple[_Read, int]:
+def _read(segment: Segment, budget: int, cut: bool = False) -> tuple[_Read, int]:
     """`segment` decoded and classified within `budget` decoded bytes: (its reading, the bytes
     spent). A binary format is told from a prefix (`util.encoded.PREFIX_BYTES`); text and
-    compressed data are decoded whole, as far as the budget goes."""
+    compressed data are decoded whole, as far as the budget goes. `cut`: the text ends inside
+    the segment."""
     if budget <= 0:
         return _unread(segment), 0
     head = decode(segment, budget, prefix=True)
@@ -308,7 +314,7 @@ def _read(segment: Segment, budget: int) -> tuple[_Read, int]:
         return _Read(segment, Content("binary", "undecodable text")), 0
     if not _needs_whole(head.data):
         content = classify(head.data, segment.mime, truncated=head.truncated)
-        content, spent = _held(segment, content, head.data, budget)
+        content, spent = _held(segment, content, head.data, budget, cut)
         return _Read(segment, content, head.layers), max(spent, len(head.data))
     whole: Decoded | None = decode(segment, budget)
     if whole is None:
@@ -317,14 +323,20 @@ def _read(segment: Segment, budget: int) -> tuple[_Read, int]:
     return _Read(segment, content, whole.layers), len(whole.data)
 
 
-def _held(segment: Segment, content: Content, head: bytes, budget: int) -> tuple[Content, int]:
+def _held(
+    segment: Segment, content: Content, head: bytes, budget: int, cut: bool
+) -> tuple[Content, int]:
     """What a segment that `classify` explained as an image, a font or media (by `head`, its
-    first bytes) holds besides it (v8, decision 0048): a native program anywhere in it, or,
-    where the format can be walked to its end (`util.formats.walk`), code that escalates after
-    the end; other bytes after it, `MIN_TRAILING` or more, are unexplained. `content` as it is
-    otherwise. With it, the bytes spent of the file's `budget`: those after the end that are
-    classified (at most `budget`). Decoding the segment whole and searching it isn't counted:
-    nothing is inflated, and all a file's segments together are smaller than the file."""
+    first bytes) holds besides it (v8, decision 0048): a native program anywhere in it, or, where
+    the format can be walked (`util.formats.walk`), code that escalates after its end. Other
+    bytes after it (`MIN_TRAILING` or more, and no second image: `_past_images`) are unexplained,
+    and so is all of it when its structure breaks before an end: eight bytes of a PNG's magic
+    number explain nothing. Not when the text ends inside the segment (`cut`: an excerpt of a
+    larger file). `content` as it is otherwise.
+
+    With it, the bytes spent of the file's `budget`: those after the end that are classified (at
+    most `budget`). Decoding the segment whole and searching it isn't counted: nothing is
+    inflated, and all a file's segments together are smaller than the file."""
     from kitsunox.rules.disguised import detect_format
 
     fmt = detect_format(head)
@@ -336,28 +348,59 @@ def _held(segment: Segment, content: Content, head: bytes, budget: int) -> tuple
     if (program := find_program(whole.data, text=False)) is not None:
         return Content("program", f"{fmt} data that holds a {PROGRAM_NAMES[program.format]}"), 0
     walked = walk(whole.data, fmt) if fmt in WALKS else None
-    tail = walked.trailing(whole.data) if walked is not None else b""
+    if walked is None or cut:
+        return content, 0
+    if walked.end is None:
+        if len(whole.data) < MIN_TRAILING:
+            return content, 0
+        return Content(
+            "binary", f"bytes that start as {fmt} data and are not ({walked.problem})"
+        ), 0
+    tail = _past_images(walked.trailing(whole.data))
     if not tail:
         return content, 0
     read = tail[:budget]
     after = classify(read, truncated=len(read) < len(tail))
     if after.escalates:
         return after, len(read)
-    if after.kind != "explained" and len(tail) >= MIN_TRAILING:
+    if len(tail) >= MIN_TRAILING:  # whatever it starts like: no whole image is left in it
         what = f"{fmt} data and, after its end, {len(tail):,} other bytes"
         return Content("binary", what), len(read)
     return content, len(read)
 
 
+def _past_images(data: bytes) -> bytes:
+    """`data` without the whole images, fonts or media it starts with (a camera's preview
+    after a photo), at most `MAX_IMAGES`."""
+    from kitsunox.rules.disguised import detect_format
+
+    for _ in range(MAX_IMAGES):
+        fmt = detect_format(data[:PREFIX_BYTES])
+        walked = walk(data, fmt) if fmt in PASSIVE_MEDIA and fmt in WALKS else None
+        if walked is None or not walked.end:
+            break
+        data = walked.trailing(data)
+    return data
+
+
 def _unread(segment: Segment) -> _Read:
-    """A segment past `MAX_DECODED_SEGMENTS` or the budget: not decoded, unless its `data:` media
-    type would explain it as an image, a font or media and it holds a native program (v8), so
-    that larger decoys don't hide one."""
-    if _PASSIVE_MIME.match(segment.mime) is not None:
-        whole = decode(segment, len(segment.body))
-        if whole is not None and (program := find_program(whole.data, text=False)) is not None:
-            what = f"a `{segment.mime}` body that holds a {PROGRAM_NAMES[program.format]}"
-            return _Read(segment, Content("program", what), whole.layers)
+    """A segment past `MAX_DECODED_SEGMENTS` or the budget: not classified, but still searched
+    for a native program (v8), so that larger decoys don't hide one: at its start, or anywhere in
+    what its first bytes or its `data:` media type would explain as an image, a font or media."""
+    from kitsunox.rules.disguised import detect_format
+
+    whole = decode(segment, len(segment.body))
+    if whole is None:
+        return _Read(segment, None)
+    if (program := program_format(whole.data)) is not None:
+        return _Read(segment, Content("program", PROGRAM_NAMES[program]), whole.layers)
+    fmt = detect_format(whole.data[:PREFIX_BYTES])
+    if (fmt in PASSIVE_MEDIA or _PASSIVE_MIME.match(segment.mime) is not None) and (
+        found := find_program(whole.data, text=False)
+    ) is not None:
+        carrier = f"{fmt} data" if fmt in PASSIVE_MEDIA else f"a `{segment.mime}` body"
+        what = f"{carrier} that holds a {PROGRAM_NAMES[found.format]}"
+        return _Read(segment, Content("program", what), whole.layers)
     return _Read(segment, None)
 
 
@@ -397,7 +440,7 @@ def survey(text: str) -> Survey:
     for segment in ordered:
         counted = segment.chars >= MIN_COUNTED
         if segment in decoded:
-            reading, spent = _read(segment, budget)
+            reading, spent = _read(segment, budget, cut=segment.end >= len(text))
             budget -= spent
         elif counted:
             reading = _unread(segment)
@@ -456,8 +499,8 @@ class EncodedBlob:
     # v7 (review round 1 of the fix loop): E3 counts the volume outside byte arrays and wrapped
     # runs (`placed_volume`): v6's new kinds raised test vectors and mail fixtures to MEDIUM.
     # v8 (decision 0048): an image, a font or media is no longer explained by its first bytes
-    # alone (`_held`, `_unread`): a program in it, or code after its end, is E1; and encrypted
-    # or unexplained binary data in an SVG's `<metadata>` is MEDIUM (E4).
+    # alone (`_held`, `_unread`): a program in it, or code after its end, is E1; encrypted data
+    # in an SVG, or much unexplained binary data in its `<metadata>`, is MEDIUM (E4).
 
     id: ClassVar[str] = "static.encoded-blob"
     version: ClassVar[int] = 8
@@ -484,8 +527,8 @@ class EncodedBlob:
         largest = found.largest_unexplained
         if largest is None or found.unexplained < VOLUME_TIERS[0]:
             return out
-        if (hidden := _metadata_data(text, found)) is not None:
-            out.append(self._metadata(text, *hidden))
+        if (hidden := _hidden_data(text, found)) is not None:
+            out.append(self._hidden(text, hidden))
         if found.unexplained >= RUN_VOLUME and DECODE_CALL.search(text) and runs_code(text):
             out.append(self._runs(text, largest, found.unexplained))
         out.append(self._volume(text, largest, found))
@@ -572,15 +615,18 @@ class EncodedBlob:
             " (E2).",
         )
 
-    def _metadata(self, text: str, reading: _Read, why: str) -> FileMatch:
-        segment = reading.segment
+    def _hidden(self, text: str, hidden: _Hidden) -> FileMatch:
+        segment = hidden.readings[0].segment
+        volume = sum(r.segment.chars for r in hidden.readings)
+        pieces = len(hidden.readings)
+        what = _KINDS[segment.kind].capitalize() if pieces == 1 else f"{pieces} pieces"
         return self._match(
             text,
             segment,
             Severity.MEDIUM,
             self.escalated_weight,
-            f"{_KINDS[segment.kind].capitalize()} of {segment.chars:,} encoded characters in an"
-            f" SVG's `<metadata>`, {why} stored in an image, which never shows it (E4).",
+            f"{what} of {volume:,} encoded characters in {hidden.where},"
+            f" {hidden.why} stored in an image, which never shows it (E4).",
         )
 
     # Stage 2's raises by path (`stages.static`).
@@ -638,40 +684,105 @@ class EncodedBlob:
     @staticmethod
     def kept_in_docs(match: FileMatch) -> bool:
         """Whether `match` is never lowered as documentation or a test: E3 is about exactly
-        that place, and a program in an image or encrypted data in an SVG's `<metadata>` (v8)
-        is taken out of the file by other code, so it matters nothing that the file itself
-        doesn't run."""
+        that place, and a program in an image or encrypted data in an SVG (v8) is taken out of
+        the file by other code, so it matters nothing that the file itself doesn't run."""
         return match.rule_id == EncodedBlob.id and (
             PLACED_NOTE in match.explanation or _CARRIED.search(match.explanation) is not None
         )
 
 
-def _metadata_data(text: str, found: Survey) -> tuple[_Read, str] | None:
-    """The largest unexplained segment of at least `VOLUME_TIERS[0]` characters in an SVG's
-    `<metadata>` that is E4, and why. What tells is the text before it, from the element's
-    start (at most `METADATA_WINDOW` characters): a cipher's name or parameters (`_CIPHER`);
-    or, for binary data of at least `VOLUME_TIERS[1]` characters, no word of content
-    credentials (C2PA stores its signed manifest there in base64)."""
-    if "<svg" not in text or "metadata" not in text:
+@dataclass(frozen=True)
+class _Hidden:
+    """E4: the `readings` it is about (the largest first), `where` in the SVG they are, and
+    `why`."""
+
+    readings: tuple[_Read, ...]
+    where: str
+    why: str
+
+
+def _hidden_data(text: str, found: Survey) -> _Hidden | None:
+    """The unexplained data of an SVG that is E4, or None. What tells is the markup around it:
+
+    - a cipher's name or parameters (`_CIPHER`), beside `VOLUME_TIERS[0]` characters or more:
+      anywhere in a file that is an SVG document (`svg_document`), or in a `<metadata>` element
+      of any other text that has an SVG in it;
+    - or, for at least `VOLUME_TIERS[1]` characters of binary data in a `<metadata>` element, no
+      word of content credentials before it (C2PA stores its signed manifest there in base64)."""
+    if "<svg" not in text:
         return None
-    for reading in found.read:  # the largest first
-        segment, content = reading.segment, reading.content
-        if segment.chars < VOLUME_TIERS[0]:
-            return None
-        if content is not None and content.kind == "explained":
+    from kitsunox.rules.format_mismatch import svg_document
+
+    unexplained = [
+        r
+        for r in found.read  # the largest first
+        if r.segment.chars >= MIN_COUNTED and (r.content is None or r.content.kind != "explained")
+    ]
+    elements = [(start, end, "an SVG's `<metadata>`") for start, end in _metadata_spans(text)]
+    if svg_document(text[:4096].encode("utf-8", "replace")):
+        elements.append((0, len(text), "an SVG"))
+    for start, end, where in elements:
+        inside = tuple(r for r in unexplained if start <= r.segment.start < end)
+        volume = sum(r.segment.chars for r in inside)
+        if volume < VOLUME_TIERS[0]:
             continue
-        before = text[max(0, segment.start - METADATA_WINDOW) : segment.start]
-        opened = [m.start() for m in _METADATA.finditer(before)]
-        if not opened or re.search(r"</(?:svg:)?metadata\b", before[opened[-1] :]):
-            continue
-        before = before[opened[-1] :]
-        if (cipher := _CIPHER.search(before)) is not None:
-            shown = " ".join(before[cipher.start() :][:60].split())
-            return reading, f"beside `{shown}`: encrypted data"
-        binary = content is not None and content.kind in ("binary", "archive")
-        if binary and segment.chars >= VOLUME_TIERS[1] and "c2pa" not in before.lower():
-            return reading, f"that decodes to {content.what if content else ''}: data"
+        if (cipher := _cipher(text, start, end, found)) is not None:
+            return _Hidden(inside, where, f"beside `{cipher}`: encrypted data")
+        binary = [r for r in inside if r.content is None or r.content.kind in ("binary", "archive")]
+        first = min((r.segment.start for r in binary), default=start)
+        if (
+            start > 0
+            and sum(r.segment.chars for r in binary) >= VOLUME_TIERS[1]
+            and binary[0].content is not None
+            and "c2pa" not in text[start:first][-METADATA_WINDOW:].lower()
+        ):
+            why = f"that decodes to {binary[0].content.what}: data"
+            return _Hidden(tuple(binary), where, why)
     return None
+
+
+def _cipher(text: str, start: int, end: int, found: Survey) -> str | None:
+    """A cipher's name or parameters in the markup of `text[start:end]`, outside its encoded
+    segments, as shown."""
+    encoded = sorted((r.segment.start, r.segment.end) for r in found.read)
+    starts = [a for a, _ in encoded]
+    for match in _CIPHER.finditer(text, start, end):
+        at = bisect.bisect_right(starts, match.start()) - 1
+        if at < 0 or encoded[at][1] <= match.start():
+            shown = text[match.start() : match.start() + 60].split(">")[0]
+            return " ".join(shown.split())
+    return None
+
+
+def _metadata_spans(text: str) -> list[tuple[int, int]]:
+    """Where the `<metadata>` elements of `text` start and end (at most `MAX_ELEMENTS`; one that
+    is never closed runs to the end). A closing tag in a comment closes nothing."""
+    comments: list[tuple[int, int]] = []
+    at = text.find("<!--")
+    while at >= 0:
+        end = text.find("-->", at + 4)
+        comments.append((at, end if end >= 0 else len(text)))
+        at = text.find("<!--", end) if end >= 0 else -1
+    opened = [a for a, _ in comments]
+
+    def commented(place: int) -> bool:
+        index = bisect.bisect_right(opened, place) - 1
+        return index >= 0 and place < comments[index][1]
+
+    spans: list[tuple[int, int]] = []
+    start: int | None = None
+    for tag in _METADATA.finditer(text):
+        if commented(tag.start()):
+            continue
+        if tag.group(1):
+            if start is not None:
+                spans.append((start, tag.start()))
+            start = None
+        elif start is None:
+            start = tag.start()
+        if len(spans) >= MAX_ELEMENTS:
+            return spans
+    return [*spans, (start, len(text))] if start is not None else spans
 
 
 def _what(reading: _Read) -> str:

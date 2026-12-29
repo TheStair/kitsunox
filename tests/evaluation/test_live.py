@@ -552,8 +552,8 @@ def test_self_known_reports_count_only_where_a_verdict_decides() -> None:
     assert "own OSV record (flagged only where a verdict decides): 4." in (
         E.render_live_markdown(report)
     )
-    # Misses stay "not reported": these were in the queue for review.
-    assert not report.misses
+    # The missed list has what the matrix counts as missed, though it was in the review queue.
+    assert [m.name for m in report.misses] == ["osv-only"]
 
 
 SHADOW = "20261029T210500Z-npm"
@@ -716,7 +716,9 @@ def _enforce(samples: list[E.LiveSample], funnel: str = "enforce") -> E.WindowRe
     return _evaluate(samples, funnel).windows[E.ALL]
 
 
-def _evaluate(samples: list[E.LiveSample], funnel: str = "enforce") -> E.LiveReport:
+def _evaluate(
+    samples: list[E.LiveSample], funnel: str = "enforce", text: str | None = None
+) -> E.LiveReport:
     run = E.RunInfo(
         as_of=REPORT_AS_OF,
         window_hours=1,
@@ -735,6 +737,7 @@ def _evaluate(samples: list[E.LiveSample], funnel: str = "enforce") -> E.LiveRep
         verdict_lines=0,
         verdict_lines_total=0,
         ledgers={},
+        osv_text=text,
     )
     header = E.LiveDatasetHeader(
         name="t",
@@ -1042,9 +1045,14 @@ def test_a_reviewers_quote_confirms_only_that_tarball(data: Path) -> None:
     other = build(data)[0].windows[E.ALL].described
     assert other is not None and other.confirmed_by == {}
     append_quote(live, quote.model_copy(update={"tarball": row.tarball}))
-    described = build(data)[0].windows[E.ALL].described
+    report, _ = build(data)
+    described = report.windows[E.ALL].described
     assert described is not None and described.confirmed_by == {"reviewer": (1, 0)}
-    assert (described.by_record.k, described.by_record.n) == (1, 1)
+    assert described.by_record.n == described.by_version.n == 0  # OSV's text describes nothing
+    # evil-b was missed and never stored, so nobody can quote it: a miss beside the quotes
+    assert described.uncaptured == (0, 1) and described.with_quotes is not None
+    assert (described.with_quotes.k, described.with_quotes.n) == (1, 2)
+    assert "the 1 unresolved misses that were never stored" in E.render_live_markdown(report)
 
 
 def _ledgers(data: Path) -> Path:
@@ -1057,6 +1065,54 @@ def test_osvs_own_rule_is_no_catch_by_record_either() -> None:
     known = _seen(None, osv=True).model_copy(update={"rules": (SELF,), "score": 5.0})
     a = _evaluate([known]).windows[E.ALL]
     assert (a.matrices[E.HEADLINE].fn, a.recall_by_record.k, a.recall_by_record.n) == (1, 0, 1)
+
+
+def test_osvs_own_rule_is_no_catch_by_account_or_in_the_missed_list() -> None:
+    known = _seen(None, osv=True).model_copy(update={"rules": (PREVIOUS,), "score": 3.0})
+    known = known.model_copy(update={"publisher": "mallory", "s2": "flagged", "s3": "clear"})
+    report = _evaluate([known], funnel="shadow")
+    a = report.windows[E.ALL]
+    assert (a.recall_by_account.k, a.recall_by_account.n, a.self_known_only) == (0, 1, 1)
+    assert a.miss_causes == {"rule-caused": {"update": 1}}
+    assert [(m.name, m.cause) for m in report.misses] == [("a", "rule-caused")]
+    assert [c.reported for c in a.positives_by_exit.values()] == [0]
+
+
+def test_the_largest_campaign_is_taken_out_beside_the_recall() -> None:
+    def one(name: str, publisher: str | None, record: str, *, caught: bool) -> E.LiveSample:
+        return _seen(None, osv=True, rank=1 if caught else None).model_copy(
+            update={"name": name, "publisher": publisher, "osv": (record,),
+                    "osv_described": (record,)}
+        )  # fmt: skip
+
+    series = [one(f"s{i}", f"kxf9d6{'abcd'[i % 4]}", f"MAL-{i}", caught=True) for i in range(8)]
+    rest = [
+        one("p", "GitHub Actions", "MAL-20", caught=False),
+        one("q", "GitHub Actions", "MAL-21", caught=True),
+        one("r", None, "MAL-22", caught=False),
+    ]
+    a = _evaluate([*series, *rest], text="sync").windows[E.ALL]
+    assert a.described is not None and a.described.largest is not None
+    largest = a.described.largest
+    assert (largest.name, largest.accounts, largest.described.n) == ("kxf9d6", 4, 8)
+    assert (a.described.by_record.k, a.described.by_record.n) == (9, 11)
+    assert (largest.described_by_record.k, largest.described_by_record.n) == (1, 3)
+    assert (largest.described_by_version.k, largest.described_by_version.n) == (1, 3)
+    assert (largest.headline_by_version.k, largest.headline_by_record.n) == (1, 3)
+    assert (a.described.by_account.k, a.described.by_account.n) == (5, 6)
+    # nothing to take out when every campaign has one record
+    b = _evaluate(rest, text="sync").windows[E.ALL].described
+    assert b is not None and b.largest is None
+
+
+@pytest.mark.parametrize(
+    ("publisher", "campaign"),
+    [("tpflagf9d6a", "tpflagf9d6"), ("Acme12", "acme"), ("jonas", "jonas"), ("123", "123"),
+     ("GitHub Actions", "a"), (None, "a")],
+)  # fmt: skip
+def test_campaign_of(publisher: str | None, campaign: str) -> None:
+    sample = _seen(None).model_copy(update={"publisher": publisher})
+    assert E.campaign_of(sample) == campaign
 
 
 def test_cli_quote_and_raw_records(data: Path, tmp_path: Path) -> None:

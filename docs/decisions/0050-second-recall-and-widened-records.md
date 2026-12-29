@@ -1,6 +1,7 @@
 # 0050: A second recall under the headline, and records OSV widened after a release
 
-**Date:** 2026-12-29
+**Date:** 2026-12-29, corrected the same day after a review
+([Campaigns](#4-campaigns-and-what-quotes-can-do))
 **Status:** Accepted (step 4, the two evaluation proposals of the miss hunt, as its skeptic changed
 them). No rule, score or report changes.
 **Code:** `evaluation/confirmed.py`, `evaluation/live.py`, `evaluation/labels.py`
@@ -24,7 +25,8 @@ number hard to read:
 ### 1. Recall on records that describe a behaviour
 
 The headline (strict truth, every labelled release) is unchanged and always comes first. Under it
-the report prints the recall over the positives whose payload is **confirmed**, which takes one of:
+the report prints the recall over the positives whose OSV text describes a behaviour. A payload is
+**confirmed** by one of:
 
 - **OSV's text describes a behaviour.** `describes_behaviour` takes out the sources' standard
   sentences (`STANDARD_TEXT`: GitHub's paragraph, "The package X was found to contain malicious
@@ -84,15 +86,38 @@ A release reported only because of its own OSV record is a miss in the matrix, b
 record and by account took it as a catch. By record now uses the matrix's answer, since the two
 stand in one table. Today no labelled release is affected.
 
+By account and in the list of missed releases it had stayed a catch at first; both follow the matrix
+now, and `miss_cause` asks why no other rule reported such a release.
+
+### 4. Campaigns, and what quotes can do
+
+**One campaign dominates both numbers.** 39 of the 73 caught described records are one series: tiny
+packages depending on `f9d6-inner` at a paste.rs URL, from four accounts (`tpflagf9d6a` to `d`), all
+caught. The second number leaves out 44 other misses and keeps all 39 catches, so it gains more from
+them than the headline does. The report now prints both recalls by publisher account and without the
+largest campaign. A campaign is an account, without the last number or letter of a series
+(`campaign_of`): a guess from names, good enough to see one attacker's share, not to attribute it. The
+intervals beside the rates still take every release for independent, and the report says so.
+
+**Quotes can't bring the number down to where it belongs.** A quote needs a stored tarball. All 8 unresolved catches
+have one, 26 of the 44 unresolved misses don't. An honest reviewer who quotes everything quotable
+would arrive at 122/200 = 61.0% against a headline of 54.0%, only because 26 misses can't be read. So
+the number on described records rests on OSV's text alone. Quotes give a line of their own, in which
+the misses that were never stored count as misses: with everything quoted, that line is the headline.
+
 ## Results (label set `20261229T054328Z`, ledgers of 2026-12-17 to 12-27 01:40Z)
 
-| | By version | By OSV record |
-|---|---|---|
-| Headline before | 121/223 = 54.3% | 76/114 = 66.7% |
-| **Headline now** | **122/226 = 54.0%** | **76/116 = 65.5%** |
-| On records that describe a behaviour | 114/174 = 65.5% | 73/90 = 81.1% |
-| Unresolved | 8/52 = 15.4% | 3/26 = 11.5% |
+| | By version | By OSV record | By account |
+|---|---|---|---|
+| Headline before | 121/223 = 54.3% | 76/114 = 66.7% | |
+| **Headline now** | **122/226 = 54.0%** | **76/116 = 65.5%** | 39/65 = 60.0% |
+| On records that describe a behaviour | 114/174 = 65.5% | 73/90 = 81.1% | 35/48 = 72.9% |
+| Headline without the largest campaign | 83/187 = 44.4% | 37/77 = 48.1% | |
+| Described without it | 75/135 = 55.6% | 34/51 = 66.7% | |
+| Unresolved | 8/52 = 15.4% | 3/26 = 11.5% | |
 
+- **Read the campaign rows first.** Outside one series we caught under half of the labelled releases,
+  and two thirds of the described records.
 - The lowest the second number could be: 114/218 = 52.3%.
 - All 174 are confirmed by OSV's text. No reviewer quote exists yet.
 - The three added releases are `@gwnshop/zapo@1.1.0` and `plogme@2.2.28` (missed) and
@@ -115,5 +140,6 @@ records 9,111 describe a behaviour and 7,683 don't. It costs a sync 13 s on the 
   release from the minutes between OSV building an export and our fetching it could be counted
   wrongly.
 - Deleting old label sets would turn widened releases back into projected ones. Nothing prunes them.
-- Someone who quotes only catches could raise the second number. The report prints the quotes'
-  caught and missed counts, and the unresolved list mixes both.
+- Someone who quotes only catches could raise the line with quotes, not the second number. The report
+  prints the quotes' caught and missed counts, and the unresolved list mixes both.
+- A campaign spread over accounts with unrelated names is counted as several.

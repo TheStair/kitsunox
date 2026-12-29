@@ -756,21 +756,30 @@ def hosted_page(path: str, text: str) -> tuple[Shape, ...]:
 _ONLOAD: Final = re.compile(r"""(?i)\bonload\s*=\s*(["'])((?:(?!\1).){1,2000})\1""", re.DOTALL)
 
 
+# What a script that sends its visitor somewhere names (`answered_navigation`).
+_PAGE_WORDS: Final = ("location", "window", "document", "navigation", "open(")
+
+
 def page_script(text: str) -> str:
     """The JavaScript a page runs, at its place in the page (v8): the bodies of its `<script>`
     elements and its `onload` attributes, everything else blanked but for line breaks, with a
-    `;` after each."""
-    spans = []
+    `;` after each. An `onload` value that holds a `<script>` element is left out."""
+    spans: list[tuple[int, int]] = []
+    handlers: list[tuple[int, int]] = []
     markup = _Markup(text)
     for start, end in zip(markup.bodies, markup.ends, strict=True):
         spans.append((start, end))
-    scripts = list(spans)
+    starts = [start for start, _ in spans]
     for match in _ONLOAD.finditer(text):
-        if not any(a <= match.start() < b for a, b in scripts):
-            spans.append(match.span(2))
+        # beside the scripts: the spans must not overlap, or what follows loses its place
+        after = bisect.bisect_left(starts, match.start(2))
+        if (after == 0 or spans[after - 1][1] <= match.start(2)) and (
+            after == len(starts) or match.end(2) < starts[after]
+        ):
+            handlers.append(match.span(2))
     out = []
     at = 0
-    for start, end in sorted(spans):
+    for start, end in sorted((*spans, *handlers)):
         out.append(re.sub(r"[^\n]", " ", text[at:start]))
         out.append(text[start:end])
         at = end
@@ -783,7 +792,7 @@ def page_script(text: str) -> str:
 def answered_navigation(path: str, text: str) -> Shape | None:
     """v8 (decision 0049): the script asks an outside server for an address when a page loads
     it, and sends the visitor to the answer (`lang.answers.server_chosen`)."""
-    if not REQUESTS.search(text) or ("location" not in text and "window" not in text):
+    if not REQUESTS.search(text) or not any(word in text for word in _PAGE_WORDS):
         return None
     script = page_script(text) if path.lower().endswith(_MARKUP) else text
     content = script.encode("utf-8", "replace")

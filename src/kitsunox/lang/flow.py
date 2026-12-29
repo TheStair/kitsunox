@@ -230,8 +230,11 @@ class _Flow:
             if kind in _WRAPS:
                 if kind == "ternary_expression" and parent.child_by_field_name("condition") == node:
                     return None
+                if kind == "template_string" and not self.joined(parent):
+                    return None
             elif kind == "binary_expression":
-                if _text(parent.child_by_field_name("operator")) not in _FLOW_OPERATORS:
+                operator = _text(parent.child_by_field_name("operator"))
+                if operator not in _FLOW_OPERATORS or (operator == "+" and not self.joined(parent)):
                     return None
             elif kind in ("member_expression", "subscript_expression"):
                 if parent.child_by_field_name("object") != node or not self.member(parent):
@@ -312,6 +315,11 @@ class _Flow:
         object handed to a call; a property's other reads are followed by name instead;
         `lang.taint` follows the object, and no property by name)."""
         return False
+
+    def joined(self, whole: ts.Node) -> bool:
+        """Whether a template or a `+` with the value in it carries it on (here: always;
+        `lang.answers` drops an address whose site is fixed)."""
+        return True
 
     def member(self, member: ts.Node) -> bool:
         """Whether a property of the value carries it (here: always; `lang.taint` drops an

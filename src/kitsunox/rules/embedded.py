@@ -20,7 +20,8 @@ HIGH 5 in an image, a font or media (an SVG counts), as `static.format-mismatch`
 program after an image's end; MEDIUM 3 in any other text (a script, JSON), as
 `static.encoded-blob` has it for a program in base64. Generic binaries, archives, WebAssembly and
 documents are not searched: programs are carried in them for good reasons. Not seen: a program
-that is compressed, encrypted or split up, and base64 inside a file that reads as binary.
+that is compressed, encrypted or split up, and base64 inside a file that reads as binary under
+a name that isn't a text's (`util.binary.text_named`).
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity, Vers
 from kitsunox.core.rules import BaseRule
 from kitsunox.rules.disguised import CLAIMS, detect_format, extension
 from kitsunox.rules.partial import omitted_files
-from kitsunox.util.binary import read_as_binary
+from kitsunox.util.binary import TEXT_NAMES, looks_binary, text_named
 from kitsunox.util.embedded import Embedded, find_program
 from kitsunox.util.formats import MAX_WALK_BYTES, program_format
 
@@ -98,10 +99,12 @@ class EmbeddedProgram(BaseRule):
             content = files[path]
             if len(content) <= MAX_WALK_BYTES:
                 continue
-            binary = read_as_binary(path, content)
+            binary = not text_named(path, content) and looks_binary(content)
             if binary and not passive_binary(path, content):
                 continue
-            if (found := self._search(content, text=not binary)) is not None:
+            if (
+                found := self._search(content, text=not binary or extension(path) in TEXT_NAMES)
+            ) is not None:
                 yield path, len(content), binary or _shown(path), found
         for omitted in omitted_files(files):
             if omitted.program is not None:

@@ -256,6 +256,7 @@ def test_results_page_shows_the_headline_grid_and_every_matrix(library: Library)
     described = DescribedRecall(
         by_version=wilson(1, 2),
         by_record=wilson(1, 1),
+        by_account=wilson(1, 1),
         unresolved_by_version=wilson(3, 7),
         unresolved_by_record=wilson(0, 1),
         lowest=wilson(1, 6),

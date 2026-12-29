@@ -59,6 +59,11 @@ def test_a_program_behind_larger_decoys_is_found(monkeypatch: pytest.MonkeyPatch
     (found,) = mediums(decoys + svg_with_image(png() + pe()))
     assert "holds a PE program" in found
     assert not mediums(decoys)
+    # ... also as a plain string, and under a media type that doesn't explain it
+    program = base64.b64encode(png() + pe())
+    assert "png data that holds a PE" in mediums(decoys + b'"' + program + b'"')[0]
+    assert "holds a PE" in mediums(decoys + b"data:image/svg+xml;base64," + program)[0]
+    assert "to PE program" in mediums(decoys + b'"' + base64.b64encode(pe(3000)) + b'"')[0]
 
 
 def test_a_script_after_an_images_end_is_an_escalation() -> None:
@@ -94,6 +99,41 @@ def test_encrypted_data_in_an_svgs_metadata_is_medium(attributes: str) -> None:
     assert "SVG's `<metadata>`" in found and "(E4)" in found
 
 
+def test_an_svgs_encrypted_data_is_medium_wherever_it_is() -> None:
+    data = base64.b64encode(noise(200_000))
+    cipher = b'data-cipher="aes-256-gcm"'
+    pieces = b"|".join(data[i : i + 9000] for i in range(0, len(data), 9000))
+    for body in (
+        b"<metadata " + cipher + b">" + b" " * 4200 + data + b"</metadata>",
+        b"<metadata " + cipher + b"><!--</metadata>-->" + data + b"</metadata>",
+        b"<metadata " + cipher + b">" + pieces + b"</metadata>",
+        b"<desc " + cipher + b">" + data + b"</desc>",
+        b"<g " + cipher + b' data-x="' + data + b'"/>',
+        b"<metadata " + cipher + b"/><text>" + data + b"</text>",
+    ):
+        (found,) = mediums(b"<?xml version='1.0'?>\n<svg>" + body + b"</svg>")
+        assert "beside `data-cipher=" in found and "(E4)" in found
+    # a page that has an SVG in it is not one
+    page = b"<html><svg/><p " + cipher + b">" + data + b"</p></html>"
+    assert not mediums(page)
+
+
+@pytest.mark.parametrize("magic", [b"\x89PNG\r\n\x1a\n", b"GIF89a", b"wOF2", b"\xff\xd8\xff\xe0"])
+def test_a_magic_number_explains_nothing_by_itself(magic: bytes) -> None:
+    hidden = magic + noise(200_000)
+    for content in (svg_with_image(png() + hidden), svg_with_image(hidden)):
+        (match,) = blob(content)
+        assert match.severity is Severity.LOW
+    assert "(E4)" in mediums(svg_with_metadata('data-cipher="aes-256-gcm"', hidden))[0]
+    (match,) = blob(svg_with_image(png() + b"<svg>" + base64.b64encode(hidden)))
+    assert match.severity is Severity.LOW
+
+
+def test_an_image_an_excerpt_cuts_is_still_one() -> None:
+    whole = svg_with_image(png(50_000))
+    assert blob(whole[:40_000]) == []
+
+
 def test_much_binary_data_in_an_svgs_metadata_is_medium() -> None:
     """Without the cipher's attributes, which nothing makes an attacker write."""
     (found,) = mediums(svg_with_metadata('id="x"', noise(90_000)))
@@ -110,9 +150,6 @@ def test_much_binary_data_in_an_svgs_metadata_is_medium() -> None:
         svg_with_metadata('data-cipher="none"', png(20_000)),  # a picture
         b'<svg><metadata id="x"/><style>' + base64.b64encode(noise(90_000)) + b"</style></svg>",
         b"<svg><metadata>x</metadata><style>" + base64.b64encode(noise(90_000)) + b"</style></svg>",
-        b'<svg><metadata data-cipher="aes-256-gcm"/></metadata><text>'
-        + base64.b64encode(noise(20_000))
-        + b"</text></svg>",
         b'<metadata data-cipher="aes-256-gcm">' + base64.b64encode(noise(20_000)),  # no SVG
     ],
 )

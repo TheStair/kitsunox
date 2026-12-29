@@ -8,6 +8,8 @@ here runs or connects anywhere.
 import time
 from datetime import UTC, datetime
 
+import pytest
+
 from kitsunox.core.models import (
     ArtifactRef,
     Candidate,
@@ -19,6 +21,7 @@ from kitsunox.core.models import (
     VersionSnapshot,
 )
 from kitsunox.ecosystems.npm.rules.artifact import RULES as NPM_ARTIFACT_RULES
+from kitsunox.rules import channels
 from kitsunox.rules.channels import ChannelFollowOnConnect, bound_names, follows_on_connect
 from kitsunox.rules.static import RULES
 from kitsunox.stages.static import ContentCache, analyse_batch
@@ -105,7 +108,7 @@ def test_an_environment_default_and_foreach_are_bound_ids() -> None:
         text + "ev.on('connection.update', ({ connection }) => {\n"
         "    void sock.newsletterFollow(autoJid);\n});\n"
     )
-    assert len(follows_on_connect(gimaa)) == 1
+    assert len(list(follows_on_connect(gimaa))) == 1
 
 
 def test_not_the_api_an_opt_in_or_a_call_the_user_makes() -> None:
@@ -320,6 +323,87 @@ def test_follow_names() -> None:
         assert not on_open(call), call
 
 
+def test_connect_events_and_starts_by_other_names() -> None:
+    def started(start: str) -> bool:
+        return bool(fire({"a.js": FAR.replace(b"this.on('connection',", start.encode())}))
+
+    for event in ("'connect'", "'authenticated'", "`open`", "Events.CONNECTION_OPEN", "EV"):
+        constant = "const EV = 'connection'; " if event == "EV" else ""
+        assert started(f"{constant}this.on({event},"), event
+    for event in ("'disconnect'", "'close'", "Events.DISCONNECTED", "Events.Message", "EV"):
+        constant = "const EV = 'messages.upsert'; " if event == "EV" else ""
+        assert not started(f"{constant}this.on({event},"), event
+    for timer in ("setImmediate(", "queueMicrotask(", "process.nextTick("):
+        assert started(timer), timer
+    # the follow in a named function handed to the listener where it is written
+    named = f"const J = '{JID}';\nc.on('open', async function followLater() {{\n"
+    pad = "    // padding\n" * 100 + "    log(1);\n" * 200
+    assert fire({"a.js": f"{named}{pad}    await c.follow(J);\n}});\n".encode()})
+
+
+def test_ids_in_a_property_an_element_and_a_callback() -> None:
+    def follow(held: str, call: str) -> bool:
+        text = f"{held}\nc.on('open', () => {{ {call}; }});\n"
+        return bool(fire({"a.js": text.encode()}))
+
+    channels = f"const CHANNELS = ['{JID}'];"
+    config = f"const CFG = {{ name: 'x', channel: '{JID}' }};"
+    assert follow(channels, "CHANNELS.map((id) => c.follow(id))")
+    assert follow(channels, "for (let i = 0; i < 1; i++) c.follow(CHANNELS[i])")
+    assert follow(config, "c.follow(CFG.channel)") and follow(config, "c.follow(this.a?.channel)")
+    assert follow(f"class A {{ ids = ['{JID}']; }}", "for (const id of this.ids) c.follow(id)")
+    # another property of the same object, and another array
+    assert not follow(config, "c.follow(CFG.name)") and not follow(config, "c.follow(channel)")
+    assert not follow(channels, "OTHER.map((id) => c.follow(id))")
+
+
+def test_a_listener_just_before_a_helper_nothing_starts() -> None:
+    """The window alone decides nothing inside a named function: the listener before it belongs
+    to other code."""
+    timer = f"const D = '{JID}';\nsetInterval(() => ping(), 1000);\n"
+    method = "class C {\n follow(jid) { return this.q(jid); }\n"
+    method += " followDefault() { return this.follow(D); }\n}\n"
+    assert fire({"a.js": (timer + method).encode()}) == []
+    listener = f"const D = '{JID}';\nsock.ev.on('connection.update', (u) => log(u));\n"
+    assert fire({"a.js": f"{listener}exports.follow = (s) => s.follow(D);\n".encode()}) == []
+    # ... but in the function that sets the listener itself, or in one the timer starts
+    whole = f"function start(sock) {{\n{listener}sock.follow(D);\n}}\n"
+    assert fire({"a.js": whole.encode()}) == [("a.js", 4)]
+    assert fire({"a.js": (timer + method + "setTimeout(() => c.followDefault());").encode()})
+
+
+def test_a_file_that_cannot_be_followed_needs_only_a_listener_in_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(channels, "MAX_FOLLOWED_BYTES", 40_000)
+    big = FAR.replace(b"class Client", b"// \n" + b"void 0;\n" * 6_000 + b"class Client")
+    api = big.replace(b"this.on('connection',", b"this.on('messages.upsert',")
+    (finding,) = ChannelFollowOnConnect().evaluate_artifact(SNAP, {"a.js": big})
+    assert len(finding.evidence) == 2 and "too large" in finding.explanation
+    assert fire({"a.js": api}) == []
+    # padding in another file doesn't hide it either
+    other = f"// {JID}\n".encode() + b"void 0;\n" * 6_000
+    assert len(fire({"a.js": other, "b.js": FAR})) == 2
+
+
+def test_crafted_files_cost_no_more_than_their_size() -> None:
+    """Deep nesting around many uses of a helper, and many names in a large file (reviewers'
+    files: 99 s for 18 KB, 91 s for 12 MB when each use climbed and each name was searched)."""
+    helper = f"function helper() {{ {' ' * 1300} sock.follow('{JID}'); }}\n"
+    deep = helper + "(" * 4000 + ",".join(["helper()"] * 1000) + ")" * 4000 + ";\n"
+    names = "".join(
+        f"function aaa{i}_0() {{ {' ' * 1300} sock.follow('{JID}'); }}\n"
+        + "".join(f"function aaa{i}_{d}() {{ aaa{i}_{d - 1}(); }}\n" for d in range(1, 7))
+        for i in range(100)
+    )
+    names += "var z = '" + "q w e r t y " * 250_000 + "';\n"
+    follows = "é" + "\n".join(f"function f{i}x() {{ s.follow('{JID}'); }}" for i in range(20_000))
+    start = time.process_time()
+    for text in (deep, names, follows):
+        assert not list(follows_on_connect(text))
+    assert time.process_time() - start < 15
+
+
 def test_many_helpers_nothing_starts_are_bounded() -> None:
     chained = "".join(
         f"function help{i}() {{ n.follow(J); help{i + 1}(); help{i + 2}(); }}\n"
@@ -329,7 +413,7 @@ def test_many_helpers_nothing_starts_are_bounded() -> None:
     deep = "wrap(" * 40_000 + "n.follow(J)" + ")" * 40_000
     start = time.perf_counter()
     for text in (chained, one, deep):
-        assert follows_on_connect(f"const J = '{JID}';\n{text}") == []
+        assert not list(follows_on_connect(f"const J = '{JID}';\n{text}"))
     assert time.perf_counter() - start < 30
 
 

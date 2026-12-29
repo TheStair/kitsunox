@@ -2,6 +2,61 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: What two reviewers broke in the miss-hunt rules
+
+**Stage(s):** Stage 1 (`npm.known-malware.previous`), Stage 2 (partial reads,
+`static.encoded-blob` v8, `static.embedded-program`, `static.channel-follow-on-connect` v3,
+`static.html-redirector` v8) and evaluation. Corrections to decisions
+[0048](decisions/0048-large-passive-files.md#after-the-reviews-2026-12-29),
+[0049](decisions/0049-channel-redirect-after-labelled.md#after-the-reviews-2026-12-29) and
+[0050](decisions/0050-second-recall-and-widened-records.md#4-campaigns-and-what-quotes-can-do).
+**Context:** two reviews (evasion and evidence; robustness) with 21 findings. All 21 were reproduced
+and fixed. The rule versions stay: none of them has run outside this branch.
+
+### Decisions
+- **A file is text by its name too.** 3 KB of NUL bytes in an SVG's comment had turned off
+  decision 0048 completely. Under a text's name only a binary format's magic number makes a file
+  binary.
+- **Where a limit is reached, the rule asks less, not nothing.** The channel rule follows 2 MiB of
+  code a package; past that a connect listener anywhere in the file is enough, so padding a file
+  hides nothing.
+- **An address that starts on the page's own site is not "chosen by the server".** A docs page that
+  goes to its latest version was reported, with an explanation that was false.
+- **A click anywhere on the page isn't a visitor's choice**, unless the handler looks at what was
+  clicked.
+- **Provenance on the next release excuses nothing by itself.** Any account can have it. The named
+  release must have come from CI too.
+- **Both recalls are printed without the largest campaign**, and reviewers' quotes get a line of their
+  own, because only releases we stored can be quoted.
+
+### Challenges
+- **The channel rule took 99 s for an 18 KB file**, although this log said it was bounded. The limits
+  counted steps, but one step up a tree-sitter tree walks down from its root, and each function name
+  cost a search of the whole file.
+  - **Resolution:** read the file once, then follow from the listeners towards the call instead of from
+    the call upwards.
+  - **Why it worked:** nothing depends on the depth or the number of names any more. The worst files we
+    could write take 3 s, and the 22 known releases are reported at the same lines.
+- **A re-pack its own reader refused.** The excerpts added entries that the reader's limit didn't count,
+  so one large file in a package of 50,000 hid all of it. The limit now comes from the packer's own
+  numbers, and a test packs that many files.
+- **A magic number explained anything behind it**, the very flaw v8 was written for. Only a structure
+  that reaches an end explains bytes now. An older test had used a magic number with noise as its
+  "image", so it had to become a real one.
+
+### Evaluation snapshot
+- **Headline recall 54.0% (122/226) is 44.4% (83/187) without one series** of 39 packages from four
+  accounts, all caught. On described records: 65.5% by version is 55.6%, 81.1% by record is 66.7%.
+- Benign cost, on samples nobody had used: 0 new findings of `static.encoded-blob` v8 in 9,728 packages,
+  0 fires of the channel rule and of the redirect rule's new shape in 14,325. While `window.open` was
+  being added, the sample showed a command-line login that would have matched in a smaller package; an
+  address that names its own host no longer counts.
+
+### Open questions / next steps
+- `npm.known-malware.previous` may cost 0.5 review items a day instead of 0.3: whether the releases
+  before the two empty CI ones came from CI can't be read any more.
+- A page that asks its own API where to sign in is still reported. The code of both cases is the same.
+
 ## 2026-12-29: A second recall under the headline, and records widened after a release
 
 **Stage(s):** Evaluation only.

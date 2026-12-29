@@ -1,6 +1,7 @@
 # 0048: Look inside large passive files
 
-**Date:** 2026-12-29
+**Date:** 2026-12-29, corrected the same day after two reviews
+([below](#after-the-reviews-2026-12-29))
 **Status:** Accepted (step 4, miss hunt proposal "Look inside large passive files").
 **Code:** `util/embedded.py` (`ProgramScan`), `util/excerpt.py`, `util/archive.py`
 (`KeepPolicy.passive`, `excerpt_bytes`, `OmittedFile.program`, `.excerpt`), `util/partial.py`,
@@ -35,17 +36,20 @@ Three gaps, each reproduced with an inert copy:
 searched for a native program's header raw and in base64; images, fonts, audio and video
 (`passive_binary`) raw. What is found is stored with the re-pack, so a replay sees the same. A
 text file over 64 MiB also keeps its first and last 2 MiB, and the file rules read those as they
-read any file over 16 MiB (at most 4 such files a read, 16 MiB on top of the 64 MiB budget).
+read any file over 16 MiB (every such file: at most 19 fit in a read, 76 MiB on top of the 64 MiB
+budget). A file under a text's name (`.svg`, `.html`, `.txt`, ...; `util.binary.text_named`) is
+text however little of it is printable, here and for every file rule.
 `static.embedded-program` reports a program found: HIGH 5 in an image, a font, media or an SVG,
 MEDIUM 3 in any other text. It also searches kept files over 16 MiB, whose middle no rule read.
 
 **(b) `static.encoded-blob` reads an embedded image, font or media whole.** A program anywhere in
 it, or a script that escalates after its end (`util.formats.walk`), is E1 (MEDIUM). At least
-4 KiB of anything else after the end counts as unexplained volume (LOW).
+4 KiB of anything else after the end counts as unexplained volume (LOW), and so does an "image"
+whose structure breaks before an end.
 
-**(c) Encoded data in an SVG's `<metadata>` is MEDIUM (E4)** in two cases: at least 10,000
-characters beside a cipher's name or parameters; or at least 100,000 that decode to binary data
-nothing explains. The skeptic's change is followed: "or the package is new" is dropped, and data
+**(c) Encoded data in an SVG is MEDIUM (E4)** in two cases: at least 10,000 characters beside a
+cipher's name or parameters, anywhere in the document; or at least 100,000 in its `<metadata>` that
+decode to binary data nothing explains. The skeptic's change is followed: "or the package is new" is dropped, and data
 under C2PA's `c2pa:manifest` is left out. The 100,000 floor is an addition, for an editor that
 stores a small binary blob there.
 
@@ -54,7 +58,7 @@ A program in an image and E4 are not lowered in a documentation or test path (`F
 
 ## Why the search works this way
 
-- **A header's structure, not `MZ`.** The `PE\0\0` header, an ELF or a Mach-O header has 9 or
+- **A header's structure, not `MZ`.** The `PE\0\0` header, an ELF or a Mach-O header has 8 or
   more fixed or narrowly bounded bytes, so chance matches are not to be expected. The first match
   is the finding: there is no budget that decoys could use up, and no search back for the `MZ`.
 - **Base64 at all four alignments, without looking for runs.** Everything that isn't a base64
@@ -95,9 +99,33 @@ npm has removed them (404 on 2026-12-29). The evidence is fixtures built from th
   partially before is streamed again when it is needed, and one npm has deleted can't be. Offline
   replays of runs recorded before this find no partial reads until they are read again.
 - Stage 2's content cache starts cold once (`TEXT_READING`, `static.encoded-blob`).
-- Not seen: a program that is compressed (outside `<metadata>`), encrypted in any other place,
-  split into pieces, in hexadecimal, or joined with `+` across its header; base64 inside a file
-  that reads as binary; programs in generic binaries (`.bin`, `.dat`), archives, WebAssembly and
+- Not seen: a program that is compressed (outside `<metadata>`), encrypted outside an SVG or with
+  nothing in the SVG that says so, split into pieces, in hexadecimal, or joined with `+` across its
+  header; base64 inside a file that reads as binary under a name that isn't a text's; encrypted data
+  in a private chunk of a whole PNG; programs in generic binaries (`.bin`, `.dat`), archives, WebAssembly and
   PDF, where there are honest reasons for them; and an encrypted payload that says `c2pa`.
 - A script over 64 MiB that an entry point loads gets `static.oversized-source` LOW, not MEDIUM:
   what loads a file is worked out from the files kept whole.
+
+## After the reviews (2026-12-29)
+
+Two reviewers broke the first build. Each finding was reproduced, then fixed with a test:
+
+| Finding | Fix |
+|---|---|
+| 3 KB of NUL or control bytes in an SVG's first comment made it "binary": no search, no file rule, no finding at any size | text by its name (`text_named`), unless it starts with a binary format's magic number; a file with a text's name that does is searched in base64 too |
+| Four large `.txt` files before `index.js` used up the four excerpts | every text file over 64 MiB has one |
+| An ELF with zeroed version fields was not found, and Linux runs it | only fields Linux reads are asked for: type and machine |
+| A magic number in front of encrypted data explained it, after an image or by itself | the structure must reach an end; only whole images explain what follows an image |
+| E4 depended on the exact element: spaces, `<desc>`, a commented `</metadata>`, or 9,000-character pieces lowered it to LOW | the cipher's words count anywhere in an SVG document, and pieces are added up |
+| Past 64 larger decoys only a `data:` image was still searched | every counted segment is |
+| A tarball of 50,000 files, one of them over 64 MiB, packed to more entries than its own reader takes, so no rule read the package (a regression) | the reader's limit counts the excerpts |
+| A GNU sparse entry of 108 bytes can declare any size, and was hashed and searched to its end (hashed only, before) | the declared sizes count against the total limit, in both readers |
+
+**Measured again** with the corrected rules, every fire read, on 9,728 other packages drawn at random
+from the stored tarballs (one tarball each, none in the hunt's or decision 0049's samples; the samples
+above were not kept by name, so some packages may be in both): 887,401 files, 7.2 GB of text, 16,381
+SVGs, 6,766 embedded images and fonts. **0 new findings**: no E4, no image whose structure breaks, and
+no file whose name alone made it text. The 3 packages with an E1 have it under v7 too. The header search
+over every text and image of 3,000 more packages (235,988 texts, 1.8 GB) found nothing either. The files
+partial reads leave out are still not measured, and the four real tarballs still don't exist.
