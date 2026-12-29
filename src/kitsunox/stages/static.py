@@ -898,8 +898,12 @@ def analyse_batch(
     artifact_rules: Sequence[ArtifactRule] = (),
     threshold: Severity = DEFAULT_THRESHOLD,
     salt: bytes = TEST_SALT,
+    progress: Callable[[], None] | None = None,
 ) -> PackageBatch:
     """Run Stage 2 on a batch. `trees` gives a version's extracted files (fetching as needed).
+    Only the files of the base, the version being read, its previous release and the version
+    read before it are held at once, however many versions the batch has (decision 0053).
+    `progress` is called before each version is read.
     File rules see each new content once; `artifact_rules` see each version's metadata and
     whole file tree. A version whose files are unavailable gets no findings and says why. An
     unavailable base counts as empty: every file of the first version is then new, which costs
@@ -941,7 +945,8 @@ def analyse_batch(
         base_note = f"; base {_unavailable(base)}"
     missing: dict[str, Unavailable] = {}
     by_artifact: dict[str, tuple[Finding, ...]] = {}
-    loaded: dict[str, LoadedFiles] = {}
+    # The version being read, only: it holds that version's whole tree (decision 0053).
+    loaded: list[LoadedFiles] = []
     previous_notes: dict[str, str] = {}
     partial_notes: dict[str, str] = {}
     base_tree = None if isinstance(base, Unavailable) else base
@@ -986,6 +991,8 @@ def analyse_batch(
 
     def versions() -> Iterator[tuple[str, Tree]]:
         for candidate in batch.versions:
+            if progress is not None:
+                progress()
             snapshot = candidate.change.new
             version = snapshot.ref.version
             tree = trees(snapshot)
@@ -1005,7 +1012,7 @@ def analyse_batch(
                 partial_notes[version] = f"{PARTIAL_NOTE}{partial_summary(omitted)}"
             try:
                 facts, install = _facts(tree, snapshot.ref.ecosystem, snapshot.manifest)
-                loaded[version] = LoadedFiles(snapshot.ref.ecosystem, tree, install)
+                loaded[:] = [LoadedFiles(snapshot.ref.ecosystem, tree, install)]
                 compared[0], previous = own_previous(candidate)
                 if facts is not None:
                     diffs[version] = code_diff(candidate, facts, previous)
@@ -1013,7 +1020,7 @@ def analyse_batch(
                 raise
             except Exception as exc:  # `core.guard`: gate 2 passes it on its finding
                 facts = None
-                loaded[version] = LoadedFiles(snapshot.ref.ecosystem, tree, None)
+                loaded[:] = [LoadedFiles(snapshot.ref.ecosystem, tree, None)]
                 compared[0] = base_files
                 failed = unanalysed(STATIC_UNANALYSED, "Gate 2's reading", error_text(exc))
                 by_artifact[version] += (failed,)
@@ -1025,7 +1032,7 @@ def analyse_batch(
     for item, content in new_contents(base_tree, versions()):
         version = item.first_version
         try:
-            matches = content_matches(item, content, compared[0], cache, loaded[version])
+            matches = content_matches(item, content, compared[0], cache, loaded[0])
         except PASS_THROUGH:
             raise
         except Exception as exc:  # one file's content must not fail the stage
@@ -1361,12 +1368,14 @@ def static_run(
     artifact_rules: Sequence[ArtifactRule] = (),
     finish: Callable[[], None] | None = None,
     salt: bytes = TEST_SALT,
+    progress: Callable[[], None] | None = None,
 ) -> tuple[PackageBatch, ...]:
     """Stage 2 over a triaged run: reads `batches.jsonl`, writes `static.jsonl` (the same
     batches in the same order, each version with Stage 2 findings and decision). `files` must
     be thread-safe. `finish` runs once every version is analysed, before `static.jsonl` is
     written (atomically, `write_jsonl`): the caller saves its request snapshot there, so a
-    run that has `static.jsonl` has the snapshot too. `salt`: gate 2's audit draw's."""
+    run that has `static.jsonl` has the snapshot too. `salt`: gate 2's audit draw's.
+    `progress` is called (from any thread) before each version is read."""
     lines = (run_dir / "batches.jsonl").read_bytes().splitlines()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         batches = tuple(
@@ -1377,6 +1386,7 @@ def static_run(
                     cache,
                     artifact_rules=artifact_rules,
                     salt=salt,
+                    progress=progress,
                 ),
                 [line for line in lines if line.strip()],
             )
@@ -1395,12 +1405,14 @@ def record_static(
     workers: int = 8,
     client: httpx.Client | None = None,
     seed: Snapshot | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> tuple[PackageBatch, ...]:
     """Stage 2 on a recorded, triaged run, fetching live. Tarballs go into the data directory's
     blob store (immutable, so a tarball already fetched is not fetched again), and the requests
     are recorded in `static-snapshot.json` next to the run (before `static.jsonl` is
     written). A `seed` (the run's own earlier
-    snapshot, when re-scoring) serves what it holds as recorded and keeps it. The caller holds
+    snapshot, when re-scoring) serves what it holds as recorded and keeps it. `progress` is
+    called (from any thread) for each version and each piece of a download. The caller holds
     `DataDir.lock()`."""
     run_dir = data.run_dir(run_id)
     snapshot = seed if seed is not None else Snapshot()
@@ -1410,6 +1422,7 @@ def record_static(
         mode=FetchMode.RECORD,
         immutable_index=data.immutable_index,
         client=client,
+        progress=progress,
     )
     cache = ContentCache(data.cache_db(STAGE_ID), RULES)
     try:
@@ -1423,6 +1436,7 @@ def record_static(
             artifact_rules=ARTIFACT_RULES_BY_ECOSYSTEM.get(ecosystem.name, ()),
             finish=lambda: snapshot.save(run_dir / STATIC_SNAPSHOT),
             salt=data.audit_salt(),
+            progress=progress,
         )
     finally:
         cache.close()

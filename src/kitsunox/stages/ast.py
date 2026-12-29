@@ -838,34 +838,38 @@ def ast_run(
     salt: bytes = TEST_SALT,
     mode: FunnelMode = "shadow",
     links: LinkSink[Any] | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> tuple[PackageBatch, ...]:
     """Stage 3 over a run that Stage 2 has processed: reads `static.jsonl`, writes `ast.jsonl`
     (the same batches in the same order, with Stage 3 findings and decisions, gate 3's
     included). `files` must be thread-safe; parsers are per thread. `salt`: the audit
     draw's. `mode`: the funnel's (enforce: only what gate 2 or an audit let through is
-    analysed, `analyse_batch`). `links`: the link store's writer (`analyse_batch`)."""
+    analysed, `analyse_batch`). `links`: the link store's writer (`analyse_batch`).
+    `progress` is called as each batch, in order, is done."""
     lines = [line for line in (run_dir / "static.jsonl").read_bytes().splitlines() if line]
+    batches = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        batches = tuple(
-            pool.map(
-                lambda line: analyse_batch(
-                    PackageBatch.load_json(line),
-                    files,
-                    cache,
-                    rules,
-                    install_entries=install_entries,
-                    build_commands=build_commands,
-                    load_entries=load_entries,
-                    code_files=code_files,
-                    salt=salt,
-                    mode=mode,
-                    links=links,
-                ),
-                lines,
-            )
-        )
+        for batch in pool.map(
+            lambda line: analyse_batch(
+                PackageBatch.load_json(line),
+                files,
+                cache,
+                rules,
+                install_entries=install_entries,
+                build_commands=build_commands,
+                load_entries=load_entries,
+                code_files=code_files,
+                salt=salt,
+                mode=mode,
+                links=links,
+            ),
+            lines,
+        ):
+            batches.append(batch)
+            if progress is not None:
+                progress()
     write_jsonl(run_dir / "ast.jsonl", batches)
-    return batches
+    return tuple(batches)
 
 
 # --- Stage 3 in worker processes (decision 0041) ------------------------------------------------
@@ -1006,6 +1010,7 @@ def ast_run_in_processes(
     processes: int,
     *,
     links: CollectingLinkSink[Any] | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> tuple[PackageBatch, ...]:
     """`ast_run` with the batches analysed in `processes` worker processes (decision 0041),
     each made by `setup` and analysing one batch at a time. The output is the same: the same
@@ -1041,6 +1046,8 @@ def ast_run_in_processes(
                     batches.append(batch)
                     if links is not None and records:
                         links.extend(records)
+                    if progress is not None:
+                        progress()
         except BrokenProcessPool as exc:
             raise WorkerDiedError(
                 f"a Stage 3 worker process died ({exc}); {len(batches)} of {len(lines)} "
@@ -1121,12 +1128,13 @@ def record_ast(
     mode: FunnelMode = "shadow",
     links: LinkSink[Any] | None = None,
     processes: int = 1,
+    progress: Callable[[], None] | None = None,
 ) -> tuple[PackageBatch, ...]:
     """Stage 3 on a run Stage 2 has processed (`mode`: the funnel's, `ast_run`; `links`: the
     link store's writer, which the caller empties into the store). Tarballs come
     from the blob store through the immutable index (Stage 2 fetched and recorded them);
     anything not there is fetched but not recorded, since Stage 2's snapshot is what retention
-    keeps. The caller holds the lock.
+    keeps. `progress` is called as each batch, in order, is done. The caller holds the lock.
 
     `processes` above 1 (decision 0041; `collect --stage3-processes`): the batches are analysed
     in that many worker processes (`ast_run_in_processes`, `DataDirWorker`), one batch at a time
@@ -1150,7 +1158,9 @@ def record_ast(
             links=type(links) if links is not None else None,
             wide=recorded_wide(data.run_dir(run_id)),
         )
-        return ast_run_in_processes(data.run_dir(run_id), setup, processes, links=links)
+        return ast_run_in_processes(
+            data.run_dir(run_id), setup, processes, links=links, progress=progress
+        )
     fetcher = HttpFetcher(
         store=data.blobs,
         snapshot=Snapshot(),
@@ -1173,6 +1183,7 @@ def record_ast(
             salt=data.audit_salt(),
             mode=mode,
             links=links,
+            progress=progress,
         )
     finally:
         cache.close()

@@ -58,6 +58,9 @@ checks again before each stage step, skipping what is left of the tick when spac
 the blob store refuses writes below `disk.BLOB_FLOOR`, which stops that step the same way
 (a catch-up stopped there is given up: step 4).
 
+The ingest and Stages 1-3 run in processes of their own too, ended the same way when they stop
+(`stages/steps.py`, decision 0053), so each gives back all the memory it used.
+
 This module only wires existing pieces together. It may read the clock, since it decides *when*
 to fetch; the runs it records still carry an explicit `as_of`. The caller holds `DataDir.lock()`.
 """
@@ -138,10 +141,24 @@ from kitsunox.stages.intel import TRIAGE_INFO, registry_records, run_triage_stag
 from kitsunox.stages.links import KEY_DAYS, LinkStore
 from kitsunox.stages.review import run_correlate_guarded, run_correlate_stage
 from kitsunox.stages.static import WILL_RETRY, needs_retry, record_static
+from kitsunox.stages.steps import (
+    Read,
+    Triaged,
+    code_apart,
+    flagged_versions,
+    ingest_apart,
+    static_apart,
+    triage_apart,
+)
 from kitsunox.util.disk import GIB, DiskSpaceError, free_bytes, gib
 from kitsunox.util.env import env_value
 from kitsunox.util.files import atomic_write, share_with_group
-from kitsunox.util.guarded import StepStoppedError, release_memory, resident_bytes
+from kitsunox.util.guarded import (
+    StepStoppedError,
+    limit_malloc,
+    release_memory,
+    resident_bytes,
+)
 from kitsunox.util.http import FetchError, OfflineNetwork, Snapshot
 
 WATCHLIST_MAX_AGE = timedelta(days=7)
@@ -208,6 +225,8 @@ def collect(
     def client() -> httpx.Client | None:
         return clients() if clients else None
 
+    if clients is None:
+        limit_malloc()  # the label sync and the capture run in this process
     failed: list[str] = []
     stopped: list[str] = []
     given_up: list[str] = []
@@ -272,7 +291,11 @@ def collect(
 
     request = IngestRequest(as_of=now, chain=True)
     try:
-        manifest = record_ingest(data, NpmEcosystem, request, client=client())
+        manifest = (
+            ingest_apart(data, request)
+            if clients is None
+            else record_ingest(data, NpmEcosystem, request, client=client())
+        )
     except (FetchError, IngestDegradedError) as exc:
         log(f"ingest: OFFLINE or outage, nothing written; the next tick catches up ({exc})")
         return finish(None)
@@ -280,6 +303,11 @@ def collect(
         log(f"ingest: {exc}; nothing written, the next tick catches up")
         failed.append("disk")
         prune_now(" (disk low)")
+        return finish(None)
+    except StepStoppedError as exc:  # no manifest, no checkpoint: as a tick killed there
+        log(f"ingest: FAILED ({type(exc).__name__}: {exc}); the next tick catches up")
+        failed.append("ingest")
+        stopped.append(f"{type(exc).__name__} in ingest")
         return finish(None)
     chain = f"chained from {manifest.chained_from}" if manifest.chained_from else "NOT chained"
     if manifest.feed_head is not None and manifest.cursor_until < manifest.feed_head:
@@ -428,13 +456,13 @@ def run_stages(
     live ticks have none, and an offline replay can't ask the API).
 
     `stage3_processes`: Stage 3's worker processes (`collect`; decision 0041). `guarded`
-    (`collect`'s ticks): Stage 4 runs in a process of its own, ended if it stalls
-    (`run_correlate_guarded`), and its attempts are counted (`_stage4_attempt`); only with
-    the default client and no seed, which can't cross to another process. `log` then gets
-    this process's memory before it, and with more than `stage4_room` bytes of it left Stage 4
-    doesn't start: `Stage4PutOffError`."""
+    (`collect`'s ticks): Stages 1 to 4 each run in a process of their own, ended if it stalls
+    (`stages/steps.py`, `run_correlate_guarded`), and Stage 4's attempts are counted
+    (`_stage4_attempt`); only with the default client and no seed, which can't cross to another
+    process. `log` then gets this process's memory before Stage 4, and with more than
+    `stage4_room` bytes of it left Stage 4 doesn't start: `Stage4PutOffError`."""
     if guarded and (seeded or offline is not None):
-        raise ValueError("a guarded Stage 4 takes no seed and no offline client")
+        raise ValueError("guarded stages take no seed and no offline client")
     run_dir = data.run_dir(run_id)
     timings: dict[str, float] = {}
 
@@ -467,29 +495,31 @@ def run_stages(
         if seeded and stage1_seed is None and (legacy := seed(CORRELATE_SNAPSHOT)) is not None:
             stage1_seed = registry_records(legacy)
         clock = time.monotonic()
-        candidates, forwarded = run_triage_stage(
-            data, run_id, client=client(), seed=stage1_seed, funnel=funnel
+        triaged = (
+            triage_apart(data, run_id, funnel=funnel)
+            if guarded
+            else Triaged.of(
+                run_triage_stage(data, run_id, client=client(), seed=stage1_seed, funnel=funnel)[0]
+            )
         )
         timings["triage"] = time.monotonic() - clock
-        triaged = len(candidates)
-        stage1 = sum(c.history[-1].is_flagged() for c in candidates)
-        targets = capture_targets(candidates)
-        del candidates, forwarded
+        targets = triaged.targets
         clock = time.monotonic()
-        batches = record_static(
-            data, run_id, NpmEcosystem, client=client(), seed=seed(STATIC_SNAPSHOT)
+        read = (
+            static_apart(data, run_id)
+            if guarded
+            else Read.of(
+                record_static(
+                    data, run_id, NpmEcosystem, client=client(), seed=seed(STATIC_SNAPSHOT)
+                )
+            )
         )
         timings["static"] = time.monotonic() - clock
-        read = stage2 = missing = 0
-        for decision in (c.history[-1] for b in batches for c in b.versions):
-            read += 1
-            stage2 += decision.is_flagged()
-            missing += decision.reason.startswith("files unavailable")
-        retry = " (network failures: retried next tick)" if needs_retry(batches) else ""
-        del batches
+        retry = " (network failures: retried next tick)" if read.retry else ""
         parts.append(
-            f"{triaged} triaged, {stage1} flagged by Stage 1; {read} versions "
-            f"read by Stage 2, {stage2} flagged, {missing} without files{retry}"
+            f"{triaged.versions} triaged, {triaged.flagged} flagged by Stage 1; {read.versions} "
+            f"versions read by Stage 2, {read.flagged} flagged, {read.missing} without "
+            f"files{retry}"
         )
     # Right after Stage 2, before tarballs of dropped versions can be deleted. A run resumed
     # past Stage 2 (a tick stopped after it) captures if it hasn't yet.
@@ -502,12 +532,16 @@ def run_stages(
         timings["capture"] = time.monotonic() - clock
     if start <= 3:
         clock = time.monotonic()
-        coded = run_code_stage(
-            data, run_id, client=client(), funnel=funnel, processes=stage3_processes
+        stage3 = (
+            code_apart(data, run_id, funnel=funnel, processes=stage3_processes)
+            if guarded
+            else flagged_versions(
+                run_code_stage(
+                    data, run_id, client=client(), funnel=funnel, processes=stage3_processes
+                )
+            )
         )
         timings["ast"] = time.monotonic() - clock
-        stage3 = sum(c.history[-1].is_flagged() for b in coded for c in b.versions)
-        del coded
         parts.append(f"{stage3} flagged by Stage 3")
     if start <= 4:
         # A `CandidateFile`: Stage 4's versions are read from disk on each pass, never held.

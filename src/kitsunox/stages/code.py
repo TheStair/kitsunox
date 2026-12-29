@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from typing import Final
 
 import httpx
@@ -76,11 +77,13 @@ def run_code_stage(
     client: httpx.Client | None = None,
     funnel: FunnelMode = "shadow",
     processes: int = 1,
+    progress: Callable[[], None] | None = None,
 ) -> tuple[PackageBatch, ...]:
     """Stage 3 on the run, then the role-file keys it collected into the link store (step 4
     W23, `stages/links.py`), counted in `ast-links.json` (`files`, or the store's `error`: a
     store that can't be written loses this run's keys, never the stage). `processes`: worker
-    processes for the batches (`record_ast`, decision 0041; 1: threads, as before)."""
+    processes for the batches (`record_ast`, decision 0041; 1: threads, as before).
+    `progress` is called as each batch is done."""
     sink = FileKeySink()
     batches = record_ast(
         data,
@@ -96,6 +99,7 @@ def run_code_stage(
         mode=funnel,
         links=sink,
         processes=processes,
+        progress=progress,
     )
     info: dict[str, object] = {"files": 0, "error": None}
     try:

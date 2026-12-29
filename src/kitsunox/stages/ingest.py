@@ -10,7 +10,7 @@ worker threads fetched it.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from compression import zstd
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -108,10 +108,12 @@ def run_ingest(
     popularity: PopularitySource | None = None,
     retry: Sequence[RetryItem] = (),
     diff_base: int = DIFF_BASE,
+    progress: Callable[[], None] | None = None,
 ) -> IngestResult:
     """`retry`: packages to fetch again whatever the feed says; a package both in the feed and
     in `retry` is fetched once, over the wider window. `diff_base`: how each release's diff
-    base is chosen (`interfaces.DIFF_BASE`; a replay passes the run's)."""
+    base is chosen (`interfaces.DIFF_BASE`; a replay passes the run's). `progress` is called as
+    each package is done, fetched or skipped."""
     stubs = ecosystem.list_changes(since, until)
     starts = {item.name: item.window_start for item in retry}
     listed = {stub.name for stub in stubs}
@@ -136,8 +138,12 @@ def run_ingest(
             # malformed package), so record it loudly and carry on.
             return _skip(stub, exc, prefix="UNEXPECTED ")
 
+    outcomes = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        outcomes = list(pool.map(build, stubs))
+        for done in pool.map(build, stubs):
+            outcomes.append(done)
+            if progress is not None:
+                progress()
 
     changes: list[Change] = []
     skipped: list[SkippedPackage] = []

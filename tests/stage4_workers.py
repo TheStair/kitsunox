@@ -15,7 +15,7 @@ import httpx
 
 from conftest import Router
 from kitsunox.stages.review import CorrelateStep
-from kitsunox.util.guarded import Progress
+from kitsunox.util.guarded import Progress, run_guarded
 
 
 class Marked(bytes):
@@ -58,6 +58,28 @@ def served(routes: dict[str, tuple[int, bytes]], args: tuple[Any, ...], progress
     client = Router(routes=routes).client()
     httpx.Client = lambda **_: client  # type: ignore[misc,assignment]  # in this process only
     CorrelateStep(*args)(progress)
+
+
+@dataclass(frozen=True)
+class Mocked:
+    """A guarded step whose default client is answered from a mock server's `routes`."""
+
+    routes: dict[str, tuple[int, bytes]]
+    step: Callable[[Progress], Any]
+
+    def __call__(self, progress: Progress) -> Any:
+        client = Router(routes=self.routes).client()
+        httpx.Client = lambda **_: client  # type: ignore[misc,assignment]  # its own process
+        return self.step(progress)
+
+
+def mocked_guard(routes: dict[str, tuple[int, bytes]]) -> Callable[..., Any]:
+    """In `run_guarded`'s place in a module: its steps run with `Mocked` clients."""
+
+    def guard(step: Callable[[Progress], Any], **options: Any) -> Any:
+        return run_guarded(Mocked(routes, step), **options)
+
+    return guard
 
 
 def stall(output: Path, progress: Progress) -> None:

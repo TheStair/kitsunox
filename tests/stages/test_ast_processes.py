@@ -285,16 +285,29 @@ def test_record_ast_hands_its_wiring_to_worker_processes(
     data.run_dir("r").mkdir(parents=True)
     seen: list[tuple[WorkerSetup, int, object]] = []
 
+    def told() -> None:
+        pass
+
     def pooled(
-        run: Path, setup: WorkerSetup, processes: int, *, links: object = None
+        run: Path, setup: WorkerSetup, processes: int, *, links: object, progress: object
     ) -> tuple[PackageBatch, ...]:
+        assert progress is told
         seen.append((setup, processes, links))
         return ()
 
     monkeypatch.setattr(ast, "ast_run_in_processes", pooled)
     sink = FileKeySink()
     assert isinstance(sink, CollectingLinkSink)
-    record_ast(data, "r", NpmEcosystem, CODE_RULES, processes=2, links=sink, mode="enforce")
+    record_ast(
+        data,
+        "r",
+        NpmEcosystem,
+        CODE_RULES,
+        processes=2,
+        links=sink,
+        mode="enforce",
+        progress=told,
+    )
     ((setup, processes, links),) = seen
     assert processes == 2 and links is sink
     assert isinstance(setup, DataDirWorker)

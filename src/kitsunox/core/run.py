@@ -380,8 +380,10 @@ def record_ingest(
     request: IngestRequest,
     *,
     client: httpx.Client | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> RunManifest:
-    """Fetch live data, run Stage 0, and persist everything needed to replay it."""
+    """Fetch live data, run Stage 0, and persist everything needed to replay it. `progress` is
+    called (from any thread) for each package done and each piece of a download."""
     snapshot = Snapshot()
     fetcher = HttpFetcher(
         store=data.blobs,
@@ -389,6 +391,7 @@ def record_ingest(
         mode=FetchMode.RECORD,
         immutable_index=data.immutable_index,
         client=client,
+        progress=progress,
     )
     try:
         ecosystem = factory(fetcher)
@@ -429,6 +432,7 @@ def record_ingest(
             popularity=source,
             retry=retry,
             diff_base=DIFF_BASE,
+            progress=progress,
         )
     finally:
         fetcher.close()

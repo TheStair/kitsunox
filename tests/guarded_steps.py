@@ -15,7 +15,7 @@ from pathlib import Path
 
 from kitsunox.util.archive import ArchiveLimitError
 from kitsunox.util.disk import DiskSpaceError
-from kitsunox.util.guarded import Progress, run_guarded
+from kitsunox.util.guarded import Progress, limit_malloc, resident_bytes, run_guarded
 from kitsunox.util.http import TransientFetchError
 
 
@@ -50,6 +50,17 @@ class Step:
                     raise TransientFetchError("network down")
                 case "odd":
                     raise ArchiveLimitError("too big", "files")
+
+
+def freed(limited: bool, progress: Progress) -> int:
+    """How much more memory this process keeps after 100 MB in blocks of 100 KB, all freed
+    but for the last."""
+    if limited and not limit_malloc():
+        raise RuntimeError("the settings were refused")
+    before = resident_bytes() or 0
+    blocks = [b"x" * 100_000 for _ in range(1000)]
+    del blocks[:-1]
+    return (resident_bytes() or 0) - before
 
 
 def write_ids(path: Path, *ids: int) -> None:
