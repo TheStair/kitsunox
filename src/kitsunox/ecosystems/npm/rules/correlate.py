@@ -634,7 +634,9 @@ def _parts(text: str, popular: Mapping[str, object]) -> set[str]:
     }
 
 
-def _kin(a: str, b: str) -> bool:
+def kin(a: str, b: str) -> bool:
+    """Two name parts are kin: equal, or the shorter, at least `KIN_PREFIX_MIN` long, starts
+    the longer (`ranu` / `ranujs`; `zervonex` / `zervonexx`)."""
     short, long = sorted((a, b), key=len)
     return short == long or (len(short) >= KIN_PREFIX_MIN and long.startswith(short))
 
@@ -668,7 +670,7 @@ def sibling_reason(dep: AddedDependency, change: Change, watchlist: Watchlist | 
     if their_scope is not None:
         own_parts = _parts(own, popular)
         for part in sorted(_parts(their_scope, popular)):
-            if any(_kin(part, p) for p in own_parts):
+            if any(kin(part, p) for p in own_parts):
                 return f"its scope `{their_scope}` matches this package's name"
     return None
 

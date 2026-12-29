@@ -20,9 +20,18 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Container,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -78,9 +87,10 @@ from kitsunox.stages.funnel import (
     code_facts,
     gate2_diff,
     recorded,
+    route_code,
 )
 from kitsunox.stages.ingest import write_jsonl
-from kitsunox.stages.triage import at_least
+from kitsunox.stages.triage import FirstRelease, at_least
 from kitsunox.util import jsonsafe
 from kitsunox.util.archive import KeepPolicy
 from kitsunox.util.binary import SOURCE_EXTENSIONS, looks_binary, source_file
@@ -115,6 +125,20 @@ MAX_PARTIAL_ARTIFACT_BYTES: Final = 1 << 30
 # (about 55 GB a day declared instead of 137); the owner can raise it. Measured on 37 live
 # runs: 2,356 versions and 56.5 GB declared a day, about 19 GB of it downloaded.
 HOOKLESS_STREAM_MAX: Final = 32 * 1024 * 1024
+# The wide read (step 4 M1, decision 0043): a hookless version of a package Stage 1 marks
+# (`wide_reason`: a new or young package, or one gate 1's known routes read) is read partially
+# up to this, not `HOOKLESS_STREAM_MAX`: the smallest MiB that holds the four over-cap live
+# misses of 2026-12-17..27 (`termtint` 1.0.2 at 142,986,604 bytes declared; `raster-svg`
+# 86.4 MB, `@disjukr/execute` 69.7 MB, `social-dl` 65.6 MB).
+WIDE_STREAM_MAX: Final = 137 * 1024 * 1024
+# ... young: first released at most this long before the version (`@disjukr/execute@0.2.7` came
+# 13.4 days after its first release).
+WIDE_YOUNG_DAYS: Final = 14
+# The gate-1 routes (`funnel.route_code` of Stage 1's reason) whose packages are read wide:
+# a new package, and the known routes (decision 0042).
+WIDE_ROUTES: Final = frozenset({"new", "labelled", "labelled-name", "labelled-account", "reported"})
+# Where Stage 1 records the marked packages: `triage.json` (`intel.TRIAGE_INFO`), this key.
+WIDE_INFO: Final = ("triage.json", "wide_reads")
 # What a partial read keeps of all its text files, and of each (decision 0021). Until step 4
 # W6 a text file over `MAX_FILE_BYTES` was not kept (`file`); now one is kept while it fits
 # the budget, and `analyse` reads its first and last 2 MiB as for a version read whole.
@@ -1119,6 +1143,62 @@ def read_mode(
     return None
 
 
+def wide_reason(candidate: Candidate, first_release: FirstRelease | None) -> str | None:
+    """Why Stage 2 may read this version's package wide (decision 0043), or None: it declares
+    no install hook and more than `HOOKLESS_STREAM_MAX`, at most `WIDE_STREAM_MAX`, and Stage 1
+    routed it as new or by a known route (`WIDE_ROUTES`), or its package was first released at
+    most `WIDE_YOUNG_DAYS` before it (`first_release`, the run's packuments; not looked up when
+    the previous release is already older than that)."""
+    change = candidate.change
+    size = change.new.artifact.unpacked_size if change.new.artifact else None
+    if size is None or not HOOKLESS_STREAM_MAX < size <= WIDE_STREAM_MAX or has_hook(change.new):
+        return None
+    triage = next((d for d in candidate.history if d.stage == "triage"), None)
+    route = route_code(triage.reason) if triage is not None else None
+    if change.previous is None or route in WIDE_ROUTES:
+        return route or "new"
+    published = change.new.publish.published_at
+    before = change.previous.publish.published_at
+    window = timedelta(days=WIDE_YOUNG_DAYS)
+    if first_release is None or published is None:
+        return None
+    if before is not None and published - before > window:
+        return None
+    first = first_release(change.new.ref.name)
+    if first is not None and timedelta(0) <= published - first <= window:
+        return f"first release {(published - first) / timedelta(days=1):.1f} days before"
+    return None
+
+
+def wide_packages(
+    candidates: Iterable[Candidate], first_release: FirstRelease | None
+) -> dict[str, str]:
+    """Package name -> why it is read wide (`wide_reason`, its first such version's), sorted.
+    The whole package is: its base and every version of its batch are held to the same limit
+    (a base read partially is no base for a version read whole, `partial_base`)."""
+    found: dict[str, str] = {}
+    for candidate in candidates:
+        name = candidate.change.new.ref.name
+        if name not in found and (reason := wide_reason(candidate, first_release)) is not None:
+            found[name] = reason
+    return dict(sorted(found.items()))
+
+
+def recorded_wide(run_dir: Path) -> frozenset[str]:
+    """The packages the run's Stage 1 marked for the wide read (`triage.json`'s `wide_reads`);
+    none for a run from before decision 0043 or a file that can't be read."""
+    name, key = WIDE_INFO
+    try:
+        info = json.loads((run_dir / name).read_bytes())
+    except OSError, ValueError:
+        return frozenset()
+    marked = info.get(key) if isinstance(info, dict) else None
+    packages = marked.get("packages") if isinstance(marked, dict) else None
+    if not isinstance(packages, dict):
+        return frozenset()
+    return frozenset(name for name in packages if isinstance(name, str))
+
+
 def partial_base(
     trees: Callable[[VersionSnapshot], Tree | Unavailable],
     version: VersionSnapshot,
@@ -1157,9 +1237,10 @@ class ArtifactFiles:
 
     A version with an install hook over its limit is read partially up to `partial_max_bytes`
     (`read_mode`, decision 0021), and one without a hook up to `hookless_max_bytes` (step 4
-    W6), when the ecosystem can (`PartialArtifacts`): streamed once, its text and code kept
-    under `PARTIAL_POLICY`, its binaries listed in the tree's `omitted`. Base, previous
-    release or the version itself: the same rule for each."""
+    W6), or `wide_max_bytes` for a package in `wide` (step 4 M1, decision 0043:
+    `recorded_wide`), when the ecosystem can (`PartialArtifacts`): streamed once, its text and
+    code kept under `PARTIAL_POLICY`, its binaries listed in the tree's `omitted`. Base,
+    previous release or the version itself: the same rule for each."""
 
     def __init__(
         self,
@@ -1168,21 +1249,29 @@ class ArtifactFiles:
         hook_max_bytes: int = MAX_HOOK_ARTIFACT_BYTES,
         partial_max_bytes: int = MAX_PARTIAL_ARTIFACT_BYTES,
         hookless_max_bytes: int = HOOKLESS_STREAM_MAX,
+        *,
+        wide: Collection[str] = frozenset(),
+        wide_max_bytes: int = WIDE_STREAM_MAX,
     ) -> None:
         self.ecosystem = ecosystem
         self.max_bytes = max_bytes
         self.hook_max_bytes = hook_max_bytes
         self.partial_max_bytes = partial_max_bytes
         self.hookless_max_bytes = hookless_max_bytes
+        self.wide = frozenset(wide)
+        self.wide_max_bytes = wide_max_bytes
 
     def read_mode(self, snapshot: VersionSnapshot) -> ReadMode | None:
         """`read_mode` under this reader's limits; "partial" only when the ecosystem can."""
+        hookless = self.hookless_max_bytes
+        if snapshot.ref.name in self.wide:
+            hookless = max(hookless, self.wide_max_bytes)
         mode = read_mode(
             snapshot,
             self.max_bytes,
             self.hook_max_bytes,
             self.partial_max_bytes,
-            self.hookless_max_bytes,
+            hookless,
         )
         if mode == "partial" and not isinstance(self.ecosystem, PartialArtifacts):
             return None
@@ -1269,7 +1358,7 @@ def record_static(
     cache = ContentCache(data.cache_db(STAGE_ID), RULES)
     try:
         ecosystem = factory(fetcher)
-        files = ArtifactFiles(ecosystem)
+        files = ArtifactFiles(ecosystem, wide=recorded_wide(run_dir))
         batches = static_run(
             run_dir,
             files,

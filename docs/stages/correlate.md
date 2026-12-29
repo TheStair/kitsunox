@@ -29,7 +29,8 @@
 > [triage.md](triage.md#intel-decision-0029)): Stage 4 keeps the undeclared lookups and copies
 > Stage 1's `triage.json` into `correlate.json`; `STAGE_VERSION` 30. The shadow funnel since
 > step 3 W5 (`STAGE_VERSION` 31); enforce mode, built and tested but not deployed, since W9
-> ([below](#the-funnel-in-enforce-mode-w9)).
+> ([below](#the-funnel-in-enforce-mode-w9)). Follow-ons carry
+> `static.channel-follow-on-connect` alone since step 4 M3 ([decision 0045](../decisions/0045-small-rules-for-live-misses.md)); `STAGE_VERSION` 34.
 
 ## Purpose
 
@@ -649,7 +650,10 @@ or in `history` (earlier runs' reported releases, part C):
    `FOLLOW_ON_WINDOW` (7 days) after it, it is checked (`ReleaseFollowOn`): a file is still
    there when the version has the same bytes at the same path, a manifest field when it has
    the same value (`stages/review.manifest_field` reads npm's `package.json:scripts.<hook>`
-   and `package.json:dependencies.<name>` paths).
+   and `package.json:dependencies.<name>` paths). Parts I and N (below) compare install code
+   as the hooks run it, literals aside, and a dependency by its source, only in a young
+   package; npm reads a hookless release for the check up to `WIDE_STREAM_MAX` (137 MiB,
+   decision 0044; the `reported` route reads such a package wide at Stage 2 too).
 3. A version that still holds some of it is correlated again with what it holds
    (`ctx.follow_on`). `correlate.follow-on` (MEDIUM, weight 3) names the earlier release
    (and its run, when not this one), the hours between them and that release's decision, and
@@ -683,19 +687,22 @@ a silent skip. Nothing here reads the clock or a verdict.
 
 | Part | Carried (MEDIUM-or-above evidence of the reported release) | Same-run live, newly reported |
 |---|---|---|
-| A | `static.known-signature`, `static.channel-follow`, `static.channel-tagging` (`FOLLOW_ON_ALONE`; the owner wants them on every release, Stage 2's `ALWAYS_NEW`) | +10 unwanted, 0 benign |
+| A | `static.known-signature`, `static.channel-follow`, `static.channel-tagging` (`FOLLOW_ON_ALONE`; the owner wants them on every release, Stage 2's `ALWAYS_NEW`); since step 4 M3 (`STAGE_VERSION` 34, [decision 0045](../decisions/0045-small-rules-for-live-misses.md)) `static.channel-follow-on-connect` too, the same forced follow (or, since its v2, group join) found in an unchanged file, for a follow-on Stage 2 doesn't read | +10 unwanted, 0 benign; M3 over the live ledgers of 2026-12-17..27: 0 extra (every follower of the 6 packages it reported was already reported by the rule itself) |
 | B1 | a `static.hardcoded-ip` or `static.exfil-endpoint` file (`FOLLOW_ON_DESTINATION`) that a LOW-or-above `static.sensitive-path` / `static.env-harvest` or install-code finding (`npm.install-script-code`, `-loader`, `-exfil`, `npm.install-persistence`; `FOLLOW_ON_COMPANION`) of the same release also names | +3 malicious (`pdf-html5-page-flip@2.0.2`, `template-cards@16.1.2`, `template-pictogram@9.1.3`), +2 benign (`chuxin-agentdesk@0.1.1`, `@prismatic-io/components-bigcommerce@0.1.0`) |
 | B2 | `npm.install-persistence` (owner rulings, decision 0015), in `FOLLOW_ON_ALONE` | +22 unwanted, +4 benign (`agy-statusblocks@0.1.1`, `repilot@0.3.1`, `basinfy@1.3.14`, `@c0dingbear/termius-mcp@0.6.2`), +1 unverified (`wkappbot-code@0.3.8`) |
 | T | `static.disguised-file` (round 6 T, MEDIUM or HIGH: a script or executable under a font, image or media name), in `FOLLOW_ON_ALONE`, `STAGE_VERSION` 19: a follow-on too small for Stage 2's routing still reports | 0 benign (its only severe findings on 230,290 tarballs are `pdf-html5-page-flip` 2.0.1/2.0.2) |
 | P3 | `static.shell-startup` (round 11, `STAGE_VERSION` 25, [proposal](../proposals/gap-fixes-round11-N2.md)): its MEDIUM forms, in practice `inject` (a `hook` match is in `package.json`, which changes with every version); Stage 2 keeps `inject` on changed files too (`ALWAYS_NEW_FORMS`) | +2 positives (`@atedone/workspace-context` 0.0.22 unwanted, 0.0.23 malicious); live cost in the proposal |
 | P9 | `npm.dependency.missing` (carried while the same package is still declared, `DECLARED_ONLY`) and `npm.undeclared.missing` (round 11, `STAGE_VERSION` 26, same proposal) | +2 malicious-labelled (`tailwind-kinetix` 2.0.9, 2.0.10), +1 unverified campaign wrapper (`tailwindcss-animationkit@1.0.7`); live runs on disk (11-08 to 11-13): +5 versions whose reported release was verdicted benign (`@turnit-ou/webshop-search-widget@1.1.2`, `@ilkal/sdk@0.1.2`, `@rapidoc/docusaurus@0.1.0`, `service-tunnels@0.3.78`, `create-duots-neo@1.1.0`), about 1.1 a day |
 | C | the same, from earlier runs within 7 days | over A-B2: +27 unwanted, +1 benign (`memtrace@1.2.14`), +1 unverified; over A alone: +5 unwanted |
+| I | install code that reported the release (`FOLLOW_ON_INSTALL`: `npm.install-script-code`, `-changed`, `-loader`, `-exfil`, `-obfuscated`, `npm.install-download`, MEDIUM or above), while the follow-on's hooks still run the file (`install_sources`) and it is the same code but for its literals (`same_but_literals`: strings, template text and comments masked); only in a package first released at most 2 days before the follow-on (`FOLLOW_ON_YOUNG_ONLY`); step 4 M2, `STAGE_VERSION` 33, [decision 0044](../decisions/0044-follow-on-install-code-and-sources.md). Since `STAGE_VERSION` 35 ([decision 0047](../decisions/0047-review-of-step-4-rules.md)) the 2 days run to the *reported* release, and a follow-on that carried such evidence passes its youth on (`ReportedRelease.young`): waiting 49 hours before each release no longer escapes | with N, live 2026-12-17..27: +101 versions (10.3 a day), 10 malicious (`void-lang` 1.0.3-1.0.8, `mtsso-token-exchange@3.4.0`, `@silonxx/velo-dep-test` 1.0.10-1.0.13), 91 that look benign on their install files (unverdicted), each expected to join its parent's review item; in every package +925. Since 35: at most 161 (16.3 a day, an upper bound: every extra of the 48 packages with a young reported release), the same 10 malicious |
+| N | a dependency from outside the registry that reported the release (`FOLLOW_ON_SOURCE`, `npm.dependency.non-registry` MEDIUM or above), while the follow-on takes it from the same host and account (`review.dependency_account`), young packages only, as I | (with I) |
 
 A destination alone is not carried: benign CLIs with a bundled ngrok table or a default server
-IP release every few hours. Rules about a *change* (`npm.install-script-changed`,
-`code.capability-gained`, a new maintainer or publisher, a revived package) are never carried:
-an unchanged follow-on doesn't have their evidence. Neither are Stage 1's install hook and
-non-registry dependency, nor obfuscation and other content rules. On the same follow-ons,
+IP release every few hours. Rules about a *change* (`code.capability-gained`, a new maintainer
+or publisher, a revived package) are never carried: an unchanged follow-on doesn't have their
+evidence; `npm.install-script-changed` is, since part I, as the code it names, in a young
+package. Neither are Stage 1's install hook (its command alone), nor obfuscation and other
+content rules. On the same follow-ons,
 same run: every severe content finding would add 65 positives and 64 benign versions; with
 install hooks and non-registry dependencies 80 and 171; parts A-B2 plus an added (HIGH)
 install hook 45 and 65.
@@ -885,7 +892,10 @@ in the run's label set, published by the run's `as_of`, covers this release:
   packages compromised once keep an "introduced 0" record while their maintainers keep
   releasing: `@emilgroup/discount-sdk` (220-234 days on), `uol-simple-api-futebol` (139-145),
   `@magda/semantic-indexer-sdk` (420). WhatsApp-library forks still publishing under a MAL name
-  came 6-45 days after theirs.
+  came 6-45 days after theirs. Such a release is still **read**: since step 4 M1 gate 1's
+  `labelled` route sends every update of a package with any OSV record to Stages 2-3
+  ([decision 0042](../decisions/0042-known-routes.md)), so the rules judge it
+  (`ionic-insta-api-wrapper`, 22 releases 7 months after its record, were never read before).
 
 HIGH, weight 5, like a known-malicious dependency: an OSV malware record is a reviewer's
 verdict on the package, so it reports the version on its own. It isn't carried to follow-ons;
@@ -1217,7 +1227,7 @@ with the candidate. Reports label them `Stage 1: intel`.
 | `campaign.account` | shares a publisher or e-mail key with a seed (our `malicious` verdict) in another package whose package was new-like, published 0-90 days before (Campaign links, above) | MEDIUM | 3 |
 | `campaign.code` (v2) | a role file (install target, entry point, bin) equal or nearly equal to a seed's in another package, not generic, and not code the release's package already had before the seed was published (v2, step 4 review: the seed copied it) | LOW | 1 |
 | `campaign.endpoint` (v2) | a role file or hook line names a public IP, OAST or tunnel host, webhook or bot id a seed's role file names, not generic, and not one the release's package named before the seed was published (v2, step 4 review: a typosquat that copies the victim's entry file names the victim's own service, and linked the victim) | MEDIUM | 3 |
-| `correlate.follow-on` | the previous release, published at most 7 days earlier, was reported by this run or (part C) an earlier one with payload evidence (`payload_evidence`) that this release still holds unchanged: the same bytes at the same path, or the same manifest value (Follow-on releases, above). INFO "not evaluated" when the files couldn't be read | MEDIUM | 3 |
+| `correlate.follow-on` | the previous release, published at most 7 days earlier, was reported by this run or (part C) an earlier one with payload evidence (`payload_evidence`) that this release still holds unchanged: the same bytes at the same path, or the same manifest value; since v3 (decision 0044), in a package at most 2 days old at the reported release (or along a chain that carried it; `STAGE_VERSION` 35, decision 0047), install code its hooks still run, the same but for its literals, and a non-registry dependency from the same source (Follow-on releases, above). INFO "not evaluated" when the files couldn't be read | MEDIUM | 3 |
 
 ## Evaluation
 

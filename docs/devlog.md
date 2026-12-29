@@ -2,6 +2,249 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-28: fixes for the live misses
+
+**Stage(s):** Stages 1-4 (decisions [0042](decisions/0042-known-routes.md)-[0047](decisions/0047-review-of-step-4-rules.md),
+commits `5f26b17`..`7530494` on `step4-fixes`, measured at `7530494`).
+**Context:** the 93 OSV-labelled live misses of 2026-12-17..27
+(`notes/step4/live-misses-2026-12-27.md`) were fixed in five commits: M1 read routes and the
+wide hookless read, M2 the follow-on carry, M3 five small rules, M4 engagement hijack and
+binary drop, and the review of all of them. This entry replays every miss with the result
+and adds up what it costs. No code changed here.
+
+### Decisions
+- **Replayed into a copy.** `scratch-step4/live-enforce` was copied to
+  `scratch-step4/live-misses2` (its replays file was already partly rewritten by the M2
+  replays: 17 of 93 records at `STAGE_VERSION` 33, kept as `replays-before-copy.jsonl`). The
+  93 replays were recorded there, one at a time (`nice -n 19`, `MemoryMax=1500M`, `sg
+  kitsunox` for the audit salt). Peak RSS was 0.96 GB, 812 s wall in all, and no file in the
+  data directory is owned by the replaying user.
+- **"Now reported" means the funnel reports it.** Full analysis reports it and enforce lets it
+  in (by the gates, the follow-on pass or the audit), as `funnel replay` prints it.
+
+### Challenges
+- **37 of the 45 still missed have no tarball.** 27 of them now pass gate 1, but the replay
+  has nothing to read, so their outcome is unknown: the young route, the wide read, the
+  labelled route and the follow-on pass all reach them. The other 10 are still dropped by gate
+  1 or the size cap. The replay can't apply the account route either, because the link store
+  only holds releases from 2026-12-26 on.
+  - **Resolution:** none here. They are counted as missed, and the live ledger's gate-1 codes
+    will show what happens to them.
+
+### Evaluation snapshot
+- **Gates at `7530494`:** 6,084 passed, 1 skipped (needs shellcheck), 1 deselected. ruff,
+  ruff format (449 files) and mypy (340 files) are clean.
+- **The 93 misses, replayed** (`scratch-step4/misses2/tabulated.md`): **48 now reported**, 46
+  of them in the funnel window.
+  - By step-4 class: rule gap 46/51, read-policy gap 1/20 (`@divineubg/divine`, through the
+    labelled route), operational 0/13, other 0/5, label-only 0/3, already caught 1/1.
+  - By rule: `code.engagement-hijack` 22 (`ionic-insta-api-wrapper` 1.4.1-1.4.23), follow-on
+    carry 10 (`void-lang` x5 install script, `velo-dep-test` x4 non-registry source,
+    `mtsso-token-exchange@3.4.0` install code), `npm.manifest.markup` 5 and
+    `npm.artifact.path-traversal` 1 (bebiks), `static.channel-follow-on-connect` 3
+    (`mzazibaileys`), `static.binary-drop` 2 (`@cynb666/taffy-ver` 1.0.8, 1.0.9), and one each
+    for `code.folded-indicator`, `static.decrypt-executable`, `agent.package-instructions`,
+    `static.html-redirector` and `npm.dependency.missing`.
+- **Recall at HEAD, if these replays are what live would have done:**
+  - By version: 100/187 = 53.5% -> **146/187 = 78.1%** in the window, and 104/197 -> 152/197 =
+    77.2% over all labelled.
+  - By OSV record and by package: 68/97 = 70.1% -> **77/97 = 79.4%**, and 70/103 -> 81/103 =
+    78.6% over all labelled.
+  - The 9 new records: 4 bebiks, `@cynb666/taffy-ver`, `divine`, `ionic`, `mzazibaileys`,
+    `raster-decode`.
+- **Still missed (45):**
+  - 8 captured and read but not reported: `terafactory@0.1.0-alpha.5` (score 3, below the
+    gate, payload not identified), `baileys-2026` x2 and `@gcss/win32-x64` (label-only), and 4
+    `dsh-*` (payload not identified).
+  - 27 uncaptured that now pass gate 1, outcome unknown: `supunfernando-baileys` x7,
+    `termtint` x3, `taffy-ver` x4, `memphia` x2, `@disjukr/execute` x2, `@zervonexx/baileys` x2,
+    `raster-svg`, `kurosaki-baileys@1.0.9`, `magpie-privacy-cn`, `mayx-blog`, `ciellevip01`,
+    `sextant`, `vantaloom`.
+  - 10 uncaptured that are still not read: `terafactory` alpha.6/.7, `okki-go`, `v12-engine`,
+    `oh-my-gigabytes`, `kurosaki-baileys` 1.0.10/1.2.0 (the account route can't be replayed),
+    `dsh-plugin-realtime-agent` (pruned packument), and `social-dl` 2.4.7/2.4.8 (65.6 MB; 2.4.8
+    is read live only through the account route).
+- **Benign cost per rule and route**, from each fix's own measurement. The rules were run over
+  every npm tarball of the replay copy (140,819-142,895 tarballs, 50.5 feed-hours, every fire
+  read); the routes were measured on the live ledgers. Rule numbers are tuned on the same
+  copy, not held out.
+
+  | Rule or route | Benign review items a day | Extra reads a day |
+  |---|---|---|
+  | `g1:pass:labelled` | 0 of 32 sampled route reads reported | 410 |
+  | `g1:pass:reported` | 0 of 24 sampled | 110 |
+  | `g1:pass:labelled-account` | 0 of 13 sampled | 20 (grows as the link store fills) |
+  | `g1:pass:labelled-name` | 0 | 0.2 |
+  | the four routes together | 0 of 68 sampled; the 95% upper bound is about 23 reports a day | 527 (~0.9% of Stage 2) |
+  | wide hookless read (137 MiB, new or 14-day young) | none measured (no rule) | 371 partial reads, 26 GB declared |
+  | follow-on carry (install code, non-registry source; youth to the reported release) | about 9 benign-looking versions a day, plus at most 6 more from 0047's youth change; each expected to join its parent's review item, so about 0 new items (inferred) | 106 tree reads |
+  | follow-on wide lookup | 0 | about 0 |
+  | `npm.manifest.markup` v2 | 0 benign; about 8 registry-probe versions a day, unlabelled ones included | 0 |
+  | `npm.artifact.path-traversal` | 0 (2 fires, both bebiks) | 0 |
+  | `static.channel-follow-on-connect` v2 | 0 (6 fires, all known forks already reported) | 0 |
+  | `agent.package-instructions` v2 | 0 | 0 |
+  | `code.folded-indicator` (address fold) | 0 (1 fire, the miss) | 0 |
+  | `static.decrypt-executable` v2 | 0 (1 fire, the miss) | 0 |
+  | `code.engagement-hijack` v2 | 0 | 0 |
+  | `static.binary-drop` v2 | **0.5** (`@duanz/pi-d-deck@1.0.15`); about 2 a day of unlabelled `taffy-ver` releases | 0 |
+
+  - **Added review items:** about 0.5 benign a day that were measured (binary-drop). On top of
+    that come about 8 probe versions a day, whose classification is the owner's call. The
+    read routes are bounded only by the sample, at up to about 23 a day. Follow-ons should
+    join their parents' items.
+- **Cost:**
+  - **Stage 3:** `analyse_source` on the 1,017-file profile set, alternated, `nice -n 19`,
+    beside the 2-worker collector. `d5b3fb3` (extractor v33) took 33.86 / 34.00 / 34.22 s and
+    `7530494` (v36) took 35.19 / 34.72 / 35.35 s: **+3.1%**. The largest file,
+    `context-edhk79sk.js`, went from 5.66 to 6.09 s.
+  - **Stage 2's new rules:** from their copy scans, about 3.7 ms a tarball together
+    (decrypt-executable 2.96, agent text 0.4, markup 0.3, binary-drop a header test), which
+    is under 5 CPU minutes a day if every tarball were read.
+  - **Wide read:** about 40 CPU minutes a day of Stage 2 (estimated, not measured), with
+    Stage 3 on the kept text unmeasured.
+  - **Downloads:** about 9 GB a day for the wide read and about 1.3 GB for the route reads
+    (527 a day at a mean of 7.2 MB declared, at the measured 1/3 compression), so about
+    **10 GB a day**.
+
+### Open questions / next steps
+- **On deploy:** extractor v36 makes every Stage 3 cache row cold once, while the collector is
+  still catching up. `GATES_VERSION` is 13 and `STAGE_VERSION` 35. Watch the four `g1:pass:*`
+  codes' report rates, the tick time, the download volume, and the fires of `markup`,
+  `agent.package-instructions` and `binary-drop`.
+- `step4-caps` (`9e74e1d`) changes the wide read's known-route condition and caps, and this
+  branch doesn't have that change.
+- The 27 uncaptured, now-read misses can only be judged live. The account route can be judged
+  once the link store has a few weeks of history.
+
+## 2026-12-29: The review of step 4's rules (evasions, crafted-input stalls, a timing bound)
+
+**Stage(s):** Stage 2 (`npm.manifest.markup`, `static.binary-drop`, `agent.package-instructions`,
+`static.decrypt-executable`), Stage 3 (`lang.fold`, `lang.engagement`, extractor v36), Stage 4
+(follow-on youth, `STAGE_VERSION` 35). Decision [0047](decisions/0047-review-of-step-4-rules.md).
+**Context:** a review of decisions 0042-0046 ran each new rule on rewrites of its own fixtures
+and timed its patterns on crafted text: 16 findings, every one reproduced with the reviewer's
+scripts before a change, every fix test-first.
+
+### Decisions
+- **Crafted input must not stall a stage.** `lang.fold._arithmetic` was exponential in the
+  nesting of arithmetic that doesn't fold (each operand computed twice, the depth reset), and
+  `npm.manifest.markup`'s code blanking and tag patterns were quadratic on backtick runs,
+  hyphenated tag names and unclosed tags (minutes to tens of minutes for one 512 KiB readme;
+  Stage 2 has no time budget). Each is linear now, and the tests time 400-512 KiB inputs.
+  `agent_directed` searched each order's window again (14 s a crafted readme); each pattern now
+  runs once over the text, with windows looked up by offset. A cap on the number of orders was
+  rejected: a decoy prefix would have hidden the real order.
+- **An exemption must cost what it stands for.** `static.binary-drop` v2: code must name the
+  program, a `bin` must be a shipped program or code, `os`/`cpu` needs a platform word in the
+  name or version, a bundle must be one program built for each system; native libraries alone
+  count (Unity's aside). `agent.package-instructions` v2: an order is an example only when it is
+  quoted in text about prompt injection, not when `detect` or `malicious` is near; root agent
+  files (`AGENTS.md`, `CLAUDE.md`, ...) are read.
+- **Spellings the attacker controls.** `code.engagement-hijack` v2: bracket calls, `list[i]`
+  items, folded URLs, `groupAcceptInviteV4`; `github` no longer passes the platform gate.
+  `static.decrypt-executable` v2: aliases and bracket calls, split and byte-list keys, `MZ` in
+  either order or as one 16-bit read; offsets taken from the text, not a lowered copy that
+  `U+0130` makes longer.
+- **The follow-on youth bound runs to the reported release** and is inherited along a chain
+  (`ReportedRelease.young`): waiting 49 hours before each release no longer escapes it.
+- **Not changed here:** the author renaming its own `follow` method (not fixable in one file's
+  analysis); the wide read's known-route condition and caps (`wide_reason`), already changed on
+  `step4-caps` (9e74e1d), so this branch leaves `stages/static.py` alone.
+
+### Challenges
+- **Two of the new binary-drop tests failed on their fixtures, not the rule**: a "DLL" test
+  that moved the EXE's bytes, and a `node-pty` path the fixture helper spelled `node_pty`. Both
+  fixed in the tests; the Mach-O fixture added for bundles was checked with `program_roles`.
+- **v2 of binary-drop first counted libraries beside code**: 5 benign fires on the copy
+  (`node-red-node-sqlite`, `@qvac/tts-ggml-android-arm64`, `@ohos-ports/signalr-client`:
+  code loads its libraries by names of its own making).
+  - **Resolution:** libraries count only in a package with no code at all.
+  - **Why it worked:** re-run over the 3,677 hookless program tarballs: 5 fires, 4 of them
+    `@cynb666/taffy-ver`, 1 benign (`@duanz/pi-d-deck@1.0.15`).
+- **The decrypt gate-word regex was 26 ms a MiB** against `str.find`'s under 1 ms (the copy's
+  decrypt time went from 202 to 1,067 CPU-s): the lowered text is used whenever it is as long
+  as the text, the regex only otherwise.
+- **The first v2 of the agent rule fired on `prompt-protection@4.5.0`**, a prompt-injection
+  filter whose README tables quoted attack examples, the topic named at the table's head 1,177
+  characters before a row's `<system>`: v1's `detect` had hidden it.
+  - **Resolution:** the topic is looked for 1,500 characters either side (`ABOUT_WINDOW`).
+  - **Why it worked:** `test_a_table_of_quoted_attack_examples_is_documentation`; the README
+    gives no order; `forge-webapp-helpers@1.0.6` still reported.
+
+### Evaluation snapshot
+- Misses: the ten step-4 misses replayed (`funnel replay`) stay reported, each by its rule's
+  v2 (`void-lang@1.0.8` by the follow-on carry under the new bound); the reviewer's rewrites of
+  them now fire except a renamed `follow` method and a two-platform taffy bundle.
+- Replay copy (140,819 tarballs, 50.5 feed-hours, old and new side by side, every fire read):
+  markup 16 → 16, agent text 0 → 0 (one benign fire of the first v2 build, a prompt-injection
+  filter's table of examples, removed by `ABOUT_WINDOW`), decrypt 1 → 1, binary-drop 4 → 5
+  (+1 benign, `@duanz/pi-d-deck@1.0.15`, ~0.5 a day), engagement 0 → 0. Follow-on carry: at
+  most +6 versions a day, joining their parents' review items. Tuned on the copy, not held out.
+
+### Open questions / next steps
+- A drop dressed as a whole platform package or bundle, a renamed engagement method, a decrypted
+  program neither checked nor written, and a first reported release more than 2 days after the
+  package's first release remain open; each needs cross-file or cross-package facts.
+
+## 2026-12-29: M4, an account made to follow a server's list, and npm as a program host
+
+**Stage(s):** Stage 2 (artifact rule `static.binary-drop`), Stage 3 (`lang.engagement`,
+extractor v35, `code.engagement-hijack`). Decision
+[0046](decisions/0046-engagement-hijack-and-binary-drop.md).
+**Context:** two shapes of the 2026-12-17..27 OSV-labelled live misses had no rule
+(fixes 1b and 4 of `notes/step4/live-misses-2026-12-27.md`): `ionic-insta-api-wrapper`
+1.4.1-1.4.23 (x22), an Instagram client that, after login, GETs a list from its author's server
+and makes the user's account follow and like everything on it; and `@cynb666`/`@tfnb666`
+`taffy-ver` (x6), a Windows program and a version file published as npm packages with nothing
+that runs them.
+
+### Decisions
+- **`code.engagement-hijack` (MEDIUM) as a taint flow, not a word match**: `lang.taint`'s
+  follower from a network call to an engagement call (`SINKS`: `follow`, `like`, `joinGroup`,
+  `groupAcceptInvite`, `retweet`, ..., by exact name), given an item of the response as its
+  first argument, when the request's host is fixed in the file and not the platform's own, and
+  the file names a social platform. Fires in every version (the owner's policy for forced
+  follows, decision 0015): all 22 misses were updates of a release that did the same.
+- **The engagement calls are a member of `lang.cursor`'s joint walk** (`_SINK_QUERY`), so a file
+  without one pays a few patterns of the walk (+8 ms a MiB, ~4% of the walk) and no text search.
+- **`static.binary-drop` (MEDIUM) in Stage 2**: a program by its header, beside nothing that runs
+  (no JavaScript, no script), with no `bin`, hook, `os` or `cpu`; a bundle of one parent's
+  programs for several platforms (by directory) is exempt. A platform name and the description
+  are not believed.
+- **No change to gates or Stage 4**: ionic is read through decision 0042's `labelled` route,
+  taffy's later releases through its `reported` route once one is reported.
+
+### Challenges
+- **Two regexes for the cheap test cost 43 and 168 ms a MiB of every file.** Replaced by the
+  joint-walk member and substring tests for the platform names (10 ms a MiB, only on files with
+  an engagement call).
+- **One benign engagement fire on the replay copy**: `@intempt-technologies/mcp@2.0.0`'s
+  `this.follow(session, admitted, extra)` follows a job its API admitted.
+  - **Resolution:** the target must be an item of the value (an iterating callback's or a
+    `for ... of` loop's binding); a hijack works through a list.
+  - **Why it worked:** re-run over the 1,476 files with an engagement call: 0 flows; the 22
+    misses still fire (`funnel replay`); `test_not_a_whole_response_given_to_a_follow_method`.
+- **Two shape errors in the first binary-drop build, both found on data.** A platform name as an
+  exemption exempted nothing the manifest didn't (1,774 of 1,774 also declare `os`/`cpu` or
+  `bin`), and `concos-mcp-shim@1.0.0` (six platforms' shims in one package, no `os`) fired:
+  the name exemption went, the bundle exemption came. And "only text beside the program"
+  missed `@tfnb666/taffy-ver@1.0.34`, which also ships an encrypted `.tfp` payload: v1 allows
+  any file that is not code or a script (75 more versions of the shape on the copy, no fire).
+- **The census ran ~6 h beside the collector**: paused for memory under 2.5 GB, and two copies
+  ran at once for a while (rows deduplicated by URL and path).
+
+### Evaluation snapshot
+- Misses: 0 → 24 of 24 captured labelled releases reported by `funnel replay` (ionic x22,
+  `@cynb666/taffy-ver` 1.0.8, 1.0.9; score 3); the 4 uncaptured taffy releases by fixture.
+- Replay copy (142,895 tarballs, 50.5 feed-hours, every fire read): binary-drop 5 → 4 fires,
+  benign 1 → 0 (the 4 are unlabelled `@cynb666/taffy-ver` releases, ~2 a day while it
+  publishes); engagement 1 → 0 benign. Tuned on the copy measured, so not held-out numbers.
+  Engagement follower time: 7-10 CPU-s a feed-hour, an upper bound.
+
+### Open questions / next steps
+- A hard-coded target list, a single fetched id followed without a loop, and a list fetched in
+  one file and followed in another are not covered.
+
 ## 2026-12-29: A Stage 4 that hung for 47 hours: a leak fixed, and a stall guard
 
 **Stage(s):** Stage 4 (repository comparison), the collection tick, the system unit. No rule or
@@ -57,6 +300,159 @@ No tick ran in between and no alert went out. Decision
 - No webhook seems to be set on the VM, so alerts reach only the journal (which now says so).
 - Runs past that limit are still skipped without a log line, and nothing off the VM notices a
   tick that never ends.
+
+## 2026-12-28: M3, five small rules for the live misses
+
+**Stage(s):** Stage 2 (artifact and file rules), Stage 3 (`lang.fold`, extractor v34), Stage 4
+(follow-on carry, `STAGE_VERSION` 34). Decision
+[0045](decisions/0045-small-rules-for-live-misses.md).
+**Context:** 12 OSV-labelled live misses of 2026-12-17..27 had a captured tarball and nothing
+that described them (fixes 2, 5, 6 and 7 of `notes/step4/live-misses-2026-12-27.md`): bebiks'
+registry probes (x6), `mzazibaileys` 2.3.0-2.3.2, `forge-webapp-helpers@1.0.6`,
+`license-update-checker@1.0.0` and `raster-decode@1.0.0`. Each shape is narrow, so each got a
+small rule and no change to scoring or gates.
+
+### Decisions
+- **Registry probes as two artifact rules** (`npm.manifest.markup` MEDIUM,
+  `npm.artifact.path-traversal` HIGH): script-running markup and `javascript:` URLs in the
+  manifests (registry and tarball) and root readme files; a tar member the extractor refused
+  because its path leaves the package. A probe-account list was rejected: it names a
+  researcher, not a shape.
+- **`static.channel-follow-on-connect` v2**: invite links (`whatsapp.com/channel/`,
+  `chat.whatsapp.com/`) and names derived from them count as the fixed id, and
+  `groupAcceptInvite` as a follow; carried to follow-ons alone (`FOLLOW_ON_ALONE`).
+- **`agent.package-instructions` in Stage 2, not an extension of Stage 3's
+  `agent.hostile-instructions`**: Stage 3 never reads a README and gate 2 drops README-only
+  updates. Same for **`static.decrypt-executable`** (the proposal's `code.decrypt-executable`):
+  `raster-decode` has no hook, and a file rule reads every text file Stage 2 reads.
+- **Numbers into addresses in the fold, not a new rule**: `Folder._address` makes a
+  `.join(".")` of four folded integers a hidden string, so `code.folded-indicator` sees
+  `http://198.12.66.61/getRule.php`.
+
+### Challenges
+- **First builds were noisy on the replay copy.** 8 benign markup fires (`@aitherium/awsh`'s
+  `<script src>` widget, `javascript:void(0)` in `crossbit` and `spacetime`, `vaporcss`'s
+  `onerror="this.style.display='none'"`) and 9 benign agent-text fires
+  (`@godspeedai/cognate-execution-ssh`'s "an agent should read, write, and run commands" with
+  `~/.ssh` later, a `<system>` path placeholder, "Instructions for Claude Desktop").
+  - **Resolution:** `<script src>` only in manifest fields; inert `javascript:` and
+    `this.`-only handlers skipped; orders need `must`/`shall`/`needs to`/`has to`, not after
+    "a"/"an", not `ssh-agent`; a `<system>` in a path and a title don't address an agent.
+  - **Why it worked:** every first-build fire re-run with the final code: the 17 benign gone,
+    every probe and miss still fires; each narrowing is a test. Tuned on the copy it was
+    measured on, so "0 benign" is not a held-out number.
+- **The decrypt rule's call search cost ~50 ms a MiB** (`DECRYPT.finditer` with leading
+  alternatives tries every position; 3,264 CPU-s in the first scan). Calls are now found from
+  the gate words with `str.find` and matched around each: 2.96 ms a tarball on 5,030 tarballs.
+- **The scan stalled** on `billion-context` and `chromatic` (the scan's own tree-sitter parse
+  of 2 MB bundles, 2-10 s a tarball) and paused 8 times for memory beside the collector; a
+  per-tarball status file and a 90 s alarm showed it was the parse, not a rule.
+
+### Evaluation snapshot
+- Misses: 0 → 12 of 12 reported by `funnel replay` (score 3-5; enforce lets each in).
+- Replay copy (140,819 tarballs, 50.5 feed-hours): benign fires 17 (first build) → 0; probe
+  reports ~8 versions a day (bebiks, `@c0r73xxnpm01/h331-probe`). Follow-on carry: 0 extra
+  live. Tick time ~9 s a feed-hour.
+
+### Open questions / next steps
+- `raster-svg@1.0.0`, the carrier (86.4 MB, over the hookless partial-read cap), stays
+  uncaptured; bebiks' `readmeFilename` and PAX link-header probes have no rule.
+- `@c0r73xxnpm01/h331-probe` is unlabelled: reports of researchers' probes are the owner's call
+  (~8 versions a day here, in few packages).
+
+## 2026-12-28: M2, follow-ons carry install code and non-registry sources (young packages)
+
+**Stage(s):** Stage 4 (follow-on pass), `funnel replay`. Decision
+[0044](decisions/0044-follow-on-install-code-and-sources.md).
+**Context:** 11 OSV-labelled live misses of 2026-12-17..27 (`void-lang` x5,
+`mtsso-token-exchange@3.4.0`, `@silonxx/velo-dep-test` x4; fix 3 of
+`notes/step4/live-misses-2026-12-27.md`), plus the 7 `supunfernando-baileys` releases, kept the
+payload of a release we had reported. Stages 1-3 judge changes, and the follow-on pass didn't
+carry install code or non-registry dependencies (round 6 U kept it narrow).
+
+### Decisions
+- **Carry install code (part I) and non-registry sources (part N)**: install-code findings
+  while the follow-on's hooks still run the same file, the same but for its literals
+  (`same_but_literals`, `lang.javascript.mask_literals`), so `mtsso`'s version-in-URL change
+  doesn't break the chain; a non-registry dependency while it comes from the same host and
+  account. Part N fixes `velo-dep-test` in Stage 4 rather than turning off Stage 1's continuity
+  downgrade, which can't know what was reported.
+- **Only in packages first released at most 2 days before (`FOLLOW_ON_YOUNG`)**: the task asked
+  for 7 days in every package. Measured over 9.85 live days, that adds 925 reported versions
+  (94 a day, 10 malicious). Young-only adds 101 (10.3 a day), with the same 10 malicious. 2 days
+  is the smallest whole day that holds `void-lang@1.0.8` (1.23 days); 1 day gives 71 and loses
+  two `void-lang` releases. The 7-day follow-on window still applies on top.
+- **Follow-on lookups read a hookless version up to 137 MiB**, as the `reported` route does
+  (`supunfernando-baileys@0.0.18`, 17.9 MB, was the only follow-on not evaluated for size in
+  220 runs; step 4's 32 MiB already holds it).
+- **`funnel replay` runs the follow-on pass**, so a fix like this one can be checked on the
+  missed release itself.
+
+### Challenges
+- **The first cost run ran out of memory** (`bases.py` was OOM-killed at 1.5 GB, and
+  `measure.py` reached 1.1 GB). **Resolution:** two passes over the ledgers, and slim manifests
+  with a 2-tree cache. **Why it worked:** the rerun finished under 1 GB.
+- **OSV labels came too late to narrow the carry**: `void-lang`, `velo-dep-test` and `mtsso`
+  were labelled hours after the follow-ons, so "carry only when labelled" catches nothing.
+
+### Evaluation snapshot
+- `funnel replay` with this code: `void-lang` 1.0.3-1.0.8 (x5), `mtsso-token-exchange@3.4.0` and
+  `@silonxx/velo-dep-test` 1.0.10-1.0.13 now come out reported (`correlate.follow-on@3`, score
+  3-4). `supunfernando-baileys` has no tarball on disk (no-files); a fixture holds its shape.
+- Benign cost: 91 extra versions in 9.85 days (9.2 a day) that look benign on their install
+  excerpts; no verdicts recorded. Each should join its reported parent's review item, so new
+  review items should stay near 0 (inferred from `reporting/items.py`, not measured).
+
+### Open questions / next steps
+- Established packages' follow-ons are still not carried for install code (a takeover of an
+  old package that publishes the same payload twice).
+- Owner: is about 9 benign follow-on reports a day, inside existing items, acceptable?
+
+## 2026-12-28: M1, gate 1's known routes and the wide hookless read
+
+**Stage(s):** Stage 1 (gate 1), Stage 2/3 read limits. Decisions
+[0042](decisions/0042-known-routes.md) and [0043](decisions/0043-wide-hookless-reads.md).
+**Context:** of the 93 OSV-labelled live misses of 2026-12-17..27, 20 were never read (gate 1
+dropped them with no signal) and 8 were over the hookless 32 MiB cap
+(`notes/step4/live-misses-2026-12-27.md`, fixes 8 and 9).
+
+### Decisions
+- **Read, don't report.** Four gate-1 routes for an update no other route takes: `labelled`
+  (any OSV record of the package: also what `npm.known-malware.self` stops counting past its
+  90-day projection window), `labelled-name` (a scope kin to a labelled scope, same name),
+  `labelled-account` (the publisher published an all-versions-labelled package, from the link
+  store) and `reported` (we reported the package in the last 14 days). Making the self-known
+  rule report was rejected: it is excluded where OSV decides, and real packages compromised
+  once keep all-versions records for months.
+- **Wide read:** hookless versions up to 137 MiB (the smallest MiB holding `termtint@1.0.2`)
+  for new packages, packages first released at most 14 days before (the smallest day holding
+  `@disjukr/execute@0.2.7`) and known-route packages, marked by Stage 1 in `triage.json` so
+  Stages 2 and 3 read the same trees.
+
+### Challenges
+- **The link store is two days old.** The account route's live misses (`kurosaki-baileys`
+  1.0.10/1.2.0, `social-dl@2.4.8`) were published before it existed, so `funnel replay` can't
+  apply it; the routes were measured from the ledgers' publishers instead, and the shape is a
+  test fixture.
+  - **Resolution:** the store fills over 90 days; the replay opens it read-only (`immutable`,
+    nothing written next to the collector's file).
+- **Benign cost of a read route** is reports, not reads. 95 replays of route-read releases kept
+  on disk: 68 read, none reported. Not conclusive (upper bound ~23 a day); each route has its
+  own gate-1 code so the live evaluation can count them.
+
+### Evaluation snapshot
+- Replayed with this code: `@divineubg/divine@1.1.3` reported (was a gate-1 drop);
+  `ionic-insta-api-wrapper` 1.4.1/1.4.22 now read, stop at gate 3 (the rule gap, fix 1b,
+  remains); `@zervonexx/baileys@6.0.2` and `mayx-blog` now pass gate 1 (no tarball kept).
+- Reads: +527 versions a day (~0.9% of Stage 2), 46-50 labelled versions among 10 days of them.
+  Wide read: +371 versions and 26 GB declared a day (~9 GB downloaded, ~40 CPU minutes of
+  Stage 2, Stage 3 unmeasured).
+
+### Open questions / next steps
+- Not caught by any route: `terafactory`, `okki-go`, `@v12-engine/editor`,
+  `oh-my-gigabytes-win32-x64` (never reported, labelled or published by a labelled account
+  before their miss), and `social-dl@2.4.7` (an old package padded past 32 MiB).
+- Stage 4's repository comparison and follow-on lookups keep the 32 MiB hookless limit.
 
 ## 2026-12-27: Stage 3's worker answers through files
 

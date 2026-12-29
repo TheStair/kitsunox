@@ -1782,6 +1782,8 @@ def funnel_replay(
         typer.echo(f"  no usable diff base: {result.no_base}")
     for rule in result.rules:
         typer.echo(f"  {rule}")
+    if result.follow_on:
+        typer.echo(f"  {result.follow_on}")
     for note in result.notes:
         typer.echo(f"  note: {note}")
     if result.cause is not None:

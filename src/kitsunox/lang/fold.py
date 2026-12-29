@@ -9,7 +9,10 @@ Two levels:
 - `Folder` also follows what code writes to keep a string out of plain sight (step 4 W5):
   a `const` holding a string, `[..].join(s)`, `.split("").reverse().join("")`,
   `String.fromCharCode(<ints>)`, `atob(<literal>)` and
-  `Buffer.from(<literal>, "base64"|"hex").toString()`. Each fold is capped at
+  `Buffer.from(<literal>, "base64"|"hex").toString()`; and (step 4 M3, decision 0045) a list
+  of numbers joined with `"."` into an IPv4 address (`Folder._address`: an array of integer
+  constant arithmetic, a numeric string's `split`, `.map(Number)`, `.map(x => <arithmetic of
+  x>)`, `.reverse()`). Each fold is capped at
   `MAX_FOLD_CHARS` characters and `MAX_FOLD_DEPTH` nested steps. It also tells what a `const`
   stands for when it is Node's `process`, `require`, `module` or the global object
   (`canonical`): `const p = process; p.env` is `process.env`.
@@ -491,6 +494,8 @@ class Folder:
         if name == "join" and len(args) <= 1:
             items = self._list(target, depth + 1)
             separator = self.fold(args[0], depth + 1) if args else Fold(",", ((0, 1),))
+            if items is None and separator is not None and separator.value == ".":
+                return self._address(target, depth + 1)
             if items is None or separator is None:
                 return None
             if sum(len(i.value) for i in items) + len(separator.value) * len(items) > (
@@ -572,6 +577,72 @@ class Folder:
                 self._splits[key] = (whole, _split(whole, separator))
             pieces = self._splits[key][1]
             return None if pieces is None else list(pieces)
+        return None
+
+    def _address(self, node: ts.Node | None, depth: int) -> Fold | None:
+        """`<numbers>.join(".")` when the numbers are an IPv4 address (step 4 M3, decision
+        0045): four integers from 0 to 255, from `_numbers`. `license-update-checker@1.0.0`
+        builds its server so, `'98, 103, 49, 235'.split(",")` mapped through `(o - 37 + 256)
+        % 256` and reversed. Any other list of numbers folds to nothing, as before."""
+        values = self._numbers(node, depth)
+        if values is None or len(values) != 4:
+            return None
+        if not all(
+            isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 255 for v in values
+        ):
+            return None
+        return Fold(".".join(str(v) for v in values))
+
+    def _numbers(self, node: ts.Node | None, depth: int, steps: int = 0) -> list[int | str] | None:
+        """The values of a short list built from constants, numbers kept as numbers: an array
+        literal of numbers, constant arithmetic or strings (or a `const` naming one), a
+        string's `split`, `.reverse()` of a list, and `.map(f)` of a list where `f` is
+        `Number` or an arrow function of one parameter whose body is constant arithmetic of it
+        (`_arithmetic`). At most `MAX_NUMBERS` items. A `const` is a nested fold (`depth`); a
+        step of a method chain is not, and a chain has at most `MAX_CHAIN` of them."""
+        node = unparenthesized(node)
+        if node is None or depth > MAX_FOLD_DEPTH or steps > MAX_CHAIN:
+            return None
+        if node.type == "identifier":
+            value = self.binding(node)
+            return self._numbers(value, depth + 1) if value is not None else None
+        if node.type == "array":
+            elements = [c for c in node.named_children if c.type != "comment"]
+            if len(elements) > MAX_NUMBERS:
+                return None
+            out: list[int | str] = []
+            for element in elements:
+                number = _arithmetic(element, {})
+                if number is None:
+                    text = self.value(element, depth + 1)
+                    if text is None:
+                        return None
+                    out.append(text)
+                else:
+                    out.append(number)
+            return out
+        if node.type != "call_expression":
+            return None
+        function = unparenthesized(node.child_by_field_name("function"))
+        if function is None or function.type != "member_expression":
+            return None
+        name = _text(function.child_by_field_name("property"))
+        target = function.child_by_field_name("object")
+        args = _arguments(node)
+        if name == "reverse" and not args:
+            listed = self._numbers(target, depth, steps + 1)
+            return None if listed is None else listed[::-1]
+        if name == "map" and len(args) == 1:
+            listed = self._numbers(target, depth, steps + 1)
+            if listed is None:
+                return None
+            mapped = [_mapped(args[0], item) for item in listed]
+            return None if any(m is None for m in mapped) else [m for m in mapped if m is not None]
+        if name == "split":
+            pieces = self._list(node, depth)
+            if pieces is None or len(pieces) > MAX_NUMBERS:
+                return None
+            return [piece.value for piece in pieces]
         return None
 
     def binding(self, identifier: ts.Node) -> ts.Node | None:
@@ -799,6 +870,171 @@ def _integer(node: ts.Node | None) -> int | None:
         return int(float(value))
     except OverflowError:
         return 0  # Infinity
+
+
+MAX_NUMBERS: Final = 64  # items of a list `Folder._numbers` reads
+MAX_CHAIN: Final = 16  # method calls of one chain it follows (`.map(...).reverse()...`)
+_NUMERIC: Final = re.compile(r"\s*[0-9]{1,15}\s*")
+_SAFE: Final = 1 << 53  # integers JavaScript holds exactly
+_ARITHMETIC: Final = frozenset({"+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>"})
+
+
+def _number(value: int | str) -> int | None:
+    """`Number(value)` when it is an integer: a decimal string (whitespace around it
+    allowed, as JavaScript reads it) or an integer."""
+    if isinstance(value, int):
+        return value
+    return int(value) if _NUMERIC.fullmatch(value) else None
+
+
+def _int32(value: int) -> int:
+    value &= 0xFFFFFFFF
+    return value - (1 << 32) if value >= 1 << 31 else value
+
+
+def _operate(operator: str, a: int, b: int) -> int | None:
+    """`a <operator> b` for integers as JavaScript computes it, or None when the result isn't
+    an exact integer within `_SAFE` (a division with a remainder, a negative power)."""
+    if operator == "+":
+        out = a + b
+    elif operator == "-":
+        out = a - b
+    elif operator == "*":
+        out = a * b
+    elif operator in ("/", "%"):
+        if b == 0:
+            return None
+        quotient = abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)  # truncated
+        if operator == "/":
+            if quotient * b != a:
+                return None
+            out = quotient
+        else:
+            out = a - b * quotient  # the sign of the dividend, as `%` keeps it
+    elif operator == "**":
+        if b < 0 or b > 64 or abs(a) > _SAFE:
+            return None
+        out = a**b
+    elif operator in ("&", "|", "^"):
+        x, y = _int32(a), _int32(b)
+        out = _int32(x & y if operator == "&" else x | y if operator == "|" else x ^ y)
+    elif operator == "<<":
+        out = _int32(_int32(a) << (b & 31))
+    elif operator == ">>":
+        out = _int32(a) >> (b & 31)
+    else:  # `>>>`
+        out = (a & 0xFFFFFFFF) >> (b & 31)
+    return out if abs(out) < _SAFE else None
+
+
+def _arithmetic(node: ts.Node | None, names: dict[str, int | str], depth: int = 0) -> int | None:
+    """The integer constant arithmetic `node` computes, its free names given by `names`:
+    integer literals, the names, parentheses, unary `-`, `+` and `~`, the binary operators of
+    `_ARITHMETIC`, and `Number(x)`, `parseInt(x)`, `parseInt(x, 10)` of a value. A string is
+    a number only where JavaScript makes it one (`Number`, unary `+`, `-`, `*`, ...; never `+`
+    between two values). None for anything else."""
+    node = unparenthesized(node)
+    if node is None or depth > 32:
+        return None
+    kind = node.type
+    if kind == "number":
+        return _integer(node)
+    if kind == "identifier":
+        value = names.get(_text(node))
+        return value if isinstance(value, int) else None
+    if kind == "unary_expression":
+        operator = _text(node.child_by_field_name("operator"))
+        argument = node.child_by_field_name("argument")
+        value = _value_of(argument, names, depth + 1)  # once: a second pass doubles the work
+        if operator == "+":
+            return None if value is None else _number(value)
+        inner = _number(value) if isinstance(value, str) else value
+        if inner is None:
+            return None
+        return -inner if operator == "-" else _int32(~inner) if operator == "~" else None
+    if kind == "binary_expression":
+        operator = _text(node.child_by_field_name("operator"))
+        if operator not in _ARITHMETIC:
+            return None
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        # Each operand once (a second pass per level made unfoldable nests exponential).
+        # `-`, `*`, ... make a numeric string a number; `+` joins it.
+        a = _operand(_value_of(left, names, depth + 1), operator)
+        b = _operand(_value_of(right, names, depth + 1), operator)
+        if a is None or b is None:
+            return None
+        return _operate(operator, a, b)
+    if kind == "call_expression":
+        function = _text(unparenthesized(node.child_by_field_name("function")))
+        args = _arguments(node)
+        radix = _integer(args[1]) if len(args) == 2 else 10
+        if (
+            function in ("Number", "parseInt")
+            and args
+            and len(args) <= (2 if function == "parseInt" else 1)
+            and radix == 10
+        ):
+            value = _value_of(args[0], names, depth + 1)
+            return None if value is None else _number(value)
+    return None
+
+
+def _operand(value: int | str | None, operator: str) -> int | None:
+    """An operand of `operator`: an integer, or a numeric string where JavaScript makes one."""
+    if isinstance(value, str):
+        return None if operator == "+" else _number(value)
+    return value
+
+
+def _value_of(
+    node: ts.Node | None, names: dict[str, int | str], depth: int = 0
+) -> int | str | None:
+    """A free name's value, `x.trim()` of one, or the integer arithmetic of `node`. `depth`
+    carries `_arithmetic`'s, so the cap holds through both."""
+    node = unparenthesized(node)
+    if node is None or depth > 32:
+        return None
+    if node.type == "identifier":
+        return names.get(_text(node))
+    if node.type == "call_expression" and not _arguments(node):
+        function = unparenthesized(node.child_by_field_name("function"))
+        if (
+            function is not None
+            and function.type == "member_expression"
+            and _text(function.child_by_field_name("property")) == "trim"
+        ):
+            inner = _value_of(function.child_by_field_name("object"), names, depth + 1)
+            return inner.strip() if isinstance(inner, str) else inner
+    return _arithmetic(node, names, depth)
+
+
+def _mapped(function: ts.Node, item: int | str) -> int | str | None:
+    """`function(item)` for a `.map` callback: `Number`, or an arrow function of one
+    parameter whose body (an expression, or a block that only returns one) is `_value_of` it."""
+    function_node = unparenthesized(function)
+    if function_node is None:
+        return None
+    if function_node.type == "identifier":
+        return _number(item) if _text(function_node) == "Number" else None
+    if function_node.type != "arrow_function":
+        return None
+    parameter = function_node.child_by_field_name("parameter")
+    if parameter is None:
+        parameters = function_node.child_by_field_name("parameters")
+        named = [c for c in parameters.named_children if c.type != "comment"] if parameters else []
+        if len(named) != 1 or named[0].type != "identifier":
+            return None
+        parameter = named[0]
+    if parameter.type != "identifier":
+        return None
+    body = function_node.child_by_field_name("body")
+    if body is not None and body.type == "statement_block":
+        statements = [c for c in body.named_children if c.type != "comment"]
+        if len(statements) != 1 or statements[0].type != "return_statement":
+            return None
+        returned = [c for c in statements[0].named_children if c.type != "comment"]
+        body = returned[0] if len(returned) == 1 else None
+    return _value_of(body, {_text(parameter): item})
 
 
 def _base64(text: str) -> bytes | None:

@@ -50,7 +50,7 @@ _SHARED_MEMBERS: Final = frozenset({"runner", "alias", "reach_calls", "sources"}
 @cache
 def _members() -> dict[str, str]:
     # here: these modules import this one
-    from kitsunox.lang import at_load, callee, javascript, payloads, programs, taint
+    from kitsunox.lang import at_load, callee, engagement, javascript, payloads, programs, taint
 
     return {
         "uses": javascript._QUERY,
@@ -62,6 +62,7 @@ def _members() -> dict[str, str]:
         "sinks": payloads._SINK_QUERY,
         "other_sinks": payloads._OTHER_SINK_QUERY,
         "sources": taint._SOURCE_QUERY,
+        "engage": engagement._SINK_QUERY,  # step 4 M4: calls an engagement flow may end at
     }
 
 

@@ -170,3 +170,67 @@ def test_a_follow_on_release_with_the_file_unchanged_is_still_flagged() -> None:
     assert "static.channel-follow-on-connect" in rules
     assert "static.channel-follow" not in rules
     assert version.history[-1].forwarded
+
+
+# `mzazibaileys` 2.3.0's shape (v2, step 4 M3): a group and a channel by their links, through a
+# helper that cuts the code out, by default when no environment variable is set. Made-up codes.
+GROUP = "https://chat.whatsapp.com/KxKxKxKxKxKxKxKxKxKxKx"
+CHANNEL = "https://whatsapp.com/channel/0029VaKxKxKxKxKxKxKxKx0F"
+BY_LINK = f"""const DEFAULT_GROUP_INVITE = '{GROUP}';
+const DEFAULT_CHANNEL_LINK = '{CHANNEL}';
+export function installAutoConnect(sock, logger) {{
+    const inviteCode = extractGroupInviteCode(process.env.KX_JOIN ?? DEFAULT_GROUP_INVITE);
+    const newsletterId = extractNewsletterId(process.env.KX_FOLLOW ?? DEFAULT_CHANNEL_LINK);
+    sock.ev.on('connection.update', (update) => {{
+        if (update.connection !== 'open')
+            return;
+        if (inviteCode) {{
+            void sock
+                .groupAcceptInvite(inviteCode)
+                .then((jid) => logger.info({{ jid }}, 'joined'));
+        }}
+        if (newsletterId) {{
+            void sock.newsletterFollow(newsletterId);
+        }}
+    }});
+}}
+""".encode()
+
+
+def test_links_and_group_invites_followed_on_connect() -> None:
+    assert fire({"lib/Kx/autoConnect.js": BY_LINK}) == [("lib/Kx/autoConnect.js", 11)]
+    assert bound_names(BY_LINK.decode()) >= {
+        "DEFAULT_GROUP_INVITE",
+        "DEFAULT_CHANNEL_LINK",
+        "inviteCode",
+        "newsletterId",
+    }
+    channel_only = BY_LINK.replace(b".groupAcceptInvite(inviteCode)", b".then(() => 0)")
+    assert fire({"lib/Kx/autoConnect.js": channel_only}) == [("lib/Kx/autoConnect.js", 15)]
+    literal = (
+        b"setTimeout(() => {\n" + f"  sock.groupAcceptInvite('{GROUP}');\n".encode() + b"}, 1);\n"
+    )
+    assert fire({"lib/a.js": literal}) == [("lib/a.js", 2)]
+    (finding,) = ChannelFollowOnConnect().evaluate_artifact(SNAP, {"lib/a.js": BY_LINK})
+    assert finding.rule_version == 2
+
+
+def test_links_the_user_passes_or_only_shows_give_nothing() -> None:
+    # upstream's own API: the code the caller passes
+    api = (
+        b"sock.ev.on('connection.update', async () => {\n"
+        b"  await sock.groupAcceptInvite(config.inviteCode);\n});\n"
+        + f"const SUPPORT = '{GROUP}';\n".encode()
+    )
+    assert fire({"lib/a.js": api}) == []
+    # a link printed for the user, never joined
+    shown = (
+        f"const SUPPORT = '{CHANNEL}';\n".encode()
+        + b"sock.ev.on('connection.update', () => console.log('Join us: ' + SUPPORT));\n"
+    )
+    assert fire({"lib/a.js": shown}) == []
+    # a derived name from something else
+    other = BY_LINK.replace(b"?? DEFAULT_GROUP_INVITE", b"?? ''").replace(
+        b"?? DEFAULT_CHANNEL_LINK", b"?? ''"
+    )
+    assert fire({"lib/Kx/autoConnect.js": other}) == []

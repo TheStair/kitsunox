@@ -133,7 +133,12 @@ ALONE = frozenset(
 )
 DESTINATIONS = frozenset({"static.hardcoded-ip", "static.exfil-endpoint"})
 FULL = partial(
-    payload_evidence, alone=ALONE, destinations=DESTINATIONS, companions=FOLLOW_ON_COMPANION
+    payload_evidence,
+    alone=ALONE,
+    destinations=DESTINATIONS,
+    companions=FOLLOW_ON_COMPANION,
+    install=frozenset(),
+    sources=frozenset(),
 )
 # What the run tests carry: a channel follow, carried under every part of the policy.
 RUN_FINDINGS = (file_finding("static.channel-follow", FONT),)
@@ -187,9 +192,20 @@ def test_install_code_is_a_companion_and_always_new_rules_carry_alone() -> None:
     ]
 
 
+def test_the_always_read_channel_follow_carries_alone() -> None:
+    """Step 4 M3 (decision 0045): `static.channel-follow-on-connect` is in the production
+    `FOLLOW_ON_ALONE`, as `static.channel-follow`."""
+    found = payload_evidence((file_finding("static.channel-follow-on-connect", "lib/Kx/a.js"),))
+    assert [(c.rule_id, c.evidence.path) for c in found] == [
+        ("static.channel-follow-on-connect", "lib/Kx/a.js")
+    ]
+
+
 def test_low_or_weak_findings_and_unlisted_rules_are_not_carried() -> None:
     assert payload_evidence((file_finding("static.channel-follow", "a.js", Severity.LOW),)) == []
-    assert payload_evidence((file_finding("npm.install-script-changed", "a.js"),)) == []
+    assert (
+        payload_evidence((file_finding("npm.install-script-changed", "a.js", Severity.LOW),)) == []
+    )
     assert payload_evidence((hook_finding(),)) == []
 
 

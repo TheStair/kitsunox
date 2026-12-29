@@ -180,7 +180,7 @@ is the malicious set.
 | `agent.hostile-instructions` (v4) | agent text the install code may copy (`CodeChange.agent_files`) tells the agent to hide its activity from the user, ignore its earlier instructions, switch off its safeguards, or send credential files away; v2 (step 4 W13e): hiding something with nothing harmful in the sentence is LOW 1; v3 (ultrareview of #7): running or fetching code counts, in the sentence or the one next to it; v4 (its re-review): a fence line is no sentence, a quote counts only on the phrase's line, and a download piped into a shell anywhere in the file makes any concealment harmful | MEDIUM | live: 0 of the 3,244 reported verdicts, 0 of 3,552 hooked versions in the retained runs (narrowed after 2 benign live and 2 benign unreviewed packages) | `vm-day1`: 0 of 433 (one names an agent directory) |
 | `npm.install-script-obfuscated` (v2) | a file an install hook runs (as `install-script-code` reads them, first 256 KiB each) has 20+ javascript-obfuscator `_0x` identifiers (`static.obfuscated`'s test) or, with identifiers renamed, the tool's string-array rotation prologue (`while(!![]){try{const x=parseInt(`). On updates, only an obfuscated file that is new to the install code or changed | HIGH | `vm-day1`: 0 of 1,500 | `vm-day1`: 100 of 3,444 |
 | `code.function-constructor` (v2) | a version's code reaches the Function constructor through `constructor` (extractor v5; v12: a variable's own references only, not called with short constant code). New packages count; on an update, only a form the previous version's code didn't use | MEDIUM (a constructor's constructor, or Node's loader handed over) / LOW (a function literal's otherwise) | `vm-day1`: 2 of 1,500 (both LOW); live: ~3 reports a day | `vm-day1`: 4 of 3,443, all LOW (recall unchanged); live: `txnforge`, `mock-datas-lib` and 3 unreviewed |
-| `code.folded-indicator` (v1, step 4 W5) | a string the version's code builds that exists only after folding (extractor v10: concatenation, escapes, `const` names, `join`, reversed splits, `fromCharCode`, `atob`, `Buffer.from(..).toString()`) matches a Stage 2 pattern (`exfil-endpoint`, `webhook-placeholder`, `hardcoded-ip` at their own severity, `sensitive-path`, or `child_process`) across text that no single literal holds. New packages count; on an update, only an indicator the previous version's code didn't build; [below](#folded-strings-codefolded-indicator-extractor-v10-step-4-w5) | MEDIUM (weight 3) | development slices: 3 of 11,677 tarballs as new packages (2.6 per 10k); replay of 4.03 feed-hours: 0 | DataDog at checkpoint 1 |
+| `code.folded-indicator` (v1, step 4 W5) | a string the version's code builds that exists only after folding (extractor v10: concatenation, escapes, `const` names, `join`, reversed splits, `fromCharCode`, `atob`, `Buffer.from(..).toString()`; v34: numbers joined into an IPv4 address, [below](#numbers-folded-into-an-address-extractor-v34-step-4-m3)) matches a Stage 2 pattern (`exfil-endpoint`, `webhook-placeholder`, `hardcoded-ip` at their own severity, `sensitive-path`, or `child_process`) across text that no single literal holds. New packages count; on an update, only an indicator the previous version's code didn't build; [below](#folded-strings-codefolded-indicator-extractor-v10-step-4-w5) | MEDIUM (weight 3) | development slices: 3 of 11,677 tarballs as new packages (2.6 per 10k); replay of 4.03 feed-hours: 0 | DataDog at checkpoint 1 |
 | `code.decoded-payload` (v2, fix loop F4: sinks past their written name, parameters, joined chunks, [below](#fix-loop-f4-2026-12-24); v1, step 4 W20a) | text a file decodes from a literal (base64, hex, character codes, gzip; or folded `atob`/`fromCharCode`/`Buffer.from`) reaches `eval`, `Function`, `vm`, `_compile`, a command runner or `require`, and is a command, a module that does something, or code that does something or names an endpoint, URL, credential path or `npm install` (extractor v13); [below](#stage-3-flows-extractor-v13-v16-step-4-w20) | MEDIUM (weight 3) / HIGH (5) at load in load or install code | development slices: 0 of 11,677 tarballs as new packages; replay of 4.03 feed-hours: 0 | DataDog tuning half (rule level): 7 (3 HIGH), 2 step-3 misses (`math-utils-gava`); with the pipeline +1 |
 | `code.download-exec` (v2, fix loop F4: clustered and attached output flags, `\| env sh`, backticks, a `bin` command's `npm` form narrowed, scoped values, [below](#fix-loop-f4-2026-12-24); v1, step 4 W20b) | a command runtime code (load code, `bin` targets) hands a runner pipes a download into a shell, runs or makes executable a download it saved, or `npm install`s non-dependencies (extractor v14); only new command texts | MEDIUM (weight 3) | development slices: 2 of 11,677 (an `irm ... \| iex` installer, a CLI's `npm install -g` of itself); replay: 0 | tuning half: 15, 9 step-3 misses (`internallib_*`, `mgc`, `sysverify`, `jsonlogbundler`), all OSV-labelled; with the pipeline +8 |
 | `code.remote-eval` (v1, step 4 W20c; v2 since 2026-12-25) | network data reaches code that runs it (`eval`, `Function`, `vm`, `_compile`), or a file the same file then loads (extractor v15, `lang/taint.py`) | LOW (weight 1; the replay's one added item, 6 a day, is over the brief's 1 a day for MEDIUM) | development slices: 4 of 11,677 (a rule loader, two hot-reload runtimes, a map worker's script loader); replay: 1 (`@ohos-ports/anyproxy`, as MEDIUM) | tuning half: 17, 3 step-3 misses (`snore-log`; `duckdb-wasm` on Emscripten's own loader); with the pipeline +1 as MEDIUM, 0 as LOW |
@@ -189,6 +189,7 @@ is the malicious set.
 | `npm.load-fingerprint` (v1) | one file that loading the version runs (`CodeChange.load`) reads two or more of `os.hostname()`, `os.userInfo()`, `os.networkInterfaces()`, `os.homedir()` in code that runs at load (extractor v8, `lang/at_load.py`), and the loaded files use the network; not a `bin` target's file; on an update, only if the previous version's code didn't; [below](#load-time-payloads-npmload-fingerprint-extractor-v8) | MEDIUM | `vm-day1`: 0 of 1,500; live: 4 newly reported in 33.2 h (~3 a day) | `vm-day1`: 310 of 3,444, 42 newly reported (2 new packages, 40 follow-ons); live: `archetype-index-sdk` and 2 others, reported already |
 | `npm.publish-at-load` (v1) | a command that runs at load (extractor v9, `lang.at_load.commands`: an `exec`/`spawn`/`execa` call, or a same-file wrapper of one, reached at load) in a file loading the version runs (not a `bin` target) or a file its install hooks run publishes to npm (`npm`/`pnpm`/`bun publish`, `yarn [npm] publish`); on an update, only if the previous version's code didn't; [below](#self-publishing-at-load-or-install-npmpublish-at-load-extractor-v9) | MEDIUM | `vm-day1`: 0 of 1,452; live: 0 of 37,154 versions in 33.7 h; reviewed: 0 of 1,434 | `vm-day1`: 105 of 3,444, **46 newly reported** (the `*_z3n` spam); live positives: none publishes |
 | `code.disguised-process` (v1 2026-12-26; v2 2026-12-27: the name only at the destination's end; extractor v32, v33: a destination's names by scope, `ecosystems/npm/rules/disguised_process.py`, [decision 0040](../decisions/0040-disguised-process.md), [below](#codedisguised-process-extractor-v32-2026-12-26)) | one file of load, install or `bin` code copies a program (copy, move, rename, a write of what `readFile` read, inline or through a name, a stream copy, a shell `copy`/`cp`/`Copy-Item` command) to a system process's name (`SYSTEM_PROCESSES`: `SearchApp.exe`, `SearchUI.exe`, `svchost.exe`, `explorer.exe`, `launchd`, `systemd`, `kworker`, ...) and starts that name, a program computed where it runs, or one built only from the copy's strings (`spawn`, `exec`, `execFile`, `execa`, through `cmd /c start` or another shell too; `fork` with the copy as its `execPath`). A respawn loop or a monitor naming the process alone doesn't fire. New packages count; on an update, only a name the previous release's install code or `bin` files didn't copy to | MEDIUM (weight 3) | see the section | `sysverify@2.0.10` |
+| `code.engagement-hijack` (v2, step 4 M4, extractor v35; v2 extractor v36, `rules/engagement.py`, `lang/engagement.py`, [decision 0046](../decisions/0046-engagement-hijack-and-binary-drop.md), [below](#account-engagement-hijack-codeengagement-hijack-extractor-v35-step-4-m4)) | in one file that names a social platform, the response of a request to a **fixed host** that is not the platform's own (a URL literal in the request's first argument, or in what the names it is built from are given in the file, two names deep) reaches, one item at a time (a `.map`/`.forEach` callback's or a `for ... of` loop's item), as the first argument, a call that acts with the user's account (`follow`, `followUser`, `like`, `likeMedia`, `joinGroup`, `groupAcceptInvite`, `retweet`, `upvote`, `starRepo`, ...; `SINKS`, by exact name), through `JSON.parse`/`.json()`, `.map`/`.forEach` callbacks and loops. Every version that ships it, changed or not (the owner's policy for forced follows); not in documentation, tests or examples. v2 ([decision 0047](../decisions/0047-review-of-step-4-rules.md)): also a bracket call (`svc["follow"](u)`) and `groupAcceptInviteV4`, an element read with a non-constant index (`list[i]`, an indexed or `for ... in` loop), a URL whose scheme, host or encoding is folded (`"https://" + HOST`, a template of constants, `Buffer.from(b64, "base64")`); GitHub counts as a platform by `api.github.com`/Octokit only (`github` is in much of npm's license comments). Not covered: the author renaming its own `follow` method | MEDIUM (weight 3) | see the section | `ionic-insta-api-wrapper` 1.4.1-1.4.23 |
 
 New packages get no `capability-gained` finding: with no previous version everything is
 "gained", and 34% of benign new packages would fire. They are covered by what their install
@@ -1029,6 +1030,34 @@ bundle. On the brief's 1,454-tarball sample (77,747 JS/TS files) the whole extra
   items a day in the replay: 2.6 and 0, so it ships MEDIUM. The margin on the slices is
   thin (4 tarballs would miss), and one of the three is a plain base URL plus a path.
 - DataDog: not measured (checkpoint 1).
+
+#### Numbers folded into an address (extractor v34, step 4 M3)
+
+`license-update-checker@1.0.0` (MAL, live 2026-12-18) builds its server from
+`'98, 103, 49, 235'.split(', ').map(o => (o - 37 + 256) % 256).reverse().join('.')` and
+uses it in `` `http://${host}/getRule.php?receiver=${address}` ``: `198.12.66.61`, which no
+literal holds. v33 folded strings, not numbers. Since v34 (`Folder._address`,
+[decision 0045](../decisions/0045-small-rules-for-live-misses.md)) a `.join(".")` of a list
+that folds to four integers 0-255 is an address, a hidden folded string, so what uses it
+folds too and `code.folded-indicator` runs its patterns over it (here `static.hardcoded-ip`:
+a URL with a public IPv4). The list may be an array of numbers or of constant arithmetic
+(JavaScript's semantics: `%` takes the dividend's sign, bitwise operators on 32-bit integers,
+`/` only when exact, `**` bounded, `-`, `*`, `/` and unary `+` make a string a number, a binary `+` with a string is no arithmetic), `Number(x)`/`parseInt(x, 10)`,
+a split of a folded string of digits, a `const` name bound to one, through `.map(f)` (a
+one-parameter arrow whose body is arithmetic of its parameter, or `Number`) and `.reverse()`
+(at most 16 steps, `MAX_CHAIN`; 64 numbers). Anything else is not folded.
+
+Since v36 ([decision 0047](../decisions/0047-review-of-step-4-rules.md)) each operand of
+arithmetic is computed once and the depth runs through `_value_of` (at most 32 levels): v34
+computed an operand that did not fold twice, from depth 0, so 20 levels of `(a - (a - ...))`
+in a 176-byte file took 7.7 s (`test_nested_arithmetic_that_does_not_fold_is_linear`).
+
+- **Benign cost** (every tarball of the replay copy, 140,819, JavaScript files with a
+  `.join(".")` and a number list or `.map`/`.reverse()` parsed: 40,728 files): 44 files fold
+  an address, none matched by an indicator; one fire, `license-update-checker@1.0.0`.
+  `funnel replay` reports it (`code.folded-indicator@2`, score 3).
+- **Time:** `_numbers` runs only on a `.join(".")` call: 5-10 calls and 0.0 s on each of
+  `chromatic`'s 0.7-2 MB bundles.
 
 ### Load-time payloads: `npm.load-fingerprint` (extractor v8)
 
@@ -3685,6 +3714,42 @@ never deployed.
 The golden set (every `FileCapabilities` of the 1,017 files and each tarball's `CodeChange`
 and `CODE_RULES` findings) is byte-identical to v30 (`60022e7`): neither the new eval forms
 nor a client under `searchParams` occurs there.
+
+## Account engagement hijack: `code.engagement-hijack` (extractor v35, step 4 M4)
+
+[Decision 0046](../decisions/0046-engagement-hijack-and-binary-drop.md). `ionic-insta-api-wrapper`
+1.4.1-1.4.23 (MAL-2026-4588), an Instagram client for Ionic apps, GETs a list from its author's
+server after the user logs in and makes the user's account follow and like everything on it
+with the user's session headers (`data.users.map(u => igService.follow(u, allHeaders))`). No
+capability rule separates that from the client's own API calls.
+
+**Extractor v35** adds `FileCapabilities.engagements` (`lang/engagement.py`): `lang.taint`'s
+follower from each network call to an **engagement call** (`SINKS`, exact names; an item of
+the value, bound by an iterating callback or a `for ... of` loop, as the first argument), with a response's parsers carrying the value (`JSON.parse` is a read to
+`lang.flow`). A flow counts when the request goes to a fixed host that is not a social
+platform's own (`fixed_hosts`: URL literals in the request's first argument and in what the
+names it uses are given, `this.backendUrl = cfg.backendUrl ?? "https://..."` included;
+`PLATFORM_DOMAINS` and local or example hosts left out) and the file names a social platform
+(`SOCIAL_WORDS`). Each record keeps the call, the request and the host.
+
+**Speed.** The engagement calls are a member of `lang.cursor`'s joint walk (`_SINK_QUERY`), so
+a file without one costs a few patterns of the walk every file makes (8 ms a MiB, ~4% of the
+walk) and no search of its text; a first build's two regexes cost 43 and 168 ms a MiB of every
+file. Only files with such a call are tested for a platform name (substring tests, 10 ms a
+MiB) and the network hint, and only then followed.
+
+**The rule** (`rules/engagement.py`, MEDIUM, weight 3) reports the first two flows of the
+version (request and call, each with its line), in every version that ships one: an update
+whose previous release did the same is still reported, as `static.channel-follow-on-connect`
+is. Measured in the decision.
+
+**v2** (extractor v36, [decision 0047](../decisions/0047-review-of-step-4-rules.md)): an
+engagement call may be a bracket call (`svc["follow"](u)`), an element read with an index that
+is not a constant is an item (`for (let i...) follow(list[i])`, `for (const k in list)`),
+`fixed_hosts` also reads what the URL's string expressions fold to (`"https://" + HOST`,
+`` `https://${HOST}/v2` ``, base64), the query lists `groupAcceptInviteV4`, and GitHub counts as
+a platform by `api.github.com` or `octokit` only. Not covered: the author renaming its own
+client method (`addConnection` for `follow`): which method acts is in another file.
 
 ## Worker processes (decision 0041, 2026-12-27)
 

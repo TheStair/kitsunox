@@ -76,8 +76,10 @@ from kitsunox.stages.correlate import (
     unevaluated,
 )
 from kitsunox.stages.funnel import FunnelMode
+from kitsunox.stages.known import KnownRoutes, reported_packages
 from kitsunox.stages.links import LinkStore
 from kitsunox.stages.repo import NetworkRequests
+from kitsunox.stages.static import WIDE_INFO, WIDE_STREAM_MAX, wide_packages
 from kitsunox.stages.triage import recorded_first_releases, triage_run
 from kitsunox.util.files import atomic_write
 from kitsunox.util.http import FetchError, FetchMode, HttpFetcher, Snapshot, TransientFetchError
@@ -492,7 +494,11 @@ def run_triage_stage(
     `funnel`: the funnel's mode (enforce: Stage 2 also reads the audited gate-1 drops). Gate
     1's `young` route (step 4 W22) reads each package's first release from the packuments of
     the run's Stage 0 snapshot (`triage.recorded_first_releases`), and `triage.json` records
-    how many it looked up (`young`). Every triaged release and its account keys go to the link
+    how many it looked up (`young`). Gate 1's known routes (step 4 M1, decision 0042,
+    `stages/known.KnownRoutes`) read the same label set, the reports of the runs of the last
+    14 days and the link store's publishers; `triage.json` records what they had and took
+    (`known`). The packages Stage 2 reads wide (decision 0043, `static.wide_packages`) go to
+    `triage.json` too (`wide_reads`). Every triaged release and its account keys go to the link
     store (`record_links`, step 4 W23), counted in `triage.json` (`links`). The caller holds
     the lock."""
     run_dir = data.run_dir(run_id)
@@ -505,9 +511,10 @@ def run_triage_stage(
         immutable_index=data.immutable_index,
         client=client,
     )
+    labels = run_labels(data, manifest)
     ctx = CorrelationContext(
         as_of=manifest.as_of,
-        known_bad=run_labels(data, manifest),
+        known_bad=labels,
         watchlist=run_watchlist(data, manifest),
         dependencies=NpmDependencyLookup(
             fetcher, cap=dependency_cap(manifest.window), names="declared"
@@ -515,10 +522,31 @@ def run_triage_stage(
     )
 
     first_release = recorded_first_releases(data.blobs, run_dir)
+    store: LinkStore | None = None
+    store_error: str | None = None
+    try:
+        store = LinkStore(data.links_db)
+    except sqlite3.Error as exc:  # no account route this run, never no Stage 1
+        store_error = f"{type(exc).__name__}: {exc}"[:300]
+    known = KnownRoutes(
+        manifest.as_of,
+        labels=labels,
+        reported=reported_packages(run_dir.parent, run_id, manifest),
+        accounts=(
+            (lambda account: store.publisher_packages(account, manifest.as_of))
+            if store is not None
+            else None
+        ),
+    )
 
     def step(candidates: Sequence[Candidate]) -> Sequence[Candidate]:
         out, info = intel(candidates, ctx, INTEL_RULES, workers=workers)
         info["young"] = first_release.stats() if first_release is not None else None
+        info["known"] = {**known.stats(), "store_error": store_error}
+        info[WIDE_INFO[1]] = {
+            "max_bytes": WIDE_STREAM_MAX,
+            "packages": wide_packages(out, first_release),
+        }
         info["links"] = record_links(data, manifest, run_id, out)
         atomic_write(run_dir / TRIAGE_INFO, json.dumps(info, indent=2).encode())
         snapshot.save(run_dir / TRIAGE_SNAPSHOT)
@@ -532,6 +560,9 @@ def run_triage_stage(
             salt=data.audit_salt(),
             mode=funnel,
             first_release=first_release,
+            known=known,
         )
     finally:
         fetcher.close()
+        if store is not None:
+            store.close()

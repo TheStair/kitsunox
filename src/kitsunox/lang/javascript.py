@@ -222,7 +222,21 @@ from kitsunox.lang.work import Work
 #    the nearest function around it that declares the name, as a parameter or by
 #    `const`/`let`/`var`, else the module), not every value the file gives that name. A run's
 #    target and every use's strings are read as before.
-EXTRACTOR_VERSION: Final = 33
+# 34 (step 4 M3, decision 0045): `lang.fold` folds a list of numbers joined with `"."` into an
+#    IPv4 address when it is one (`Folder._address`: integer constant arithmetic in an array or
+#    a `.map` callback, a numeric string's `split`, `Number`, `.reverse()`), so a folded string
+#    can hold a server written as numbers (`license-update-checker@1.0.0`).
+# 35 (step 4 M4, decision 0046): `engagements` (`lang.engagement`), a network response from a
+#    fixed host that is not a social platform's own reaching a call that follows, likes, joins
+#    or reposts with the user's account, in a file that names a social platform
+#    (`ionic-insta-api-wrapper`, MAL-2026-4588).
+# 36 (review of step 4, decision 0047): `engagements` also finds a bracket call of an engagement
+#    name (`svc["follow"](u)`), `groupAcceptInviteV4`, an indexed or `for ... in` loop's item
+#    (`list[i]`), and a request URL whose scheme, host or encoding is not one literal (folded:
+#    `"https://" + HOST`, a template of constants, `Buffer.from(b64, "base64")`); GitHub counts as
+#    a social platform by its API (`api.github.com`, Octokit), not by `github` anywhere. `lang.fold`
+#    computes an operand of nested arithmetic once (it was exponential in the nesting).
+EXTRACTOR_VERSION: Final = 36
 
 
 class Extractor:
@@ -411,6 +425,19 @@ class Exfil(Record):
     header: bool = False
 
 
+class Engagement(Record):
+    """A network response that reaches a call acting with the user's account in one file (step
+    4 M4, `lang.engagement.engagements`): the call (`follow`, `like`, `joinGroup`, ...), where it
+    is, the request it came from and the fixed host that request goes to."""
+
+    sink: str
+    line: int
+    snippet: str
+    source_line: int
+    source_snippet: str
+    host: str
+
+
 class AgentWrite(Record):
     """A write of an AI coding agent's configuration in one file (step 4 W21a,
     `lang.agent_writes`): the target (`settings`, `mcp`, `hooks`, `base-url`), where the write
@@ -482,6 +509,9 @@ class FileCapabilities(Record):
     exfils: tuple[Exfil, ...] = ()
     # Writes of an AI coding agent's configuration (step 4 W21a), at most one per target.
     agent_writes: tuple[AgentWrite, ...] = ()
+    # Network responses from a fixed host that reach a follow, like or join with the user's
+    # account (step 4 M4, extractor v35), at most `lang.engagement.MAX_FLOWS`.
+    engagements: tuple[Engagement, ...] = ()
     # Calls that run or copy a path the file names (step 4 W21c), at most MAX_PROGRAM_USES.
     program_uses: tuple[ProgramUse, ...] = ()
 
@@ -1226,6 +1256,7 @@ def _analyse_source(content: bytes, language: str, *, nested: bool) -> FileCapab
         run_commands=_run_commands(tree.root_node, language, content),
         remote_evals=_remote_evals(tree.root_node, content, language),
         exfils=_exfils(tree.root_node, content, language),
+        engagements=_engagements(tree.root_node, content, language),
         agent_writes=_agent_writes(tree.root_node, content, language),
         program_uses=program_uses,
     )
@@ -1289,6 +1320,22 @@ def _remote_evals(root: ts.Node, content: bytes, language: str) -> tuple[RemoteE
             at_load=flow.at_load,
         )
         for flow in remote_evals(root, content, language, _language(language)[0])
+    )
+
+
+def _engagements(root: ts.Node, content: bytes, language: str) -> tuple[Engagement, ...]:
+    from kitsunox.lang.engagement import engagements  # here: it imports this module
+
+    return tuple(
+        Engagement(
+            sink=flow.sink_name,
+            line=flow.sink.start_point.row + 1,
+            snippet=_snippet(content, flow.sink),
+            source_line=flow.source.start_point.row + 1,
+            source_snippet=_snippet(content, flow.source),
+            host=flow.host,
+        )
+        for flow in engagements(root, content, language, _language(language)[0])
     )
 
 
@@ -2461,6 +2508,45 @@ def mask_printed_text(content: bytes, language: str) -> bytes | None:
         for node, inside in _walk_messages(root, _printing_call)
         if inside and node.type in ("string_fragment", "escape_sequence")
     ]
+    out = bytearray()
+    position = 0
+    for start, end in sorted(spans):
+        out += content[position:start] + b"\x00"
+        position = end
+    return bytes(out + content[position:])
+
+
+def mask_literals(content: bytes, language: str) -> bytes | None:
+    """`content` with the text of every string literal, the text of every template literal
+    (its `${...}` is code and kept, itself masked) and every comment replaced by one NUL byte
+    each; None if it doesn't parse without errors or is over `MAX_SOURCE_BYTES`. Two versions
+    with equal results run the same code but for the text of their literals (step 4 M2,
+    decision 0044: `mtsso-token-exchange@3.4.0`'s install beacon changed only the version in
+    its URL)."""
+    if len(content) > MAX_SOURCE_BYTES:
+        return None
+    parser, _ = _parser(language)
+    root = parsed(parser, content).root_node
+    if root.has_error:
+        return None
+    spans: list[tuple[int, int]] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "comment":
+            spans.append((node.start_byte, node.end_byte))
+        elif node.type == "string":
+            spans.append((node.start_byte + 1, max(node.start_byte + 1, node.end_byte - 1)))
+        elif node.type == "template_string":
+            start = node.start_byte + 1
+            for child in node.children:
+                if child.type == "template_substitution":
+                    spans.append((start, child.start_byte))
+                    stack.append(child)
+                    start = child.end_byte
+            spans.append((start, max(start, node.end_byte - 1)))
+        else:
+            stack.extend(node.children)
     out = bytearray()
     position = 0
     for start, end in sorted(spans):

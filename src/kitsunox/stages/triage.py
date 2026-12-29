@@ -22,13 +22,19 @@ tarball stages. A change is forwarded, in this order of reasons, if:
    drops (~5,400 reads a day). When the package was first released is the registry's `time`
    record, so it needs the packument Stage 0 fetched: `triage_run` gets it as `first_release`
    (`RecordedFirstReleases`, from the run's `snapshot.json`; no network). Without one the route
-   is off.
+   is off;
+8. it is an update of a package something already known speaks against (step 4 M1, decision
+   0042, `stages/known.KnownRoutes`, the `known` lookup): OSV has a record for the package
+   (`labelled package`), its scoped name is kin to a labelled one's (`near a labelled name`),
+   its publisher published a labelled package (`labelled account`), or Kitsunox reported a
+   release of it in the last 14 days (`reported package`). Without the lookup the route is off.
 
-Reasons 3 to 7 route code to Stage 2 that has no metadata signal (the "hybrid" policy chosen
+Reasons 3 to 8 route code to Stage 2 that has no metadata signal (the "hybrid" policy chosen
 on 2026-10-27; numbers in `docs/stages/static.md`). The decision and its reason are recorded on
 the candidate, so per-stage metrics can be computed.
 
-`triage()` is a pure function of the change, `as_of` and the `first_release` lookup. Since
+`triage()` is a pure function of the change, `as_of` and the `first_release` and `known`
+lookups. Since
 step 3 (W4, decision 0029) `triage_run` also runs Stage 1's intel after it when given one
 (`stages/intel.py`: known malware, provenance and the dependency rules, with the label set,
 the watchlist and registry lookups), so Stage 1 as a whole is no longer a pure function of
@@ -96,6 +102,9 @@ YOUNG_DAYS: Final = 7
 # unknown. Stage 1 asks only for updates no other reason routes and whose previous release is
 # itself at most `YOUNG_DAYS` older (`young_age`).
 FirstRelease = Callable[[str], datetime | None]
+# Reason 8 (step 4 M1, decision 0042): why an update no other reason routes should still be
+# read, from what is already known about its package (`stages/known.KnownRoutes`), or None.
+KnownRoute = Callable[[Change], str | None]
 
 
 def triage(
@@ -106,9 +115,10 @@ def triage(
     forward_watched: bool = True,
     route_code: bool = True,
     first_release: FirstRelease | None = None,
+    known: KnownRoute | None = None,
 ) -> Candidate:
-    """`route_code=False` turns off reasons 3 to 7 (Stage 1 measured on its own);
-    `first_release`: reason 7's lookup (None: reason 7 is off)."""
+    """`route_code=False` turns off reasons 3 to 8 (Stage 1 measured on its own);
+    `first_release`: reason 7's lookup (None: reason 7 is off); `known`: reason 8's."""
     findings = run_rules(RULES_BY_ECOSYSTEM[change.new.ref.ecosystem], change, ctx)
     flagged = sorted({f.rule_id for f in findings if at_least(f.severity, threshold)})
     watched = bool(change.popularity and change.popularity.watched)
@@ -117,7 +127,7 @@ def triage(
     elif watched and forward_watched:
         reason = "watched package"
     else:
-        reason = code_route(change, first_release) if route_code else None
+        reason = code_route(change, first_release, known) if route_code else None
     decision = StageDecision(
         stage=STAGE_ID,
         forwarded=reason is not None,
@@ -127,9 +137,11 @@ def triage(
     return Candidate(change=change, findings=findings, history=(decision,))
 
 
-def code_route(change: Change, first_release: FirstRelease | None = None) -> str | None:
+def code_route(
+    change: Change, first_release: FirstRelease | None = None, known: KnownRoute | None = None
+) -> str | None:
     """Why a change with no metadata signal should still have its code read, if it should.
-    Reason 7 (`young_age`) comes last and needs `first_release`."""
+    Reason 7 (`young_age`) needs `first_release`, and reason 8, last, `known`."""
     if change.previous is None:
         return "new package"
     if has_install_hook(change.new.manifest):
@@ -144,7 +156,7 @@ def code_route(change: Change, first_release: FirstRelease | None = None) -> str
     age = young_age(change, first_release)
     if age is not None:
         return f"{YOUNG_REASON}: first release {_days(age)} before"
-    return None
+    return known(change) if known is not None else None
 
 
 def young_age(change: Change, first_release: FirstRelease | None) -> timedelta | None:
@@ -281,8 +293,10 @@ def triage_run(
     salt: bytes = TEST_SALT,
     mode: FunnelMode = "shadow",
     first_release: FirstRelease | None = None,
+    known: KnownRoute | None = None,
 ) -> tuple[tuple[Candidate, ...], tuple[PackageBatch, ...]]:
-    """Triage every change of a recorded run (`first_release`: reason 7's lookup). Writes
+    """Triage every change of a recorded run (`first_release`: reason 7's lookup; `known`:
+    reason 8's). Writes
     `triage.jsonl` (one Candidate per change, in the run's change order) and `batches.jsonl`
     (the forwarded PackageBatches, by package).
     `ctx.as_of` should be the run's `as_of`. `intel` (Stage 1's intel, decision 0029) adds its
@@ -291,7 +305,8 @@ def triage_run(
     draw's (`DataDir.audit_salt`). In enforce `mode` the gate-1 drops an audit draw carries on
     are batches too (`batch_audited`), in package order with the others."""
     candidates = tuple(
-        triage(c, ctx, first_release=first_release) for c in read_changes(changes_file(run_dir))
+        triage(c, ctx, first_release=first_release, known=known)
+        for c in read_changes(changes_file(run_dir))
     )
     if intel is not None:
         candidates = tuple(intel(candidates))

@@ -29,7 +29,7 @@ uv run kitsunox eval run <dataset> --predictor stage1         # full forward pol
 - **Rules** implement `core.rules.Rule`: `evaluate(change, ctx) -> findings`. `RuleContext`
   carries `as_of` and nothing else; rules never read the clock, network or environment. Each
   finding records the rule id and version. `triage()` is a pure function of the change,
-  `as_of` and the first-release lookup reason 7 reads (step 4 W22). The intel rules after it are not (see [Intel](#intel-decision-0029)), so Stage 1 as a
+  `as_of` and the lookups reasons 7 and 8 read (step 4 W22, M1). The intel rules after it are not (see [Intel](#intel-decision-0029)), so Stage 1 as a
   whole is no longer a pure function of `changes.jsonl` and `as_of` since decision 0029.
 - **Forward policy** (the reason is recorded, first match wins):
   1. `rules: ...`: any finding is MEDIUM or above. The change is *flagged*: Stage 1 alone would
@@ -61,8 +61,23 @@ uv run kitsunox eval run <dataset> --predictor stage1         # full forward pol
      than it). A package with no recorded packument (a 404, a body pruned after 3 days) is
      not routed by this reason; `triage.json` counts the lookups (`young`). Gate 1 code
      `g1:pass:young`.
+  8. The **known routes** (step 4 M1, [decision 0042](../decisions/0042-known-routes.md),
+     `stages/known.KnownRoutes`): an update (never a new package or a registry placeholder)
+     of a package something already known speaks against, the first that applies:
 
-  Reasons 3, 5, 6 and 7 route code; 3 and 5 were added on 2026-10-27 (the "hybrid" policy): they don't flag anything,
+     | Gate 1 code | Reason | Reads when | Measured a day (ledgers 12-17..27) |
+     |---|---|---|---|
+     | `labelled` | `labelled package: <ids>` | the package has an OSV `MAL-` record published by `as_of` (any record, any age: this also reads what `npm.known-malware.self` no longer counts past `PROJECTION_DAYS`) | 410 versions, 46 labelled of 4,988 (`ionic-insta-api-wrapper` x22, `@divineubg/divine`) |
+     | `labelled-name` | `near a labelled name: <name> (<ids>)` | a scoped `@s/n` when another scope's `@t/n` has an all-versions record and the scopes are kin (`kin`) | 0.2 (`@zervonexx/baileys`) |
+     | `labelled-account` | `labelled account: <account> published <name> (<ids>)` | the publisher (not trusted publishing, not npm) published a package with an all-versions record, by the link store's `publisher` keys | 20 (`kurosaki-baileys`, `social-dl`) |
+     | `reported` | `reported package: <version> in run <run>` | a run of the last `KNOWN_DAYS` = 14 days reported a release of the package (its `report/report.json`) | 110 |
+
+     The routes read; only the rules report. Together about 527 more versions a day (~0.9% of
+     Stage 2's reads). The label set is the intel's (`run_labels`); `triage.json` records what
+     they had and took (`known`). Without a label set, reports or link store the matching
+     route is off.
+
+  Reasons 3, 5, 6, 7 and 8 route code; 3 and 5 were added on 2026-10-27 (the "hybrid" policy): they don't flag anything,
   they send code that has no metadata signal to Stage 2. LOW findings are kept for scoring
   (Stage 4) but don't forward on their own. See [static.md](static.md#routing-what-stage-2-reads)
   for the numbers behind the routing.
@@ -139,7 +154,8 @@ the batches are formed and anything is written (`triage.gated`):
 - **The bar first:** `signal` over the metadata and intel findings (any finding at MEDIUM or
   above, or a score of at least `GATE_SCORE` = 4), code `g1:pass:signal`. Then the route the
   forward policy above recorded (`watched`, `new`, `hook`, `grown`, `size-unknown`, `small`,
-  decision 0008; `young`, step 4 W22), then `intel-incomplete` (a dependency lookup still failed, or was
+  decision 0008; `young`, step 4 W22; `labelled`, `labelled-name`, `labelled-account`,
+  `reported`, step 4 M1, decision 0042), then `intel-incomplete` (a dependency lookup still failed, or was
   over the caps: never read as clean, decision 0009). Anything else drops:
   `g1:drop:no-signal:low` (a LOW finding) or `:clean`.
 - **The decision:** `forwarded` is the gate's, `code` its code, `score` the score it saw, and on
