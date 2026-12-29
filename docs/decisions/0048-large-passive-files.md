@@ -97,7 +97,9 @@ npm has removed them (404 on 2026-12-29). The evidence is fixtures built from th
 
 - A partial read has a new request key (`partial=5`), as at every policy change: a version read
   partially before is streamed again when it is needed, and one npm has deleted can't be. Offline
-  replays of runs recorded before this find no partial reads until they are read again.
+  replays of runs recorded before this find no partial reads until they are read again. (Since
+  decision [0052](0052-going-back-and-held-out-review.md) a tarball npm has deleted is read from the
+  older partial read, if that is still stored.)
 - Stage 2's content cache starts cold once (`TEXT_READING`, `static.encoded-blob`).
 - Not seen: a program that is compressed (outside `<metadata>`), encrypted outside an SVG or with
   nothing in the SVG that says so, split into pieces, in hexadecimal, or joined with `+` across its

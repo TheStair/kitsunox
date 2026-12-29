@@ -168,6 +168,7 @@ from kitsunox.reporting.verdicts import (
     verdict_label,
     verdict_record,
 )
+from kitsunox.rollback import ROLLBACK_TO, prepare_rollback
 from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.intel import TRIAGE_INFO, run_triage_stage
 from kitsunox.stages.review import run_correlate_stage
@@ -707,6 +708,28 @@ def takedowns_cmd(data_dir: DataDirOption = DEFAULT_DATA_DIR) -> None:
             f"(run {takedown.run_id})"
         )
     typer.echo(f"{added} new in {runs} runs scanned; {len(log.takedowns)} takedowns kept")
+
+
+@app.command("prepare-rollback")
+def prepare_rollback_cmd(
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Change the files; without it, only list them.")
+    ] = False,
+) -> None:
+    """Make what this build wrote readable by the one deployed before it (decision 0052): run it
+    with the timer stopped, just before going back. The steps are in tools/deploy/README.md."""
+    data = DataDir(data_dir)
+    try:
+        with data.lock(), group_writable_umask():
+            found = prepare_rollback(data, apply=apply)
+    except DataDirBusyError as exc:
+        typer.echo(f"refused: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    for line in found:
+        typer.echo(line)
+    end = "changed" if apply else "to change; nothing was changed (--apply does it)"
+    typer.echo(f"for {ROLLBACK_TO}: {len(found)} {end}")
 
 
 @app.command("rescore")

@@ -314,13 +314,14 @@ class KnownMalwarePrevious(BaseRule):
 
     MEDIUM: a reviewer should look, but the release may be the repair. Two kinds are only noted
     (INFO), because after a compromise of real packages they are nearly always repairs: a
-    release of a **watched** (popular) package, and one **published by CI** (trusted publishing,
-    or with provenance) as the named release before it was. CI alone excuses nothing: any account
-    can publish with provenance from a repository of its own, so one flag on the next release
-    would have hidden it. Both releases seen in this position with nothing malicious in them came
-    from CI, but that is two cases. The release after this one has an unnamed predecessor, so a
-    package is counted once per named version; `intel.limit_known_previous` keeps a package's
-    first in a run, and at most `MAX_KNOWN_PREVIOUS` packages.
+    release of a **watched** (popular) package, and one **published by trusted publishing**, as
+    the named release before it was. Provenance is not enough, on either or both: any account can
+    publish with it from a repository of its own, as one person did `supunfernando-baileys` 0.0.17
+    (MAL-2026-22227) and 0.0.18. Both releases seen in this position with nothing malicious in
+    them came by trusted publishing, but that is two cases. The release after this one has an
+    unnamed predecessor, so a package is counted once per named version;
+    `intel.limit_known_previous` keeps a package's first in a run, and at most
+    `MAX_KNOWN_PREVIOUS` packages.
 
     Like `known-malware.self` it reads OSV labels, so a version it alone reports is not counted
     as caught where OSV decides the truth (`self_known_only`).
@@ -331,7 +332,7 @@ class KnownMalwarePrevious(BaseRule):
     """
 
     id = "npm.known-malware.previous"
-    version = 1
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "The release before this one is known malware"
@@ -390,7 +391,8 @@ class KnownMalwarePrevious(BaseRule):
 
 
 def _from_ci(snapshot: VersionSnapshot) -> bool:
-    return snapshot.publish.trusted_publisher is not None or snapshot.publish.has_provenance
+    """Published by trusted publishing: the registry names the CI provider as the publisher."""
+    return snapshot.publish.trusted_publisher is not None
 
 
 def _record_evidence(record: KnownRecord) -> Evidence:

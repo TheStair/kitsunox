@@ -15,11 +15,11 @@ usage() {
 Usage: sudo tools/deploy/update.sh REF [--lock-wait-minutes N]
 
   REF                     branch, tag or commit of the repository install.sh cloned from
-  --lock-wait-minutes N   how long to wait for a running tick to finish (180)
+  --lock-wait-minutes N   how long to wait for a running tick to finish (1440)
 EOF
 }
 
-ref="" lock_wait=180
+ref="" lock_wait=1440
 while [ $# -gt 0 ]; do
   case $1 in
     --lock-wait-minutes) lock_wait=${2:?--lock-wait-minutes needs a number}; shift 2 ;;

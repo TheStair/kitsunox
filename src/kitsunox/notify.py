@@ -133,7 +133,8 @@ class Tick:
     # Steps ended for making no progress, or whose process died ("<exception type> in <step>",
     # decision 0047): the tick went on, but it is recorded and alerted like a crash.
     stopped: tuple[str, ...] = ()
-    given_up: tuple[str, ...] = ()  # runs whose Stage 4 was stopped too often (0047)
+    # Runs whose Stage 4 was stopped too often, or not done within 48 hours (0047).
+    given_up: tuple[str, ...] = ()
 
 
 TICKS_FILE: Final = "ticks.jsonl"  # in data/state/
@@ -554,10 +555,11 @@ def render_stopped(tick: Tick, *, started: datetime) -> Message:
     gave a run up: those versions are lost, and only this says so."""
     lost = ", ".join(f"`{escape(run_id)}`" for run_id in tick.given_up)
     after = (
-        f"**{lost} is given up**: its Stage 4 was stopped too many times, so its versions have "
-        "no report and no tick will finish it."
+        f"**{lost} is given up**: its Stage 4 was stopped too many times or was not done within "
+        "48 hours, so its versions have no report and no tick will finish it."
         if lost
-        else "The run is tried again on the next ticks (a stopped Stage 4 three times in all)."
+        else "The run is tried again on the next ticks (a stopped Stage 4 at most three times in "
+        "all, and only until the run is 48 hours old)."
     )
     return [
         _embed(

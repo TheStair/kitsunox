@@ -370,18 +370,9 @@ class HttpFetcher:
         download (`TransientFetchError` once retries run out); whatever `derive` raises is not
         retried. A non-2xx response is recorded as `get` records it and `derive` never runs."""
         key = derived_key(url, variant)
-        with self._lock:
-            entry = self.snapshot.entries.get(key)
-        if entry is None and self.mode is FetchMode.RECORD:
-            entry = self._immutable_lookup(key)
-            if entry is not None:
-                with self._lock:
-                    self.snapshot.entries[key] = entry
-        if entry is not None:
-            body = self.store.get(entry.sha256)
-            return FetchedResponse(
-                entry.url, entry.status, entry.content_type, body, entry.fetched_at
-            )
+        stored = self.stored_derived(url, variant=variant)
+        if stored is not None:
+            return stored
         if self.mode is FetchMode.REPLAY:
             raise FetchError(f"replay miss: {key}")
 
@@ -405,6 +396,23 @@ class HttpFetcher:
         if response.ok:
             self._immutable_store(key, entry)
         return response
+
+    def stored_derived(self, url: str, *, variant: str) -> FetchedResponse | None:
+        """What `get_derived` stored for `url` under `variant`, in this run or (RECORD) an
+        earlier one; None when it stored nothing. Never sends a request. What it returns is
+        recorded in the snapshot, so a replay is answered the same."""
+        key = derived_key(url, variant)
+        with self._lock:
+            entry = self.snapshot.entries.get(key)
+        if entry is None and self.mode is FetchMode.RECORD:
+            entry = self._immutable_lookup(key)
+            if entry is not None:
+                with self._lock:
+                    self.snapshot.entries[key] = entry
+        if entry is None:
+            return None
+        body = self.store.get(entry.sha256)
+        return FetchedResponse(entry.url, entry.status, entry.content_type, body, entry.fetched_at)
 
     def _pins(self, response: FetchedResponse) -> bool:
         """Whether an `immutable` response goes into the immutable index: a success only."""

@@ -1,8 +1,8 @@
 # 0047: Stage 4's memory is bounded, and a stalled Stage 4 is ended
 
 **Date:** 2026-12-29
-**Status:** Accepted. Not deployed (the code with `update.sh`, the unit's timeout with
-`install.sh`). Points 8 to 13 were added the same day, after a review.
+**Status:** Accepted. Not deployed. It must go out with `install.sh`, not `update.sh`: without the
+unit's `OOMPolicy` and timeout, points 4, 7 and 8 don't work. Points 8 to 13 were added the same day, after a review.
 **Code:** `stages/repo.py` (`RepoMemory`), `util/guarded.py` (`run_guarded`, `StalledError`,
 `ProcessDiedError`, `release_memory`), `stages/review.py` (`run_correlate_guarded`,
 `STALL_LIMIT`), `stages/correlate.py` (`correlate_run(progress=...)`), `collect.py`
@@ -77,7 +77,10 @@ So the change fixes the leak and also bounds the rest, whichever share each had.
    that resumes a 45,000-change slice and ingests another takes about 23 hours, so the 24 hours
    first chosen were too close. 48 would be too long: a run that old is no longer resumed, so
    the ended tick would lose its own. `RuntimeMaxSec` would do nothing: systemd ignores it for a
-   oneshot unit.
+   oneshot unit. (Corrected 2026-12-29, decision
+   [0052](0052-going-back-and-held-out-review.md): the longest tick is now 9.9 hours for 44,882
+   changes, and a slice can hold 95,000. Two of 78,000 take about 35 hours; two of 95,000 don't fit,
+   and the next tick resumes them.)
 8. **`OOMPolicy=continue` in the unit.** systemd's default, `stop`, ends the whole tick when the
    kernel kills any of its processes for memory, so point 4 never ran for such a death. A Stage 3
    worker's death (`WorkerDiedError`) now also counts as a stopped step: before, it stopped the
@@ -159,6 +162,7 @@ Stage 4 output at all.
   - Stages 1-3 have only the 36-hour timeout.
   - `STAGE4_ROOM` is set from the code's limits. How much a real tick keeps is not measured yet
     (the `memory:` line will say); if it is often over, Stage 4 often runs a tick later.
-  - A run older than 48 hours with unfinished stages is still skipped without a log line. The
-    interrupted run was 49 hours old when the next tick started, so no tick will finish it.
+  - A run older than 48 hours with unfinished stages was still skipped without a log line. The
+    interrupted run was 49 hours old when the next tick started, so no tick will finish it. Since
+    decision [0052](0052-going-back-and-held-out-review.md) such a run is given up with an alert.
   - Every alert needs a tick that ends. Nothing outside the VM notices one that doesn't.

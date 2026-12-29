@@ -1,4 +1,5 @@
 import hashlib
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -18,8 +19,15 @@ from kitsunox.ecosystems.npm.registry import (
 )
 from kitsunox.stages.static import PARTIAL_POLICY
 from kitsunox.util.hashing import IntegrityError
-from kitsunox.util.http import BlobStore, FetchError, FetchMode, HttpFetcher, Snapshot
-from kitsunox.util.partial import PARTIAL_CONTENT_TYPE
+from kitsunox.util.http import (
+    BlobStore,
+    FetchError,
+    FetchMode,
+    HttpFetcher,
+    Snapshot,
+    derived_key,
+)
+from kitsunox.util.partial import PARTIAL_CONTENT_TYPE, partial_variant
 
 
 def feed_url(since: int) -> str:
@@ -164,4 +172,44 @@ def test_partial_reads_verify_the_whole_stream_and_store_only_the_re_pack(
     with pytest.raises(FetchError, match="HTTP 404"):
         npm.fetch_artifact_partial(
             ArtifactRef(url=url + "-gone", integrity=sri_sha512(tarball)), PARTIAL_POLICY
+        )
+
+
+def test_a_partial_read_of_a_removed_tarball_uses_an_older_policy_s(
+    tmp_path: Path, router: Router
+) -> None:
+    """A release reported by the last build, then removed from npm: only `partial=4` is stored."""
+    tarball = make_tar_gz([TarEntry("package/i.js", b"require('https')")])
+    url = "https://registry.npmjs.org/x/-/x-1.0.0.tgz"
+    artifact = ArtifactRef(url=url, integrity=sri_sha512(tarball))
+    older = replace(PARTIAL_POLICY, version=PARTIAL_POLICY.version - 1)
+
+    def reader(mode: FetchMode, snapshot: Snapshot) -> NpmEcosystem:
+        fetcher = HttpFetcher(
+            store=BlobStore(tmp_path / "blobs"),
+            snapshot=snapshot,
+            mode=mode,
+            immutable_index=tmp_path / "index",
+            client=router.client(),
+        )
+        return NpmEcosystem(fetcher)
+
+    router.add_bytes(url, tarball)  # an earlier run, before the policy changed
+    reader(FetchMode.RECORD, Snapshot()).fetch_artifact_partial(artifact, older)
+    del router.routes[url]
+    now = reader(FetchMode.RECORD, Snapshot())
+    asked = len(router.requests)
+    assert now.fetch_artifact_partial(artifact, PARTIAL_POLICY)["i.js"] == b"require('https')"
+    assert len(router.requests) == asked + 1  # npm is asked first
+    assert set(now.fetcher.snapshot.entries) == {
+        derived_key(url, partial_variant(PARTIAL_POLICY)),  # the 404
+        derived_key(url, partial_variant(older)),
+    }
+    # What was used is recorded, so a replay reads the same.
+    again = reader(FetchMode.REPLAY, now.fetcher.snapshot)
+    assert again.fetch_artifact_partial(artifact, PARTIAL_POLICY)["i.js"]
+    # Nothing older stored: the answer stands.
+    with pytest.raises(FetchError, match="HTTP 404"):
+        now.fetch_artifact_partial(
+            ArtifactRef(url=url + "-gone", integrity=artifact.integrity), PARTIAL_POLICY
         )

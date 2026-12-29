@@ -51,7 +51,8 @@ kitsunox-collect.service`.
 | `/srv/kitsunox` not mounted | The tick first waits up to 60 s for the SSD's mount (its fstab `x-systemd.device-timeout`), then `collect` runs anyway: it logs `collect: FAILED, not mounted: /srv/kitsunox`, posts an alert every tick if a webhook is set (the data directory is on that disk: nothing can be recorded) and exits 1: the unit is `failed`. Missed ticks show in the summaries once the disk is back. |
 | `/srv/kitsunox/data` (the disk mounted) | `collect` can't create it (the file system is read-only outside the writable paths) and exits 1: the unit is `failed`. |
 | `/srv/kitsunox/reports` | Collection runs; each tick logs `reports repo: FAILED (...)` until the clone is there. |
-| Stage 4 stops making progress for 30 minutes or takes 4 hours, or its process or a Stage 3 or 4 worker dies (killed for memory) | The stage is ended (`StalledError`, `OverrunError`, `ProcessDiedError`, `WorkerDiedError`), the rest of the tick runs, and the tick is recorded and alerted as a crash and exits 1. The next tick tries that run again, Stage 4 three times in all; then the run is given up, and the alert says so (decision 0047). |
+| Stage 4 stops making progress for 30 minutes or takes 4 hours, or its process or a Stage 3 or 4 worker dies (killed for memory) | The stage is ended (`StalledError`, `OverrunError`, `ProcessDiedError`, `WorkerDiedError`), the rest of the tick runs, and the tick is recorded and alerted as a crash and exits 1. The next tick tries that run again, Stage 4 at most three times; then the run is given up, and the alert says so (decision 0047). |
+| A run's Stage 4 isn't done 48 hours after its ingest | The next tick gives the run up: logged, recorded and alerted as above (decision 0052). Its versions have no report. |
 | An alert is due but `KITSUNOX_DISCORD_WEBHOOK` isn't set | The journal says `notify: alert NOT POSTED, no webhook`. |
 | A tick that was killed (the unit's timeout, `MemoryMax`, the VM down) | The next tick logs `never finished: killed`, records it as crashed and alerts. |
 | Any tick that never recorded (the above, a tick killed at `MemoryMax` or after 36 hours, the VM down) | The next daily summaries (`latest.md`, the day's file, the Discord summary) name the gap: "no tick for N hours (HH:MM-HH:MM UTC)". |
@@ -96,7 +97,7 @@ It does, in order:
    and adds the reviewer to the group.
 3. Installs the NVMe mount script and unit. Stops if `/srv/kitsunox` isn't mounted.
 4. **Waits for the data lock** (`/srv/kitsunox/data/.lock`, the `flock` every writing
-   `kitsunox` command takes; `--lock-wait-minutes`, 180), then, holding it, runs the NVMe
+   `kitsunox` command takes; `--lock-wait-minutes`, 1440: a catch-up tick can take 10 hours or more), then, holding it, runs the NVMe
    script (mounts if needed, gives `/mnt/nvme/kitsunox` to `kitsunox`; stops if `/mnt/nvme`
    still isn't mounted), clones `--repo` into `/opt/kitsunox/app` (without hard links to the reviewer's objects) or
    fetches, checks out `--ref` (a branch of the source repository first, then a tag, then a
@@ -166,6 +167,42 @@ commit is rebuilt and the script fails. It doesn't touch the units: if a release
 (or you want other retention), run `install.sh` again. The ultrareview fixes of PR #1 did
 (`--require-mount`, `--interval-minutes`, optional writable paths, the mounts wanted rather
 than required): deploy them with `install.sh`.
+
+**Step 4's rules (`step4-next`) need `install.sh`**, for the unit's `OOMPolicy=continue` and
+`TimeoutStartSec=36h`. With `update.sh` alone, a memory kill of Stage 4 or of a worker still stops the
+whole tick, and a stage can still hang without end (decision 0047). Repeat the options the unit has
+now, or they go back to their defaults, and use the scripts of the new checkout: the deployed ones
+wait only 180 minutes for the running tick.
+
+```sh
+systemctl cat kitsunox-collect.service   # the options in use: check them against the ones below
+sudo /home/azureuser/kitsunox-next/tools/deploy/install.sh \
+  --repo /home/azureuser/kitsunox --ref step4-next \
+  --uv "$HOME/.local/bin/uv" --reviewer azureuser \
+  --stage3-processes 2 --keep-tarball-days 4 --lock-wait-minutes 1440
+systemctl show kitsunox-collect -p OOMPolicy,TimeoutStartUSec   # continue, 1d 12h
+```
+
+## Go back to the build before step 4
+
+`d5b3fb3` can't read some of what step 4's build writes: Stage 4 of an unfinished run and the live
+evaluation would fail on every tick, and a week of follow-on history would be ignored without a word
+([decision 0052](../../docs/decisions/0052-going-back-and-held-out-review.md)). So prepare the data first,
+with the build that wrote it, and keep the timer stopped in between:
+
+```sh
+sudo systemctl stop kitsunox-collect.timer
+systemctl is-active kitsunox-collect.service   # wait for `inactive` (or `failed`): the tick is over
+k="sudo -u kitsunox /opt/kitsunox/venv/bin/kitsunox prepare-rollback --data-dir /srv/kitsunox/data"
+$k           # lists what it would change
+$k --apply
+sudo /opt/kitsunox/app/tools/deploy/update.sh d5b3fb31c28cd8a591582f4ea95ab8d230e46094
+sudo systemctl start kitsunox-collect.timer
+```
+
+The units can stay: the old code runs under them, and gains the 36-hour limit. An unfinished run is
+done again from Stage 1. The ledgers as they were are in `data/eval/live/ledger-before-rollback/`; to
+return to step 4's build, copy them back over `data/eval/live/ledger/` before it runs.
 
 ## Undo
 

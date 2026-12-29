@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Final
 from urllib.parse import quote
@@ -157,7 +158,11 @@ class NpmEcosystem:
     def fetch_artifact_partial(self, artifact: ArtifactRef, policy: KeepPolicy) -> ArtifactTree:
         """A partial read of the tarball (decision 0021): streamed once through the fetcher,
         its integrity checked over the whole stream, and only what `policy` keeps stored, as
-        a re-pack under `partial_variant(policy)`. The tarball itself is never stored."""
+        a re-pack under `partial_variant(policy)`. The tarball itself is never stored.
+
+        When npm no longer has the tarball, the newest re-pack an older policy version stored is
+        read instead, while retention still has it: what npm removes is what is most likely
+        malware, and a policy change would otherwise lose files we hold."""
         if not (artifact.integrity or artifact.shasum):
             raise FetchError(f"{artifact.url}: no digest to verify against")
 
@@ -186,6 +191,12 @@ class NpmEcosystem:
             content_type=PARTIAL_CONTENT_TYPE,
             max_bytes=PARTIAL_LIMITS.max_compressed_bytes,
         )
+        for version in range(policy.version - 1, 0, -1) if not response.ok else ():
+            variant = partial_variant(replace(policy, version=version))
+            older = self.fetcher.stored_derived(artifact.url, variant=variant)
+            if older is not None and older.ok:
+                response = older
+                break
         if not response.ok:
             raise FetchError(f"{artifact.url}: HTTP {response.status}")
         return read_partial(response.body)

@@ -1,0 +1,144 @@
+"""Before a rollback to `d5b3fb3`, the build deployed before step 4's rules (decision 0052):
+what this build has written that the old one stops on or silently loses.
+
+- **Gate 1's known routes** (`labelled`, `labelled-name`, `labelled-account`, `reported`): the
+  old code raises on their gate codes and refuses them in a ledger row. A run that isn't
+  finished would fail there on every tick until it is 48 hours old, so its `static.jsonl` is
+  deleted and it starts again from Stage 1. In a ledger the route becomes `other` (the original
+  is kept under `LEDGERS_KEPT`). The ledger must stay in place: the old live evaluation writes
+  any that is missing, and would stop on the same codes in the run's outputs, so a finished run
+  without one gets it here first.
+- **`ReportedRelease.young`** in a follow-on index: the old code refuses the field, and then
+  reads the whole file as empty. It is dropped.
+- **The 1-16 MiB capture** (`CAPTURE_LARGE_SNAPSHOT`): the old prune doesn't know the file, and
+  would delete every tarball only it names. Its entries are added to `CAPTURE_SNAPSHOT`. (A run
+  that starts again from Stage 1 writes that file anew, so its large capture is lost.)
+
+Run it with this build, with the timer stopped, just before the old one is installed: a tick of
+this build in between writes the same things again. Running it twice changes nothing more.
+"""
+
+from __future__ import annotations
+
+import json
+from compression import zstd
+from pathlib import Path
+from typing import Final
+
+from kitsunox.collect import GIVEN_UP
+from kitsunox.core.run import (
+    CAPTURE_LARGE_SNAPSHOT,
+    CAPTURE_SNAPSHOT,
+    RESCORE_ORIGINALS,
+    DataDir,
+)
+from kitsunox.evaluation.ledger import (
+    LIVE_DIR,
+    ZSTD_LEVEL,
+    Variant,
+    finished,
+    ledger_dir,
+    ledger_path,
+    write_ledger,
+)
+from kitsunox.stages.correlate import FOLLOW_ON_HISTORY, FOLLOW_ON_INDEX
+from kitsunox.util.files import atomic_write
+from kitsunox.util.http import Snapshot
+
+ROLLBACK_TO: Final = "d5b3fb3"
+NEW_ROUTES: Final = frozenset({"labelled", "labelled-name", "labelled-account", "reported"})
+VARIANTS: Final[tuple[Variant, ...]] = ("tick", "rescored")
+LEDGERS_KEPT: Final = "ledger-before-rollback"  # under data/eval/live/
+
+
+def prepare_rollback(data: DataDir, *, apply: bool) -> list[str]:
+    """What has to change before `ROLLBACK_TO` runs on `data` (module docstring), one line each;
+    with `apply`, changed. The caller holds the lock."""
+    done: list[str] = []
+    live = data.root / LIVE_DIR
+    runs = data.root / "runs"
+    for run_dir in sorted(p for p in runs.iterdir() if p.is_dir()) if runs.exists() else ():
+        done += _run(run_dir, live, apply)
+    for path in sorted(ledger_dir(live).glob("*.jsonl.zst")):
+        rows, changed = _ledger_rows(path)
+        if not changed:
+            continue
+        done.append(f"ledger {path.name}: {changed} rows of a new route, now `other`")
+        if apply:
+            kept = live / LEDGERS_KEPT / path.name
+            if not kept.exists():
+                atomic_write(kept, path.read_bytes())
+            atomic_write(path, rows)
+    return done
+
+
+def _run(run_dir: Path, live: Path, apply: bool) -> list[str]:
+    done = []
+    static = run_dir / "static.jsonl"
+    ended = any((run_dir / name).exists() for name in ("retention.json", GIVEN_UP))
+    if static.exists() and not finished(run_dir) and not ended:
+        done.append(f"{run_dir.name}: unfinished, starts again from Stage 1")
+        if apply:
+            static.unlink()
+    for variant in VARIANTS:
+        if finished(run_dir, variant) and not ledger_path(live, run_dir.name, variant).exists():
+            done.append(f"{run_dir.name}: finished without its {variant} ledger, written")
+            if apply:
+                write_ledger(run_dir.parent, live, run_dir.name, variant)
+    for name in (FOLLOW_ON_INDEX, FOLLOW_ON_HISTORY):
+        path = run_dir / name
+        lines = path.read_bytes().splitlines(keepends=True) if path.exists() else []
+        kept = [_without_young(line) for line in lines]
+        if changed := sum(a is not b for a, b in zip(lines, kept, strict=True)):
+            done.append(f"{run_dir.name}: `young` dropped from {changed} entries of {name}")
+            if apply:
+                atomic_write(path, b"".join(kept))
+    for directory in (run_dir, run_dir / RESCORE_ORIGINALS):
+        added = _large_capture(directory, apply)
+        if added:
+            done.append(f"{run_dir.name}: {added} large captures added to {CAPTURE_SNAPSHOT}")
+    return done
+
+
+def _without_young(line: bytes) -> bytes:
+    """The entry without the field (the same object when it has none)."""
+    if b'"young"' not in line:
+        return line
+    entry = json.loads(line)
+    if "young" not in entry:
+        return line
+    del entry["young"]
+    return json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+
+
+def _large_capture(directory: Path, apply: bool) -> int:
+    path, large = directory / CAPTURE_SNAPSHOT, directory / CAPTURE_LARGE_SNAPSHOT
+    if not large.exists():
+        return 0
+    small = Snapshot.load(path) if path.exists() else Snapshot()
+    missing = {k: v for k, v in Snapshot.load(large).entries.items() if k not in small.entries}
+    if missing and apply:
+        small.entries.update(missing)
+        small.save(path)
+    return len(missing)
+
+
+def _ledger_rows(path: Path) -> tuple[bytes, int]:
+    """The ledger with its new routes as `other`, and how many rows had one. The header stays
+    a frame of its own, as `evaluation.ledger` writes it."""
+    changed = 0
+    rows = zstd.ZstdCompressor(level=ZSTD_LEVEL)
+    out = bytearray()
+    with zstd.open(path, "rb") as handle:
+        header = handle.readline()
+        for line in handle:
+            if b'"s1"' in line:
+                row = json.loads(line)
+                if row.get("s1") in NEW_ROUTES:
+                    row["s1"] = "other"
+                    text = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+                    line = text.encode() + b"\n"
+                    changed += 1
+            out += rows.compress(line)
+    head = zstd.ZstdCompressor(level=ZSTD_LEVEL)
+    return head.compress(header) + head.flush() + bytes(out) + rows.flush(), changed

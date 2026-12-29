@@ -19,7 +19,8 @@ Each tick, in order:
    pruned ~22 GB an hour and kept every later run's stages waiting (the last slice of the
    4-day catch-up, 2026-11-24). Stage 4 runs in a process of its own; one that stops making
    progress or takes hours is ended (`StepStoppedError`), alerted like a crash, and retried on
-   the next tick, and a run whose Stage 4 was ended `MAX_STAGE4_ATTEMPTS` times is given up
+   the next tick, and a run whose Stage 4 was ended `MAX_STAGE4_ATTEMPTS` times, or that is
+   older than `STAGES_CATCH_UP` before its Stage 4 is done, is given up
    too (decision 0047).
 5. Prune by data class (`RetentionPolicy`, decision 0023: packuments 3 days, tarballs 30 days
    up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), after the cache
@@ -167,12 +168,13 @@ MAX_STAGE4_ATTEMPTS: Final = 3
 # Stage 4 is left to the next tick, a fresh process that begins with it (0047). Stage 4 can hold
 # about 7.5 GiB at worst, and the unit is throttled from 11.
 STAGE4_ROOM: Final = 7 * GIB // 2
-# In a run directory: its stages hit the blob floor as a catch-up, or its Stage 4 stopped
-# `MAX_STAGE4_ATTEMPTS` times, and won't be resumed. Its
-# versions are an operational loss, like a run left unfinished past STAGES_CATCH_UP.
+# In a run directory: its stages hit the blob floor as a catch-up, its Stage 4 stopped
+# `MAX_STAGE4_ATTEMPTS` times, or they were not finished within `STAGES_CATCH_UP`, and it won't be
+# resumed. Its versions are an operational loss.
 GIVEN_UP: Final = "stages-given-up.json"
 DEFAULT_KEEP_DAYS: Final = DEFAULT_RETENTION.other_days  # `--keep-days`: 7
 REPORT_ONLY = 5  # a `start` for `_stages`: Stages 1-4 are done, only the report is missing
+TOO_OLD = 0  # and past `STAGES_CATCH_UP` before Stage 4 was done: given up, not resumed
 
 LIVE_STATE: Final = "live-eval.json"  # in data/state/: when live-eval last ran
 PIPELINE: Final = pipeline_fingerprints()  # the rule versions this process's stages run
@@ -322,11 +324,15 @@ def collect(
 
         def bounded() -> str:
             try:
+                if start == TOO_OLD:
+                    hours = STAGES_CATCH_UP // timedelta(hours=1)
+                    raise StepStoppedError(f"not finished {hours} hours after it was ingested")
                 if start <= 4 and _stage4_spent(run_dir):  # the last one ended the whole tick
                     raise StepStoppedError(f"Stage 4 was ended {MAX_STAGE4_ATTEMPTS} times")
                 return action()
             except (DiskSpaceError, StepStoppedError) as exc:
-                if isinstance(exc, DiskSpaceError) or _stage4_spent(run_dir):
+                spent = start == TOO_OLD or _stage4_spent(run_dir)
+                if isinstance(exc, DiskSpaceError) or spent:
                     _give_up(run_dir, now, exc)
                     exc.args = (f"{exc}; stages given up ({GIVEN_UP})",)  # keeps `where(exc)`
                     if isinstance(exc, StepStoppedError):
@@ -338,8 +344,10 @@ def collect(
     for run_id, start in _stages_pending(data, now, exclude=manifest.run_id, log=log):
         if not room(f"stages of {run_id}"):
             break
-        resume = f"Stage {start}" if start < REPORT_ONLY else "the report"
-        best_effort(f"stages (catch-up {run_id} from {resume})", catch_up(run_id, start))
+        resume = f"from Stage {start}" if start < REPORT_ONLY else "from the report"
+        if start == TOO_OLD:
+            resume = "too late"
+        best_effort(f"stages (catch-up {run_id} {resume})", catch_up(run_id, start))
     if "disk" not in failed and room(f"stages of {manifest.run_id}"):
         best_effort("stages", stages(manifest.run_id))
     for run_id in staged:  # what the stages just decided, with this code's rule versions
@@ -780,8 +788,11 @@ def _stages_pending(
     data: DataDir, now: datetime, *, exclude: str, log: Log | None = None
 ) -> list[tuple[str, int]]:
     """Recent runs with unfinished stages, oldest first, with the stage to resume from. A run
-    whose manifest can't be read is skipped (and logged): it must not stop every tick. The
-    prune refuses to run past it, and says so (`ManifestUnreadableError`)."""
+    older than `STAGES_CATCH_UP` whose Stage 4 never finished is `TOO_OLD`, so its loss is said
+    once (`20261227T043947Z-npm` was skipped in silence); one that was scored and lacks only a
+    retry or its report is left as it is. A run whose manifest can't be read is skipped (and
+    logged): it must not stop every tick. The prune refuses to run past it, and says so
+    (`ManifestUnreadableError`)."""
     runs = data.root / "runs"
     pending = []
     for run_dir in sorted(runs.iterdir()) if runs.exists() else ():
@@ -800,6 +811,8 @@ def _stages_pending(
                 )
             continue
         if now - manifest.as_of > STAGES_CATCH_UP:
+            if not (run_dir / "correlate.jsonl").exists():
+                pending.append((run_dir.name, TOO_OLD))
             continue
         start = _resume_from(run_dir)
         if start is not None:

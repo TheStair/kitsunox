@@ -166,7 +166,8 @@ sequenceDiagram
    later hit the blob store's floor is given up (`stages-given-up.json` in its run directory;
    0006 addendum 2026-11-24), so it can't hold up every later run's stages. So is a run whose
    Stage 4 had to be ended three times
-   ([0047](../decisions/0047-stage4-memory-and-stall-guard.md)).
+   ([0047](../decisions/0047-stage4-memory-and-stall-guard.md)), or isn't done after 48 hours
+   ([0052](../decisions/0052-going-back-and-held-out-review.md)).
 2. **Feed.** `_changes` returns `{seq, id}` only (see
    [decision 0002](../decisions/0002-data-sources.md)). A package appears once, at its latest
    sequence. `_design/` documents are ignored. Paging stops if the feed doesn't advance.

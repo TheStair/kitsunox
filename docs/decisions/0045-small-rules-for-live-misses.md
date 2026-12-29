@@ -141,6 +141,10 @@ the calls are now found from the gate words); the address fold 0.0 s on `chromat
 bundles (only a `.join(".")` of a list is examined). In all, about 9 s a feed-hour on a tick
 of ~27 minutes.
 
+**Later (decision [0052](0052-going-back-and-held-out-review.md)):** on held-out releases
+`npm.manifest.markup` reported one benign package, `qplayjs`, three times. v3 leaves out a Markdown
+readme's demonstration of the package's own browser build.
+
 ## Verified on the misses
 
 `kitsunox funnel replay RUN NAME@VER --data-dir /srv/kitsunox/data --live-dir

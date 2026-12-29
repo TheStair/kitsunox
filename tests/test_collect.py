@@ -770,6 +770,36 @@ def test_a_stage4_that_ended_the_whole_tick_each_time_is_given_up(
     assert tick.given_up == (run_dir.name,)
 
 
+def test_a_run_left_unfinished_for_48_hours_is_given_up_aloud(
+    pending: tuple[DataDir, Path], registry: Router
+) -> None:
+    """`20261227T043947Z-npm`: its Stage 4 held the tick for 47 hours, so the next tick found it
+    too old and skipped it without a word."""
+    data, run_dir = pending
+    tick, log = next_tick(data, registry, 49)
+    (line,) = [line for line in log if run_dir.name in line and line.startswith("stages")]
+    assert "FAILED (StepStoppedError: not finished 48 hours after it was ingested" in line, line
+    assert "stages given up" in line
+    assert tick.given_up == (run_dir.name,) and len(tick.stopped) == 1
+    assert "not finished" in json.loads((run_dir / GIVEN_UP).read_bytes())["reason"]
+    assert not (run_dir / "correlate.jsonl").exists()
+    assert tick.manifest is not None and "stages" not in tick.failed  # its own run is finished
+    tick, log = next_tick(data, registry, 50)  # said once
+    assert tick.given_up == () and tick.stopped == ()
+    assert not any(run_dir.name in line for line in log if line.startswith("stages")), log
+
+
+def test_an_old_run_that_reached_stage4_is_not_given_up(
+    pending: tuple[DataDir, Path], registry: Router
+) -> None:
+    """Only its report or a network retry is missing: its versions were scored."""
+    data, run_dir = pending
+    (run_dir / "correlate.jsonl").write_bytes(b"")
+    (run_dir / REPORT_DIR / "index.md").unlink()
+    tick, _ = next_tick(data, registry, 49)
+    assert tick.given_up == () and not (run_dir / GIVEN_UP).exists()
+
+
 def test_stage4_waits_for_a_fresh_tick_when_the_earlier_stages_kept_too_much_memory(
     pending: tuple[DataDir, Path], registry: Router, monkeypatch: pytest.MonkeyPatch
 ) -> None:

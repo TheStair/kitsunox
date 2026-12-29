@@ -21,12 +21,14 @@ of them has a line of code worth a rule, so every rule but these scored them 0.
   srcdoc>`, or a `javascript:` link (`href=`, `src=`, a Markdown `](javascript:...)`; not an
   inert `javascript:void(0)`). A Markdown or RST readme's code (fenced blocks, indented
   blocks of four spaces, inline code spans) is left out: documentation shows such markup
-  there. v2 (review of step 4): an indented line is code only where CommonMark starts a code
-  block (after a blank line, a heading or more code; in a list item four columns past its
-  content), so markup indented under `- usage` is read; a quoted `>` or `<` in an attribute
-  no longer ends the tag; every pattern is linear on crafted text. Both the registry's
-  metadata (what the website renders) and the tarball's `package.json` (the `readme` field
-  only lives there) are read.
+  there. v3: a Markdown readme that loads the package's own browser build from an npm CDN and
+  then shows it in use as plain HTML (`qplayjs@8.6.0`) is documentation too, unless the script
+  does something a probe does (`_ACTS`). v2 (review of step 4): an indented line is code only
+  where CommonMark starts a code block (after a blank line, a heading or more code; in a list
+  item four columns past its content), so markup indented under `- usage` is read; a quoted
+  `>` or `<` in an attribute no longer ends the tag; every pattern is linear on crafted text.
+  Both the registry's metadata (what the website renders) and the tarball's `package.json` (the
+  `readme` field only lives there) are read.
 - `npm.artifact.path-traversal` (HIGH, weight 5): a tar member whose path, PAX headers
   applied, is absolute or climbs out with `..` (`util.archive.extract_tar_gz` skips such a
   member as an `unsafe path`; this rule reports it). An extractor that honours the path writes
@@ -40,7 +42,7 @@ from __future__ import annotations
 import bisect
 import html
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity, VersionSnapshot
@@ -83,6 +85,20 @@ _MARKUP: Final = re.compile(
 # that embeds a project's widget (`<script src="widget.js">`, `@aitherium/awsh`) is a page of
 # its own that the registry strips, not a probe.
 _SCRIPT_SOURCE: Final = re.compile(rf"<script\b{_IN_TAG}*?\bsrc\s*=", re.IGNORECASE)
+# A whole script element, and the npm CDNs a readme loads its own package from.
+_INLINE_SCRIPT: Final = re.compile(rf"<script\b{_IN_TAG}*+>[^<]*+</script\s*>", re.IGNORECASE)
+_OWN_BUILD: Final = (
+    r"<script\s+src\s*=\s*[\"']https://(?:cdn\.jsdelivr\.net/npm|unpkg\.com)/{name}[@/]"
+)
+# What a probe's script does: a request, a dialog, the page's address, cookies or content, or a
+# name spelled so that none of these is seen (a string index, an escape).
+_ACTS: Final = re.compile(
+    r"\b(?:fetch|alert|confirm|prompt|eval|atob|Function|import|setTimeout|setInterval)\s*[(`]"
+    r"|XMLHttpRequest|sendBeacon|WebSocket|EventSource|\bImage\b|cookie|(?:local|session)Storage"
+    r"|\blocation\b|document\s*\.\s*write|(?:inner|outer|insertAdjacent)HTML|srcdoc|createElement"
+    r"|\b(?:top|parent|opener|self|globalThis)\b|\.\s*src\s*=|\[\s*[\"'`]|\\[ux]|\son[a-z]{3,}+\s*=",
+    re.IGNORECASE,
+)
 # A cheap test before `_MARKUP`: an event handler may follow a quoted `>` (`alt=">"`).
 _MARKUP_GATE: Final = re.compile(
     r"<script|<iframe|[\s/\"']on[a-z]{3,}+\s*+=|script:", re.IGNORECASE
@@ -172,14 +188,32 @@ def _inline_blanked(line: str) -> str:
     return "".join(out)
 
 
-def markup(text: str, *, readme: bool = False) -> re.Match[str] | None:
+def _usage_of(name: str, text: str) -> Callable[[re.Match[str]], bool]:
+    """Whether a match in the readme `text` of package `name` only shows the package in use: a
+    script that does nothing a probe does (`_ACTS`), in a readme that loads the package's own
+    build from an npm CDN (`qplayjs`)."""
+    own = re.search(_OWN_BUILD.format(name=re.escape(name)), text, re.IGNORECASE)
+
+    def usage(match: re.Match[str]) -> bool:
+        script = match.group(0)
+        return (
+            own is not None
+            and _INLINE_SCRIPT.fullmatch(script) is not None
+            and _ACTS.search(script) is None
+        )
+
+    return usage
+
+
+def markup(text: str, *, readme: bool = False, package: str | None = None) -> re.Match[str] | None:
     """The first markup in `text` that runs script once rendered (`_MARKUP`; outside a readme
-    file, `_SCRIPT_SOURCE` too)."""
+    file, `_SCRIPT_SOURCE` too). `package`: whose Markdown readme it is, to leave out its own
+    usage (`_usage_of`)."""
     if not _MARKUP_GATE.search(text):
         return None
-    found = [
-        m for m in (_MARKUP.search(text), None if readme else _SCRIPT_SOURCE.search(text)) if m
-    ]
+    usage = _usage_of(package, text) if package is not None else lambda _: False
+    first = next((m for m in _MARKUP.finditer(text) if not usage(m)), None)
+    found = [m for m in (first, None if readme else _SCRIPT_SOURCE.search(text)) if m]
     return min(found, key=lambda m: m.start()) if found else None
 
 
@@ -232,7 +266,7 @@ class ManifestMarkup(BaseRule):
     package's page is rendered (module docstring)."""
 
     id = "npm.manifest.markup"
-    version = 2
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Script markup in the package's manifest or readme"
@@ -265,8 +299,10 @@ class ManifestMarkup(BaseRule):
             text = files[path][:MAX_TEXT_CHARS].decode("utf-8", "replace")
             if not _MARKUP_GATE.search(text):
                 continue
-            read = text if README_HTML.fullmatch(path) else without_code(text)
-            if (found := markup(read, readme=True)) is not None:
+            page = README_HTML.fullmatch(path) is not None
+            read = text if page else without_code(text)
+            own = None if page else snapshot.ref.name
+            if (found := markup(read, readme=True, package=own)) is not None:
                 line = text.count("\n", 0, found.start()) + 1
                 evidence[path] = Evidence(
                     kind=EvidenceKind.FILE_SPAN,

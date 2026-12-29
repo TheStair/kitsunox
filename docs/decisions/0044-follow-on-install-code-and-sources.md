@@ -135,6 +135,11 @@ reported release's tarball is in the blob store (Stage 2 read it); the follower'
 download when Stage 2 didn't read it (not measured). `install_sources` and the literal mask run
 on install files only (the mask on at most 1 MiB each).
 
+**Held out (2026-12-29, decision [0052](0052-going-back-and-held-out-review.md)):** run
+`20261229T054328Z-npm`, later than anything this was tuned on, gets 10 more versions of 5 packages
+from the carry, all benign installers: 22.5 versions a day (7 to 53). Added to the real reports, they
+make no new review item.
+
 ## Verified on the misses
 
 `kitsunox funnel replay` with this code (`--live-dir scratch-step4/live-enforce`):

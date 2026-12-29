@@ -508,11 +508,12 @@ def test_only_records_known_at_the_run_s_as_of() -> None:
     assert not KnownMalwarePrevious().evaluate_candidate(after("listed"), ctx)
 
 
-def from_ci(candidate: Candidate) -> Candidate:
+def from_ci(candidate: Candidate, **publish_as: object) -> Candidate:
     """`candidate` with the release before it published by CI too."""
     previous = candidate.change.previous
     assert previous is not None
-    publish = previous.publish.model_copy(update={"has_provenance": True})
+    update = publish_as or {"trusted_publisher": "github"}
+    publish = previous.publish.model_copy(update=update)
     change = {"previous": previous.model_copy(update={"publish": publish})}
     return Candidate(change=candidate.change.model_copy(update=change))
 
@@ -522,6 +523,14 @@ def test_provenance_that_starts_after_the_named_release_excuses_nothing() -> Non
     for publish in ({"has_provenance": True}, {"trusted_publisher": "github"}):
         (found,) = previous_findings(after("listed", **publish))
         assert (found.severity, found.weight) == (Severity.MEDIUM, 3.0)
+
+
+def test_provenance_on_both_releases_excuses_nothing() -> None:
+    """`supunfernando-baileys` 0.0.17 (MAL-2026-22227) and 0.0.18: one person published both,
+    with provenance."""
+    release = from_ci(after("listed", has_provenance=True), has_provenance=True)
+    (found,) = previous_findings(release)
+    assert (found.severity, found.weight) == (Severity.MEDIUM, 3.0)
 
 
 def test_a_likely_repair_is_only_noted() -> None:
@@ -538,7 +547,6 @@ def test_a_likely_repair_is_only_noted() -> None:
             previous_findings(from_ci(after("listed", trusted_publisher="github"))),
             "its CI published",
         ),
-        (previous_findings(from_ci(after("listed", has_provenance=True))), "its CI published"),
     ]
     for findings, why in cases:
         (found,) = findings

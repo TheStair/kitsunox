@@ -80,8 +80,8 @@ MEDIUM 3 when an OSV record lists the version before this one by number and no r
 one. Only labels synced and records published by the run's `as_of` count.
 
 - **It may be the repair.** After a compromise of real packages, every clean release that follows
-  would fire. So a release of a watched package, or one published by CI (trusted publishing or
-  provenance) as the named release before it was, is only noted (INFO). A record that gives a range ending before this release also
+  would fire. So a release of a watched package, or one published by CI (trusted publishing; v1 also
+  took provenance) as the named release before it was, is only noted (INFO). A record that gives a range ending before this release also
   gives nothing.
 - **Once per package and at most 5 packages a run**, in run order. The rest get an INFO note that
   says so, and are listed in `triage.json` (`known_previous.over`).
@@ -186,3 +186,13 @@ The redirect shape also matched in one package too large for the rule (`@modulus
 sign-in client that goes to the server its caller names), which stays unreported. `z123-gate@1.0.4` is
 still reported, `buy-relay-widget` and `@tap-payments/connect-v2` still aren't. The third rule was not
 replayed: its change can only turn INFO into MEDIUM, for the two releases named above.
+
+## Correction: provenance (2026-12-29, decision [0052](0052-going-back-and-held-out-review.md))
+
+- **The table counted a rule that wasn't the code's.** `prev.py` knew only trusted publishing, not
+  provenance. With v1's exemption for provenance, `supunfernando-baileys@0.0.18` was a note, not one
+  of the 3 new reports: 0.0.17 and 0.0.18 were both published by one person, with provenance.
+- **v2 exempts trusted publishing only**, on both releases, which is what the table counted: 10 fires,
+  3 new, about 0.3 review items a day.
+- **The two empty CI releases stay notes.** npm still has the metadata of the releases before them:
+  both came by trusted publishing, so the "0.3 to 0.5" above is 0.3.

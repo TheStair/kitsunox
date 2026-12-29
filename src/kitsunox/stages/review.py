@@ -446,7 +446,7 @@ def run_correlate_stage(
 STALL_LIMIT: Final = 30 * 60.0
 # And after this long in all: throttled, or fed by a trickling download, it can go on making some
 # progress without end. It takes 5 to 12 minutes for up to 16,000 changes; the largest slice a
-# tick ingests is about 45,000.
+# tick ingests is about 95,000 (`core.run.MAX_RUN_FEED_SPAN`; 78,242 seen), so 1.2 hours.
 STAGE4_DEADLINE: Final = 4 * 3600.0
 
 

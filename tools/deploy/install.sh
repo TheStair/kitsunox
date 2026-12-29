@@ -20,7 +20,7 @@ Usage: sudo tools/deploy/install.sh --repo PATH --ref REF --uv PATH --reviewer U
   --reports PATH           clone of the private reports repository (/srv/kitsunox/reports)
   --secrets-from FILE      copy GITHUB_TOKEN and KITSUNOX_DISCORD_WEBHOOK from this .env into
                            /etc/kitsunox/env when they aren't there yet (never printed)
-  --lock-wait-minutes N    how long to wait for a running tick to finish (180)
+  --lock-wait-minutes N    how long to wait for a running tick to finish (1440)
   --keep-days N, --keep-repo-days N, --keep-packument-days N, --keep-tarball-days N,
   --keep-small-tarball-days N
                            retention for the service (decision 0023); every option is written
@@ -32,7 +32,7 @@ EOF
 }
 
 repo="" ref="" uv_bin="" reviewer="" reports=/srv/kitsunox/reports secrets_from=""
-uninstall_user_timer=0 lock_wait=180 keep=() stage3=()
+uninstall_user_timer=0 lock_wait=1440 keep=() stage3=()
 while [ $# -gt 0 ]; do
   case $1 in
     --repo) repo=${2:?--repo needs a path}; shift 2 ;;

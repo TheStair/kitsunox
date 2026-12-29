@@ -2,6 +2,48 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: The review of `step4-next`: going back, a silent loss, two rules
+
+**Stage(s):** Stages 1-4, deploy, docs. Branch `step4-next`. Not deployed.
+**Context:** a review of the merged branch at `d6b0d8c` raised six points about deploying it and going
+back, and a held-out measurement found what it reports that the deployed build doesn't. Everything
+that changed, with the evidence, is in
+[decision 0052](decisions/0052-going-back-and-held-out-review.md).
+
+### Decisions
+- **A command prepares the data for going back** (`kitsunox prepare-rollback`), with the steps in
+  [`tools/deploy/README.md`](../tools/deploy/README.md#go-back-to-the-build-before-step-4).
+- **A run too old to finish is given up aloud.** It used to be skipped without a word.
+- **`npm.manifest.markup` v3** leaves out a readme's demonstration of its own browser build, and
+  **`npm.known-malware.previous` v2** no longer takes provenance for a sign of a repair.
+- **The follow-on carry stays as it is.** It adds 22.5 benign versions a day, but no review item.
+
+### Challenges
+- **The rollback step the review proposed would not have worked.** It said to move the new ledgers
+  aside.
+  - **Resolution:** the old build was run on data the new one had written. With the ledgers gone, its
+    live-eval writes them again, meets the same unknown gate codes and fails. Rewriting the routes in
+    place works.
+  - **Why it worked:** only running both builds on one data directory showed it. Reading the diff of the
+    models had not.
+- **The older partial reads were mostly gone.** The fallback for tarballs npm has deleted was meant for
+  96 releases; 36 still have their files, and the one npm removed isn't among them. It stays,
+  because it is small, but it would not have saved that one.
+
+### Evaluation snapshot
+- Held out, against `d5b3fb3`: 13 more releases of 6 packages, 0 malicious, 13 benign. With v3 it is
+  10 of 5, all in review items that exist already.
+- **Gates:** 6,419 passed, 1 skipped (needs shellcheck), 1 deselected; ruff, format and mypy clean.
+
+### Open questions / next steps
+- **On deploy, use `install.sh` with the options in the deploy README.**
+- The first tick after the deploy may give `20261227T043947Z-npm` up with an alert, if it hasn't been
+  pruned by then. That run was already lost.
+- A put-off Stage 4 between two slices of 78,000 changes gets two attempts before its run is 48 hours
+  old. Letting a run whose Stages 1-3 are done wait longer would save it: its files are already stored.
+- `npm.manifest.markup` doesn't see a script whose body holds a `<` (`document.write('<img ...>')`).
+  This was so in v1 and v2 too.
+
 ## 2026-12-29: The two step 4 branches merged with the Stage 4 fix
 
 **Stage(s):** Stages 1-4, evaluation, docs. Branch `step4-next`, cut from `step4-rules` at
