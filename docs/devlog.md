@@ -2,6 +2,54 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: Size caps raised where it pays
+
+**Stage(s):** Stage 1 (the wide-read mark), Stage 2, the capture, retention. Addenda to decisions
+[0043](decisions/0043-wide-hookless-reads.md), [0024](decisions/0024-capture-dropped-tarballs.md)
+and [0023](decisions/0023-retention-by-data-class.md).
+**Context:** 42 OSV-labelled live misses were never captured, so there is nothing to learn from
+them: 1 of up to 1 MiB declared, 14 of 1 to 16 MiB, 16 of 16 to 32 MiB, 11 over 32 MiB. Partial
+reads store only 13-15% of what a package declares, so higher caps looked cheap.
+
+### Decisions
+- **A known route's condition gives the wide read, whichever route gate 1 recorded.** The mark
+  read only the recorded route. Making the known routes come first in gate 1 instead would have
+  changed what `grown` or `young` count.
+- **A second capture band, 1 to 16 MiB declared, that yields:** 8 GiB declared a run, smallest
+  first, versions before bases; 300 s; 100 GiB free. Skips are counted in `capture.json`.
+- **Its own snapshot, so its own lifetime.** Its tarballs are the `tarball` class whatever their
+  stored size: at 30 days for the small blobs the versions alone take about 211 GB, not 80.
+- **No higher cap for every hookless package:** 2,400 to 3,000 more reads and 24 to 31 GB stored
+  a day for one known miss (`social-dl@2.4.7`).
+
+### Challenges
+- **`opencode-skills-collection@5.0.14`, with an OSV record since October, was refused for its
+  size** by the code written to read such packages.
+  - **Resolution:** its live reason was `unpacked size grew by 588088 bytes`; the known routes
+    are tried last, so nobody asked about the record. `wide_reason` now asks.
+  - **Why it worked:** on that run's real candidates the marked packages go from 58 to 59, the
+    new one being this package, and the replay now asks for the partial read. Whether a rule
+    would report it is unproven: npm has deleted the tarball (404).
+- **Bases ate the budget.** The band's bases are nearly as many bytes as its versions (14.0
+  against 18.9 GiB in the 49-hour catch-up slice), so in 4-hour runs versions left almost no
+  room for them.
+  - **Resolution:** a tarball stored already costs no budget; most bases are a release captured
+    a run or a day earlier.
+  - **Why it worked:** over 3.6 days of recorded runs replayed in order, no run of up to 3.3 hours
+    skips anything, and the 4-hour ones skip at most 39 versions.
+
+### Evaluation snapshot
+- No rule or score changed. Of the 42, the band would have captured the 14 of 1 to 16 MiB; the 16
+  of 16 to 32 MiB are read by routes and partial reads added since.
+- Capture, estimated from a measured eighth of the largest plan (13.0 s, 316 MB): about 24 GB a
+  day, 30 to 45 s more an hourly run, about 105 s at most from the budget. Steady state about 100
+  to 120 GB (4 days on the VM). Wide read: about 56 more versions a day, 1.4 GB downloaded.
+
+### Open questions / next steps
+- Not measured: reports among the 56 extra wide reads (mostly watched packages with an old OSV
+  record). Watch `wide_reads` against the reports in the first days.
+- Watch `large.skipped` and the free space once deployed; the first ticks are the backlog's.
+
 ## 2026-12-28: M3, five small rules for the live misses
 
 **Stage(s):** Stage 2 (artifact and file rules), Stage 3 (`lang.fold`, extractor v34), Stage 4

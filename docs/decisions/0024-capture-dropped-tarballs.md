@@ -148,3 +148,69 @@ rollback:
   read until `live eval` rewrites it. `replays.jsonl` is simply not read.
 - `capture.json`'s new counts are read by nothing but tests. Captured bases stay in
   `capture-snapshot.json` and are kept by class like any capture.
+
+## Addendum 2 (2026-12-29): versions of 1 to 16 MiB, within limits
+
+**Status:** Accepted (step 4). **Revises:** "at most 1 MiB" above. The limits are the owner's
+to change.
+
+**Context.** 42 OSV-labelled live misses of 2026-12-17..29 have no tarball, so nobody can say
+which rule would have caught them: 1 declares up to 1 MiB, 14 declare 1 to 16 MiB, 16 declare 16
+to 32 MiB and 11 more than 32 MiB. All 14 of the second group were gate-1 drops, which only a
+capture reads (`terafactory`, `@zervonexx/baileys`, `@cynb666/taffy-ver`, `@tfnb666/taffy-ver`,
+`magpie-privacy-cn`, `@v12-engine/editor`, ...).
+
+**Decision.** The capture has a second, **large band**: dropped versions of 1 to 16 MiB declared
+(`CAPTURE_LARGE_MAX_UNPACKED`; a body of at most 20 MiB, `CAPTURE_LARGE_MAX_BYTES`), the diff
+bases of those, and a small version's base when it is over 1 MiB. The 0-1 MiB band is as it
+was, with its 4 MiB body limit. The large band comes after it and yields:
+
+- **A budget a run**, `CAPTURE_LARGE_RUN_BYTES` = 8 GiB declared, smallest first, all versions
+  before any base; a base is skipped with its version. A tarball stored already costs nothing:
+  most bases are an earlier run's captures. They are recorded again, so they live on and the
+  ledger has them.
+- **A time limit**, `CAPTURE_LARGE_SECONDS` = 300: no fetch starts later than that. The budget
+  should end it first; this is for a slow registry.
+- **A disk floor**, `CAPTURE_LARGE_FLOOR` = 100 GiB free, ten times the blob store's own
+  (`disk.BLOB_FLOOR`). Below it the band stops; the small band, the stages and the run go on.
+- **What was skipped is counted** in `capture.json` (`large.skipped`: versions, bases and
+  declared bytes for each of `budget`, `time`, `disk`) and in the tick's log line.
+- **A snapshot of its own**, `capture-large-snapshot.json`, because its tarballs live as long as
+  the larger ones, not 30 days ([0023 addendum](0023-retention-by-data-class.md#addendum-2026-12-29-the-large-captures-lifetime)).
+  The ledger, `funnel replay`, the replay index and pinning read it like the other one.
+
+**Measured** (2026-12-29, scripts in `/srv/kitsunox/scratch-step4/caps/`):
+
+- *Volume.* About 15,200 versions a day (the ledgers of 8.1 feed-days). Replaying the plan over
+  the runs of 2026-12-23..27 that still have Stage 1's output (3.6 days), versions and new bases
+  come to 73 GiB declared a day; at 0.30 stored bytes a declared byte (453 fetched here: 0.295;
+  21,206 stored ones: 0.31), **about 24 GB a day downloaded and stored**.
+- *Time.* An evenly spaced eighth of the largest plan (453 tarballs, 1.07 GB declared, 316 MB)
+  took 13.0 s beside the live collector at nice 19: 24 MB/s, 2.1 CPU seconds, 182 MB of
+  memory. So **about 105 s for a full budget** (estimated from that), 30 to 45 s for an hour's
+  run (2 to 3.3 GiB); a stored tarball costs 3 ms. The small band took 20 to 110 s in the same
+  runs, Stages 2 and 3 of the catch-up ticks 2 to 3.5 hours.
+- *Who is left out.* None in an hourly run. Of the 4-hour catch-up runs, at most 39 of 2,149
+  versions, and up to 486 bases; of the 49-hour slice of 2026-12-29, 1,183 of 4,827 versions
+  (the largest) and 2,231 bases.
+
+**Options considered.**
+
+- **One band with a 16 MiB cap.** 30 days of the band's blobs of at most 1 MiB makes about 211 GB
+  at steady state instead of about 80 GB at 4 days (versions alone), and an unbounded
+  catch-up slice would fetch about 25 GiB declared, over 5 minutes.
+- **No bases in this band.** Half the budget in a saturated run, but without its base a replay
+  reads every file as new (the W10 addendum); in an ordinary run they add about an eighth.
+- **Up to 32 MiB.** 16 more of the 42 misses, but Stage 2 would read all 16 now: 6 passed gate 1
+  and were over the size cap deployed then (the partial read of 0021's W6 addendum takes them:
+  `@vantaloom/plugin-conversations`, `sextant-cli-darwin-amd64`, ...), and 10 were gate-1 drops
+  the `young` or known routes take (`supunfernando-baileys` x7, `kurosaki-baileys` x2,
+  `memphia@1.1.0`). It would add up to about 4,000 versions a day of 24 MB each, declared.
+
+**Consequences.** Nothing is analysed or scored differently. A late label on a dropped version of
+up to 16 MiB finds its code for the larger tarballs' lifetime, and then for good (the label
+hold). It doesn't by itself find any of the 14: it makes the next ones readable. Labels come a
+median of ~22 h after the run (evaluation.md), inside 4 days, but a later one still finds
+nothing. A run from before this has no `capture-large-snapshot.json` and is not captured again.
+**Rollback:** older code doesn't know the snapshot, so its next prune deletes the band's
+blobs that nothing else references (held and pinned ones stay).

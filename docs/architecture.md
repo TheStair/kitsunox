@@ -239,7 +239,7 @@ stays pending (`STAGES_CATCH_UP`).
   The file that marks a step as done is written last: `triage.jsonl` after `triage.json` and
   `triage-snapshot.json` (Stage 1's intel, decision 0029), `static.jsonl` after Stage 2's
   snapshot, `capture-snapshot.json` (which `collect` takes as "captured") after
-  `capture.json`, and `correlate.jsonl` after Stage 4's snapshot.
+  `capture-large-snapshot.json` and `capture.json`, and `correlate.jsonl` after Stage 4's snapshot.
 
 Ingest volume, measured once on 2026-10-27: about 6,000 distinct packages changed in roughly
 80 minutes of `_changes` sequence. That's on the order of 100k package changes per day, so

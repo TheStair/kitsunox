@@ -85,7 +85,7 @@ uv run kitsunox eval run <dataset> --predictor stage1         # full forward pol
   package per run. It holds every version of that package in the run, oldest first, plus the
   base (the earliest version's previous version). Unflagged sibling versions are included too.
 - **Dropped versions** (no batch holds them) are not read, but since 2026-12-17 `collect`
-  captures the tarball of each one that declares at most 1 MiB unpacked, as data, after
+  captures the tarball of each one that declares at most 1 MiB unpacked (up to 16 MiB within a budget), as data, after
   Stage 2 ([0024](../decisions/0024-capture-dropped-tarballs.md)): a late label can then still
   be read.
 

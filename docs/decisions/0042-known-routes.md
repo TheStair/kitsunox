@@ -110,6 +110,8 @@ or published by a labelled account before its miss (no report of any of them in 
 
 ## Consequences
 
+- The wide read asks these routes' conditions also for a version another route took (2026-12-29,
+  [0043 addendum](0043-wide-hookless-reads.md#addendum-2026-12-29-a-known-routes-condition-counts-whichever-route-was-recorded)).
 - Gate 1 has four more pass codes (`GATES_VERSION` 13); the ledger's `Route` has them.
 - The account route grows with the link store (90 days of releases, decision 0037); in its first
   days it knows only the releases since 2026-12-26.

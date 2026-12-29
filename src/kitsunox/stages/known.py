@@ -96,12 +96,17 @@ class KnownRoutes:
         self.errors: Counter[str] = Counter()
 
     def __call__(self, change: Change) -> str | None:
-        if change.previous is None or is_registry_placeholder(change.new):
-            return None
-        reason = self._reason(change.new)
+        reason = self.condition(change)
         if reason is not None:
             self.routed[KNOWN_ROUTES[reason.split(": ", 1)[0]]] += 1
         return reason
+
+    def condition(self, change: Change) -> str | None:
+        """The same reason, for a version whose route is already decided (nothing is counted in
+        `routed`): what the wide read asks (`static.wide_reason`, decision 0043 addendum)."""
+        if change.previous is None or is_registry_placeholder(change.new):
+            return None
+        return self._reason(change.new)
 
     def _reason(self, new: VersionSnapshot) -> str | None:
         name = new.ref.name

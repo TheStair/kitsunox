@@ -542,11 +542,9 @@ def run_triage_stage(
     def step(candidates: Sequence[Candidate]) -> Sequence[Candidate]:
         out, info = intel(candidates, ctx, INTEL_RULES, workers=workers)
         info["young"] = first_release.stats() if first_release is not None else None
+        wide = wide_packages(out, first_release, known.condition)  # its lookups are in `known`
         info["known"] = {**known.stats(), "store_error": store_error}
-        info[WIDE_INFO[1]] = {
-            "max_bytes": WIDE_STREAM_MAX,
-            "packages": wide_packages(out, first_release),
-        }
+        info[WIDE_INFO[1]] = {"max_bytes": WIDE_STREAM_MAX, "packages": wide}
         info["links"] = record_links(data, manifest, run_id, out)
         atomic_write(run_dir / TRIAGE_INFO, json.dumps(info, indent=2).encode())
         snapshot.save(run_dir / TRIAGE_SNAPSHOT)

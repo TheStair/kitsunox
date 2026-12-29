@@ -33,7 +33,7 @@ uv run kitsunox eval run <dataset> --predictor pipeline   # end to end: what the
   and since step 4 W6 a version without one over 16 MB is too, up to 32 MiB declared
   (`HOOKLESS_STREAM_MAX`; [Oversized files and packages](#oversized-files-and-packages-staticoversized-source-step-4-w6-2026-12-18)),
   and since step 4 M1 up to 137 MiB (`WIDE_STREAM_MAX`) for a package Stage 1 marks: new,
-  first released at most 14 days before, or read by a known route
+  first released at most 14 days before, or one a known route's condition holds for
   ([decision 0043](../decisions/0043-wide-hookless-reads.md), `wide_reason`, `triage.json`
   `wide_reads`).
   Stages 3 and 4 fetch through the same `ArtifactFiles`. Tarballs go into
@@ -490,7 +490,9 @@ Now:
   read whole (`partial_base`). Above 32 MiB it stays a `size-cap` exit, unless Stage 1 marked
   its package for the **wide read** (step 4 M1, [decision 0043](../decisions/0043-wide-hookless-reads.md)):
   a new package, one first released at most `WIDE_YOUNG_DAYS` = 14 days before the version,
-  or one a known route read ([0042](../decisions/0042-known-routes.md)) is read the same way up
+  or one a known route's condition holds for ([0042](../decisions/0042-known-routes.md)),
+  whichever route gate 1 recorded (2026-12-29: `opencode-skills-collection@5.0.14` had an OSV
+  record and was routed as grown; about 56 more versions a day), is read the same way up
   to `WIDE_STREAM_MAX` = 137 MiB (the four over-cap live misses `termtint`, `raster-svg`,
   `@disjukr/execute`, `social-dl@2.4.8`; about 371 versions and 26 GB declared a day). Stage 1
   lists the marked packages in `triage.json` (`wide_reads`), and Stages 2 and 3 read them
@@ -2147,20 +2149,27 @@ unpacked size of at most 1 MiB (`stages/capture.py`, `CAPTURE_MAX_UNPACKED`). Th
 and integrity-checked like Stage 2's, into the same blob store and immutable index, and
 recorded in the run's `capture-snapshot.json` (`capture.json`: counts and what wasn't
 captured). Since step 3 (W10) the diff base of each captured update (its `change.previous`
-tarball, at most 1 MiB declared too) is captured with it, so a labelled gate-1 miss can be
-replayed offline through the full analysis (`kitsunox funnel replay`). Nothing is extracted or
-analysed. Network failures are retried once in the tick, then left; a full disk stops the
-capture like a stage. The live decision ledger takes the `tarball` and `base_tarball` of these
+tarball) is captured with it, so a labelled gate-1 miss can be replayed offline through the
+full analysis (`kitsunox funnel replay`). Nothing is extracted or analysed. Network failures are
+retried once in the tick, then left; a full disk stops the capture like a stage.
+
+Since 2026-12-29 dropped versions of 1 to 16 MiB declared, and bases over 1 MiB, are captured
+after the small ones, within limits (`CAPTURE_LARGE_*`): 8 GiB declared a run, smallest first,
+versions before bases, a stored tarball free; nothing started after 300 s or with under 100 GiB
+free. They are recorded in `capture-large-snapshot.json`, and `capture.json` counts what was
+skipped and why (`large.skipped`). The live decision ledger takes the `tarball` and
+`base_tarball` of all these
 versions from the capture. See [0024](../decisions/0024-capture-dropped-tarballs.md) and its
-addendum.
+addenda.
 
 ## Tarball retention
 
 Tarballs fetched by the pipeline go into `data/blobs` and follow
 [0023](../decisions/0023-retention-by-data-class.md): 30 days after the newest run that fetched
-them when the stored blob is at most 1 MiB, 7 days when larger, and indefinitely for packages
-named in OSV records (pruning pins them from the run's `static-snapshot.json` and
-`capture-snapshot.json`); the label hold
+them when the stored blob is at most 1 MiB, 7 days when larger or when only the capture of
+dropped versions of 1 to 16 MiB fetched it (4 on the VM), and indefinitely for packages
+named in OSV records (pruning pins them from the run's `static-snapshot.json`,
+`capture-snapshot.json` and `capture-large-snapshot.json`); the label hold
 keeps reported, audited-and-flagged (W10), sampled and labeled versions' tarballs longer. A
 partial read's re-pack is recorded under the tarball's URL, so it is kept, pinned and held
 the same way (decision 0021). The

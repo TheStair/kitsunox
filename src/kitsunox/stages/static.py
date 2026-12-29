@@ -51,6 +51,7 @@ from kitsunox.core.guard import (
 from kitsunox.core.interfaces import Ecosystem, PartialArtifacts
 from kitsunox.core.models import (
     Candidate,
+    Change,
     Finding,
     PackageBatch,
     Record,
@@ -90,7 +91,7 @@ from kitsunox.stages.funnel import (
     route_code,
 )
 from kitsunox.stages.ingest import write_jsonl
-from kitsunox.stages.triage import FirstRelease, at_least
+from kitsunox.stages.triage import FirstRelease, KnownRoute, at_least
 from kitsunox.util import jsonsafe
 from kitsunox.util.archive import KeepPolicy
 from kitsunox.util.binary import SOURCE_EXTENSIONS, looks_binary, source_file
@@ -126,7 +127,8 @@ MAX_PARTIAL_ARTIFACT_BYTES: Final = 1 << 30
 # runs: 2,356 versions and 56.5 GB declared a day, about 19 GB of it downloaded.
 HOOKLESS_STREAM_MAX: Final = 32 * 1024 * 1024
 # The wide read (step 4 M1, decision 0043): a hookless version of a package Stage 1 marks
-# (`wide_reason`: a new or young package, or one gate 1's known routes read) is read partially
+# (`wide_reason`: a new or young package, or one a known route's condition holds for, whichever
+# route gate 1 recorded) is read partially
 # up to this, not `HOOKLESS_STREAM_MAX`: the smallest MiB that holds the four over-cap live
 # misses of 2026-12-17..27 (`termtint` 1.0.2 at 142,986,604 bytes declared; `raster-svg`
 # 86.4 MB, `@disjukr/execute` 69.7 MB, `social-dl` 65.6 MB).
@@ -1143,12 +1145,19 @@ def read_mode(
     return None
 
 
-def wide_reason(candidate: Candidate, first_release: FirstRelease | None) -> str | None:
+def wide_reason(
+    candidate: Candidate,
+    first_release: FirstRelease | None,
+    known: KnownRoute | None = None,
+) -> str | None:
     """Why Stage 2 may read this version's package wide (decision 0043), or None: it declares
     no install hook and more than `HOOKLESS_STREAM_MAX`, at most `WIDE_STREAM_MAX`, and Stage 1
     routed it as new or by a known route (`WIDE_ROUTES`), or its package was first released at
     most `WIDE_YOUNG_DAYS` before it (`first_release`, the run's packuments; not looked up when
-    the previous release is already older than that)."""
+    the previous release is already older than that), or a known route's condition holds for it
+    (`known`, `KnownRoutes.condition`; asked last). Stage 1 tries the known routes only after
+    every other, so the route it recorded for a package OSV has a record for can be `grown`
+    (`opencode-skills-collection@5.0.14`, decision 0043 addendum)."""
     change = candidate.change
     size = change.new.artifact.unpacked_size if change.new.artifact else None
     if size is None or not HOOKLESS_STREAM_MAX < size <= WIDE_STREAM_MAX or has_hook(change.new):
@@ -1157,8 +1166,18 @@ def wide_reason(candidate: Candidate, first_release: FirstRelease | None) -> str
     route = route_code(triage.reason) if triage is not None else None
     if change.previous is None or route in WIDE_ROUTES:
         return route or "new"
+    age = _wide_young(change, first_release)
+    if age is not None:
+        return f"first release {age / timedelta(days=1):.1f} days before"
+    reason = known(change) if known is not None else None
+    return route_code(reason) if reason is not None else None
+
+
+def _wide_young(change: Change, first_release: FirstRelease | None) -> timedelta | None:
+    """How long before this update its package was first released, if at most
+    `WIDE_YOUNG_DAYS`."""
     published = change.new.publish.published_at
-    before = change.previous.publish.published_at
+    before = change.previous.publish.published_at if change.previous else None
     window = timedelta(days=WIDE_YOUNG_DAYS)
     if first_release is None or published is None:
         return None
@@ -1166,12 +1185,14 @@ def wide_reason(candidate: Candidate, first_release: FirstRelease | None) -> str
         return None
     first = first_release(change.new.ref.name)
     if first is not None and timedelta(0) <= published - first <= window:
-        return f"first release {(published - first) / timedelta(days=1):.1f} days before"
+        return published - first
     return None
 
 
 def wide_packages(
-    candidates: Iterable[Candidate], first_release: FirstRelease | None
+    candidates: Iterable[Candidate],
+    first_release: FirstRelease | None,
+    known: KnownRoute | None = None,
 ) -> dict[str, str]:
     """Package name -> why it is read wide (`wide_reason`, its first such version's), sorted.
     The whole package is: its base and every version of its batch are held to the same limit
@@ -1179,7 +1200,10 @@ def wide_packages(
     found: dict[str, str] = {}
     for candidate in candidates:
         name = candidate.change.new.ref.name
-        if name not in found and (reason := wide_reason(candidate, first_release)) is not None:
+        if (
+            name not in found
+            and (reason := wide_reason(candidate, first_release, known)) is not None
+        ):
             found[name] = reason
     return dict(sorted(found.items()))
 

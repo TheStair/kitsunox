@@ -8,12 +8,16 @@ snapshots reference the blob:
 |---|---|---|
 | `packument` | Stage 0's registry metadata (`snapshot.json`): what replay needs | 3 days |
 | `small-tarball` | a package tarball (`is_tarball`) whose stored blob is <= 1 MiB | 30 days |
-| `tarball` | a larger package tarball | 7 days |
+| `tarball` | a larger package tarball, or any only the large capture fetched | 7 days |
 | `archive` | a repository archive (`is_archive`, Stage 4) | 1 day |
 | `other` | everything else the stages fetched (API responses, refs, dependency metadata) | 7 days |
 
 Small tarballs are 88% of the files but 20% of the bytes (measured 2026-12-17), and they are
 what a late OSV label most often needs to read: npm deletes malicious tarballs within hours.
+The capture of dropped versions of 1 to 16 MiB declared (decision 0024 addendum 2) has a
+snapshot of its own (`LARGE_TARBALLS`): its references are `tarball` whatever the blob's stored
+size, or 30 days of its many small blobs would take ~130 GB more. A blob another snapshot
+references too lives as long as the longer of the two.
 
 `prune` does two things:
 
@@ -82,7 +86,13 @@ from typing import Any, Final, Literal
 from pydantic import Field, model_validator
 
 from kitsunox.core.models import Persisted, Record
-from kitsunox.core.run import RESCORE_ORIGINALS, STAGE_SNAPSHOTS, DataDir, RunManifest
+from kitsunox.core.run import (
+    CAPTURE_LARGE_SNAPSHOT,
+    RESCORE_ORIGINALS,
+    STAGE_SNAPSHOTS,
+    DataDir,
+    RunManifest,
+)
 from kitsunox.stages.ingest import changes_file, iter_changes
 from kitsunox.util import sqlite_cache
 from kitsunox.util.files import atomic_write, sync_file
@@ -120,6 +130,8 @@ DATA_CLASSES: Final[tuple[DataClass, ...]] = (
     "archive",
     "other",
 )
+# The snapshots whose tarballs are the `tarball` class whatever their stored size.
+LARGE_TARBALLS: Final = frozenset({CAPTURE_LARGE_SNAPSHOT})
 # Buckets of the prune report besides the data classes: kept only because a pruned run pinned
 # it or the hold keeps it; freed with no run referencing it within the longest lifetime.
 PINNED: Final = "pinned"
@@ -708,7 +720,7 @@ def _collect_garbage(
     pinned: set[str] = set()
     # Per digest: the latest deadline of its size-independent references, packed with its
     # class (`_pack`); and, for tarballs, the newest run that references it, since a tarball's
-    # class depends on the size of its blob on disk.
+    # class depends on the size of its blob on disk (except in `LARGE_TARBALLS`).
     deadlines: dict[str, int] = {}
     tarballs: dict[str, datetime] = {}
     for run_dir, as_of in runs:
@@ -733,6 +745,8 @@ def _collect_garbage(
                         deadline = as_of
                 elif is_archive(entry.url):
                     data_class = "archive"
+                elif name in LARGE_TARBALLS and is_tarball(entry.url):
+                    data_class = "tarball"
                 elif is_tarball(entry.url):
                     if sha not in tarballs or tarballs[sha] < as_of:
                         tarballs[sha] = as_of

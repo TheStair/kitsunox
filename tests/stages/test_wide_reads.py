@@ -140,6 +140,55 @@ def test_an_old_package_with_no_route_is_not_read_wide() -> None:
     assert wide_reason(old, first_release) is None
 
 
+OPENCODE = 136_882_163  # `opencode-skills-collection@5.0.14`, an OSV record since October
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "unpacked size grew by 588088 bytes",  # what the live run recorded for it
+        "watched package",
+        "unpacked size unknown",
+        "batch sibling",
+        "rules: npm.version.jump",
+        "signal: npm.dependency.known-malware",
+        "intel-incomplete",
+    ],
+)
+@pytest.mark.parametrize(
+    ("known_reason", "code"),
+    [
+        ("labelled package: MAL-2026-18193", "labelled"),
+        ("near a labelled name: @a/x (MAL-2026-1)", "labelled-name"),
+        ("labelled account: eve published y (MAL-2026-1)", "labelled-account"),
+        ("reported package: 5.0.9 in run 20261220T000000Z-npm", "reported"),
+    ],
+)
+def test_a_known_condition_counts_whichever_route_was_recorded_first(
+    reason: str, known_reason: str, code: str
+) -> None:
+    """`opencode-skills-collection@5.0.14` grew, so Stage 1 never tried its known routes."""
+    old = candidate("opencode-skills-collection", OPENCODE, age=timedelta(days=300), reason=reason)
+    assert wide_reason(old, first_release) is None  # without the lookup, as before
+    assert wide_reason(old, first_release, lambda _: known_reason) == code
+    assert wide_reason(old, first_release, lambda _: None) is None
+    assert wide_packages([old], first_release, lambda _: known_reason) == {
+        "opencode-skills-collection": code
+    }
+
+
+def test_known_conditions_are_asked_only_for_what_nothing_else_marks() -> None:
+    def unasked(change: Change) -> str | None:
+        raise AssertionError(change.new.ref)
+
+    young = candidate("termtint", TERMTINT, age=timedelta(days=3))
+    assert wide_reason(young, first_release, unasked) == "first release 3.0 days before"
+    new = candidate("raster-svg", RASTER_SVG, gap=None, reason="new package")
+    assert wide_reason(new, None, unasked) == "new"
+    small = candidate("x", HOOKLESS_STREAM_MAX, age=timedelta(days=300))
+    assert wide_reason(small, None, unasked) is None
+
+
 class Partial:
     """An ecosystem that streams: records what it was asked to read partially."""
 

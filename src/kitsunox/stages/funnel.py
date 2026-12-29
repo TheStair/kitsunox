@@ -182,8 +182,10 @@ AUDIT_RATES: Final[Mapping[tuple[Gate, str], float]] = {
 # 2026-12-24): `install_fingerprint` v9; 12 (review round 3 of the fix loop, 2026-12-24):
 # `install_fingerprint` v10; 13 (step 4 M1, decision 0042): gate 1's `labelled`,
 # `labelled-name`, `labelled-account` and `reported` routes, and (decision 0043) gate 2's
-# `no-files:size-cap` exit only above 137 MiB for the packages Stage 1 marks for the wide read.
-GATES_VERSION: Final = 13
+# `no-files:size-cap` exit only above 137 MiB for the packages Stage 1 marks for the wide read;
+# 14 (decision 0043 addendum): that mark also when a known route's condition holds and another
+# route was recorded.
+GATES_VERSION: Final = 14
 # Audited versions (`entered` = `audit`) enforce mode compares with their repository, at most
 # this many a run, after every funnel version (step-3 brief, W5 and W9).
 MAX_AUDIT_COMPARISONS: Final = 10

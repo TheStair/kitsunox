@@ -98,14 +98,22 @@ class IngestDegradedError(RuntimeError):
 
 # Later stages' fetch records for a run (Stage 1: dependencies' registry records, since step 3
 # W4, decision 0029; Stage 2: tarballs; the capture after it: tarballs of small versions Stage 1
-# dropped, `stages/capture.py`; Stage 4: repository refs and archives, and the registry records
-# of packages Stage 3 found loaded without being declared). Retention keeps their blobs by data
-# class (decision 0023).
+# dropped, `stages/capture.py`, those over 1 MiB declared in a snapshot of their own because
+# they live shorter, `retention.LARGE_TARBALLS`; Stage 4: repository refs and archives, and
+# the registry records of packages Stage 3 found loaded without being declared). Retention
+# keeps their blobs by data class (decision 0023).
 TRIAGE_SNAPSHOT = "triage-snapshot.json"
 STATIC_SNAPSHOT = "static-snapshot.json"
 CAPTURE_SNAPSHOT = "capture-snapshot.json"
+CAPTURE_LARGE_SNAPSHOT = "capture-large-snapshot.json"
 CORRELATE_SNAPSHOT = "correlate-snapshot.json"
-STAGE_SNAPSHOTS = (TRIAGE_SNAPSHOT, STATIC_SNAPSHOT, CAPTURE_SNAPSHOT, CORRELATE_SNAPSHOT)
+STAGE_SNAPSHOTS = (
+    TRIAGE_SNAPSHOT,
+    STATIC_SNAPSHOT,
+    CAPTURE_SNAPSHOT,
+    CAPTURE_LARGE_SNAPSHOT,
+    CORRELATE_SNAPSHOT,
+)
 # A re-score (`collect.rescore_run`) keeps the tick's outputs once in this subdirectory of the
 # run, and records when it re-scored in `RESCORE_INFO`. Defined here, the lowest module the
 # re-score, the ledger and retention all import.

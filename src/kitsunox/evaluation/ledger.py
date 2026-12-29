@@ -57,6 +57,7 @@ from kitsunox.core.models import (
 )
 from kitsunox.core.rules import rules_fingerprint
 from kitsunox.core.run import (
+    CAPTURE_LARGE_SNAPSHOT,
     CAPTURE_SNAPSHOT,
     RESCORE_INFO,
     RESCORE_ORIGINALS,
@@ -589,10 +590,15 @@ def build_ledger(
     ranks = report_ranks(out / REPORT_JSON)
     snapshot = _snapshot_path(run_dir, out, STATIC_SNAPSHOT)
     tarballs = captured_tarballs(snapshot)
-    # The tarballs of small versions Stage 1 dropped, which Stage 2 never read (decision 0024).
-    capture = _snapshot_path(run_dir, out, CAPTURE_SNAPSHOT)
-    for url, found in captured_tarballs(capture).items():
-        tarballs.setdefault(url, found)
+    # The tarballs of versions Stage 1 dropped, which Stage 2 never read (decision 0024): the
+    # small ones, then those of 1 to 16 MiB.
+    captures = {
+        name: _snapshot_path(run_dir, out, name)
+        for name in (CAPTURE_SNAPSHOT, CAPTURE_LARGE_SNAPSHOT)
+    }
+    for path in captures.values():
+        for url, found in captured_tarballs(path).items():
+            tarballs.setdefault(url, found)
     rescored_at = None
     if variant == "rescored":
         rescored_at = str(json.loads((run_dir / RESCORE_INFO).read_bytes()).get("rescored_at"))
@@ -621,7 +627,7 @@ def build_ledger(
         "report.json": sha256_hex(report_bytes),
         "changes": manifest.changes_sha256,
     }
-    for name, path in ((STATIC_SNAPSHOT, snapshot), (CAPTURE_SNAPSHOT, capture)):
+    for name, path in {STATIC_SNAPSHOT: snapshot, **captures}.items():
         if path.exists():
             inputs[name] = sha256_hex(path.read_bytes())
     header = LedgerHeader(

@@ -256,7 +256,7 @@ Then one row per version:
 | `s2`, `s3` | Stages 2 and 3: `unread`, `no-files` (size cap or fetch error), `clear`, `flagged` |
 | `score`, `forwarded`, `rank` | Stage 4's score and decision; the rank in the run's report (empty: not reported) |
 | `rules` | `rule_id@version:severity` of every finding above INFO |
-| `tarball`, `tarball_size`, `base_tarball`, `base_tarball_size` | SHA-256 and size of the tarballs Stage 2 captured; since 2026-12-17 also, for a version Stage 2 didn't read, the tarball captured for a small dropped version (`capture-snapshot.json`, decision 0024) and, since W10, its diff base (the 0024 addendum) |
+| `tarball`, `tarball_size`, `base_tarball`, `base_tarball_size` | SHA-256 and size of the tarballs Stage 2 captured; since 2026-12-17 also, for a version Stage 2 didn't read, the tarball captured for a small dropped version (`capture-snapshot.json`, decision 0024; since 2026-12-29 also one of 1 to 16 MiB, `capture-large-snapshot.json`) and, since W10, its diff base (the 0024 addendum) |
 | `exit`, `exit_code`, `stratum` | Where the funnel stops the version: the first gate that drops it (`g1`, `g2`, `g3`) or `no-files` (gate 2's exit without files), with that gate's code and stratum (`g1`, `no-signal`, `low`). Set even when an audit, a git dependency or the follow-on pass still carries it into Stage 4; empty when it passed every gate |
 | `entered` | How enforce mode would let it into Stage 4: `gates`, `git-dependency`, `follow-on`, `audit`; empty: it would not |
 | `batch_sibling` | Read only as a sibling in a forwarded package's batch (`s1_forwarded` is then false: Stage 1 didn't route it) |

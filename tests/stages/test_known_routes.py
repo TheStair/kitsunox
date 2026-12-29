@@ -234,6 +234,17 @@ def test_a_store_that_fails_routes_nothing_and_is_counted() -> None:
     assert routes.stats()["account_errors"] == {"OperationalError": 1}
 
 
+def test_a_condition_is_the_routes_reason_without_counting_a_route() -> None:
+    """What the wide read asks for a version another route took (decision 0043 addendum)."""
+    routes = known()
+    change = update("insta-wrapper")
+    reason = routes.condition(change)
+    assert reason is not None and reason.startswith("labelled package: ")
+    assert routes.condition(update("quiet-lib", publisher=None)) is None
+    assert sum(routes.routed.values()) == 0
+    assert routes(change) == reason and routes.routed["labelled"] == 1
+
+
 def test_the_link_store_answers_an_accounts_packages_by_publish_time(tmp_path: Path) -> None:
     path = tmp_path / "links.sqlite"
     with LinkStore(path) as store:

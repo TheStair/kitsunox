@@ -150,3 +150,31 @@ still read it.
   writable by the service, and the `PermissionError` stopped every prune before garbage
   collection. The re-score now makes that directory group-writable itself (decision 0027).
 - No rule or score changes: pipeline fingerprints are unchanged.
+
+## Addendum (2026-12-29): the large capture's lifetime
+
+The capture of dropped versions now reaches 16 MiB declared
+([0024 addendum 2](0024-capture-dropped-tarballs.md#addendum-2-2026-12-29-versions-of-1-to-16-mib-within-limits)).
+Most of those tarballs (1 to 4 MiB declared) are stored in under 1 MiB, so the `small-tarball`
+class would keep them 30 days: about 211 GB at steady state for the versions alone, against
+about 80 GB at the live timer's 4 days.
+
+**Decision.** They are recorded in their own snapshot, `capture-large-snapshot.json`, and a
+tarball reference from it (`retention.LARGE_TARBALLS`) is of class `tarball` **whatever the
+blob's stored size**: `--keep-tarball-days`, 7 by default and 4 on the VM. Everything else is
+as before:
+
+- the 0-1 MiB band and what Stage 2 reads are classed by stored size;
+- a blob that another snapshot references too lives as long as the longer of the two, so the
+  new band never shortens a lifetime;
+- pins (a package with an OSV record) and the label hold keep a blob past any class.
+
+**Options considered.** A lifetime field on `SnapshotEntry`: every reader forbids unknown
+fields, so one new entry would make the snapshot unreadable to older code. The band's URLs in
+`capture.json`: a second file that must agree with the snapshot, read for every run of 30
+days. The declared size in retention: not in the snapshots.
+
+**Disk.** About 24 GB a day (0024 addendum 2). A blob lives 4 days, about 0.2 more when it is a
+later version's base, and up to a day more until the daily prune: **about 100 to 120 GB** at
+steady state on the VM (estimated), about 170 to 190 GB at the default 7 days. The disk had
+395 GB free on 2026-12-29. The band stops capturing below 100 GiB free.
