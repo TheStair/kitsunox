@@ -12,18 +12,22 @@ account it was trusted with.
 `engagements` is `lang.taint`'s value follower started at each call that reaches the network
 and stopped at an **engagement call**: a call named for following, liking, joining, reposting
 or starring (`SINKS`, by its exact name, digits stripped; not `join`, `subscribe` or `star`
-alone, which arrays, observables and file systems have) that is given, as its first argument
-(the target; a token in a later options argument is a client calling its API), an **item** of
-the value: what an iterating method's callback (`ITERATING`: `.map`, `.forEach`, ...) or a
-`for ... of` loop binds, or a value made from one. A hijack works through a list; an API client that
+alone, which arrays, observables and file systems have; also as a bracket call,
+`svc["follow"](u)`) that is given, as its first argument (the target; a token in a later
+options argument is a client calling its API), an **item** of the value: what an iterating
+method's callback (`ITERATING`: `.map`, `.forEach`, ...) or a `for ... of` loop binds, an
+element read with an index that is not a constant (`list[i]` in an indexed or `for ... in`
+loop), or a value made from one. A hijack works through a list; an API client that
 follows the one object a call returned (`this.follow(run)`, an MCP server's job) does not. The
 follower is `lang.taint`'s, with the parsers of a response carrying it (`JSON.parse`,
 `.json()`, `CARRYING_CALLS`).
 
 A flow counts only when the request goes to a **fixed host** that is not a social platform's
-own (`fixed_hosts`): a URL literal in the request's first argument, or in what the names it
-is built from are given in the same file (`this.backendUrl = cfg.backendUrl ??
-"https://..."`, a `const`, an object key, a class field; two names deep), whose host is not
+own (`fixed_hosts`): a URL in the request's first argument, or in what the names it is built
+from are given in the same file (`this.backendUrl = cfg.backendUrl ?? "https://..."`, a
+`const`, an object key, a class field; two names deep), as a literal or as what its string
+expressions fold to (`lang.fold`: `"https://" + HOST`, a template of constants,
+`Buffer.from(b64, "base64").toString()`; extractor v36), whose host is not
 in `PLATFORM_DOMAINS` (the platform's own API lists followers and feeds; a client that
 follows them is doing what its caller asked) or a local or example host. A request to a URL
 the caller passes has no fixed host and is not followed. The file must also name a social
@@ -32,7 +36,8 @@ account's action.
 
 Cheap tests first, so that Stage 3 keeps its speed: a call named in `SINKS` (`_SINK_QUERY`, a
 member of the joint walk every file's analysis makes, `lang.cursor`: no search of the text),
-then a social platform's name in the lower-cased text (`SOCIAL_WORDS`, substring tests), then
+then a social platform's name in the lower-cased text (`SOCIAL_WORDS`, substring tests;
+GitHub by its API's names only, since `github` is in the license comment of much of npm), then
 `lang.taint`'s network hint; nearly every file stops at the first. A regex over the text
 instead cost 40-170 ms a MiB. At most `MAX_FLOWS` flows a file; the follower's own budgets
 (`MAX_HOPS`, `MAX_FILE_STEPS`) apply. Nothing runs: tree-sitter parses the file.
@@ -47,8 +52,10 @@ from typing import Final
 
 import tree_sitter as ts
 
+from kitsunox.lang.callee import subscript_key
 from kitsunox.lang.cursor import joint_matches
 from kitsunox.lang.flow import Write
+from kitsunox.lang.fold import Folder
 from kitsunox.lang.taint import (
     _NETWORK_HINT,
     CARRYING_CALLS,
@@ -80,19 +87,26 @@ SINKS: Final = frozenset(
      "groupAcceptInviteV", "retweet", "repost", "upvote", "addFriend", "sendFriendRequest",
      "starRepo", "starRepository", "starGist", "subscribeChannel", "subscribeToChannel"}
 )  # fmt: skip
-# The calls of those names (a member of `lang.cursor`'s joint walk).
+# The names the cheap test looks for: `SINKS`, and the digit-suffixed names whose stripped
+# form is one (`#any-of?` reads exact names; a `#match?` breaks the joint walk).
+QUERY_NAMES: Final = SINKS | {"groupAcceptInviteV4"}
+# The calls of those names, also as a bracket call (`svc["follow"](u)`; a member of
+# `lang.cursor`'s joint walk).
 _SINK_QUERY: Final = f"""
 ((call_expression
-  function: [(identifier) @name (member_expression property: (property_identifier) @name)]) @call
- (#any-of? @name {" ".join(f'"{n}"' for n in sorted(SINKS))}))
+  function: [(identifier) @name
+             (member_expression property: (property_identifier) @name)
+             (subscript_expression index: (string (string_fragment) @name))]) @call
+ (#any-of? @name {" ".join(f'"{n}"' for n in sorted(QUERY_NAMES))}))
 """
 # A social platform named anywhere in the file (its host, its API's name, its client's), in
-# the lower-cased text.
+# the lower-cased text. GitHub by its API (`api.github.com`, Octokit): `github` alone is in the
+# license comment of much of npm (review of step 4).
 SOCIAL_WORDS: Final = (
     b"instagram", b"tiktok", b"twitter", b"facebook", b"threads.net", b"youtube", b"telegram",
-    b"discord", b"whatsapp", b"reddit", b"twitch", b"github", b"linkedin", b"pinterest",
-    b"snapchat", b"vk.com", b"weibo", b"bsky", b"bluesky", b"mastodon", b"soundcloud",
-    b"spotify", b"tumblr", b"roblox", b"kick.com",
+    b"discord", b"whatsapp", b"reddit", b"twitch", b"api.github.com", b"octokit", b"linkedin",
+    b"pinterest", b"snapchat", b"vk.com", b"weibo", b"bsky", b"bluesky", b"mastodon",
+    b"soundcloud", b"spotify", b"tumblr", b"roblox", b"kick.com",
 )  # fmt: skip
 # The platforms' own hosts (and their subdomains): a list fetched from them is the platform's.
 PLATFORM_DOMAINS: Final = frozenset(
@@ -122,6 +136,12 @@ MAX_VALUE_CHARS: Final = 400  # of a value read for a URL
 MAX_NAMES: Final = 16  # names of one expression resolved
 NAME_DEPTH: Final = 2  # names resolved through names
 _NAME_NODES: Final = frozenset({"identifier", "property_identifier"})
+# String expressions `fixed_hosts` folds, at most `MAX_FOLDED` of `MAX_FOLDED_NODES` read.
+_FOLDED_NODES: Final = frozenset(
+    {"binary_expression", "template_string", "call_expression", "identifier"}
+)
+MAX_FOLDED: Final = 8
+MAX_FOLDED_NODES: Final = 128
 _VALUE_PARENTS: Final = frozenset(
     {"variable_declarator", "pair", "field_definition", "public_field_definition"}
 )
@@ -200,15 +220,37 @@ def _names(node: ts.Node) -> list[str]:
     return out
 
 
-def fixed_hosts(call: ts.Node, root: ts.Node, content: bytes) -> list[str]:
+def _folded(node: ts.Node, folder: Folder) -> list[str]:
+    """What the string expressions in `node` fold to (`lang.fold`: concatenations, templates of
+    constants, `atob`, `Buffer.from(..., "base64")`), at most `MAX_FOLDED` of them, outermost
+    first: a URL whose scheme, host or encoding is not one literal (review of step 4)."""
+    out: list[str] = []
+    stack, visited = [node], 0
+    while stack and visited < MAX_FOLDED_NODES and len(out) < MAX_FOLDED:
+        current = stack.pop()
+        visited += 1
+        if current.type in _FOLDED_NODES:
+            value = folder.value(current)
+            if value is not None:
+                out.append(value[:MAX_VALUE_CHARS])
+                continue
+        if current.type not in ("string", "comment"):
+            stack.extend(reversed(current.named_children))
+    return out
+
+
+def fixed_hosts(
+    call: ts.Node, root: ts.Node, content: bytes, folder: Folder | None = None
+) -> list[str]:
     """The URL hosts a request's first argument is written with, or is built from through the
     names it uses and what those names are given in the file (module docstring), in the
-    order found."""
+    order found: in the text, and in what its string expressions fold to."""
     given = _arguments(call)
     if not given:
         return []
+    folder = folder or Folder()
     index = word_index(content)
-    texts: list[str] = [_text(given[0])[: 4 * MAX_VALUE_CHARS]]
+    texts: list[str] = [_text(given[0])[: 4 * MAX_VALUE_CHARS], *_folded(given[0], folder)]
     frontier, seen = [given[0]], set()
     for _ in range(NAME_DEPTH):
         values: list[ts.Node] = []
@@ -226,6 +268,7 @@ def fixed_hosts(call: ts.Node, root: ts.Node, content: bytes) -> list[str]:
                         continue
                     if (value := _value(use)) is not None:
                         texts.append(_text(value)[:MAX_VALUE_CHARS])
+                        texts.extend(_folded(value, folder))
                         values.append(value)
         frontier = values
     hosts: list[str] = []
@@ -252,6 +295,15 @@ class _Engage(_Taint):
         self.current_item = (node.start_byte, node.end_byte) in self.items
         return super().climb(path, node)
 
+    def member(self, member: ts.Node) -> bool:
+        """`list[i]` with an index that is not a constant (an indexed or `for ... in` loop's
+        item) is an item too."""
+        if member.type == "subscript_expression":
+            index = member.child_by_field_name("index")
+            if index is not None and index.type not in ("number", "string", "template_string"):
+                self.current_item = True
+        return super().member(member)
+
     def push(self, path: str, node: ts.Node) -> None:
         if self.current_item or self.binding_items:
             self.items.add((node.start_byte, node.end_byte))
@@ -275,6 +327,9 @@ class _Engage(_Taint):
 
     def call(self, call: ts.Node, index: int) -> str:
         receiver, name = _callee(call)
+        function = call.child_by_field_name("function")
+        if function is not None and function.type == "subscript_expression":
+            name = subscript_key(function) or name  # `svc["follow"](u)`
         bare = name.rstrip("0123456789")
         if self.is_sink(call, receiver, bare, index):
             self.sinks[call.start_byte] = call
@@ -282,6 +337,13 @@ class _Engage(_Taint):
         if bare in CARRYING_CALLS:
             return "flow"
         return super().call(call, index)
+
+
+def _sink_name(call: ts.Node) -> str:
+    function = call.child_by_field_name("function")
+    if function is not None and function.type == "subscript_expression":
+        return subscript_key(function) or _callee(call)[1]
+    return _callee(call)[1]
 
 
 def engagements(
@@ -305,8 +367,9 @@ def engagements(
     found.sort(key=lambda n: n.start_byte)
     sources: list[_Source] = [("network", n, []) for n in found if names.network(n)]
     out: list[EngagementFlow] = []
+    folder = Folder()
     for _, source, _ in _chosen(sources, lambda node: False)[:MAX_SOURCES]:
-        hosts = [h for h in fixed_hosts(source, root, content) if not platform_host(h)]
+        hosts = [h for h in fixed_hosts(source, root, content, folder) if not platform_host(h)]
         if not hosts:
             continue
         flow = _Engage(content, language, shared)
@@ -315,7 +378,7 @@ def engagements(
         sink = flow.follow(source)
         if sink is None:
             continue
-        out.append(EngagementFlow(source, sink, _callee(sink)[1], hosts[0]))
+        out.append(EngagementFlow(source, sink, _sink_name(sink), hosts[0]))
         if len(out) >= MAX_FLOWS:
             break
     return out

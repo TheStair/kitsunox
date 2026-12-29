@@ -15,9 +15,13 @@ Only the strong forms count (`lang.agent_config.agent_directed`): an order to th
 fake system turn, "the assistant/agent MUST run ...") next to an action no documentation asks
 of an agent (a flag, secret or credential file, the environment, a shell tool named for the
 call, a download piped into a shell). An AGENTS-style README that asks agents to "run `npm
-test`" is not one. Read: the readme files at the package's root (`README*`), and the manifest's
+test`" is not one. Read: the readme files at the package's root (`README*`), the agent instruction
+files there (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`,
+`.clinerules`, `.github/copilot-instructions.md`; v2, review of step 4), and the manifest's
 `description`, `readme` and `keywords` (registry metadata and the tarball's `package.json`).
-MEDIUM, weight 3, as `agent.hostile-instructions`.
+MEDIUM, weight 3, as `agent.hostile-instructions`. v2 also leaves an order out as an example
+only when it is quoted in text about prompt injection, not when any word about attacks is near
+(`lang.agent_config.agent_directed`).
 """
 
 from __future__ import annotations
@@ -34,6 +38,14 @@ from kitsunox.util import jsonsafe
 MAX_SHOWN: Final = 3
 MAX_README_BYTES: Final = 512 * 1024
 README: Final = re.compile(r"readme(?:\.[a-z]{1,8})?", re.IGNORECASE)
+# The instruction files a coding agent reads first, at the package's root (review of step 4: a
+# hookless package's copy of them was read by no rule; `agent.hostile-instructions` reads only
+# those install code copies into an agent's configuration).
+AGENT_FILES: Final = re.compile(
+    r"(?:agents|claude|gemini|copilot-instructions)\.md|\.(?:cursor|windsurf|cline)rules"
+    r"|\.github/copilot-instructions\.md",
+    re.IGNORECASE,
+)
 FIELDS: Final = ("description", "readme", "keywords")
 # Cheap test before the matcher: the words every order to an agent has one of.
 _GATE: Final = re.compile(
@@ -66,6 +78,7 @@ class AgentDirectedText(BaseRule):
     (module docstring)."""
 
     id = "agent.package-instructions"
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "README or manifest tells an AI agent to run commands or read secrets"
@@ -75,7 +88,7 @@ class AgentDirectedText(BaseRule):
     ) -> Sequence[Finding]:
         texts: dict[str, bytes] = {}
         for path in sorted(files):
-            if "/" not in path and README.fullmatch(path):
+            if ("/" not in path and README.fullmatch(path)) or AGENT_FILES.fullmatch(path):
                 texts[path] = bytes(files[path][:MAX_README_BYTES])
         for source, manifest in (("package.json", _packed(files)), ("registry", snapshot.manifest)):
             for field in FIELDS:

@@ -248,16 +248,43 @@ def test_inline_hook_code_is_compared_as_the_hooks_run_it() -> None:
     assert (check(inline), check(moved), check(other)) == (1, 1, 0)
 
 
-def test_install_items_are_carried_only_in_a_package_at_most_two_days_old() -> None:
+def test_install_items_are_carried_from_a_release_of_a_package_at_most_two_days_old() -> None:
+    """Review of step 4: the bound ran to the follow-on, so an author whose reported 1.0.0 was
+    young waited 49 hours and republished the same postinstall. It runs to the reported release
+    now (the follow-on is within `FOLLOW_ON_WINDOW` of it)."""
     trees = {"1.0.2": tree(), "1.0.3": tree()}
-    entry = reported(CHANGED_SH)
+    entry = reported(CHANGED_SH)  # 1 hour after the first release
     inside = npm_lookup(trees)(entry, release("1.0.3", 47, manifest=HOOK))
-    past = npm_lookup(trees)(entry, release("1.0.3", 49, manifest=HOOK))
+    waited = npm_lookup(trees)(entry, release("1.0.3", 49, manifest=HOOK))
     unknown = npm_lookup(trees, first=None)(entry, release("1.0.3", 1, manifest=HOOK))
     assert inside is not None and len(inside.carried) == 1
-    assert past is not None and past.carried == ()
+    assert waited is not None and len(waited.carried) == 1
     assert unknown is not None and unknown.carried == ()
+    old = reported(CHANGED_SH, hours=48)  # reported 49 hours after the first release
+    past = npm_lookup({"1.0.2": tree(), "1.0.3": tree()})(old, release("1.0.3", 49, manifest=HOOK))
+    assert past is not None and past.carried == ()
     assert timedelta(days=2) == FOLLOW_ON_YOUNG
+
+
+def test_youth_is_inherited_along_a_chain_of_carried_install_code() -> None:
+    """Waiting 49 hours before each release kept nothing out: a follow-on that carried install
+    code as young carries it on (`ReportedRelease.young`)."""
+    lookup = npm_lookup({v: tree() for v in ("1.0.2", "1.0.3", "1.0.4")})
+    entry = reported(CHANGED_SH)
+    second = release("1.0.3", 49, manifest=HOOK)
+    follow = lookup(entry, second)
+    assert follow is not None and len(follow.carried) == 1
+    carried = second.model_copy(
+        update={
+            "findings": (finding("correlate.follow-on", "scripts/install_editor_support.sh"),),
+            "history": (StageDecision(stage=STAGE_ID, forwarded=True, reason="score 3"),),
+        }
+    )
+    again = reported_release(carried, follow)
+    assert again is not None and again.young
+    third = lookup(again, release("1.0.4", 98, manifest=HOOK))
+    assert third is not None and len(third.carried) == 1
+    assert not entry.young  # its own finding: young by its date, not inherited
 
 
 def test_the_young_bound_leaves_other_evidence_alone() -> None:

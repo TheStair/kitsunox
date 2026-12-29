@@ -3,6 +3,7 @@
 headers are a few dozen bytes; nothing could run them."""
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
@@ -27,6 +28,13 @@ ELF = (
     + (64).to_bytes(8, "little") + bytes(14) + (56).to_bytes(2, "little")
     + (1).to_bytes(2, "little") + bytes(6) + (1).to_bytes(4, "little") + bytes(52)
 )  # fmt: skip
+MACHO = (
+    b"\xcf\xfa\xed\xfe"
+    + (0x01000007).to_bytes(4, "little")
+    + bytes(4)
+    + (2).to_bytes(4, "little")
+    + bytes(64)
+)
 VER = b"ver=7\nfile=taffy_v7.exe\nsha256=1b66\nblob=4a5a19500a05045002040e546b5f5a5e\n"
 
 
@@ -48,7 +56,7 @@ def tree(**extra: bytes) -> dict[str, bytes]:
     return files
 
 
-def fires(snapshot: VersionSnapshot, files: dict[str, bytes]) -> bool:
+def fires(snapshot: VersionSnapshot, files: Mapping[str, bytes]) -> bool:
     return bool(RULE.evaluate_artifact(snapshot, files))
 
 
@@ -81,27 +89,72 @@ def test_libraries_and_docs_beside_the_program() -> None:
     assert fires(snap(), tree(linux__runner=ELF))
 
 
-def test_only_libraries_is_no_drop() -> None:
-    files = tree()
-    del files["taffy_v7.exe"]
-    files["taffy_v7.dll"] = DLL
-    assert drop_programs([(p, len(c), c, True) for p, c in files.items()]) == []
+def test_libraries_beside_a_program_are_not_shown() -> None:
+    files = tree(helper_dot_dll=DLL)
+    assert [path for path, _, _ in drop_programs(files)] == ["taffy_v7.exe"]
 
 
 @pytest.mark.parametrize(
     "extra",
     [
-        {"index_dot_js": b"module.exports = 1"},
-        {"main_dot_mjs": b"export {}"},
-        {"run_dot_sh": b"echo"},
-        {"install_dot_ps1": b"Start-Process"},
+        {"index_dot_js": b"require('child_process').spawn(__dirname + '/taffy_v7.exe')"},
+        {"main_dot_mjs": b"export const program = 'taffy_v7';"},
+        {"run_dot_sh": b'./taffy_v7.exe "$@"'},
+        {"install_dot_ps1": b"Start-Process taffy_v7.exe"},
         {"start": b"#!/bin/sh\n./taffy_v7.exe\n"},
         {"go_dot_txt": b"@echo off\r\ntaffy_v7.exe\r\n"},
+    ],
+)
+def test_not_with_code_or_a_script_that_names_the_program(extra: dict[str, bytes]) -> None:
+    assert not fires(snap(), tree(**extra))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"index_dot_js": b"module.exports = {};\n"},
+        {"main_dot_mjs": b"export {}"},
+        {"run_dot_sh": b"echo"},
         {"addon_dot_node": b"x"},
     ],
 )
-def test_not_with_code_or_a_script(extra: dict[str, bytes]) -> None:
-    assert not fires(snap(), tree(**extra))
+def test_code_that_never_names_the_program_runs_nothing(extra: dict[str, bytes]) -> None:
+    """Review of step 4: one empty `index.js` exempted the drop; a stub must name what it runs."""
+    assert fires(snap(), tree(**extra))
+
+
+def test_a_name_built_with_the_platform_counts() -> None:
+    """`@x-otto/sandbox`: `bin/otto-sandbox-exec-darwin-arm64`, named `otto-sandbox-exec` and
+    the platform joined on."""
+    files = tree(index_dot_js=b'const name = "otto-sandbox-exec";')
+    files["bin/otto-sandbox-exec-darwin-arm64"] = files.pop("taffy_v7.exe")
+    assert not fires(snap(), files)
+
+
+def test_a_bundled_dependencys_program_beside_its_own_code() -> None:
+    """`appello-harness`: `node_modules/node-pty/prebuilds/win32-x64/winpty-agent.exe`."""
+    files = tree()
+    files["node_modules/node-pty/lib/index.js"] = b"module.exports = load();"
+    files["node_modules/node-pty/prebuilds/win32-x64/winpty-agent.exe"] = files.pop("taffy_v7.exe")
+    assert not fires(snap(), files)
+    files = tree()
+    files["node_modules/other/index.js"] = b"module.exports = 1;"
+    files["node_modules/node-pty/winpty-agent.exe"] = files.pop("taffy_v7.exe")
+    assert fires(snap(), files)  # another package's code
+
+
+def test_code_omitted_from_a_partial_read_is_believed() -> None:
+    files = tree()
+    partial = ArtifactTree(
+        files=files,
+        omitted=(
+            OmittedFile(
+                path="dist/index.js", size=60_000_000, sha256="0" * 64, mode=0o644,
+                reason="budget", head=b"(()=>{",
+            ),
+        ),
+    )  # fmt: skip
+    assert not fires(snap(), partial)
 
 
 def test_opaque_data_beside_the_program() -> None:
@@ -111,22 +164,46 @@ def test_opaque_data_beside_the_program() -> None:
 
 
 @pytest.mark.parametrize(
+    ("name", "version", "manifest"),
+    [
+        ("@scope/tool-win32-x64", "1.0.8", {"os": ["win32"]}),
+        ("@scope/tool", "1.0.8-win32-x64", {"cpu": ["x64"]}),
+        ("kx", "1.0.8", {"bin": {"taffy": "taffy_v7.exe"}}),
+        ("kx", "1.0.8", {"bin": "./taffy_v7.exe"}),
+        ("kx", "1.0.8", {"directories": {"bin": "."}}),
+        ("kx", "1.0.8", {"scripts": {"postinstall": "taffy_v7.exe"}}),
+    ],
+)
+def test_not_when_the_manifest_runs_it_or_names_a_platform(
+    name: str, version: str, manifest: dict[str, Any]
+) -> None:
+    snapshot = snap(name=name, **manifest)
+    snapshot = snapshot.model_copy(
+        update={"ref": snapshot.ref.model_copy(update={"version": version})}
+    )
+    assert not fires(snapshot, tree())
+
+
+@pytest.mark.parametrize(
     "manifest",
     [
         {"os": ["win32"]},
         {"cpu": ["x64"]},
-        {"bin": {"taffy": "taffy_v7.exe"}},
-        {"directories": {"bin": "."}},
-        {"scripts": {"postinstall": "taffy_v7.exe"}},
+        {"bin": {"x": "ver.txt"}},
+        {"bin": {"x": "missing.js"}},
+        {"directories": {"bin": "tools"}},
     ],
 )
-def test_not_when_the_manifest_runs_it_or_names_a_platform(manifest: dict[str, Any]) -> None:
-    assert not fires(snap(**manifest), tree())
+def test_review_free_manifest_exemptions_no_longer_hold(manifest: dict[str, Any]) -> None:
+    """Review of step 4: `os`/`cpu` on a package whose name and version name no platform (every
+    platform package of the replay copy names one), or a `bin` that points at no shipped program
+    or code, cost the attacker nothing."""
+    assert fires(snap(**manifest), tree())
 
 
 def test_the_tarballs_own_manifest_counts_too() -> None:
     files = tree()
-    files["package.json"] = json.dumps({"name": "x", "os": ["win32"]}).encode()
+    files["package.json"] = json.dumps({"name": "x", "bin": "taffy_v7.exe"}).encode()
     assert not fires(snap(), files)
 
 
@@ -136,10 +213,11 @@ def test_a_platform_name_alone_is_not_believed() -> None:
 
 
 def test_not_a_bundle_of_programs_for_several_platforms() -> None:
-    """`concos-mcp-shim@1.0.0`: a parent's programs for six platforms, by directory."""
+    """`concos-mcp-shim@1.0.0`: one program built for six platforms, by directory."""
     files = tree()
     del files["taffy_v7.exe"]
-    files["bin/darwin-arm64/shim"] = ELF
+    files["bin/darwin-arm64/shim"] = MACHO
+    files["bin/linux-x64/shim"] = ELF
     files["bin/win32-x64/shim.exe"] = EXE
     assert not fires(snap(), files)
 
@@ -151,6 +229,32 @@ def test_one_platform_directory_or_an_unnamed_program_is_no_bundle() -> None:
     del files["taffy_v7.exe"]
     files["bin/win32-x64/other.exe"] = EXE
     assert fires(snap(), files)  # two programs, one platform
+
+
+def test_a_bundle_is_one_program_each_built_for_its_platform() -> None:
+    """Review of step 4: the exe under `win32-x64/` plus any ELF under `linux-x64/` exempted.
+    A bundle's programs share one name and each is the format its platform runs."""
+    files = tree()
+    files["win32-x64/taffy.exe"] = files.pop("taffy_v7.exe")
+    files["linux-x64/runner"] = ELF
+    assert fires(snap(), files)  # two different programs
+    files = tree()
+    del files["taffy_v7.exe"]
+    files["linux-x64/taffy.exe"] = EXE  # a Windows program under a Linux directory
+    files["darwin-arm64/taffy"] = MACHO
+    assert fires(snap(), files)
+
+
+def test_libraries_alone_are_a_drop_unless_unity_packages() -> None:
+    """Review of step 4: the channel's second stage is a DLL (`taffy_dll_<hex>.tfp`); shipped
+    plain, it was an allowed library. Unity packages (`com.hydrocraft.*`) ship DLLs beside
+    their `.meta` files."""
+    files = tree()
+    del files["taffy_v7.exe"]
+    files["taffy_v7.dll"] = DLL
+    assert fires(snap(), files)
+    files["taffy_v7.dll.meta"] = b"fileFormatVersion: 2\nguid: 0f\n"
+    assert not fires(snap(), files)
 
 
 def test_a_description_is_not_believed() -> None:
@@ -171,3 +275,11 @@ def test_a_partial_reads_kept_head() -> None:
     )  # fmt: skip
     (finding,) = RULE.evaluate_artifact(snap(), partial)
     assert finding.evidence[0].snippet == "[pe program, 6655681 bytes]"
+
+
+def test_a_library_beside_code_is_loaded_by_it() -> None:
+    """`node-red-node-sqlite`: `ext/half.dylib`, loaded by code that never spells its name."""
+    files = tree(index_dot_js=b"db.loadExtension(path.join(__dirname, 'ext', ext));")
+    del files["taffy_v7.exe"]
+    files["ext/half.dylib"] = DLL
+    assert not fires(snap(), files)

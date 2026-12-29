@@ -19,10 +19,14 @@ of them has a line of code worth a rule, so every rule but these scored them 0.
   body (or, in a manifest field, a `src`), a tag with an event handler attribute
   (`onerror=`; not a JSX `onClick={...}`, nor a fallback that only sets `this.`), an `<iframe
   srcdoc>`, or a `javascript:` link (`href=`, `src=`, a Markdown `](javascript:...)`; not an
-  inert `javascript:void(0)`). A Markdown or RST readme's code (fenced
-  blocks, indented blocks of four spaces, inline code spans) is left out: documentation shows
-  such markup there. Both the registry's metadata (what the website
-  renders) and the tarball's `package.json` (the `readme` field only lives there) are read.
+  inert `javascript:void(0)`). A Markdown or RST readme's code (fenced blocks, indented
+  blocks of four spaces, inline code spans) is left out: documentation shows such markup
+  there. v2 (review of step 4): an indented line is code only where CommonMark starts a code
+  block (after a blank line, a heading or more code; in a list item four columns past its
+  content), so markup indented under `- usage` is read; a quoted `>` or `<` in an attribute
+  no longer ends the tag; every pattern is linear on crafted text. Both the registry's
+  metadata (what the website renders) and the tarball's `package.json` (the `readme` field
+  only lives there) are read.
 - `npm.artifact.path-traversal` (HIGH, weight 5): a tar member whose path, PAX headers
   applied, is absolute or climbs out with `..` (`util.archive.extract_tar_gz` skips such a
   member as an `unsafe path`; this rule reports it). An extractor that honours the path writes
@@ -33,6 +37,7 @@ Both read every version Stage 2 reads (artifact rules), whatever changed.
 
 from __future__ import annotations
 
+import bisect
 import html
 import re
 from collections.abc import Iterator, Mapping, Sequence
@@ -54,16 +59,20 @@ _SCRIPT_SCHEME: Final = re.compile(r"(?:javascript|vbscript|data:text/html)", re
 _URL_NOISE: Final = re.compile(r"[\x00-\x20]+")
 # A `javascript:` URL that does nothing: a placeholder link, not script.
 _INERT: Final = re.compile(r"javascript:(?:void\(0\)|void0)?;?", re.IGNORECASE)
+# The inside of a tag: quoted attribute values may hold `<` and `>`; anything else stops at
+# the next `<` or `>`. Every repeat is possessive or bounded by the next `<`, so a crafted text
+# of many unclosed tags is read in linear time (review of step 4: `[^>]*` was quadratic).
+_IN_TAG: Final = r"(?>[^<>\"']|\"[^\"]*+\"|'[^']*+'|[\"'])"
 # Markup that runs script once rendered as HTML.
 _MARKUP: Final = re.compile(
     # a script element with a body: "load <script> tags" names one, runs nothing
-    r"<script\b[^>]*>(?=[^<]*[^\s<])[^<]*</script\s*>"
+    rf"<script\b{_IN_TAG}*+>(?=\s*+[^\s<])[^<]*+</script\s*>"
     # a tag with an event handler attribute; `onClick={...}` is JSX, not HTML, and a handler
     # that only changes its own element is a fallback (`onerror="this.style.display='none'"`,
     # `vaporcss`)
-    r"|<[a-z][\w-]*\b[^<>]*?[\s/\"']on[a-z]{3,}\s*=\s*(?!\{)"
+    rf"|<[a-z][\w-]*+{_IN_TAG}*?[\s/\"']on[a-z]{{3,}}+\s*+=\s*+(?!\{{)"
     r"(?!\"\s*(?:this\.[^\";]*(?:;\s*|(?=\")))+\")(?!'\s*(?:this\.[^';]*(?:;\s*|(?=')))+')"
-    r"|<iframe\b[^>]*\bsrcdoc\s*="
+    rf"|<iframe\b{_IN_TAG}*?\bsrcdoc\s*="
     # a link or source that is script, not an inert one (`javascript:void(0)`, `crossbit`)
     r"|\b(?:href|src|action|formaction|xlink:href)\s*=\s*[\"']?\s*(?:javascript|vbscript):"
     r"(?!\s*(?:void\s*\(\s*0\s*\)|void\s+0)?\s*;?\s*[\"'\s>])"
@@ -73,13 +82,21 @@ _MARKUP: Final = re.compile(
 # A script element with a source counts in a manifest field, not in a readme file: a README
 # that embeds a project's widget (`<script src="widget.js">`, `@aitherium/awsh`) is a page of
 # its own that the registry strips, not a probe.
-_SCRIPT_SOURCE: Final = re.compile(r"<script\b[^>]*\bsrc\s*=", re.IGNORECASE)
-_MARKUP_GATE: Final = re.compile(r"<script|<iframe|<[a-z][^<>]*\son[a-z]|script:", re.IGNORECASE)
+_SCRIPT_SOURCE: Final = re.compile(rf"<script\b{_IN_TAG}*?\bsrc\s*=", re.IGNORECASE)
+# A cheap test before `_MARKUP`: an event handler may follow a quoted `>` (`alt=">"`).
+_MARKUP_GATE: Final = re.compile(
+    r"<script|<iframe|[\s/\"']on[a-z]{3,}+\s*+=|script:", re.IGNORECASE
+)
 # Code in a Markdown or RST readme: fenced blocks, indented blocks (four spaces or a tab) and
-# inline code spans. Documentation shows markup there; npmjs.com escapes it.
-_FENCED: Final = re.compile(r"^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]*\1[ \t]*$|\Z)", re.M | re.S)
-_INDENTED: Final = re.compile(r"^(?: {4}|\t)[^\n]*$", re.MULTILINE)
-_INLINE: Final = re.compile(r"(`+)[^`\n].*?\1")
+# inline code spans. Documentation shows markup there; npmjs.com escapes it. Repeats are
+# possessive: a long backtick run with no newline was quadratic (review of step 4).
+_FENCED: Final = re.compile(
+    r"^[ \t]*+(`{3,}+|~{3,}+)[^\n]*+\n.*?(?:^[ \t]*+\1[ \t]*+$|\Z)", re.M | re.S
+)
+_TICKS: Final = re.compile(r"`+")
+# A list item (CommonMark): its indent, a bullet or `1.`/`1)`, then its content.
+_ITEM: Final = re.compile(r"( *+)([-*+]|\d{1,9}[.)])(?:([ \t]+)(?=\S)|[ \t]*$)")
+_HEADING: Final = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 # The readme files at the package's root that a registry page renders (`README.md`,
 # `README.html`, `readme.rst`, `README`).
 README: Final = re.compile(r"readme(?:\.(?:md|markdown|mdown|mkd|html?|rst|txt))?", re.IGNORECASE)
@@ -94,13 +111,65 @@ def script_url(value: str) -> bool:
 
 
 def without_code(text: str) -> str:
-    """`text` with a readme's code blanked (`_FENCED`, `_INDENTED`, `_INLINE`), its lines and
-    offsets kept."""
+    """`text` with a readme's code blanked (`_FENCED`, indented blocks, inline spans), its lines
+    and offsets kept. As CommonMark reads it, an indented line is code only where a code block
+    may start (after a blank line, a heading or more code, never inside a paragraph) and, in a
+    list item, only four columns past the item's content: markup indented under `- usage` is
+    rendered (review of step 4)."""
+    text = _FENCED.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+    lines = text.split("\n")
+    content: int | None = None  # the open list item's content column
+    kind = "heading"  # of the last line that was not blank: code, heading or text
+    blank = True
+    for index, line in enumerate(lines):
+        expanded = line.expandtabs(4)
+        stripped = expanded.lstrip(" ")
+        if not stripped:
+            blank = True
+            continue
+        indent = len(expanded) - len(stripped)
+        item = _ITEM.match(expanded)
+        if content is not None and indent < content and blank and item is None:
+            content = None  # the list ended
+        code_from = 4 if content is None else content + 4
+        if indent >= code_from and (blank or kind in ("code", "heading")):
+            lines[index] = " " * len(line)
+            kind, blank = "code", False
+            continue
+        if item is not None:
+            spaces = len(item.group(3) or "")
+            marker = len(item.group(1)) + len(item.group(2))
+            content = marker + (spaces if 0 < spaces <= 4 else 1)
+            kind = "text"
+        else:
+            kind = "heading" if _HEADING.match(line) else "text"
+        blank = False
+        lines[index] = _inline_blanked(line)
+    return "\n".join(lines)
 
-    def blank(match: re.Match[str]) -> str:
-        return re.sub(r"[^\n]", " ", match.group(0))
 
-    return _INLINE.sub(blank, _INDENTED.sub(blank, _FENCED.sub(blank, text)))
+def _inline_blanked(line: str) -> str:
+    """`line` with its inline code spans blanked: a backtick run up to the next run of the same
+    length (CommonMark). Runs are paired through an index by length, so it is linear."""
+    runs = [(m.start(), m.end()) for m in _TICKS.finditer(line)]
+    if len(runs) < 2:
+        return line
+    by_length: dict[int, list[int]] = {}
+    for index, (start, end) in enumerate(runs):
+        by_length.setdefault(end - start, []).append(index)
+    out = list(line)
+    index = 0
+    while index < len(runs):
+        start, end = runs[index]
+        same = by_length[end - start]
+        after = bisect.bisect_right(same, index)
+        if after == len(same):
+            index += 1
+            continue
+        close = same[after]
+        out[start : runs[close][1]] = " " * (runs[close][1] - start)
+        index = close + 1
+    return "".join(out)
 
 
 def markup(text: str, *, readme: bool = False) -> re.Match[str] | None:
@@ -163,6 +232,7 @@ class ManifestMarkup(BaseRule):
     package's page is rendered (module docstring)."""
 
     id = "npm.manifest.markup"
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Script markup in the package's manifest or readme"
@@ -193,6 +263,8 @@ class ManifestMarkup(BaseRule):
             if "/" in path or not README.fullmatch(path):
                 continue
             text = files[path][:MAX_TEXT_CHARS].decode("utf-8", "replace")
+            if not _MARKUP_GATE.search(text):
+                continue
             read = text if README_HTML.fullmatch(path) else without_code(text)
             if (found := markup(read, readme=True)) is not None:
                 line = text.count("\n", 0, found.start()) + 1

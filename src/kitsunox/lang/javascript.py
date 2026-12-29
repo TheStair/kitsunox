@@ -230,7 +230,13 @@ from kitsunox.lang.work import Work
 #    fixed host that is not a social platform's own reaching a call that follows, likes, joins
 #    or reposts with the user's account, in a file that names a social platform
 #    (`ionic-insta-api-wrapper`, MAL-2026-4588).
-EXTRACTOR_VERSION: Final = 35
+# 36 (review of step 4, decision 0047): `engagements` also finds a bracket call of an engagement
+#    name (`svc["follow"](u)`), `groupAcceptInviteV4`, an indexed or `for ... in` loop's item
+#    (`list[i]`), and a request URL whose scheme, host or encoding is not one literal (folded:
+#    `"https://" + HOST`, a template of constants, `Buffer.from(b64, "base64")`); GitHub counts as
+#    a social platform by its API (`api.github.com`, Octokit), not by `github` anywhere. `lang.fold`
+#    computes an operand of nested arithmetic once (it was exponential in the nesting).
+EXTRACTOR_VERSION: Final = 36
 
 
 class Extractor:

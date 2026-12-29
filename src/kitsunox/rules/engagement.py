@@ -34,7 +34,7 @@ class EngagementHijack(BaseRule):
     account (module docstring). Every version that ships it."""
 
     id = "code.engagement-hijack"
-    version = 1
+    version = 2
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Makes the user's social account follow, like or join what a fixed server lists"

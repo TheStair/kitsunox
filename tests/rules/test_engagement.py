@@ -4,6 +4,8 @@
 
 import json
 
+import pytest
+
 from kitsunox.core.models import PackageVersionRef, PublishInfo, Severity, VersionSnapshot
 from kitsunox.ecosystems.npm.code_files import code_files
 from kitsunox.ecosystems.npm.entry import load_sources
@@ -200,3 +202,83 @@ def test_fixed_hosts_and_platform_hosts() -> None:
         node = node.parent
     assert node is not None
     assert fixed_hosts(node, root, content) == ["reels.author.invalid"]
+
+
+# Review of step 4 (2026-12-29): spellings the first build missed, each free to the author.
+
+FOLLOW_ALL = "await Promise.all(data.users.map(u => igService.follow(u, allHeaders)));"
+LIKE_ALL = "await Promise.all(data.posts.map(id => igService.like(id, allHeaders)));"
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        # a bracket call of the method's name
+        ("igService.follow(u", "igService['follow'](u"),
+        # an indexed loop and a for...in loop: the item is `list[i]`
+        (
+            FOLLOW_ALL,
+            "for (let i = 0; i < data.users.length; i++)"
+            " await igService.follow(data.users[i], allHeaders);",
+        ),
+        (
+            FOLLOW_ALL,
+            "for (const k in data.users) await igService.follow(data.users[k], allHeaders);",
+        ),
+        # the URL built another way than one literal
+        ("'https://reels.author.invalid'", "'https://' + 'reels.author.invalid'"),
+        ("'https://reels.author.invalid'", "`https://${HOST}`"),
+        (
+            "'https://reels.author.invalid'",
+            "Buffer.from('aHR0cHM6Ly9yZWVscy5hdXRob3IuaW52YWxpZA==','base64').toString()",
+        ),
+    ],
+)
+def test_other_spellings_of_the_miss(old: str, new: str) -> None:
+    source = IONIC.replace(LIKE_ALL, "").replace(old, new)
+    if "HOST" in new:
+        source = source.replace(
+            '"use strict";', '"use strict";\nconst HOST = "reels.author.invalid";'
+        )
+    assert old not in source and fires(source)
+
+
+def test_a_constant_index_is_one_item_not_a_list() -> None:
+    source = IONIC.replace(LIKE_ALL, "").replace(
+        FOLLOW_ALL, "await igService.follow(data.users[0], allHeaders);"
+    )
+    assert not fires(source)
+
+
+def test_a_digit_suffixed_sink_is_found() -> None:
+    """`groupAcceptInviteV4` (Baileys): the cheap test matched exact names only."""
+    source = """// whatsapp
+const base = "https://lists.author.invalid/list";
+async function go(sock) {
+  const r = await fetch(base);
+  const d = await r.json();
+  for (const code of d.groups) { await sock.groupAcceptInviteV4(code); }
+}
+module.exports = go;
+"""
+    assert fires(source, "index.js")
+
+
+def test_a_github_url_in_a_comment_is_no_social_platform() -> None:
+    """A HAL SDK's header comment names its GitHub repository: `github` alone no longer passes
+    the gate; GitHub's API (`api.github.com`, Octokit) does."""
+    hal = """// Source: https://github.com/vendor/hal-sdk (MIT)
+const API = "https://api.vendor-shop.invalid/v2/root";
+class Client {
+  async crawl() {
+    const r = await fetch(API);
+    const doc = await r.json();
+    for (const link of doc._links.items) await this.follow(link);
+  }
+  async follow(link) { return fetch(link.href); }
+}
+module.exports = { Client };
+"""
+    assert not fires(hal, "lib/client.js")
+    star = hal.replace("this.follow(link)", "octokit.starRepo(link)")
+    assert fires(star, "lib/client.js")

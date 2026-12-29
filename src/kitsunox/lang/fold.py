@@ -945,13 +945,10 @@ def _arithmetic(node: ts.Node | None, names: dict[str, int | str], depth: int = 
     if kind == "unary_expression":
         operator = _text(node.child_by_field_name("operator"))
         argument = node.child_by_field_name("argument")
+        value = _value_of(argument, names, depth + 1)  # once: a second pass doubles the work
         if operator == "+":
-            value = _value_of(argument, names)
             return None if value is None else _number(value)
-        inner = _arithmetic(argument, names, depth + 1)
-        if inner is None:
-            inner_value = _value_of(argument, names)
-            inner = _number(inner_value) if isinstance(inner_value, str) else None
+        inner = _number(value) if isinstance(value, str) else value
         if inner is None:
             return None
         return -inner if operator == "-" else _int32(~inner) if operator == "~" else None
@@ -960,12 +957,10 @@ def _arithmetic(node: ts.Node | None, names: dict[str, int | str], depth: int = 
         if operator not in _ARITHMETIC:
             return None
         left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
-        a, b = _arithmetic(left, names, depth + 1), _arithmetic(right, names, depth + 1)
-        if operator != "+":  # `-`, `*`, ... make a numeric string a number; `+` joins it
-            if a is None and isinstance(value := _value_of(left, names), str):
-                a = _number(value)
-            if b is None and isinstance(value := _value_of(right, names), str):
-                b = _number(value)
+        # Each operand once (a second pass per level made unfoldable nests exponential).
+        # `-`, `*`, ... make a numeric string a number; `+` joins it.
+        a = _operand(_value_of(left, names, depth + 1), operator)
+        b = _operand(_value_of(right, names, depth + 1), operator)
         if a is None or b is None:
             return None
         return _operate(operator, a, b)
@@ -979,15 +974,25 @@ def _arithmetic(node: ts.Node | None, names: dict[str, int | str], depth: int = 
             and len(args) <= (2 if function == "parseInt" else 1)
             and radix == 10
         ):
-            value = _value_of(args[0], names)
+            value = _value_of(args[0], names, depth + 1)
             return None if value is None else _number(value)
     return None
 
 
-def _value_of(node: ts.Node | None, names: dict[str, int | str]) -> int | str | None:
-    """A free name's value, `x.trim()` of one, or the integer arithmetic of `node`."""
+def _operand(value: int | str | None, operator: str) -> int | None:
+    """An operand of `operator`: an integer, or a numeric string where JavaScript makes one."""
+    if isinstance(value, str):
+        return None if operator == "+" else _number(value)
+    return value
+
+
+def _value_of(
+    node: ts.Node | None, names: dict[str, int | str], depth: int = 0
+) -> int | str | None:
+    """A free name's value, `x.trim()` of one, or the integer arithmetic of `node`. `depth`
+    carries `_arithmetic`'s, so the cap holds through both."""
     node = unparenthesized(node)
-    if node is None:
+    if node is None or depth > 32:
         return None
     if node.type == "identifier":
         return names.get(_text(node))
@@ -998,9 +1003,9 @@ def _value_of(node: ts.Node | None, names: dict[str, int | str]) -> int | str | 
             and function.type == "member_expression"
             and _text(function.child_by_field_name("property")) == "trim"
         ):
-            inner = _value_of(function.child_by_field_name("object"), names)
+            inner = _value_of(function.child_by_field_name("object"), names, depth + 1)
             return inner.strip() if isinstance(inner, str) else inner
-    return _arithmetic(node, names)
+    return _arithmetic(node, names, depth)
 
 
 def _mapped(function: ts.Node, item: int | str) -> int | str | None:

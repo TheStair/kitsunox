@@ -2,6 +2,76 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: The review of step 4's rules (evasions, crafted-input stalls, a timing bound)
+
+**Stage(s):** Stage 2 (`npm.manifest.markup`, `static.binary-drop`, `agent.package-instructions`,
+`static.decrypt-executable`), Stage 3 (`lang.fold`, `lang.engagement`, extractor v36), Stage 4
+(follow-on youth, `STAGE_VERSION` 35). Decision [0047](decisions/0047-review-of-step-4-rules.md).
+**Context:** a review of decisions 0042-0046 ran each new rule on rewrites of its own fixtures
+and timed its patterns on crafted text: 16 findings, every one reproduced with the reviewer's
+scripts before a change, every fix test-first.
+
+### Decisions
+- **Crafted input must not stall a stage.** `lang.fold._arithmetic` was exponential in the
+  nesting of arithmetic that doesn't fold (each operand computed twice, the depth reset), and
+  `npm.manifest.markup`'s code blanking and tag patterns were quadratic on backtick runs,
+  hyphenated tag names and unclosed tags (minutes to tens of minutes for one 512 KiB readme;
+  Stage 2 has no time budget). Each is linear now, and the tests time 400-512 KiB inputs.
+  `agent_directed` searched each order's window again (14 s a crafted readme); each pattern now
+  runs once over the text, with windows looked up by offset. A cap on the number of orders was
+  rejected: a decoy prefix would have hidden the real order.
+- **An exemption must cost what it stands for.** `static.binary-drop` v2: code must name the
+  program, a `bin` must be a shipped program or code, `os`/`cpu` needs a platform word in the
+  name or version, a bundle must be one program built for each system; native libraries alone
+  count (Unity's aside). `agent.package-instructions` v2: an order is an example only when it is
+  quoted in text about prompt injection, not when `detect` or `malicious` is near; root agent
+  files (`AGENTS.md`, `CLAUDE.md`, ...) are read.
+- **Spellings the attacker controls.** `code.engagement-hijack` v2: bracket calls, `list[i]`
+  items, folded URLs, `groupAcceptInviteV4`; `github` no longer passes the platform gate.
+  `static.decrypt-executable` v2: aliases and bracket calls, split and byte-list keys, `MZ` in
+  either order or as one 16-bit read; offsets taken from the text, not a lowered copy that
+  `U+0130` makes longer.
+- **The follow-on youth bound runs to the reported release** and is inherited along a chain
+  (`ReportedRelease.young`): waiting 49 hours before each release no longer escapes it.
+- **Not changed here:** the author renaming its own `follow` method (not fixable in one file's
+  analysis); the wide read's known-route condition and caps (`wide_reason`), already changed on
+  `step4-caps` (9e74e1d), so this branch leaves `stages/static.py` alone.
+
+### Challenges
+- **Two of the new binary-drop tests failed on their fixtures, not the rule**: a "DLL" test
+  that moved the EXE's bytes, and a `node-pty` path the fixture helper spelled `node_pty`. Both
+  fixed in the tests; the Mach-O fixture added for bundles was checked with `program_roles`.
+- **v2 of binary-drop first counted libraries beside code**: 5 benign fires on the copy
+  (`node-red-node-sqlite`, `@qvac/tts-ggml-android-arm64`, `@ohos-ports/signalr-client`:
+  code loads its libraries by names of its own making).
+  - **Resolution:** libraries count only in a package with no code at all.
+  - **Why it worked:** re-run over the 3,677 hookless program tarballs: 5 fires, 4 of them
+    `@cynb666/taffy-ver`, 1 benign (`@duanz/pi-d-deck@1.0.15`).
+- **The decrypt gate-word regex was 26 ms a MiB** against `str.find`'s under 1 ms (the copy's
+  decrypt time went from 202 to 1,067 CPU-s): the lowered text is used whenever it is as long
+  as the text, the regex only otherwise.
+- **The first v2 of the agent rule fired on `prompt-protection@4.5.0`**, a prompt-injection
+  filter whose README tables quoted attack examples, the topic named at the table's head 1,177
+  characters before a row's `<system>`: v1's `detect` had hidden it.
+  - **Resolution:** the topic is looked for 1,500 characters either side (`ABOUT_WINDOW`).
+  - **Why it worked:** `test_a_table_of_quoted_attack_examples_is_documentation`; the README
+    gives no order; `forge-webapp-helpers@1.0.6` still reported.
+
+### Evaluation snapshot
+- Misses: the ten step-4 misses replayed (`funnel replay`) stay reported, each by its rule's
+  v2 (`void-lang@1.0.8` by the follow-on carry under the new bound); the reviewer's rewrites of
+  them now fire except a renamed `follow` method and a two-platform taffy bundle.
+- Replay copy (140,819 tarballs, 50.5 feed-hours, old and new side by side, every fire read):
+  markup 16 → 16, agent text 0 → 0 (one benign fire of the first v2 build, a prompt-injection
+  filter's table of examples, removed by `ABOUT_WINDOW`), decrypt 1 → 1, binary-drop 4 → 5
+  (+1 benign, `@duanz/pi-d-deck@1.0.15`, ~0.5 a day), engagement 0 → 0. Follow-on carry: at
+  most +6 versions a day, joining their parents' review items. Tuned on the copy, not held out.
+
+### Open questions / next steps
+- A drop dressed as a whole platform package or bundle, a renamed engagement method, a decrypted
+  program neither checked nor written, and a first reported release more than 2 days after the
+  package's first release remain open; each needs cross-file or cross-package facts.
+
 ## 2026-12-29: M4, an account made to follow a server's list, and npm as a program host
 
 **Stage(s):** Stage 2 (artifact rule `static.binary-drop`), Stage 3 (`lang.engagement`,

@@ -5,6 +5,7 @@ is rendered, fetched or extracted to disk."""
 import io
 import json
 import tarfile
+import time
 from typing import Any
 
 import pytest
@@ -266,3 +267,51 @@ def test_ordinary_tarball_has_no_probe_finding() -> None:
 )
 def test_handlers_and_links_that_do_more_than_a_fallback(text: str) -> None:
     assert markup(text, readme=True) is not None
+
+
+# Review of step 4 (2026-12-29): attacker-controlled readme and manifest text up to
+# `MAX_TEXT_CHARS` made the code blanking and the tag patterns backtrack quadratically (a long
+# backtick run with no newline, a long hyphenated tag name, many unclosed `<script` or
+# `<iframe` tags): minutes of Stage 2 per text field. Each is linear now.
+
+CRAFTED = 400 * 1024
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "`" * (CRAFTED // 2) + "a" * (CRAFTED // 2),
+        "~~~" + "`" * CRAFTED,
+        "<a" + "-a" * (CRAFTED // 2) + " script:",
+        "<script" * (CRAFTED // 7),
+        "<iframe " * (CRAFTED // 8),
+        "<img " + " onaaaa" * (CRAFTED // 7) + " script:",
+        "<a" + " on" + "a" * CRAFTED + " script:",
+        '<script x="' * (CRAFTED // 11),
+    ],
+)
+def test_crafted_text_is_read_in_linear_time(text: str) -> None:
+    start = time.monotonic()
+    markup(without_code(text), readme=True)
+    markup(text)
+    assert time.monotonic() - start < 3.0
+
+
+def test_markup_under_a_list_item_is_rendered_not_code() -> None:
+    # CommonMark: four spaces under `- usage` continue the list item, not a code block
+    item = f'# kx\n\n- usage\n\n    <img src=x onerror="{BEACON}">\n'
+    assert markup(without_code(item), readme=True) is not None
+    numbered = f'1. usage\n    <img src=x onerror="{BEACON}">\n'
+    assert markup(without_code(numbered), readme=True) is not None
+    # code inside a list item is indented four past the item's content
+    code = '- usage\n\n      <script src="kx.js"></script>\n      <img onerror="go()">\n'
+    assert markup(without_code(code), readme=True) is None
+    # after the list ends, an indented block is code again
+    after = 'Intro\n\n- a\n\nText.\n\n    <img src=x onerror="go()">\n'
+    assert markup(without_code(after), readme=True) is None
+
+
+def test_a_quoted_angle_bracket_does_not_end_the_tag() -> None:
+    assert markup(f'<img alt=">" src=x onerror="{BEACON}">', readme=True) is not None
+    assert markup(f"<script data-x='<'>{BEACON}</script>", readme=True) is not None
+    assert markup('<iframe title="<" srcdoc="<b>">', readme=True) is not None

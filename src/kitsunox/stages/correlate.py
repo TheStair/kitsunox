@@ -172,8 +172,11 @@ STAGE_ID: Final = "correlate"
 # the follow-on; npm reads a hookless follow-on up to `WIDE_STREAM_MAX`.
 # 34 (step 4 M3, decision 0045): follow-ons carry `static.channel-follow-on-connect` on its own
 # (`FOLLOW_ON_ALONE`), as `static.channel-follow`: a fork's forced follow or group join by link.
+# 35 (review of step 4, decision 0047): the youth bound of `FOLLOW_ON_YOUNG_ONLY` runs to the
+# reported release, not the follow-on, and a follow-on that carried such evidence passes its
+# youth on (`ReportedRelease.young`): waiting out the bound before each release kept nothing out.
 # Output without the field is 1.
-STAGE_VERSION: Final = 34
+STAGE_VERSION: Final = 35
 CORRELATE_INFO: Final = "correlate.json"
 # Repository (and dependency) lookups that failed on the network are tried again after the
 # first pass, at most this many times, and only while a pass still recovers some (decision 0010
@@ -327,6 +330,13 @@ class ReportedRelease(Record):
         exclude_if=lambda value: value is None,
         description="How enforce mode would reach the report (`StageDecision.via`); None: "
         "written before the funnel (decision 0030).",
+    )
+    young: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Reported as a follow-on that carried `FOLLOW_ON_YOUNG_ONLY` evidence: its "
+        "package counted as young then, so its own follow-ons carry that evidence too "
+        "(review of step 4; STAGE_VERSION 35).",
     )
 
 
@@ -867,8 +877,9 @@ FOLLOW_ON_INSTALL: Final = frozenset(
 )
 FOLLOW_ON_SOURCE: Final = frozenset({"npm.dependency.non-registry"})
 # Evidence carried only in a package first released at most `FOLLOW_ON_YOUNG` before the
-# follow-on: the smallest whole day that holds `void-lang@1.0.8` (1.24 days after the package's
-# first release, 2026-12-20 07:00Z).
+# reported release (since STAGE_VERSION 35; before, the follow-on), or through a chain of
+# follow-ons that carried it (`ReportedRelease.young`): the smallest whole day that holds
+# `void-lang@1.0.8` (1.24 days after the package's first release, 2026-12-20 07:00Z).
 FOLLOW_ON_YOUNG_ONLY: Final = FOLLOW_ON_INSTALL | FOLLOW_ON_SOURCE
 FOLLOW_ON_YOUNG: Final = timedelta(days=2)
 FOLLOW_ON_DESTINATION: Final = frozenset({"static.hardcoded-ip", "static.exfil-endpoint"})
@@ -964,10 +975,12 @@ def reported_release(
     if decision is None or decision.stage != STAGE_ID or not decision.forwarded:
         return None
     items = carry(candidate.findings)
+    young = False
     if follow_on is not None and any(
         f.rule_id == FOLLOW_ON and _severe(f) for f in candidate.findings
     ):
         items.extend(follow_on.carried)
+        young = any(i.rule_id in FOLLOW_ON_YOUNG_ONLY for i in follow_on.carried)
     unique: dict[tuple[str, str | None], CarriedEvidence] = {}
     for item in items:
         unique.setdefault((item.evidence.kind.value, item.evidence.path), item)
@@ -978,6 +991,7 @@ def reported_release(
         reason=decision.reason,
         evidence=tuple(unique.values()),
         via=decision.via,
+        young=young,
     )
 
 
@@ -1015,8 +1029,11 @@ class ReleaseFollowOn:
     hooks still run it (`install`, the ecosystem's reading of what they run; a file the old
     release's hooks ran too) and it is the same code: the same bytes, or the same but for its
     literals (`same_code`). Without `install`, such a file is compared like any other.
-    Evidence of a `FOLLOW_ON_YOUNG_ONLY` rule is carried only when the later release's package
-    was first released at most `young` before it (`first_release`; never without one)."""
+    Evidence of a `FOLLOW_ON_YOUNG_ONLY` rule is carried only when the package was first
+    released at most `young` before the *reported* release (`first_release`; never without
+    one), or the reported release was itself a follow-on that carried such evidence
+    (`ReportedRelease.young`): a bound that ran to the follow-on was the author's to wait out
+    (review of step 4)."""
 
     def __init__(
         self,
@@ -1047,9 +1064,9 @@ class ReleaseFollowOn:
         if before is None or after is None or not timedelta(0) <= after - before <= self.window:
             return None
         evidence = earlier.evidence
-        if any(i.rule_id in FOLLOW_ON_YOUNG_ONLY for i in evidence):
+        if not earlier.young and any(i.rule_id in FOLLOW_ON_YOUNG_ONLY for i in evidence):
             first = self.first_release(new.ref.name) if self.first_release else None
-            if first is None or after - first > self.young:
+            if first is None or before - first > self.young:
                 # Not a young package: its files aren't read for evidence it can't carry.
                 evidence = tuple(i for i in evidence if i.rule_id not in FOLLOW_ON_YOUNG_ONLY)
         trees: tuple[Mapping[str, bytes], Mapping[str, bytes]] | None = None

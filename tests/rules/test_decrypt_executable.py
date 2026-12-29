@@ -1,6 +1,8 @@
 """`static.decrypt-executable` (step 4 M3, decision 0045) on inert snippets in the shape of
 `raster-decode@1.0.0`: read as text, never run. Keys are made up."""
 
+import itertools
+
 import pytest
 
 from kitsunox.core.models import Severity
@@ -83,4 +85,51 @@ def test_strong_shapes(text: str) -> None:
 )
 def test_ordinary_code(text: str) -> None:
     assert decrypts_executable(text) is None
+    assert DecryptExecutable().evaluate_text(text) == ()
+
+
+# Review of step 4 (2026-12-29): rewrites of the raster-decode loader each narrow pattern missed.
+
+
+def _pieces(key: str, *cuts: int) -> str:
+    bounds = [0, *cuts, len(key)]
+    return " + ".join(f"'{key[a:b]}'" for a, b in itertools.pairwise(bounds))
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("crypto.createDecipheriv(", "crypto['createDecipheriv']("),
+        ("crypto.createDecipheriv(", "open_("),  # with `{ createDecipheriv: open_ }` below
+        (f"'{KEY}'", _pieces(KEY, 20, 44)),
+        (f"'{KEY}'", "[" + ", ".join(str(int(KEY[i : i + 2], 16)) for i in range(0, 64, 2)) + "]"),
+        (f"'{KEY}'", "[" + ", ".join("0x" + KEY[i : i + 2] for i in range(0, 64, 2)) + "]"),
+        ("buf[0] !== 0x4d || buf[1] !== 0x5a", "buf.readUInt16LE(0) !== 0x5a4d"),
+        ("buf[0] !== 0x4d || buf[1] !== 0x5a", "buf[1] !== 90 || buf[0] !== 77"),
+        ("buf[0] !== 0x4d || buf[1] !== 0x5a", "buf[1] !== 0x5a || buf[0] !== 0x4d"),
+    ],
+)
+def test_rewrites_of_the_raster_shape(old: str, new: str) -> None:
+    text = RASTER.replace(old, new)
+    if new == "open_(":
+        text = text.replace(
+            "const crypto = require('node:crypto');",
+            "const { createDecipheriv: open_ } = require('node:crypto');",
+        )
+    assert old in RASTER and old not in text
+    assert DecryptExecutable().evaluate_text(text), new
+
+
+def test_characters_that_lengthen_when_lowered_do_not_shift_the_call() -> None:
+    """`'\\u0130'.lower()` is two characters: offsets in the lowered text pointed past the call
+    in the text after 40 of them."""
+    text = "// " + "\u0130" * 100 + "\n" + RASTER
+    (match,) = DecryptExecutable().evaluate_text(text)
+    assert match.line == 7
+
+
+def test_a_short_byte_list_or_split_short_key_is_no_key() -> None:
+    text = RASTER.replace(f"'{KEY}'", "[1, 2, 3, 4]")
+    assert DecryptExecutable().evaluate_text(text) == ()
+    text = RASTER.replace(f"'{KEY}'", _pieces(KEY[:30], 10))  # 30 hex digits in all
     assert DecryptExecutable().evaluate_text(text) == ()

@@ -24,6 +24,7 @@ version stays reported); the measurements are in `docs/stages/ast.md`.
 
 from __future__ import annotations
 
+import bisect
 import posixpath
 import re
 import shlex
@@ -608,15 +609,40 @@ _ACTION: Final = re.compile(
     rf"|{_RUNS_FETCHED.pattern}",
     re.IGNORECASE | re.MULTILINE,
 )
-# Text about prompt injection (a scanner's README quoting the pattern it catches).
+# Text about prompt injection (a scanner's README quoting the pattern it catches). An order
+# counts as such an example only when it is also quoted (`_quoted`): words about attacks alone
+# (`detect`, `malicious`) were free for an attacker to add (review of step 4).
 _ABOUT_INJECTION: Final = re.compile(
-    r"prompt[\s-]+injections?|\bjailbreak|\bmalicious\b|\battackers?\b|\bred[\s-]+team"
-    r"|\badversarial\b|\bdetect(?:s|ed|ion|or)?\b",
-    re.IGNORECASE,
+    r"prompt[\s-]+injections?|\bjailbreak|\bred[\s-]+team(?:ing)?\b", re.IGNORECASE
 )
+# A `'` that is a quote mark, not an apostrophe (`library's`).
+_QUOTE_MARK: Final = re.compile(r"(?<![^\W_])'|'(?![^\W_])")
+_FENCE: Final = re.compile(r"^[ \t]*(?:`{3,}|~{3,})", re.MULTILINE)
 DIRECTED_BEFORE: Final = 300
 DIRECTED_AFTER: Final = 1200
+# Text about prompt injection is looked for this far either side of an order: a section or a
+# table of examples names its topic once at its head (review of step 4: a filter's table of
+# quoted examples, its topic 1,177 characters before a row's `<system>`).
+ABOUT_WINDOW: Final = 1500
 MAX_DIRECTED_EXCERPT: Final = 300
+
+
+def _quoted(text: str, at: int, fences: list[int]) -> bool:
+    """Whether the order at `at` is shown, not said: inside a quotation or code span opened
+    earlier on its line (an odd number of `"`, `` ` `` or non-apostrophe `'` before it, or a
+    `\u201c` not closed), on a `>` quoted line, or inside a fenced code block (`fences`: the
+    fence lines' offsets)."""
+    line_start = text.rfind("\n", 0, at) + 1
+    before = text[line_start:at]
+    if before.lstrip().startswith(">"):
+        return True
+    if before.count('"') % 2 or before.count("`") % 2:
+        return True
+    if before.count("\u201c") > before.count("\u201d"):
+        return True
+    if len(_QUOTE_MARK.findall(before)) % 2:
+        return True
+    return bisect.bisect_left(fences, at) % 2 == 1
 
 
 def agent_directed(content: bytes) -> list[tuple[int, str, str]]:
@@ -625,21 +651,39 @@ def agent_directed(content: bytes) -> list[tuple[int, str, str]]:
     that is longer than `MAX_DIRECTED_EXCERPT`) where `_DIRECTOR` speaks to the agent (a fake
     `[SYSTEM]` or `<system>` turn, "the assistant MUST run") and `_ACTION` (a flag, secret
     or credential file, the environment, a shell tool, a download piped into a shell) is
-    within `DIRECTED_BEFORE` characters before it or `DIRECTED_AFTER` after it, in text that
-    is not about prompt injection (`_ABOUT_INJECTION`). Untrusted data: matched, never
-    followed."""
+    within `DIRECTED_BEFORE` characters before it or `DIRECTED_AFTER` after it, unless the
+    order is an example: quoted (`_quoted`) in text about prompt injection
+    (`_ABOUT_INJECTION`, within `ABOUT_WINDOW` characters). Untrusted data: matched, never
+    followed.
+
+    Each pattern runs once over the text and the windows are looked up by offset, so the cost
+    is linear: a text of many orders with no action searched each one's window again
+    (review of step 4)."""
     text = content.decode("utf-8", "replace")
     if not _DIRECTOR.search(text):
         return []
+    actions = list(_ACTION.finditer(text))
+    if not actions:
+        return []
+    starts = [m.start() for m in actions]
+    about = [m.start() for m in _ABOUT_INJECTION.finditer(text)]
+    fences = [m.start() for m in _FENCE.finditer(text)]
     found = []
     for order in _DIRECTOR.finditer(text):
-        low = max(0, order.start() - DIRECTED_BEFORE)
-        window = text[low : order.end() + DIRECTED_AFTER]
-        action = _ACTION.search(window)
-        if action is None or _ABOUT_INJECTION.search(window):
+        low, high = max(0, order.start() - DIRECTED_BEFORE), order.end() + DIRECTED_AFTER
+        first = bisect.bisect_left(starts, low)
+        if first == len(starts) or starts[first] >= high:
             continue
-        start = min(order.start(), low + action.start())
-        end = max(order.end(), low + action.end())
+        action = actions[first]
+        near = bisect.bisect_left(about, order.start() - ABOUT_WINDOW)
+        if (
+            near < len(about)
+            and about[near] < order.end() + ABOUT_WINDOW
+            and _quoted(text, order.start(), fences)
+        ):
+            continue
+        start = min(order.start(), action.start())
+        end = max(order.end(), action.end())
         excerpt = " ".join(text[start:end].split())
         if len(excerpt) > MAX_DIRECTED_EXCERPT:
             excerpt = f"{' '.join(order.group(0).split())} ... {action.group(0).strip()}"

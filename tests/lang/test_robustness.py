@@ -220,3 +220,22 @@ def test_deep_nests_of_every_kind_never_raise(language: str) -> None:
         b"!" * DEEP + b"process.env;",
     ):
         analyse_source(source, language)  # raises nothing
+
+
+# Review of step 4 (2026-12-29): `_arithmetic` computed an operand that did not fold a second
+# time through `_value_of`, which restarted at depth 0, so nested arithmetic that never folds
+# doubled the work at each level (nesting 20 took 7.7 s; 30 would take hours). Each operand is
+# now computed once and the depth carries through.
+
+
+def test_nested_arithmetic_that_does_not_fold_is_linear() -> None:
+    nested = "b"
+    for _ in range(60):
+        nested = f"(a - {nested})"
+    source = f'const u = "http://" + [{nested}, 1, 2, 3].join(".");\nfetch(u);\n'.encode()
+    timed(lambda: analyse_source(source, "javascript"), 5.0)
+    negated = "b"
+    for _ in range(60):
+        negated = f"-(a * {negated})"
+    source = f'const u = "http://" + [{negated}, 1].join(".");\nfetch(u);\n'.encode()
+    timed(lambda: analyse_source(source, "javascript"), 5.0)
