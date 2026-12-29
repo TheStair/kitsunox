@@ -65,6 +65,7 @@ from kitsunox.ecosystems.npm.rules.artifact import RULES as NPM_ARTIFACT_RULES
 from kitsunox.ecosystems.npm.rules.metadata import has_install_hook
 from kitsunox.lang.effects import IMPORTABLE, UnnamedLoad, unnamed_load
 from kitsunox.rules.disguised import CLAIMS
+from kitsunox.rules.embedded import passive_binary
 from kitsunox.rules.encoded import VOLUME_TIERS, EncodedBlob
 from kitsunox.rules.invisible import InvisibleUnicode
 from kitsunox.rules.partial import omitted_files, partial_summary
@@ -93,9 +94,10 @@ from kitsunox.stages.funnel import (
 from kitsunox.stages.ingest import write_jsonl
 from kitsunox.stages.triage import FirstRelease, KnownRoute, at_least
 from kitsunox.util import jsonsafe
-from kitsunox.util.archive import KeepPolicy
+from kitsunox.util.archive import KeepPolicy, OmittedFile
 from kitsunox.util.binary import SOURCE_EXTENSIONS, looks_binary, source_file
 from kitsunox.util.binary import extension as file_extension
+from kitsunox.util.excerpt import Excerpt, excerpt_of
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.http import FetchError, FetchMode, HttpFetcher, Snapshot, TransientFetchError
 from kitsunox.util.shipped import CODE_EXTENSIONS, non_executing
@@ -160,6 +162,9 @@ DEFAULT_THRESHOLD: Final = Severity.MEDIUM
 ARTIFACT_RULES_BY_ECOSYSTEM: Final[dict[str, Sequence[ArtifactRule]]] = {"npm": NPM_ARTIFACT_RULES}
 
 Tree = Mapping[str, bytes]
+# What Stage 2 has of a new file: its bytes, or for a text file over `PARTIAL_FILE_BYTES` that a
+# partial read did not keep, its first and last 2 MiB (decision 0048).
+Content = bytes | Excerpt
 
 
 class NewContent(Record):
@@ -179,11 +184,13 @@ class Unavailable(Record):
 
 def new_contents(
     base: Tree | None, versions: Iterable[tuple[str, Tree]]
-) -> Iterator[tuple[NewContent, bytes]]:
+) -> Iterator[tuple[NewContent, Content]]:
     """Contents in any version that the base does not have, each once, in version order (then
     path order). The first path and version a content appears under is the one reported.
-    `versions` is consumed lazily, so only one version's files need to be in memory."""
+    `versions` is consumed lazily, so only one version's files need to be in memory. A partial
+    read's excerpts (`excerpted`) come after the version's files."""
     seen = {sha256_hex(content) for content in (base or {}).values()}
+    seen |= {o.sha256 for o, _ in excerpted(base or {})}
     for version, tree in versions:
         for path in sorted(tree):
             content = tree[path]
@@ -195,6 +202,26 @@ def new_contents(
                 NewContent(path=path, sha256=digest, size=len(content), first_version=version),
                 content,
             )
+        for omitted, excerpt in excerpted(tree):
+            if omitted.sha256 not in seen:
+                seen.add(omitted.sha256)
+                yield (
+                    NewContent(
+                        path=omitted.path,
+                        sha256=omitted.sha256,
+                        size=omitted.size,
+                        first_version=version,
+                    ),
+                    excerpt,
+                )
+
+
+def excerpted(tree: Tree) -> Iterator[tuple[OmittedFile, Excerpt]]:
+    """The files of a partially read `tree` that are there only by their first and last bytes
+    (`OmittedFile.excerpt`, decision 0048), by path."""
+    for omitted in omitted_files(tree):
+        if omitted.excerpt is not None:
+            yield omitted, omitted.excerpt
 
 
 class TextReading:
@@ -206,10 +233,12 @@ class TextReading:
     3 (step 4 W6): a file over `MAX_FILE_BYTES` is read in its first and last 2 MiB
     (`analyse`), no longer skipped.
     4 (fix loop F7, review of #6, R6-18): the last excerpt starts past a base64 run that
-    crosses its start (`_run_end`)."""
+    crosses its start (`util.excerpt.run_end`).
+    5 (decision 0048): a text file over a partial read's `PARTIAL_FILE_BYTES` is read the same
+    way, from the excerpts its stream left; until then it was not read."""
 
     id: Final = "static.text-reading"
-    version: Final = 4
+    version: Final = 5
 
 
 TEXT_READING: Final = TextReading()
@@ -238,10 +267,12 @@ class ContentCache:
         self.store = SqliteCache(path, self.fingerprint, clock=clock) if path else None
 
     def matches(
-        self, digest: str, content: bytes, *, source: bool = False
+        self, digest: str, content: Content, *, source: bool = False
     ) -> tuple[FileMatch, ...]:
         """The file rules' matches of `content` (SHA-256 `digest`). `source`: the file is a
-        source or script file (`util.binary.source_file`), read as text even when binary."""
+        source or script file (`util.binary.source_file`), read as text even when binary. A
+        file held as an `Excerpt` gives the matches the whole file would (`digest`: the
+        whole file's), so both share a cache entry."""
         if not source and _skipped(content):
             return ()
         cached = self.store.get(digest) if self.store is not None else None
@@ -282,10 +313,12 @@ class FileDemotion:
     `package.json` raised to MEDIUM, volume in a documentation or test path under a name that
     is neither code nor plain data raised to MEDIUM (E3) and never lowered as documentation.
     6 (fix loop F7, review of #6, R6-21): glTF models and Jest snapshots are plain data for
-    E3 (`PLAIN_EXTENSIONS`)."""
+    E3 (`PLAIN_EXTENSIONS`).
+    7 (decision 0048): a program in an image, or encrypted data in an SVG's `<metadata>`
+    (`static.encoded-blob` v8), is not lowered as documentation or a test."""
 
     id: Final = "static.file-demotion"
-    version: Final = 6
+    version: Final = 7
 
 
 FILE_DEMOTION: Final = FileDemotion()
@@ -416,8 +449,8 @@ def _demoted(
     ip_data = match.rule_id == HardcodedIp.id and IP_DATA_FILES.search(path) is not None
     test = TEST_FILES.search(path) is not None
     if EncodedBlob.kept_in_docs(match) or match.rule_id == STATIC_UNANALYSED:
-        # E3 is about exactly that place (`_encoded_by_path`); a file that made a rule fail
-        # was crafted, whatever its name
+        # E3 is about exactly that place (`_encoded_by_path`), what an image carries is run by
+        # other code, and a file that made a rule fail was crafted, whatever its name
         doc = test = False
     if _key(match) in before and not always_new(match):
         note = previous_note
@@ -487,6 +520,7 @@ class BaseFiles:
 
     def __init__(self, tree: Tree | None) -> None:
         self.tree: Tree = tree or {}
+        self.excerpts = {o.path: (o.sha256, excerpt) for o, excerpt in excerpted(self.tree)}
         self._by_name: dict[str, list[str]] | None = None
         self._keys: dict[tuple[str, str], frozenset[tuple[str, str]]] = {}
         self._anywhere: frozenset[tuple[str, str]] | None = None
@@ -508,7 +542,13 @@ class BaseFiles:
         return list(self._by_name.get(name, ()))
 
     def keys(self, path: str, cache: ContentCache) -> frozenset[tuple[str, str]]:
-        """What `path`'s counterparts matched (nothing if it has none), once per chunk name."""
+        """What `path`'s counterparts matched (nothing if it has none), once per chunk name. A
+        base file held only as an excerpt (decision 0048) is its path's counterpart."""
+        if path in self.excerpts:
+            digest, excerpt = self.excerpts[path]
+            source = source_file(path)
+            found = _scoped(cache.matches(digest, excerpt, source=source), path, source)
+            return frozenset(_key(m) for m in found)
         name = None if path in self.tree else unhashed(path)
         if path not in self.tree and name is None:
             return frozenset()
@@ -568,7 +608,7 @@ def _base_keys(base: BaseFiles, path: str, cache: ContentCache) -> frozenset[tup
 
 def content_matches(
     item: NewContent,
-    content: bytes,
+    content: Content,
     base: BaseFiles,
     cache: ContentCache,
     loaded: Container[str] = frozenset(),
@@ -582,10 +622,12 @@ def content_matches(
     before = _base_keys(base, item.path, cache) if matches else frozenset()
     note = PREVIOUS_NOTE
     if any(m.severity not in (Severity.INFO, Severity.LOW) for m in matches) and not (
-        item.path in base.tree or base.counterparts(item.path)
+        item.path in base.tree or item.path in base.excerpts or base.counterparts(item.path)
     ):
         before, note = base.anywhere(cache), ELSEWHERE_NOTE
-    manifest = content if item.path == "package.json" and _all_ips_shown(content, matches) else b""
+    manifest = b""
+    if item.path == "package.json" and isinstance(content, bytes):
+        manifest = content if _all_ips_shown(content, matches) else b""
     return [_demoted(m, item.path, before, note, manifest, loaded) for m in matches]
 
 
@@ -772,15 +814,15 @@ def _all_ips_shown(content: bytes, matches: Sequence[FileMatch]) -> bool:
     return every == sum(m.rule_id == HardcodedIp.id for m in matches)
 
 
-def _skipped(content: bytes) -> bool:
+def _skipped(content: Content) -> bool:
     """Whether the file rules skip `content` when it isn't a source file: when it is binary
     (`util.binary.looks_binary`). Until step 4 W6 a file over `MAX_FILE_BYTES` was skipped
     too; now its first and last `OversizedSource.excerpt_bytes` are read (`analyse`)."""
-    return looks_binary(content)
+    return looks_binary(content.first if isinstance(content, Excerpt) else content)
 
 
 def analyse(
-    content: bytes, rules: Sequence[FileRule] = RULES, *, source: bool = False
+    content: Content, rules: Sequence[FileRule] = RULES, *, source: bool = False
 ) -> tuple[FileMatch, ...]:
     """The file rules' matches of `content`, read as UTF-8 with its NUL bytes as spaces
     (`util.binary.without_nul`); a rule whose `reads_nul` is true (`static.nul-in-source`,
@@ -792,43 +834,26 @@ def analyse(
     A file over `MAX_FILE_BYTES` (step 4 W6; until then skipped) is read in two excerpts, its
     first and its last `OversizedSource.excerpt_bytes`, each matched on its own (a match's
     line in the last one counts the lines before it), and gets `static.oversized-source`
-    (when `OversizedSource` is among `rules`). `static.nul-in-source` reads only the first."""
-    if not source and looks_binary(content):
+    (when `OversizedSource` is among `rules`). `static.nul-in-source` reads only the first.
+    `content` may already be those two (`Excerpt`: a file a partial read did not keep)."""
+    if not source and _skipped(content):
         return ()
-    if len(content) <= MAX_FILE_BYTES:
-        return _matches(content, rules)
-    excerpt = OversizedSource.excerpt_bytes
-    tail = _run_end(content, len(content) - excerpt)
-    lines_before = content.count(b"\n", 0, tail)
-    head_matches = _matches(content[:excerpt], rules)
+    if isinstance(content, bytes):
+        if len(content) <= MAX_FILE_BYTES:
+            return _matches(content, rules)
+        content = excerpt_of(content, OversizedSource.excerpt_bytes)
+    lines_before = content.lines_before
+    head_matches = _matches(content.first, rules)
     tail_matches = tuple(
         m.model_copy(update={"line": m.line + lines_before})
-        for m in _matches(content[tail:], [r for r in rules if not isinstance(r, NulInSource)])
+        for m in _matches(content.last, [r for r in rules if not isinstance(r, NulInSource)])
     )
     oversized = tuple(
-        rule.match(len(content), MAX_FILE_BYTES)
+        rule.match(content.size, MAX_FILE_BYTES)
         for rule in rules
         if isinstance(rule, OversizedSource)
     )
     return head_matches + tail_matches + oversized
-
-
-_RUN_BYTES: Final = frozenset(
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-"
-)
-_RUN: Final = re.compile(rb"[A-Za-z0-9+/=_\-]*+")
-
-
-def _run_end(content: bytes, at: int) -> int:
-    """Where the tail excerpt starts (`analyse`): `at`, or past the rest of a run of base64
-    characters that crosses it (fix loop F7, review of #6, R6-18). That rest continues a run
-    from the unread middle, misaligned and without its `data:` head, so `static.encoded-blob`
-    read an embedded WebAssembly or font as megabytes of unexplained binary data; the file is
-    `static.oversized-source` all the same."""
-    if at <= 0 or content[at - 1] not in _RUN_BYTES:
-        return at
-    found = _RUN.match(content, at)
-    return found.end() if found else at
 
 
 def _matches(content: bytes, rules: Sequence[FileRule]) -> tuple[FileMatch, ...]:
@@ -1077,12 +1102,16 @@ def _keep_rank(path: str, head: bytes) -> int:
 # own code (rank 1), not documentation (rank 3; `non_executing`).
 # Version 4 (step 4 W6): a text file over `MAX_FILE_BYTES` is kept while it fits the budget
 # (`PARTIAL_FILE_BYTES`), no longer omitted as over the per-file limit.
+# Version 5 (decision 0048): what is not kept is searched for a native program
+# (`rules.embedded`), and a text file over `PARTIAL_FILE_BYTES` keeps its first and last 2 MiB.
 PARTIAL_POLICY: Final = KeepPolicy(
-    version=4,
+    version=5,
     max_file_bytes=PARTIAL_FILE_BYTES,
     max_kept_bytes=PARTIAL_KEPT_BYTES,
     text=source_file,
     rank=_keep_rank,
+    passive=passive_binary,
+    excerpt_bytes=OversizedSource.excerpt_bytes,
 )
 
 

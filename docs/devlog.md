@@ -2,6 +2,45 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-29: A look inside large passive files
+
+**Stage(s):** Stage 2 (partial reads, `static.embedded-program` v1, `static.encoded-blob` v8).
+[Decision 0048](decisions/0048-large-passive-files.md).
+**Context:** the miss hunt's second proposal. `termtint` (3 releases) and `raster-svg` hid a
+Windows program in an 82-86 MB SVG. Decision 0043 lets the packages in, then drops the SVG.
+
+### Decisions
+- **Search what isn't kept, while it streams by**, for a native program's header, raw and in
+  base64. Keeping such files instead would need the memory the budget protects.
+- **Decode at all four base64 alignments** after dropping every other byte. Following runs from
+  their start needs rules for wrapping and quoting, which are what an attacker would vary.
+- **An embedded image is read whole**, not explained by its first bytes.
+- **Part (c) as the skeptic changed it:** no "or the package is new"; a cipher's attributes, or
+  much unexplained binary data outside C2PA's element. I added a 100,000-character floor to the
+  second case.
+
+### Challenges
+- **A PE needs its `MZ` header's offset, and searching back for it invites decoys.**
+  - **Resolution:** match the `PE\0\0` header and the fields after it; `MZ` isn't asked for.
+  - **Why it worked:** it found all 473 programs in the sample and nothing in 412,575 texts, and
+    decoys in every position cost at most 2.8 s for 137 MiB.
+- **14 MiB of `import ` after a one-pixel PNG took 8.8 s**, because what follows an image was
+  classified outside the file's decoding budget.
+  - **Resolution:** it now spends that budget. 3.9 s, and other hostile files 1.4 s at most.
+- **An empty `<metadata />` read as an open element**, so a font after it could have counted as
+  hidden data. Found by reading a sample hit (an Excalidraw drawing). Fixed, with a test.
+
+### Evaluation snapshot
+- Benign: 0 new findings in 16,000 random packages, 600 random partial reads, the 601 largest
+  ones and 5,000 packages searched whole.
+- Recall: `termtint`'s and `raster-svg`'s shapes are reported from inert copies at their real
+  size. **Unproven on the real packages:** no tarball was ever stored.
+
+### Open questions / next steps
+- `PARTIAL_POLICY` 5 is a new request key, so runs recorded before have no partial read for an
+  offline replay. Merge it together with other policy changes, not one at a time.
+- Compressed or encrypted programs in other large files are still missed.
+
 ## 2026-12-29: Size caps raised where it pays
 
 **Stage(s):** Stage 1 (the wide-read mark), Stage 2, the capture, retention. Addenda to decisions

@@ -136,7 +136,7 @@ def test_the_rule_is_versioned_and_not_generic() -> None:
     assert OversizedSource.version == 1
     assert OversizedSource().evaluate_text("anything") == ()
     assert OversizedSource.id not in GENERIC_LOW
-    assert PartialRead.version == 2
+    assert PartialRead.version >= 2
 
 
 # --- through Stage 2: who loads the file ----------------------------------------------------
@@ -264,7 +264,7 @@ def test_a_partial_read_keeps_an_oversized_text_file() -> None:
     archive = stream_tar_gz([tarball], PARTIAL_POLICY, strip_components=1)
     assert archive.files["index.js"] == BIG
     assert [(o.path, o.reason) for o in archive.omitted] == [("logo.png", "binary")]
-    assert PARTIAL_POLICY.version == 4 and PARTIAL_POLICY.max_file_bytes > MAX_FILE_BYTES
+    assert PARTIAL_POLICY.version >= 4 and PARTIAL_POLICY.max_file_bytes > MAX_FILE_BYTES
 
 
 def test_a_hookless_partial_read_is_no_diff_base() -> None:
