@@ -170,8 +170,10 @@ STAGE_ID: Final = "correlate"
 # non-registry dependency that reported it while it comes from the same source
 # (`FOLLOW_ON_SOURCE`), both only in a package first released at most `FOLLOW_ON_YOUNG` before
 # the follow-on; npm reads a hookless follow-on up to `WIDE_STREAM_MAX`.
+# 34 (step 4 M3, decision 0045): follow-ons carry `static.channel-follow-on-connect` on its own
+# (`FOLLOW_ON_ALONE`), as `static.channel-follow`: a fork's forced follow or group join by link.
 # Output without the field is 1.
-STAGE_VERSION: Final = 33
+STAGE_VERSION: Final = 34
 CORRELATE_INFO: Final = "correlate.json"
 # Repository (and dependency) lookups that failed on the network are tried again after the
 # first pass, at most this many times, and only while a pass still recovers some (decision 0010
@@ -838,6 +840,10 @@ FOLLOW_ON_ALONE: Final = frozenset(
     {
         "static.known-signature",
         "static.channel-follow",
+        # Step 4 M3 (decision 0045): the same follow, found in an unchanged file (Stage 2's
+        # artifact rule, which reads every file of every version Stage 2 reads; a follow-on
+        # Stage 2 doesn't read still carries it while the file is unchanged).
+        "static.channel-follow-on-connect",
         "static.channel-tagging",
         "npm.install-persistence",
         "static.disguised-file",

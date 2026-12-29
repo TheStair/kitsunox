@@ -19,6 +19,7 @@ from typing import ClassVar, Final
 from kitsunox.core.models import Severity
 from kitsunox.core.rules import FileMatch
 from kitsunox.rules.browser_credentials import BrowserCredentialDecrypt
+from kitsunox.rules.decrypt_executable import DecryptExecutable
 from kitsunox.rules.encoded import MANIFEST_NOTE, PLACED_NOTE, EncodedBlob
 from kitsunox.rules.invisible import InvisibleUnicode
 from kitsunox.rules.padding import PaddedCode
@@ -2150,6 +2151,7 @@ RULES: Final = (
     DecodedFunction(),
     SensitivePath(),
     BrowserCredentialDecrypt(),
+    DecryptExecutable(),
     EnvHarvest(),
     HardcodedIp(),
     EncodedBlob(),

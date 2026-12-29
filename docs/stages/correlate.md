@@ -29,7 +29,8 @@
 > [triage.md](triage.md#intel-decision-0029)): Stage 4 keeps the undeclared lookups and copies
 > Stage 1's `triage.json` into `correlate.json`; `STAGE_VERSION` 30. The shadow funnel since
 > step 3 W5 (`STAGE_VERSION` 31); enforce mode, built and tested but not deployed, since W9
-> ([below](#the-funnel-in-enforce-mode-w9)).
+> ([below](#the-funnel-in-enforce-mode-w9)). Follow-ons carry
+> `static.channel-follow-on-connect` alone since step 4 M3 ([decision 0045](../decisions/0045-small-rules-for-live-misses.md)); `STAGE_VERSION` 34.
 
 ## Purpose
 
@@ -658,7 +659,7 @@ a silent skip. Nothing here reads the clock or a verdict.
 
 | Part | Carried (MEDIUM-or-above evidence of the reported release) | Same-run live, newly reported |
 |---|---|---|
-| A | `static.known-signature`, `static.channel-follow`, `static.channel-tagging` (`FOLLOW_ON_ALONE`; the owner wants them on every release, Stage 2's `ALWAYS_NEW`) | +10 unwanted, 0 benign |
+| A | `static.known-signature`, `static.channel-follow`, `static.channel-tagging` (`FOLLOW_ON_ALONE`; the owner wants them on every release, Stage 2's `ALWAYS_NEW`); since step 4 M3 (`STAGE_VERSION` 34, [decision 0045](../decisions/0045-small-rules-for-live-misses.md)) `static.channel-follow-on-connect` too, the same forced follow (or, since its v2, group join) found in an unchanged file, for a follow-on Stage 2 doesn't read | +10 unwanted, 0 benign; M3 over the live ledgers of 2026-12-17..27: 0 extra (every follower of the 6 packages it reported was already reported by the rule itself) |
 | B1 | a `static.hardcoded-ip` or `static.exfil-endpoint` file (`FOLLOW_ON_DESTINATION`) that a LOW-or-above `static.sensitive-path` / `static.env-harvest` or install-code finding (`npm.install-script-code`, `-loader`, `-exfil`, `npm.install-persistence`; `FOLLOW_ON_COMPANION`) of the same release also names | +3 malicious (`pdf-html5-page-flip@2.0.2`, `template-cards@16.1.2`, `template-pictogram@9.1.3`), +2 benign (`chuxin-agentdesk@0.1.1`, `@prismatic-io/components-bigcommerce@0.1.0`) |
 | B2 | `npm.install-persistence` (owner rulings, decision 0015), in `FOLLOW_ON_ALONE` | +22 unwanted, +4 benign (`agy-statusblocks@0.1.1`, `repilot@0.3.1`, `basinfy@1.3.14`, `@c0dingbear/termius-mcp@0.6.2`), +1 unverified (`wkappbot-code@0.3.8`) |
 | T | `static.disguised-file` (round 6 T, MEDIUM or HIGH: a script or executable under a font, image or media name), in `FOLLOW_ON_ALONE`, `STAGE_VERSION` 19: a follow-on too small for Stage 2's routing still reports | 0 benign (its only severe findings on 230,290 tarballs are `pdf-html5-page-flip` 2.0.1/2.0.2) |

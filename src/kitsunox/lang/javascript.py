@@ -222,7 +222,11 @@ from kitsunox.lang.work import Work
 #    the nearest function around it that declares the name, as a parameter or by
 #    `const`/`let`/`var`, else the module), not every value the file gives that name. A run's
 #    target and every use's strings are read as before.
-EXTRACTOR_VERSION: Final = 33
+# 34 (step 4 M3, decision 0045): `lang.fold` folds a list of numbers joined with `"."` into an
+#    IPv4 address when it is one (`Folder._address`: integer constant arithmetic in an array or
+#    a `.map` callback, a numeric string's `split`, `Number`, `.reverse()`), so a folded string
+#    can hold a server written as numbers (`license-update-checker@1.0.0`).
+EXTRACTOR_VERSION: Final = 34
 
 
 class Extractor:

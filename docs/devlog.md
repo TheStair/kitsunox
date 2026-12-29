@@ -2,6 +2,65 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-28: M3, five small rules for the live misses
+
+**Stage(s):** Stage 2 (artifact and file rules), Stage 3 (`lang.fold`, extractor v34), Stage 4
+(follow-on carry, `STAGE_VERSION` 34). Decision
+[0045](decisions/0045-small-rules-for-live-misses.md).
+**Context:** 12 OSV-labelled live misses of 2026-12-17..27 had a captured tarball and nothing
+that described them (fixes 2, 5, 6 and 7 of `notes/step4/live-misses-2026-12-27.md`): bebiks'
+registry probes (x6), `mzazibaileys` 2.3.0-2.3.2, `forge-webapp-helpers@1.0.6`,
+`license-update-checker@1.0.0` and `raster-decode@1.0.0`. Each shape is narrow, so each got a
+small rule and no change to scoring or gates.
+
+### Decisions
+- **Registry probes as two artifact rules** (`npm.manifest.markup` MEDIUM,
+  `npm.artifact.path-traversal` HIGH): script-running markup and `javascript:` URLs in the
+  manifests (registry and tarball) and root readme files; a tar member the extractor refused
+  because its path leaves the package. A probe-account list was rejected: it names a
+  researcher, not a shape.
+- **`static.channel-follow-on-connect` v2**: invite links (`whatsapp.com/channel/`,
+  `chat.whatsapp.com/`) and names derived from them count as the fixed id, and
+  `groupAcceptInvite` as a follow; carried to follow-ons alone (`FOLLOW_ON_ALONE`).
+- **`agent.package-instructions` in Stage 2, not an extension of Stage 3's
+  `agent.hostile-instructions`**: Stage 3 never reads a README and gate 2 drops README-only
+  updates. Same for **`static.decrypt-executable`** (the proposal's `code.decrypt-executable`):
+  `raster-decode` has no hook, and a file rule reads every text file Stage 2 reads.
+- **Numbers into addresses in the fold, not a new rule**: `Folder._address` makes a
+  `.join(".")` of four folded integers a hidden string, so `code.folded-indicator` sees
+  `http://198.12.66.61/getRule.php`.
+
+### Challenges
+- **First builds were noisy on the replay copy.** 8 benign markup fires (`@aitherium/awsh`'s
+  `<script src>` widget, `javascript:void(0)` in `crossbit` and `spacetime`, `vaporcss`'s
+  `onerror="this.style.display='none'"`) and 9 benign agent-text fires
+  (`@godspeedai/cognate-execution-ssh`'s "an agent should read, write, and run commands" with
+  `~/.ssh` later, a `<system>` path placeholder, "Instructions for Claude Desktop").
+  - **Resolution:** `<script src>` only in manifest fields; inert `javascript:` and
+    `this.`-only handlers skipped; orders need `must`/`shall`/`needs to`/`has to`, not after
+    "a"/"an", not `ssh-agent`; a `<system>` in a path and a title don't address an agent.
+  - **Why it worked:** every first-build fire re-run with the final code: the 17 benign gone,
+    every probe and miss still fires; each narrowing is a test. Tuned on the copy it was
+    measured on, so "0 benign" is not a held-out number.
+- **The decrypt rule's call search cost ~50 ms a MiB** (`DECRYPT.finditer` with leading
+  alternatives tries every position; 3,264 CPU-s in the first scan). Calls are now found from
+  the gate words with `str.find` and matched around each: 2.96 ms a tarball on 5,030 tarballs.
+- **The scan stalled** on `billion-context` and `chromatic` (the scan's own tree-sitter parse
+  of 2 MB bundles, 2-10 s a tarball) and paused 8 times for memory beside the collector; a
+  per-tarball status file and a 90 s alarm showed it was the parse, not a rule.
+
+### Evaluation snapshot
+- Misses: 0 → 12 of 12 reported by `funnel replay` (score 3-5; enforce lets each in).
+- Replay copy (140,819 tarballs, 50.5 feed-hours): benign fires 17 (first build) → 0; probe
+  reports ~8 versions a day (bebiks, `@c0r73xxnpm01/h331-probe`). Follow-on carry: 0 extra
+  live. Tick time ~9 s a feed-hour.
+
+### Open questions / next steps
+- `raster-svg@1.0.0`, the carrier (86.4 MB, over the hookless partial-read cap), stays
+  uncaptured; bebiks' `readmeFilename` and PAX link-header probes have no rule.
+- `@c0r73xxnpm01/h331-probe` is unlabelled: reports of researchers' probes are the owner's call
+  (~8 versions a day here, in few packages).
+
 ## 2026-12-28: M2, follow-ons carry install code and non-registry sources (young packages)
 
 **Stage(s):** Stage 4 (follow-on pass), `funnel replay`. Decision
