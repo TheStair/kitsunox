@@ -91,6 +91,8 @@ from kitsunox.core.run import (
     CAPTURE_LARGE_SNAPSHOT,
     RESCORE_ORIGINALS,
     STAGE_SNAPSHOTS,
+    STATIC_SNAPSHOT,
+    TRIAGE_SNAPSHOT,
     DataDir,
     RunManifest,
 )
@@ -136,6 +138,9 @@ DATA_CLASSES: Final[tuple[DataClass, ...]] = (
 )
 # The snapshots whose tarballs are the `tarball` class whatever their stored size.
 LARGE_TARBALLS: Final = frozenset({CAPTURE_LARGE_SNAPSHOT})
+# What an unfinished run's next stages read, whatever its class's lifetime: Stage 3 the tarballs
+# Stage 2 fetched. Not the captures, which no stage reads.
+STILL_READ: Final = frozenset({"snapshot.json", TRIAGE_SNAPSHOT, STATIC_SNAPSHOT})
 # Buckets of the prune report besides the data classes: kept only because a pruned run pinned
 # it or the hold keeps it; freed with no run referencing it within the longest lifetime.
 PINNED: Final = "pinned"
@@ -459,11 +464,12 @@ def prune(
     metadata was fetched from; `is_tarball` and `is_archive` pick package tarballs and
     repository archives by URL (all ecosystem-specific). `held` digests (the label hold) are
     never deleted. `unfinished` runs, whose stages are still to be finished, are not pruned
-    whatever their age, and keep their packuments until they are: their next stages read the
-    intermediate outputs (decision 0054). Raises `ManifestUnreadableError`, before anything is
-    changed, if a run's manifest is there but can't be read. A file that can't be deleted (an
-    intermediate output, a blob, an index entry) is named in `not_deleted` (and passed to `log`,
-    if given) and left for the next prune: one never stops the rest."""
+    whatever their age, and keep what their next stages read until they are: the intermediate
+    outputs, the packuments and Stage 2's tarballs (`STILL_READ`, decision 0054). Raises
+    `ManifestUnreadableError`, before anything is changed, if a run's manifest is there but can't
+    be read. A file that can't be deleted (an intermediate output, a blob, an index entry) is
+    named in `not_deleted` (and passed to `log`, if given) and left for the next prune: one never
+    stops the rest."""
     cutoff = now - policy.lifetime("packument")
     runs_root = data.root / "runs"
     run_dirs = sorted(p for p in runs_root.iterdir() if p.is_dir()) if runs_root.exists() else []
@@ -724,25 +730,28 @@ def _collect_garbage(
     """Delete what nothing keeps; returns (kept, freed) by bucket. A run's snapshots are read
     while it is at most `policy.longest` old, plus `ATTRIBUTION_SLACK` so that what expires
     between two prunes is still counted under its class (an older run can keep nothing alive);
-    a pruned run's `snapshot.json` never counts again, and an `unfinished` one's always does. The
-    `incomplete` runs (no manifest)
-    count what of their snapshots can be read. A file that can't be deleted is passed to
-    `failed` and skipped; a blob whose index entry couldn't be deleted is kept with it."""
+    a pruned run's `snapshot.json` never counts again, and what an `unfinished` one's next stages
+    read (`STILL_READ`) always does. The `incomplete` runs (no manifest) count what of their
+    snapshots can be read. A file that can't be deleted is passed to `failed` and skipped; a blob
+    whose index entry couldn't be deleted is kept with it."""
     pinned: set[str] = set()
     # Per digest: the latest deadline of its size-independent references, packed with its
     # class (`_pack`); and, for tarballs, the newest run that references it, since a tarball's
     # class depends on the size of its blob on disk (except in `LARGE_TARBALLS`).
     deadlines: dict[str, int] = {}
     tarballs: dict[str, datetime] = {}
+    waited_for: set[str] = set()  # the tarballs an unfinished run still reads
     for run_dir, as_of in runs:
         marker_path = run_dir / "retention.json"
         is_pruned = marker_path.exists()
         if is_pruned:
             marker = RetentionMarker.load_json(marker_path.read_bytes())
             pinned.update(e.sha256 for e in marker.retained.values())
-        if now - as_of > policy.longest + ATTRIBUTION_SLACK:
+        waits = run_dir.name in unfinished
+        if now - as_of > policy.longest + ATTRIBUTION_SLACK and not waits:
             continue
         for name in ("snapshot.json", *STAGE_SNAPSHOTS):
+            needed = waits and name in STILL_READ
             snapshot = _read_snapshot(
                 run_dir, name, as_of, now, policy, is_pruned, run_dir.name in incomplete
             )
@@ -754,8 +763,6 @@ def _collect_garbage(
                     data_class = "packument"
                     if is_pruned:  # can't be replayed: named for the report, kept for nothing
                         deadline = as_of
-                    elif run_dir.name in unfinished:  # its own prune pins what labels ask for
-                        deadline = max(as_of + policy.lifetime(data_class), now)
                 elif is_archive(entry.url):
                     data_class = "archive"
                 elif name in LARGE_TARBALLS and is_tarball(entry.url):
@@ -763,10 +770,13 @@ def _collect_garbage(
                 elif is_tarball(entry.url):
                     if sha not in tarballs or tarballs[sha] < as_of:
                         tarballs[sha] = as_of
+                    if needed:
+                        waited_for.add(sha)
                     continue
                 else:
                     data_class = "other"
-                packed = _pack(deadline or as_of + policy.lifetime(data_class), data_class)
+                until = deadline or as_of + policy.lifetime(data_class)
+                packed = _pack(max(until, now) if needed else until, data_class)
                 if packed > deadlines.get(sha, -1):
                     deadlines[sha] = packed
 
@@ -797,7 +807,8 @@ def _collect_garbage(
         best = deadlines.get(sha, -1)
         if sha in tarballs:
             data_class = policy.tarball_class(size)
-            best = max(best, _pack(tarballs[sha] + policy.lifetime(data_class), data_class))
+            until = tarballs[sha] + policy.lifetime(data_class)
+            best = max(best, _pack(max(until, now) if sha in waited_for else until, data_class))
         referenced = DATA_CLASSES[best % 8] if best >= 0 else None
         if referenced is not None and best // 8 >= now_us:
             bucket: str = referenced
