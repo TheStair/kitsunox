@@ -23,6 +23,7 @@ from kitsunox.collect import (
     is_npm_tarball,
     rescore_run,
     run_stages,
+    waiting_runs,
     where,
 )
 from kitsunox.core.retention import (
@@ -2065,6 +2066,7 @@ def data_prune(
                 is_tarball=is_npm_tarball,
                 is_archive=is_archive_url,
                 held=held,
+                unfinished=waiting_runs(data, now),
             )
     except DataDirBusyError as exc:
         typer.echo(str(exc), err=True)

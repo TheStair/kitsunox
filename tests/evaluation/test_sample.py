@@ -7,6 +7,7 @@ from typer.testing import CliRunner
 from conftest import REPORT_AS_OF, LiveVersion, write_live_run
 from kitsunox.cli import app
 from kitsunox.core.models import Severity
+from kitsunox.core.run import GIVEN_UP
 from kitsunox.evaluation import sample as S
 from kitsunox.evaluation.intervals import wilson
 from kitsunox.evaluation.labels import LabelSet
@@ -91,6 +92,8 @@ def test_open_day_waits_for_its_runs(tmp_path: Path) -> None:
     assert S.due_days(runs, live, since=date(2026, 10, 30)) == []
     assert S.due_days(runs, tmp_path / "nothing") == []
     assert S.read_samples(tmp_path / "nothing") == []
+    (runs / "20261029T230500Z-npm" / GIVEN_UP).write_text("{}")  # no tick finishes it any more
+    assert S.due_days(runs, live) == [DAY]
 
 
 def verdict_on(name: str, kind: str) -> VerdictRecord:

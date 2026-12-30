@@ -52,7 +52,7 @@ kitsunox-collect.service`.
 | `/srv/kitsunox/data` (the disk mounted) | `collect` can't create it (the file system is read-only outside the writable paths) and exits 1: the unit is `failed`. |
 | `/srv/kitsunox/reports` | Collection runs; each tick logs `reports repo: FAILED (...)` until the clone is there. |
 | A stage stops making progress (Stages 0, 2 and 4 for 30 minutes, Stage 1 for 2 hours, Stage 3 for 4 hours) or Stage 4 takes 4 hours, or its process or a Stage 3 or 4 worker dies (killed for memory) | The stage is ended (`StalledError`, `OverrunError`, `ProcessDiedError`, `WorkerDiedError`), the rest of the tick runs, and the tick is recorded and alerted as a crash and exits 1. The next tick tries that run again, Stage 4 at most three times; then the run is given up, and the alert says so (decisions 0047, 0053). The daily prune waits for a run whose Stage 2 is not finished, unless less than 60 GB is free. After a stopped ingest the tick ends there, and the next one covers its range. |
-| A run's Stage 4 isn't done 72 hours after its ingest | The next tick gives the run up: logged, recorded and alerted as above (decision 0052). Its versions have no report. |
+| A run isn't finished in time: Stage 2 72 hours after its ingest, the rest 6 days after it (decision 0054) | The next tick gives the run up: logged, recorded and alerted as above (decision 0052). Its versions have no report. |
 | An alert is due but `KITSUNOX_DISCORD_WEBHOOK` isn't set | The journal says `notify: alert NOT POSTED, no webhook`. |
 | A tick that was killed (the unit's timeout, `MemoryMax`, the VM down) | The next tick logs `never finished: killed`, records it as crashed and alerts. |
 | Any tick that never recorded (the above, a tick killed at `MemoryMax` or after 36 hours, the VM down) | The next daily summaries (`latest.md`, the day's file, the Discord summary) name the gap: "no tick for N hours (HH:MM-HH:MM UTC)". |
@@ -186,8 +186,8 @@ systemctl show kitsunox-collect -p OOMPolicy,TimeoutStartUSec   # continue, 1d 1
 ### A tick that is catching up (decision 0054)
 
 - **`update.sh` waits for the running tick** (180 minutes unless `--lock-wait-minutes` says more). A tick
-  that is catching up can run for 20 hours. To deploy sooner, stop it, and the timer first, which would
-  otherwise start the next tick at once:
+  that is catching up takes about 10 hours, at worst about 24. To deploy sooner, stop it, and the timer
+  first, which would otherwise start the next tick at once:
 
   ```sh
   sudo systemctl stop kitsunox-collect.timer kitsunox-collect.service
@@ -198,11 +198,20 @@ systemctl show kitsunox-collect -p OOMPolicy,TimeoutStartUSec   # continue, 1d 1
   Best just after a `stages` line in the journal: the run it was on is resumed from the first stage
   without output, and the tarballs and results it had are reused.
 - **A run of more than 30,000 changes that older code ingested** is cut into parts by the first tick of
-  the new code, whatever Stage 1 to 3 outputs it has. Look for `split RUN: N runs (...)`. That tick must
-  start within 72 hours of the run's ingest, or the run is given up.
-- **Rolling back** to older code is safe once that line is there: the older code finishes the parts as
-  ordinary runs and leaves the parent alone. It only can't replay a part's Stage 0. Runs older than its 48
-  hours are dropped, so finish the parts first if you can.
+  the new code, whatever Stage 1 to 3 outputs it has. Look for `split RUN: N runs (...)`. Older code prunes
+  a run at its first prune after 3 days, finished or not: deploy before that.
+- **Several `ingest: run` lines** in one tick are normal after a long one. Only the last should not say
+  `catching up`. If it does, the tick ran out of time or disk, or the registry failed.
+- **Rolling back** to code from before this decision:
+  - Wait until the split line is there and the last `ingest` line doesn't say `catching up`. Older code
+    reads a gap of at most 7 days, counted from `as_of` in `data/state/npm.json`. Past that, its first tick
+    jumps to the feed's head, reads only the last 24 hours, skips every other unread release for good,
+    and still logs `window covered: True`. Check that `as_of` is recent before you roll back.
+  - It finishes the parts as ordinary runs and leaves the parent alone. It only can't replay a part's
+    Stage 0.
+  - It drops runs older than 48 hours without a word, and its prune deletes their stage outputs after 3
+    days. With runs waiting, that loses their reports: list them first (`stages: ... left to the next
+    tick`), and finish them on the new code if you can.
 - Several runs waiting is normal then. `stages: ... left to the next tick` is not a failure.
 
 ## Go back to the build before step 4

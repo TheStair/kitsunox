@@ -86,7 +86,14 @@ def is_split(run_dir: Path) -> bool:
     """Whether the run's parts stand in for it: whoever counts or reads every run's changes
     leaves it out, or they would count twice."""
     plan = read_split(run_dir)
-    return plan is not None and plan.complete
+    if plan is None or plan.complete:
+        return plan is not None
+    # Killed between the marker and the flag, the last two writes: the split is done all the same.
+    return (
+        bool(plan.parts)
+        and (run_dir / GIVEN_UP).exists()
+        and all((run_dir.parent / part.run_id / "manifest.json").exists() for part in plan.parts)
+    )
 
 
 def split_run(
@@ -118,11 +125,13 @@ def split_run(
         for part in missing:
             os.rename(aside / part.run_id, data.run_dir(part.run_id))
     shutil.rmtree(aside, ignore_errors=True)
-    plan = plan.model_copy(update={"complete": True})
-    _save(run_dir, plan)
+    # The marker before the flag: code from before the split knows only the marker, and would run
+    # the parent whole beside its parts.
     reason = f"cut into {len(plan.parts)} runs, {plan.parts[0].run_id} to {plan.parts[-1].run_id}"
     given_up = {"given_up_at": as_of.isoformat(), "reason": f"{reason}: nothing is lost"}
     atomic_write(run_dir / GIVEN_UP, json.dumps(given_up, indent=2).encode() + b"\n")
+    plan = plan.model_copy(update={"complete": True})
+    _save(run_dir, plan)
     return plan
 
 

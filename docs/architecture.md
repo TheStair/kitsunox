@@ -220,8 +220,8 @@ redo resumes on the redo's own outputs, never on a mix of old and new ones.
 
 A run's stage outputs are whole or absent, never torn. `collect` resumes a pending run from the
 first stage whose output is missing (`_resume_from`), so a truncated `static.jsonl` would count
-as a finished Stage 2, and the later stages would fail on it every tick for the 72 hours a run
-stays pending (`STAGES_CATCH_UP`). A run over 30,000 changes is cut into parts before Stage 1, each a
+as a finished Stage 2, and the later stages would fail on it every tick for the days a run
+stays pending (`STAGES_CATCH_UP`, `READ_CATCH_UP`). A run over 30,000 changes is cut into parts before Stage 1, each a
 run of its own ([ingest.md](stages/ingest.md#runs-bounded-by-size), decision
 [0054](decisions/0054-runs-bounded-by-size.md)).
 

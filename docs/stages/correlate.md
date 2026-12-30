@@ -114,7 +114,7 @@ in a separate process (`run_correlate_guarded`, `util/guarded.py`). The output i
 - **Three attempts** (`MAX_STAGE4_ATTEMPTS`), counted in the run's `stage4-attempts.json` before
   each one, so a kill of the whole tick counts too. Then the run is given up
   (`stages-given-up.json`), an operational loss. Network and disk errors don't count. So is a run
-  whose Stage 4 isn't done 72 hours after its ingest, however many attempts it had: the next tick
+  whose Stage 4 isn't done 6 days after its ingest (72 hours if Stage 2 isn't either), however many attempts it had: the next tick
   logs it and alerts ([decision 0052](../decisions/0052-going-back-and-held-out-review.md)).
 - **In the journal:** `memory: X resident before Stage 4, Y once released` is the tick's own
   process, before Stage 4 starts. Since

@@ -21,7 +21,8 @@ references too lives as long as the longer of the two.
 
 `prune` does two things:
 
-1. **Prune runs** older than the packument lifetime (they can no longer be replayed):
+1. **Prune runs** older than the packument lifetime (they can no longer be replayed), except
+   those `collect` still has to finish (`collect.waiting_runs`, decision 0054):
    **pin** the packument blobs of packages named in the newest label set (any OSV record for
    that name) and the tarballs the stages fetched for them; write `retention.json` with the
    pinned snapshot entries (`replay_ingest` then refuses the run with a clear message;
@@ -450,16 +451,19 @@ def prune(
     is_tarball: Callable[[str], bool],
     is_archive: Callable[[str], bool],
     held: Collection[str] = (),
+    unfinished: Collection[str] = (),
     log: Callable[[str], None] | None = None,
 ) -> PruneReport:
     """Prune runs older than the packument lifetime, then delete the blobs no class lifetime,
     pin or hold keeps (module docstring). `metadata_url` maps a package name to the URL its
     metadata was fetched from; `is_tarball` and `is_archive` pick package tarballs and
     repository archives by URL (all ecosystem-specific). `held` digests (the label hold) are
-    never deleted. Raises `ManifestUnreadableError`, before anything is changed, if a run's
-    manifest is there but can't be read. A file that can't be deleted (an intermediate output,
-    a blob, an index entry) is named in `not_deleted` (and passed to `log`, if given) and left
-    for the next prune: one never stops the rest."""
+    never deleted. `unfinished` runs, whose stages are still to be finished, are not pruned
+    whatever their age, and keep their packuments until they are: their next stages read the
+    intermediate outputs (decision 0054). Raises `ManifestUnreadableError`, before anything is
+    changed, if a run's manifest is there but can't be read. A file that can't be deleted (an
+    intermediate output, a blob, an index entry) is named in `not_deleted` (and passed to `log`,
+    if given) and left for the next prune: one never stops the rest."""
     cutoff = now - policy.lifetime("packument")
     runs_root = data.root / "runs"
     run_dirs = sorted(p for p in runs_root.iterdir() if p.is_dir()) if runs_root.exists() else []
@@ -501,7 +505,8 @@ def prune(
     for run_dir, manifest in manifests:
         runs.append((run_dir, manifest.as_of))
         marker = run_dir / "retention.json"
-        if manifest.as_of < cutoff and not marker.exists():
+        waits = manifest.run_id in unfinished
+        if manifest.as_of < cutoff and not marker.exists() and not waits:
             pinned += _prune_run(run_dir, now, policy.packument_days, pinned_names, metadata_url)
             pruned.append(manifest.run_id)
         if marker.exists():  # also a run pruned earlier, or by a crash before this step
@@ -518,6 +523,7 @@ def prune(
         is_archive=is_archive,
         held=frozenset(held),
         incomplete=frozenset(incomplete),
+        unfinished=frozenset(unfinished),
         failed=log_undeletable,
     )
     return PruneReport(
@@ -712,12 +718,14 @@ def _collect_garbage(
     is_archive: Callable[[str], bool],
     held: Collection[str],
     incomplete: Collection[str] = frozenset(),
+    unfinished: Collection[str] = frozenset(),
     failed: Callable[[Path, OSError], None] = lambda path, exc: None,
 ) -> tuple[dict[str, ClassBytes], dict[str, ClassBytes]]:
     """Delete what nothing keeps; returns (kept, freed) by bucket. A run's snapshots are read
     while it is at most `policy.longest` old, plus `ATTRIBUTION_SLACK` so that what expires
     between two prunes is still counted under its class (an older run can keep nothing alive);
-    a pruned run's `snapshot.json` never counts again. The `incomplete` runs (no manifest)
+    a pruned run's `snapshot.json` never counts again, and an `unfinished` one's always does. The
+    `incomplete` runs (no manifest)
     count what of their snapshots can be read. A file that can't be deleted is passed to
     `failed` and skipped; a blob whose index entry couldn't be deleted is kept with it."""
     pinned: set[str] = set()
@@ -746,6 +754,8 @@ def _collect_garbage(
                     data_class = "packument"
                     if is_pruned:  # can't be replayed: named for the report, kept for nothing
                         deadline = as_of
+                    elif run_dir.name in unfinished:  # its own prune pins what labels ask for
+                        deadline = max(as_of + policy.lifetime(data_class), now)
                 elif is_archive(entry.url):
                     data_class = "archive"
                 elif name in LARGE_TARBALLS and is_tarball(entry.url):

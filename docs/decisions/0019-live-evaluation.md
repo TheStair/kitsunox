@@ -171,3 +171,10 @@ have their own budget (`HOLD_LABELED_CAP_BYTES`, 100 GB; over it the hold report
 nothing labeled is dropped), and the 15 GB cap counts only reported and sampled pins. The
 `small` reason (tarballs of at most 64 KB) is removed: retention keeps every npm tarball of at
 most 1 MiB for 30 days by its data class.
+
+## Addendum (2026-12-30): days that wait for a run
+
+A run may now wait 6 days for its last stages, and its day's sample waits with it. So samples are drawn
+for the last 9 days, not 2, and a run that was given up no longer holds its day open. A run's
+feed-hours are its window less what earlier runs covered, since the parts of one run share its window
+([0054](0054-runs-bounded-by-size.md)).

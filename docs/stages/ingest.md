@@ -159,7 +159,7 @@ sequenceDiagram
 1. **Feed range.** `until` = `--until-seq` or the feed head. `since` = `--since-seq`, else the
    saved checkpoint, else `until − lookback`. Only the default (checkpoint) mode advances the
    checkpoint. A chained run reads at most `MAX_RUN_FEED_SPAN` (250,000) positions: after a
-   long gap the catch-up is split over several runs, one per `collect` tick, each with the
+   long gap the catch-up is split over several runs, each with the
    whole gap's window (the checkpoint keeps the earlier `as_of` until a run reaches the feed
    head, recorded as `feed_head`). See the 2026-11-08 addendum to
    [0006](../decisions/0006-scheduled-collection-and-retention.md). It also takes at most
@@ -168,9 +168,9 @@ sequenceDiagram
    later hit the blob store's floor is given up (`stages-given-up.json` in its run directory;
    0006 addendum 2026-11-24), so it can't hold up every later run's stages. So is a run whose
    Stage 4 had to be ended three times
-   ([0047](../decisions/0047-stage4-memory-and-stall-guard.md)), and one that has no report 72 hours
-   after its ingest (`STAGES_CATCH_UP`; [0052](../decisions/0052-going-back-and-held-out-review.md),
-   0054).
+   ([0047](../decisions/0047-stage4-memory-and-stall-guard.md)), and one that isn't finished in
+   time ([0052](../decisions/0052-going-back-and-held-out-review.md); the limits are under
+   [Runs bounded by size](#runs-bounded-by-size)).
 2. **Feed.** `_changes` returns `{seq, id}` only (see
    [decision 0002](../decisions/0002-data-sources.md)). A package appears once, at its latest
    sequence. `_design/` documents are ignored. Paging stops if the feed doesn't advance.
@@ -258,7 +258,8 @@ of it behind (extrapolated from an eighth of one). Outputs are the same.
 A stage that is ended, or whose process dies, is logged, recorded and alerted as an ended Stage 4 is
 ([correlate.md](correlate.md#in-a-tick-a-process-of-its-own-ended-if-it-stalls)), and leaves no
 partial output. The next tick resumes the run; an ended ingest recorded nothing, so the next tick
-covers its range. There is no limit on attempts here: a run not done after 72 hours is given up.
+covers its range. There is no limit on attempts here: a run not done in time (72 hours for Stage 2,
+6 days for the rest) is given up.
 The capture after Stage 2 runs in the tick's own process.
 
 **The prune waits for Stage 2.** Its snapshot, written when it ends, is what tells the prune which
@@ -272,9 +273,9 @@ Every stage's memory and time grow with the run, and positions in the feed don't
 in them ([0054](../decisions/0054-runs-bounded-by-size.md)). So:
 
 - **A chained run ends before the package that would take it past 30,000 changes.** Its
-  `cursor_until` is the last package it took, and the next tick goes on from there. The log says
-  `catching up (N of the feed left for the next ticks)`. Unchained runs and explicit ranges have no
-  cap.
+  `cursor_until` is the last package it took, and the tick's next run goes on from there, until one
+  reaches the feed's head. The log says `catching up (N of the feed left)` for each run but the last.
+  Unchained runs and explicit ranges have no cap.
 - **A larger run is cut into parts before Stage 1** (`core/split.py`): one an older build ingested, or
   an unchained one. The log says `split RUN: 8 runs (29999, ... changes), FIRST to LAST`. Each part is
   an ordinary run of whole packages, dated from the tick's start, with a copy of the parent's
@@ -286,9 +287,15 @@ in them ([0054](../decisions/0054-runs-bounded-by-size.md)). So:
 | `stages-given-up.json` | the parent | So that no version of the code runs stages on it. Its reason says it was cut and nothing is lost. |
 | `part.json` | a part | The parent, the part's number, and the feed range whose pages its snapshot holds (`replay_ingest` lists that range and keeps the part's). |
 
-**A tick with older runs waiting** does the new run's Stages 1 and 2 and its capture (`stages 1-2: ...`),
-then the older runs, oldest first, then the new run's Stages 3 and 4. It starts no run's stages
-after 12 hours (`TICK_STAGES_FOR`): `stages: ... left to the next tick`.
+**A tick with more than one run to finish** first does Stages 1 and 2 and the capture of every new run
+(`stages 1-2: ...`, with the run's id when there are several), and of older ones unread for 36 hours. Then
+it finishes all runs, oldest first. Once it has finished one and run for 6 hours (`TICK_STAGES_FOR`), it
+starts no more: `stages: ... left to the next tick`. A run waits up to 72 hours for its Stage 2
+(`STAGES_CATCH_UP`), and up to 6 days for the rest (`READ_CATCH_UP`). The prune leaves it whole
+meanwhile. After that: `stages: RUN GIVEN UP, unfinished after ...`.
+
+A run's `as_of` is the time its ingest starts, not the tick's start, so the releases of the minutes in
+between are in its window.
 
 ## Safety
 

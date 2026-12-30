@@ -63,6 +63,21 @@ def lines(message: Message) -> list[str]:
     return out
 
 
+def test_a_tick_of_several_runs_counts_them_all() -> None:
+    """The feed held more than a run takes (decision 0054)."""
+    runs = tuple(
+        manifest(run_id=f"20261029T21050{i}Z-npm", change_count=1000 * i, transient_skipped=i)
+        for i in (1, 2, 3)
+    )
+    tick = Tick(manifest=runs[-1], runs=runs)
+    record = notify.tick_record(tick, started=T0, elapsed=timedelta(hours=3))
+    assert (record.run_id, record.versions) == (runs[-1].run_id, 6000)
+    assert (record.transient_skipped, record.chained) == (6, True)
+    text = "\n".join(lines(render_tick(tick, started=T0, elapsed=timedelta(hours=3))))
+    assert "3,000 versions (after 2 earlier runs of this tick, with 3,000)" in text
+    assert "6 skipped on the network" in text
+
+
 def test_tick_update_is_brief_and_groups_releases_into_review_items() -> None:
     run = manifest()
     current = report(
@@ -582,7 +597,8 @@ def test_a_stopped_stage_says_whether_it_is_tried_again() -> None:
     lost = Tick(manifest=manifest(), stopped=stopped, given_up=("20261227T043947Z-npm",))
     text = str(render_stopped(lost, started=T0))
     assert "given up" in text and "20261227T043947Z" in text and "tried again" not in text
-    assert "72 hours" in text and "72 hours" in retried  # the other way to lose a run
+    # The other way to lose a run. A stopped Stage 4 has its Stage 2 done.
+    assert "72 hours" in text and "6 days" in text and "6 days" in retried
 
 
 def test_a_stopped_ingest_says_the_tick_ended_there() -> None:

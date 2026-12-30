@@ -91,8 +91,9 @@ REPORT_JSON: Final = Path("report") / "report.json"
 REPORT_INDEX: Final = Path("report") / "index.md"
 ZSTD_LEVEL: Final = 10
 # A run left unfinished this long after its as_of will not be finished by `collect`
-# (collect.STAGES_CATCH_UP): its versions are an operational loss.
-UNFINISHED_AFTER: Final = timedelta(hours=72)
+# (`collect.READ_CATCH_UP`): its versions are an operational loss. One it gave up earlier is marked
+# (`core.run.GIVEN_UP`).
+UNFINISHED_AFTER: Final = timedelta(days=6)
 SCORE: Final = re.compile(r"score (-?\d+(?:\.\d+)?)")
 
 Variant = Literal["tick", "rescored"]
@@ -723,6 +724,18 @@ def write_ledger(
             return None
     atomic_write(path, build_ledger(run_dir, variant, pipeline=pipeline))
     return path
+
+
+def own_hours(windows: Mapping[str, tuple[datetime, datetime]]) -> dict[str, float]:
+    """Each run's own feed-hours, by run id: its window less what earlier runs already covered."""
+    covered: datetime | None = None
+    hours = {}
+    for run_id in sorted(windows):
+        first, end = windows[run_id]
+        start = first if covered is None else max(first, covered)
+        hours[run_id] = max(timedelta(0), end - start).total_seconds() / 3600
+        covered = end if covered is None else max(covered, end)
+    return hours
 
 
 def backfill(

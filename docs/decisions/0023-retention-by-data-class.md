@@ -210,3 +210,10 @@ choose:
 `--min-free-gb`, another disk, or the old copy gone. A copied day is also about 24 GB larger: it
 takes every `*snapshot.json`'s blobs, the band's too, which is what lets a replay read a
 version that today's gate 1 lets through and the tick's did not.
+
+## Addendum (2026-12-30): unfinished runs are not pruned
+
+A run was pruned 3 days after its `as_of` whatever its state, which deleted the stage outputs a
+catch-up still needed. The runs a later tick will finish (`collect.waiting_runs`) are now left whole,
+with their packuments, for at most 6 days ([0054](0054-runs-bounded-by-size.md)). `kitsunox data prune`
+leaves them too.

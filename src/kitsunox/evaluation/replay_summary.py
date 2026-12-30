@@ -50,7 +50,7 @@ import json
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date
 from pathlib import Path
 from typing import Final
 
@@ -62,6 +62,7 @@ from kitsunox.core.run import RESCORE_ORIGINALS, RunManifest
 from kitsunox.core.scoring import REPORT_SEVERITY, at_least
 from kitsunox.ecosystems.npm.packument import is_registry_placeholder
 from kitsunox.evaluation.labels import LabelSet
+from kitsunox.evaluation.ledger import own_hours
 from kitsunox.evaluation.replay_copy import LABELS
 from kitsunox.evaluation.replay_run import read_replays
 from kitsunox.reporting import items as review
@@ -319,14 +320,7 @@ def review_items(releases: Mapping[str, Release]) -> dict[str, list[str]]:
 def feed_hours(manifests: Mapping[str, RunManifest]) -> dict[str, float]:
     """Each run's own feed-hours: its window less what earlier runs (all copied runs, oldest
     first) already covered."""
-    covered: datetime | None = None
-    hours = {}
-    for run_id in sorted(manifests):
-        window = manifests[run_id].window
-        start = window.start if covered is None else max(window.start, covered)
-        hours[run_id] = max(timedelta(0), window.end - start).total_seconds() / 3600
-        covered = window.end if covered is None else max(covered, window.end)
-    return hours
+    return own_hours({k: (m.window.start, m.window.end) for k, m in manifests.items()})
 
 
 def _rate(count: int, hours: float) -> float:

@@ -26,9 +26,9 @@ from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist,
 from kitsunox.cli import app
 from kitsunox.collect import (
     MAX_STAGE4_ATTEMPTS,
+    READ_CATCH_UP,
     REPORT_ONLY,
     STAGE4_ATTEMPTS,
-    STAGES_CATCH_UP,
     _before_funnel,
     _resume_from,
     collect,
@@ -99,6 +99,7 @@ def feed_from(registry: Router, since: int) -> None:
     )
     if since == 0:
         feed_from(registry, 150)
+        feed_from(registry, MAX_RUN_FEED_SPAN)  # where the second run of a long gap begins
 
 
 def test_ticks_chain_and_prune_once_a_day(tmp_path: Path, registry: Router) -> None:
@@ -215,9 +216,10 @@ def test_a_catch_up_slice_is_logged(tmp_path: Path, registry: Router) -> None:
     )
     log: list[str] = []
     tick = collect(data, now=AS_OF, log=log.append, clients=registry.client)
-    assert tick.manifest is not None and tick.manifest.cursor_until == MAX_RUN_FEED_SPAN
-    line = next(line for line in log if line.startswith("ingest: run"))
-    assert "catching up (50000 of the feed left for the next ticks)" in line, line
+    assert tick.manifest is not None and tick.runs[0].cursor_until == MAX_RUN_FEED_SPAN
+    first, second = (line for line in log if line.startswith("ingest: run"))
+    assert "catching up (50000 of the feed left)" in first, first
+    assert tick.manifest.cursor_until == head and "catching up" not in second
 
 
 def test_failed_refresh_is_logged_and_ingest_still_runs(tmp_path: Path, registry: Router) -> None:
@@ -779,10 +781,10 @@ def test_a_run_left_unfinished_for_too_long_is_given_up_aloud(
     """`20261227T043947Z-npm`: its Stage 4 held the tick for 47 hours, so the next tick found it
     too old and skipped it without a word."""
     data, run_dir = pending
-    late = int(STAGES_CATCH_UP / timedelta(hours=1)) + 1
+    late = int(READ_CATCH_UP / timedelta(hours=1)) + 1  # its Stage 2 is done
     tick, log = next_tick(data, registry, late)
     (line,) = [line for line in log if run_dir.name in line and line.startswith("stages")]
-    assert "GIVEN UP, unfinished after 3 days" in line, line
+    assert "GIVEN UP, unfinished after 6 days" in line, line
     assert tick.given_up == (run_dir.name,) and len(tick.stopped) == 1
     assert "unfinished" in json.loads((run_dir / GIVEN_UP).read_bytes())["reason"]
     assert not (run_dir / "correlate.jsonl").exists()

@@ -306,16 +306,15 @@ def test_a_split_killed_at_any_step_is_finished_by_the_next_call(
         # A part that is there is whole, whenever the kill came.
         for run_dir in (data.root / "runs").iterdir():
             assert (run_dir / "manifest.json").exists()
+        # Code from before the split knows only the marker: without it, it would run the parent.
+        marked = (data.run_dir(parent) / GIVEN_UP).exists()
+        assert marked == is_split(data.run_dir(parent))
         # The plan keeps its dates; a kill before it was saved takes the next call's.
         split(data, parent, hours=1 if plan is None else 2)
         got = tree(data)
-        if plan is not None and plan.complete:  # killed around the last write, the marker
-            got.pop(f"{parent}/{GIVEN_UP}", None)
-            assert got == {k: v for k, v in expected.items() if k != f"{parent}/{GIVEN_UP}"}
-        else:
-            marker = json.loads(got.pop(f"{parent}/{GIVEN_UP}"))
-            assert "nothing is lost" in marker["reason"]
-            assert got == {k: v for k, v in expected.items() if k != f"{parent}/{GIVEN_UP}"}
+        marker = json.loads(got.pop(f"{parent}/{GIVEN_UP}"))
+        assert "nothing is lost" in marker["reason"]
+        assert got == {k: v for k, v in expected.items() if k != f"{parent}/{GIVEN_UP}"}
     assert kills > 30
 
 

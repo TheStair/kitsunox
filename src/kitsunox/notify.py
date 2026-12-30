@@ -124,7 +124,7 @@ class NotifyError(Exception):
 class Tick:
     """What one `collect` tick did."""
 
-    manifest: RunManifest | None  # None: registry offline, an outage or no disk space
+    manifest: RunManifest | None  # the newest run; None: registry offline, outage, no disk space
     reports: tuple[Report, ...] = ()  # reports written this tick (catch-ups first)
     failed: tuple[str, ...] = ()  # best-effort steps that failed
     disk_free: int | None = None  # bytes free at the end of the tick
@@ -133,8 +133,15 @@ class Tick:
     # Steps ended for making no progress, or whose process died ("<exception type> in <step>",
     # decision 0047): the tick went on, but it is recorded and alerted like a crash.
     stopped: tuple[str, ...] = ()
-    # Runs whose Stage 4 was stopped too often, or not done within 72 hours (0047, 0054).
+    # Runs whose Stage 4 was stopped too often, or that were not finished in time (0047, 0054).
     given_up: tuple[str, ...] = ()
+    # Every run it recorded, `manifest` last: more than one when the feed held more than a run
+    # takes (decision 0054). Empty: `manifest` alone.
+    runs: tuple[RunManifest, ...] = ()
+
+    @property
+    def recorded(self) -> tuple[RunManifest, ...]:
+        return self.runs or ((self.manifest,) if self.manifest else ())
 
 
 TICKS_FILE: Final = "ticks.jsonl"  # in data/state/
@@ -196,9 +203,9 @@ def tick_record(
         started=started,
         minutes=round(elapsed.total_seconds() / 60, 1),
         run_id=manifest.run_id if manifest else None,
-        versions=manifest.change_count if manifest else 0,
-        chained=manifest.chained_from is not None if manifest else None,
-        transient_skipped=manifest.transient_skipped if manifest else 0,
+        versions=sum(m.change_count for m in tick.recorded),
+        chained=all(m.chained_from is not None for m in tick.recorded) if manifest else None,
+        transient_skipped=sum(m.transient_skipped for m in tick.recorded),
         reports=tuple(r.run_id for r in tick.reports),
         failed=tick.failed,
         crashed="; ".join([*tick.stopped, *(f"{r} given up" for r in tick.given_up)]) or None,
@@ -482,12 +489,18 @@ def render_tick(tick: Tick, *, started: datetime, elapsed: timedelta) -> Message
     else:
         current = next((r for r in tick.reports if r.run_id == manifest.run_id), None)
         chain = "" if manifest.chained_from else "\n🛑 **NOT chained**: a coverage gap."
-        network = (
-            f"\n⚠️ {manifest.transient_skipped:,} skipped on the network (retried next tick)."
-            if manifest.transient_skipped
+        skipped = sum(m.transient_skipped for m in tick.recorded)
+        network = f"\n⚠️ {skipped:,} skipped on the network (retried next tick)." if skipped else ""
+        others = tick.recorded[:-1]
+        earlier = (
+            f" (after {len(others)} {_plural(len(others), 'earlier run')} of this tick, with "
+            f"{sum(m.change_count for m in others):,})"
+            if others
             else ""
         )
-        description = f"Run `{manifest.run_id}`: {manifest.change_count:,} versions{chain}{network}"
+        description = (
+            f"Run `{manifest.run_id}`: {manifest.change_count:,} versions{earlier}{chain}{network}"
+        )
         colour = RED if chain else AMBER if network or tick.failed else GREEN
         if current is None:
             description += (
@@ -556,11 +569,12 @@ def render_stopped(tick: Tick, *, started: datetime) -> Message:
     gave a run up: those versions are lost, and only this says so."""
     lost = ", ".join(f"`{escape(run_id)}`" for run_id in tick.given_up)
     after = (
-        f"**{lost} is given up**: its Stage 4 was stopped too many times or was not done within "
-        "72 hours, so its versions have no report and no tick will finish it."
+        f"**{lost} is given up**: its Stage 4 was stopped too many times, or it was not finished "
+        "in time (72 hours, or 6 days once its files were read), so its versions have no report "
+        "and no tick will finish it."
         if lost
         else "The run is tried again on the next ticks (a stopped Stage 4 at most three times in "
-        "all, and only until the run is 72 hours old)."
+        "all, and only until the run is 6 days old)."
     )
     after = (
         "The tick ended there: no run was recorded, and no earlier run was resumed. The next tick "
@@ -585,8 +599,8 @@ def render_killed(record: TickRecord) -> Message:
         _embed(
             f"🛑 Kitsunox tick killed · {record.started:%Y-%m-%d %H:%M} UTC",
             "It started then and never finished: it was killed (the unit's time limit, the "
-            "memory cap, or by hand) or the machine went down. Its unfinished runs under 72 hours "
-            "old are resumed now.",
+            "memory cap, or by hand) or the machine went down. Its unfinished runs are "
+            "resumed now.",
             RED,
             [],
             footer=LOG_HINT,

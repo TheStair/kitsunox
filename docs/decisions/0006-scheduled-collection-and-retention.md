@@ -281,5 +281,6 @@ systemd` (the user timer) stays for a plain checkout.
 ## Addendum (2026-12-30): slices are bounded by changes too
 
 250,000 feed positions gave 44,882, 78,242 and 211,311 changes, so a chained run now also ends at
-30,000 changes, and a larger run is cut into parts. `MAX_CHAIN_GAP` is 21 days and `STAGES_CATCH_UP`
-72 hours ([0054](0054-runs-bounded-by-size.md)).
+30,000 changes, and a larger run is cut into parts. A tick records such runs until one reaches the
+feed's head. `MAX_CHAIN_GAP` is 21 days, `STAGES_CATCH_UP` 72 hours, and a run whose Stage 2 is done
+may wait 6 days for the rest, unpruned ([0054](0054-runs-bounded-by-size.md)).

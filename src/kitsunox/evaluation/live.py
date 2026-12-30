@@ -74,7 +74,7 @@ from pydantic import Field
 
 from kitsunox.core.models import Entered, Persisted, Record, Severity, Via
 from kitsunox.core.retention import HOLD_DAYS, HeldBlob, HoldReason
-from kitsunox.core.run import DataDir, RunManifest
+from kitsunox.core.run import GIVEN_UP, DataDir, RunManifest
 from kitsunox.core.split import is_split
 from kitsunox.ecosystems.npm.rules.correlate import KnownMalwarePrevious, KnownMalwareSelf
 from kitsunox.evaluation.confirmations import TAKEDOWNS_DIR
@@ -94,6 +94,7 @@ from kitsunox.evaluation.ledger import (
     Ledger,
     LedgerRow,
     ledgers,
+    own_hours,
 )
 from kitsunox.evaluation.replay import (
     ReplayOutcome,
@@ -181,6 +182,12 @@ def parse_window(text: str) -> LiveWindow:
 class RunInfo(Record):
     as_of: datetime
     window_hours: float
+    feed_hours: float | None = Field(
+        default=None,
+        description="`window_hours` less what earlier runs' windows cover: the slices of a "
+        "catch-up and the parts of a run share one window (decision 0054). None: written before "
+        "the field.",
+    )
     stage4_version: int | None
     stage4_rules: str | None
     pipeline: str | None = Field(description="The ledger's `pipeline`, as sorted JSON.")
@@ -224,7 +231,8 @@ class LiveDatasetHeader(Persisted):
     inputs: LiveInputs
     runs: dict[str, RunInfo]
     unfinished: dict[str, int] = Field(
-        description="Runs that will never finish (pruned, or older than UNFINISHED_AFTER) -> "
+        description="Runs that will never finish (pruned, given up or older than "
+        "UNFINISHED_AFTER) -> "
         "changes recorded: the operational loss."
     )
     pending: dict[str, int] = Field(description="Runs whose stages may still finish.")
@@ -484,12 +492,14 @@ def build_live_dataset(
     replays = read_replays(sources.live)
     replays_file = replays_path(sources.live)
 
+    own = own_hours({x.header.run_id: (x.header.window_start, x.header.window_end) for x in tick})
     runs = {
         lg.header.run_id: RunInfo(
             as_of=lg.header.as_of,
             window_hours=round(
                 (lg.header.window_end - lg.header.window_start).total_seconds() / 3600, 2
             ),
+            feed_hours=round(own[lg.header.run_id], 2),
             stage4_version=lg.header.stage4_version,
             stage4_rules=lg.header.stage4_rules,
             pipeline=json.dumps(lg.header.pipeline, sort_keys=True) if lg.header.pipeline else None,
@@ -757,7 +767,10 @@ def _unfinished(
             continue
         if is_split(run_dir):
             continue  # its parts are counted
-        gone = (run_dir / "retention.json").exists() or as_of - manifest.as_of > UNFINISHED_AFTER
+        gone = (
+            any((run_dir / name).exists() for name in ("retention.json", GIVEN_UP))
+            or as_of - manifest.as_of > UNFINISHED_AFTER
+        )
         (lost if gone else pending)[manifest.run_id] = manifest.change_count
     return lost, pending
 
@@ -1237,7 +1250,8 @@ class LiveReport(Persisted):
         description="Per funnel run: what enforce mode would have cost it (`FunnelCost`).",
     )
     feed_hours: dict[str, float] = Field(
-        default_factory=dict, description="Per funnel run: the feed hours its window covers."
+        default_factory=dict,
+        description="Per funnel run: the feed hours it is the first to cover (`RunInfo`).",
     )
 
 
@@ -1454,7 +1468,9 @@ def evaluate_live(
         ),
         costs={r: run.cost for r, run in sorted(header.runs.items()) if run.cost is not None},
         feed_hours={
-            r: run.window_hours for r, run in sorted(header.runs.items()) if run.cost is not None
+            r: run.window_hours if run.feed_hours is None else run.feed_hours
+            for r, run in sorted(header.runs.items())
+            if run.cost is not None
         },
     )
 
