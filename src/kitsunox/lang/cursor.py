@@ -16,12 +16,14 @@ from typing import Final, cast
 
 import tree_sitter as ts
 
-from kitsunox.lang.memo import in_scope, per_file
+from kitsunox.lang.memo import in_scope, per_file, share, shared
 
 MAX_QUERY_DEPTH: Final = 60_000
-# Files read with one walk for the joint queries (`joint_matches`); a larger file walks once
-# per query, as before, so that no more than one query's matches are held at once.
-MAX_JOINT_BYTES: Final = 4 << 20
+# Files read with one walk for the joint queries (`joint_matches`): all Stage 3 reads
+# (`javascript.MAX_SOURCE_BYTES`). It was 4 MB until 2026-12-30 (a larger file walked once per
+# query, so that no more than one query's matches were held at once). One walk takes a fifth of
+# such a file's time away and adds 1 to 4% to its peak memory (three files of 4.4 to 4.6 MB).
+MAX_JOINT_BYTES: Final = 16 << 20
 
 Matches = list[tuple[int, dict[str, list[ts.Node]]]]
 
@@ -158,8 +160,19 @@ def too_deep(root: ts.Node, limit: int = MAX_QUERY_DEPTH) -> bool:
 _TOO_DEEP_STANDIN: Final = b"("
 
 
+def share_tree(parser: ts.Parser, content: bytes, tree: ts.Tree) -> None:
+    """Let `parsed` give `tree` (of `content`, not `too_deep`) to the readers of the running
+    `lang.memo.file_scope`: agent writes parsed a bundle again for each target, and once more
+    to mask it (2026-12-30)."""
+    share(("tree", parser.language, content), tree)
+
+
 def parsed(parser: ts.Parser, content: bytes) -> ts.Tree:
     """`content` parsed, or, when it nests deeper than `MAX_QUERY_DEPTH` (`too_deep`), a
-    stand-in tree that is only a parse error."""
+    stand-in tree that is only a parse error. Within `lang.memo.file_scope` the file's own tree
+    (`share_tree`) is given again: a parse of the same bytes gives an equal tree."""
+    known = shared(("tree", parser.language, content))
+    if isinstance(known, ts.Tree):
+        return known
     tree = parser.parse(content)
     return parser.parse(_TOO_DEEP_STANDIN) if too_deep(tree.root_node) else tree

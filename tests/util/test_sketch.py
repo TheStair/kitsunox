@@ -10,6 +10,8 @@ from kitsunox.util.sketch import (
     EMPTY,
     MAX_TOKENIZE_BYTES,
     MIN_TOKENS,
+    SHINGLE,
+    _hash64,
     jaccard,
     minhash,
     sketch,
@@ -81,6 +83,15 @@ def test_minhash_edges() -> None:
     assert jaccard((), ()) == 0.0
     assert jaccard((EMPTY,) * BINS, (EMPTY,) * BINS) == 0.0
     assert jaccard(mins, mins[:-1]) == 0.0
+
+
+def test_minhash_is_every_shingle_s_smallest() -> None:
+    stream = ["a", "b", "c", "d", "e", "\u00e9"] * 40 + [str(n % 7) for n in range(300)]
+    mins = [EMPTY] * BINS
+    for i in range(len(stream) - SHINGLE + 1):
+        value = _hash64("\x00".join(stream[i : i + SHINGLE]))
+        mins[value % BINS] = min(mins[value % BINS], value)
+    assert minhash(stream) == tuple(mins)
 
 
 @pytest.mark.parametrize("unit", [b"/*a", b'"\\', b"'\\", b"`\\"])

@@ -164,8 +164,10 @@ def minhash(stream: Sequence[str]) -> tuple[int, ...]:
     if len(stream) < SHINGLE:
         return ()
     mins = [EMPTY] * BINS
-    for i in range(len(stream) - SHINGLE + 1):
-        value = _hash64("\x00".join(stream[i : i + SHINGLE]))
+    # Each shingle once (a bin keeps its smallest value however often): in code, one in four.
+    shingles = set(zip(*(stream[i:] for i in range(SHINGLE)), strict=False))
+    for shingle in shingles:
+        value = _hash64("\x00".join(shingle))
         slot = value % BINS
         if value < mins[slot]:
             mins[slot] = value

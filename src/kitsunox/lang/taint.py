@@ -85,8 +85,12 @@ from kitsunox.lang.cursor import joint_matches
 from kitsunox.lang.effects import CODE_BUILDERS
 from kitsunox.lang.flow import MAX_REFERENCES, Write, _Flow
 from kitsunox.lang.fold import FUNCTION_NODES, Folder
-from kitsunox.lang.javascript import _scope_node, _whole_env
+from kitsunox.lang.javascript import _language, _scope_node, _whole_env
+from kitsunox.lang.nodes import node_text
+from kitsunox.lang.scopes import declarations, pattern_names
 from kitsunox.lang.words import WordIndex, root_words, word_index
+
+_text = node_text
 
 MAX_SOURCES: Final = 16  # sources followed per file and analysis
 POOL_FACTOR: Final = 4  # past the cap, sources asked whether they run at load (`_chosen`)
@@ -220,12 +224,6 @@ def secret_name(name: str) -> bool:
     return bool(words & _SECRET_WORDS) or any(w in upper for w in ("TOKEN", "SECRET", "PASSWORD"))
 
 
-def _text(node: ts.Node | None) -> str:
-    if node is None or node.text is None:
-        return ""
-    return node.text.decode("utf-8", errors="replace")
-
-
 def _callee(call: ts.Node) -> tuple[str, str]:
     """(receiver text, name) of a call or `new`: ("", "fetch"), ("https", "get")."""
     callee = call.child_by_field_name("function") or call.child_by_field_name("constructor")
@@ -306,8 +304,8 @@ class _Names:
     whole file (one takes seconds on a large bundle). Names are read through names
     `MAX_ALIAS_HOPS` deep; deeper, a name is read as it is spelled."""
 
-    def __init__(self, shared: _Shared | None, root: ts.Node | None = None) -> None:
-        self.shared = shared
+    def __init__(self, words: _Words | None, root: ts.Node | None = None) -> None:
+        self.index = words
         self.root = root
         self.reader = _Bindings(root) if root is not None else None
         self.found: dict[str, list[tuple[str, ts.Node | None, str | None]]] = {}
@@ -322,13 +320,13 @@ class _Names:
     # Bindings: ("value", node, None), ("member", object, key), ("import", None, module:key).
 
     def bindings(self, name: str) -> list[tuple[str, ts.Node | None, str | None]]:
-        if self.shared is None or self.root is None:
+        if self.index is None or self.root is None:
             return []
         if name in self.found:
             return self.found[name]
         out: list[tuple[str, ts.Node | None, str | None]] = []
         size = len(name.encode())
-        for count, start in enumerate(self.shared.word_index(self.root).get(name.encode(), [])):
+        for count, start in enumerate(self.index.of(self.root).get(name.encode(), [])):
             if count >= MAX_REFERENCES or len(out) >= MAX_BINDINGS:
                 break
             node = self.root.descendant_for_byte_range(start, start + size)
@@ -408,9 +406,9 @@ class _Names:
         out: list[ts.Node] = []
         shorthand = False
         name: ts.Node | None = None
-        if self.shared is not None and self.root is not None:
+        if self.index is not None and self.root is not None:
             word = b"searchParams"
-            for count, start in enumerate(self.shared.word_index(self.root).get(word, ())):
+            for count, start in enumerate(self.index.of(self.root).get(word, ())):
                 if count >= MAX_REFERENCES or len(out) >= MAX_BINDINGS:
                     break
                 node = self.root.descendant_for_byte_range(start, start + len(word))
@@ -672,54 +670,28 @@ def _bare(argument: ts.Node, names: _Names) -> bool:
 
 
 MAX_SOCKET_TEXT: Final = 256  # bytes of a value searched for a socket word (`_Names.words`)
-_BINDING_NODES: Final = frozenset({"identifier", "shorthand_property_identifier_pattern"})
-
-
-def _declarations(root: ts.Node) -> dict[tuple[int, int], set[str]]:
-    """The names each function (by its span) declares: its parameters, and the names of the
-    `const`, `let` and `var` declarations whose nearest function it is (patterns included)."""
-    out: dict[tuple[int, int], set[str]] = {}
-    stack = [root]
-    while stack:
-        node = stack.pop()
-        names: list[ts.Node] = []
-        scope: ts.Node | None = None
-        if node.type == "variable_declarator":
-            names, scope = _pattern_names(node.child_by_field_name("name")), _scope_node(node)
-        elif node.type in FUNCTION_NODES:
-            parameters = node.child_by_field_name("parameters") or node.child_by_field_name(
-                "parameter"
-            )
-            names, scope = _pattern_names(parameters), node
-        if scope is not None:
-            out.setdefault((scope.start_byte, scope.end_byte), set()).update(
-                _text(n) for n in names
-            )
-        stack.extend(node.named_children)
-    return out
-
-
-def _pattern_names(pattern: ts.Node | None) -> list[ts.Node]:
-    """The names a declaration or parameter pattern binds (not a default value's names)."""
-    out: list[ts.Node] = []
-    stack = [pattern] if pattern is not None else []
-    while stack:
-        node = stack.pop()
-        if node.type in _BINDING_NODES:
-            out.append(node)
-        elif node.type in ("assignment_pattern", "object_assignment_pattern"):
-            stack.append(node.child_by_field_name("left") or node.named_children[0])
-        elif node.type == "pair_pattern":
-            if (value := node.child_by_field_name("value")) is not None:
-                stack.append(value)
-        else:
-            stack.extend(node.named_children)
-    return out
 
 
 def _arguments(call: ts.Node) -> list[ts.Node]:
     arguments = call.child_by_field_name("arguments")
     return [c for c in arguments.named_children if c.type != "comment"] if arguments else []
+
+
+class _Words:
+    """Where each word (`lang.words.WORD`) of one file starts, found once, for `_Shared` and its
+    `_Names`. An object of its own (2026-12-30): `_Names` held the `_Shared` that held it, and
+    that cycle kept a large file's tree and matches in memory until Python's collector ran."""
+
+    def __init__(self) -> None:
+        self.index: WordIndex | None = None
+
+    def of(self, root: ts.Node) -> WordIndex:
+        """The index of `root`'s text. Review round 2 of the fix loop: as offsets of the file,
+        not of the root's text, which starts after any leading whitespace (a file starting
+        with a blank line lost every flow)."""
+        if self.index is None:
+            self.index = root_words(root)[0]
+        return self.index
 
 
 class _Shared:
@@ -730,7 +702,7 @@ class _Shared:
     def __init__(self) -> None:
         self.references: dict[tuple[str, int, int], tuple[list[ts.Node], bool]] = {}
         self.functions: dict[str, list[tuple[str, ts.Node]]] | None = None
-        self.words: WordIndex | None = None
+        self.words = _Words()
         self.declared: dict[tuple[int, int], set[str]] | None = None
         self.loads: list[tuple[int, int]] | None = None  # load sites (`_RemoteEval.loaded`)
         self.names: _Names | None = None  # what the file's names hold (fix loop F3)
@@ -738,12 +710,7 @@ class _Shared:
         self.steps = 0
 
     def word_index(self, root: ts.Node) -> WordIndex:
-        """Where each word (`lang.words.WORD`) of the file starts, found once. Review round 2 of the
-        fix loop: as offsets of the file, not of the root's text, which starts after any
-        leading whitespace (a file starting with a blank line lost every flow)."""
-        if self.words is None:
-            self.words = root_words(root)[0]
-        return self.words
+        return self.words.of(root)
 
 
 class _Taint(_Flow):
@@ -769,9 +736,10 @@ class _Taint(_Flow):
         return known[0]
 
     def _references(self, name: str, region: ts.Node) -> tuple[list[ts.Node], bool]:
-        if self.shared.words is None:
-            self.shared.words = word_index(self.content)
-        starts = self.shared.words.get(name.encode(), ())
+        words = self.shared.words
+        if words.index is None:
+            words.index = word_index(self.content)
+        starts = words.index.get(name.encode(), ())
         first = bisect.bisect_left(starts, region.start_byte)
         size = len(name.encode())
         found: list[ts.Node] = []
@@ -803,7 +771,7 @@ class _Taint(_Flow):
         `lang.flow`'s test searches the body's text, which reads only a declaration's first
         name, and a search of every body for every assignment is slow in a bundle."""
         if self.shared.declared is None:
-            self.shared.declared = _declarations(self.root(PATH))
+            self.shared.declared = declarations(self.root(PATH), _language(self.files[PATH][1])[0])
         name = _text(ref)
         scope = _scope_node(ref)
         while scope is not None and scope.type != "program":
@@ -1575,13 +1543,51 @@ def _sources(root: ts.Node, language: ts.Language) -> list[tuple[str, ts.Node]]:
     return sorted(out.values(), key=lambda item: item[1].start_byte)
 
 
+# The words `_ALIAS_HINT` ends at: those it needs a `.` before, and the others. Each is a
+# literal the regex engine searches for quickly; what surrounds them `_ALIAS_HINT` decides.
+_ALIAS_MEMBER: Final = re.compile(
+    rb"\.\s*(?:get|post|put|request|fetch|lookup|resolve|reverse|connect|create(?:Connection|Socket)"
+    rb"|sendBeacon)"
+)
+_ALIAS_WORDS: Final = tuple(re.compile(word) for word in (b"fetch", b"axios", b"got", b"needle"))
+_SPACE: Final = b" \t\n\r\f\v"
+_WORD_BYTES: Final = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$"
+
+
+def _alias_hints(content: bytes) -> set[bytes]:
+    """The names `_ALIAS_HINT.finditer(content)` finds. Tried at every name of a bundle, each
+    followed up to 160 bytes, it was a fifteenth of the bundle's analysis (2026-12-30). A match
+    holds no `=` after its own up to the word it ends at, so its `=` is the last one before
+    one of those words, and its name the word before that: `_ALIAS_HINT` is tried there only,
+    in order, and not inside the match before (as `finditer` goes on after a match)."""
+    equals: set[int] = set()
+    for pattern in (_ALIAS_MEMBER, *_ALIAS_WORDS):
+        last, read = -1, 0  # the last `=` before `read`, so that no byte is searched twice
+        for word in pattern.finditer(content):
+            last = max(last, content.rfind(b"=", read, word.start()))
+            read = word.start()
+            if last >= 0:
+                equals.add(last)
+    names: set[bytes] = set()
+    done = 0
+    for at in sorted(equals):
+        start = at
+        while start > 0 and content[start - 1] in _SPACE:
+            start -= 1
+        while start > 0 and content[start - 1] in _WORD_BYTES:
+            start -= 1
+        if start >= done and (match := _ALIAS_HINT.match(content, start)):
+            names.add(match.group(1))
+            done = match.end()
+    return names
+
+
 def _alias_calls(root: ts.Node, content: bytes, shared: _Shared) -> list[ts.Node]:
     """Calls of local names a network function may be bound to (`_ALIAS_HINT`,
     `_DESTRUCTURE_HINT`: `const g = https.get; g(u)`, `const { get: g } = require("https")`),
     which the source query (by network names) does not see; `_Names.network` decides."""
     candidates: set[bytes] = set()
-    for match in _ALIAS_HINT.finditer(content):
-        candidates.add(match.group(1))
+    candidates.update(_alias_hints(content))
     for match in _DESTRUCTURE_HINT.finditer(content):
         candidates.update(m.group(1) for m in _RENAMED.finditer(match.group(1)))
     out: list[ts.Node] = []
@@ -1641,7 +1647,7 @@ def remote_evals(root: ts.Node, content: bytes, language: str, grammar: ts.Langu
     ):
         return []
     shared = _Shared()
-    names = shared.names = _Names(shared, root)
+    names = shared.names = _Names(shared.words, root)
     found = [n for kind, n in _sources(root, grammar) if kind != "env"]
     seen = {(n.start_byte, n.end_byte) for n in found}
     found += [
@@ -1686,7 +1692,7 @@ def exfils(root: ts.Node, content: bytes, language: str, grammar: ts.Language) -
     out: list[Flow] = []
     runs = load_reach(root, grammar)  # memoised; its queries run when first asked
     shared = _Shared()
-    shared.names = _Names(shared, root)
+    shared.names = _Names(shared.words, root)
     for kind, source, bound in _chosen(sources, runs, _exfil_rank):
         header = False
         flow = _Exfil(content, language, shared, kind)
@@ -2002,7 +2008,7 @@ def _env_sources(node: ts.Node) -> list[_Source]:
             key, bound = _text(left), [left]
         elif field.type == "pair_pattern":
             key = _text(field.child_by_field_name("key")).strip("\"'`[]")
-            bound = _pattern_names(field.child_by_field_name("value"))
+            bound = pattern_names(field.child_by_field_name("value"))
         else:
             continue
         if secret_name(key) and bound:

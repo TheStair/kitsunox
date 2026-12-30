@@ -60,7 +60,7 @@ class InvisibleUnicode:
     )
 
     def evaluate_text(self, text: str) -> Sequence[FileMatch]:
-        runs = list(RUN.finditer(text))
+        runs = [] if text.isascii() else list(RUN.finditer(text))
         if not runs:
             return ()
         longest = max(runs, key=lambda m: (m.end() - m.start(), -m.start()))

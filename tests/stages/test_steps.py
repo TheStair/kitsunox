@@ -263,10 +263,10 @@ def test_an_ingest_the_registry_refuses_ends_the_tick_as_before(
     assert any(line.startswith("ingest: OFFLINE or outage") for line in log), log
 
 
-def killed_before_its_snapshot(data: DataDir, run_id: str) -> Read:
+def killed_before_its_snapshot(data: DataDir, run_id: str, *, processes: int = 1) -> Read:
     """In `static_apart`'s place: Stage 2's process, killed once it has fetched everything but
     before it saves which blobs those are."""
-    static_apart(data, run_id)
+    static_apart(data, run_id, processes=processes)
     for name in ("static.jsonl", STATIC_SNAPSHOT):
         (data.run_dir(run_id) / name).unlink()
     raise ProcessDiedError("Stage 2: its process died without an answer")
@@ -325,10 +325,10 @@ def test_an_ended_stage_2_never_holds_the_prune_for_good(
         answers = run_dir / f"{ANSWERS_PREFIX}killed"  # of a Stage 3 that was killed with its tick
         answers.mkdir()
 
-        def no_room_for_it(data: DataDir, run_id: str) -> Read:
+        def no_room_for_it(data: DataDir, run_id: str, *, processes: int = 1) -> Read:
             if run_id == run_dir.name:
                 raise DiskSpaceError("blob store: below its floor")
-            return static_apart(data, run_id)
+            return static_apart(data, run_id, processes=processes)
 
         monkeypatch.setattr(kitsunox.collect, "static_apart", no_room_for_it)
         log.clear()

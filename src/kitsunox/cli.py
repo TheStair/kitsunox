@@ -350,8 +350,9 @@ Stage3ProcessesOption = Annotated[
     typer.Option(
         min=1,
         max=MAX_STAGE3_PROCESSES,
-        help="Worker processes for Stage 3's batches (decision 0041): 1 runs them in threads "
-        "of the tick's own process, as before; 2 uses both of the VM's cores.",
+        help="Worker processes for Stage 3's batches (decision 0041) and Stage 2's file rules "
+        "(decision 0055): 1 runs them in threads of the stage's own process; 2 uses both of "
+        "the VM's cores.",
     ),
 ]
 FunnelOption = Annotated[

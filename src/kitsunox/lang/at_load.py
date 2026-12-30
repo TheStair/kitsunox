@@ -41,7 +41,10 @@ from typing import Final
 import tree_sitter as ts
 
 from kitsunox.lang.cursor import cursor, joint_matches
+from kitsunox.lang.nodes import node_text
 from kitsunox.lang.words import WordIndex, is_word, root_words
+
+_text = node_text
 
 IDENTITY_CALLS: Final = frozenset({"hostname", "userInfo", "networkInterfaces", "homedir"})
 TIMERS: Final = frozenset({"setTimeout", "setImmediate", "setInterval", "queueMicrotask"})
@@ -111,12 +114,6 @@ def _queries(language: ts.Language) -> tuple[ts.Query, ts.Query]:
 @cache
 def _command_queries(language: ts.Language) -> tuple[ts.Query, ts.Query]:
     return ts.Query(language, _RUNNER_QUERY), ts.Query(language, _BINDINGS_QUERY)
-
-
-def _text(node: ts.Node | None) -> str:
-    if node is None or node.text is None:
-        return ""
-    return node.text.decode("utf-8", errors="replace")
 
 
 def _key(node: ts.Node) -> tuple[int, int, str]:
@@ -1744,8 +1741,14 @@ class _Clients:
     """Where the file names an HTTP client or DNS (`_HTTP_CLIENT`, `_DNS_CLIENT` over its
     bytes), found once, to tell whether a long value holds one without decoding it."""
 
-    _HTTP: Final = re.compile(_HTTP_CLIENT.pattern.encode(), re.IGNORECASE)
-    _DNS: Final = re.compile(_DNS_CLIENT.pattern.encode(), re.IGNORECASE)
+    # The two expressions for lower-cased bytes, with each alternative's first letter ahead of
+    # its `\\b`, so that the regex engine skips to those letters (2026-12-30: trying `\\b` at
+    # every byte, ignoring case, was 0.1 s for each 2 MB). `test_one_walk.py` ties them to
+    # `_HTTP_CLIENT` and `_DNS_CLIENT`.
+    _HTTP: Final = re.compile(
+        rb"h(?<=\bh)ttps?\b|http2|axios|g(?<=\bg)ot\b|needle|superagent|undici|r(?<=\br)equest\b"
+    )
+    _DNS: Final = re.compile(rb"d(?<=\bd)ns\b|r(?<=\br)esolver\b")
 
     def __init__(self, root: ts.Node) -> None:
         self._root = root
@@ -1753,7 +1756,7 @@ class _Clients:
 
     def within(self, start: int, end: int) -> tuple[bool, bool]:
         if self._found is None:
-            content, base = self._root.text or b"", self._root.start_byte  # file offsets
+            content, base = (self._root.text or b"").lower(), self._root.start_byte  # file offsets
             self._found = (
                 [(base + m.start(), base + m.end()) for m in self._HTTP.finditer(content)],
                 [(base + m.start(), base + m.end()) for m in self._DNS.finditer(content)],

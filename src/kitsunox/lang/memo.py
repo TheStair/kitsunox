@@ -42,6 +42,19 @@ def in_scope() -> bool:
     return _SCOPE.get() is not None
 
 
+def share(key: Hashable, value: object) -> None:
+    """Give the running `file_scope` a value made outside `per_file` (`shared`)."""
+    if (scope := _SCOPE.get()) is not None:
+        scope[key] = (None, value)
+
+
+def shared(key: Hashable) -> object | None:
+    """What `share` gave the running `file_scope` for `key`, or None."""
+    scope = _SCOPE.get()
+    known = scope.get(key) if scope is not None else None
+    return known[1] if known is not None else None
+
+
 def per_file[T](key: Hashable, pin: object, build: Callable[[], T]) -> T:
     """`build()`, computed once per `key` within `file_scope` (`pin`: what the key names by
     id, kept alive with the value), every time outside it. Callers must not change the

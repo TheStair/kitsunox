@@ -34,6 +34,9 @@ from kitsunox.core.models import Record
 from kitsunox.lang.at_load import literal_text as _literal
 from kitsunox.lang.cursor import parsed
 from kitsunox.lang.javascript import MAX_SOURCE_BYTES, _parser, fold_string
+from kitsunox.lang.nodes import node_text
+
+_text = node_text
 
 MODULE_NAMES: Final = frozenset({"child_process", "node:child_process"})
 RUNNERS: Final = frozenset(
@@ -82,12 +85,6 @@ def _nodes(root: ts.Node) -> Iterator[ts.Node]:
         node = stack.pop()
         yield node
         stack.extend(reversed(node.children))
-
-
-def _text(node: ts.Node | None) -> str:
-    if node is None or node.text is None:
-        return ""
-    return node.text.decode("utf-8", errors="replace")
 
 
 def _key(node: ts.Node) -> tuple[int, int]:

@@ -28,6 +28,9 @@ import tree_sitter as ts
 
 from kitsunox.lang.cursor import joint_matches
 from kitsunox.lang.fold import NODE_GLOBALS, Folder, fold_string
+from kitsunox.lang.nodes import node_text
+
+_text = node_text
 
 MAX_ALIAS_HOPS: Final = 3  # an alias of an alias of an alias
 MAX_UNWRAP: Final = 16  # parentheses and sequences around a callee
@@ -47,12 +50,6 @@ _ALIAS_QUERY: Final = """
 @cache
 def _alias_query(language: ts.Language) -> ts.Query:
     return ts.Query(language, _ALIAS_QUERY)
-
-
-def _text(node: ts.Node | None) -> str:
-    if node is None or node.text is None:
-        return ""
-    return node.text.decode("utf-8", errors="replace")
 
 
 def unwrapped(node: ts.Node | None) -> ts.Node | None:

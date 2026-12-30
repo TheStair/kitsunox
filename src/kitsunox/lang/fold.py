@@ -39,6 +39,10 @@ from typing import Final
 
 import tree_sitter as ts
 
+from kitsunox.lang.nodes import node_text
+
+_text = node_text
+
 MAX_FOLD_CHARS: Final = 64 * 1024  # characters of one folded value
 MAX_FOLD_DEPTH: Final = 8  # nested folds: a name's value, a decoder's argument, a substitution
 MAX_LIST: Final = 4096  # items of an array or a split being folded
@@ -138,12 +142,6 @@ def has_hiding_escape(node: ts.Node) -> bool:
             continue  # a tagged template's escapes are the tag's (`String.raw` keeps them)
         stack.extend(current.named_children)
     return False
-
-
-def _text(node: ts.Node | None) -> str:
-    if node is None or node.text is None:
-        return ""
-    return node.text.decode("utf-8", errors="replace")
 
 
 def _well_formed(value: str) -> str:

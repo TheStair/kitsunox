@@ -262,6 +262,8 @@ def _base_url(text: str) -> tuple[int, int] | None:
     """The span of the first string set as `ANTHROPIC_BASE_URL` in the environment (not a
     URL on this machine, `LOOPBACK`), directly or through a variable declared with it, or of
     the first file write of an `ANTHROPIC_BASE_URL=` line."""
+    if "ANTHROPIC_BASE_URL" not in text:  # each expression below names it
+        return None
     for match in BASE_URL_SET.finditer(text):
         if not loopback(text, match.end() - 1):
             return match.span()

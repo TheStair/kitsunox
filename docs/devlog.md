@@ -2,6 +2,53 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-30: Stages 2 and 3 faster, same output
+
+**Stage(s):** Stage 2, Stage 3. Branch `step4-next`. Not deployed.
+**Context:** releases arrive as fast as the stages read them, so reports come about three days late. The aim was
+at least 1.5 times the speed of Stages 2 and 3 with no finding changed. Decision
+[0055](decisions/0055-faster-stages-2-and-3.md) has the details.
+
+### Decisions
+- **Only byte-identical changes.** Enforce mode and reusing near-identical bundles' results were left alone:
+  both can lose findings.
+- **tree-sitter walks the tree, not Python,** for a file's functions, declarations and messages, and each file is
+  parsed once.
+- **Expressions run only where they can match.** Stage 2's four slowest rules and several in Stage 3 were tried
+  at every character of every file.
+- **Stage 2's file rules in worker processes,** and nothing else of the stage, so its request snapshot and
+  retries didn't have to change. It follows `--stage3-processes`, which the live unit already has at 2.
+
+### Challenges
+- **The function profiler pointed at the wrong places.** It charges for every call, so it made cheap loops look
+  costly: the word index was 14 of 115 s there and 2.3 of 47 in a sampling profile.
+  - **Resolution:** a sampling profile (a CPU timer signal every 2 ms) decided what to change.
+  - **Why it worked:** it showed two things the first had hidden, regular expressions and the garbage
+    collector, which was 16% of the time on the largest files.
+- **Turning the collector off ran out of memory.** Two objects of one file's readers held each other, and with
+  them the file's whole tree.
+  - **Resolution:** the cycle is gone, and the collector stays on.
+  - **Why it worked:** a test checks that nothing of a file is left when its analysis returns. Peak memory of a
+    4.4 MB bundle went from 851 to 437 MB.
+- **One good trick made two expressions slower.** Moving `\b` behind an alternative's first letters lets the
+  regex engine skip ahead, but not when the words start with a dozen different letters: 0.02 s became 0.07 on
+  9 MB. Measured, and taken back for those two and a third like them.
+- **The limits set for this work weren't always kept.** One measurement was started with a 2,000 MB limit instead
+  of 1,200. It was refused before it ran, and every measurement that ran was under 1,200. But the test runs
+  before the last one had no memory limit, and a few ran beside a measurement while the collector worked, so
+  one of the comparisons was timed again on its own.
+
+### Evaluation snapshot
+- 970 versions of two live runs: every Stage 2 and Stage 3 record and all link records identical.
+- CPU time: Stage 2 at 2.2 times the speed, Stage 3 at 1.4, and 1.6 to 2.0 on files of 4.4 to 4.6 MB.
+- Projected: 1.6 to 2.1 times for both stages together with Stage 2's workers. No whole run was measured.
+- **Gates:** 6,525 passed, 1 skipped (needs shellcheck), 1 deselected; ruff, format and mypy clean. The old-against-new
+  comparisons also passed with 20,000 random cases each.
+
+### Open questions / next steps
+- Read the stage timings of the first live run with this code against the projection.
+- `static.encoded-blob` is now the costliest Stage 2 rule, and parsing and the query walks the floor of Stage 3.
+
 ## 2026-12-30: Capped runs meet step 4's rules
 
 **Stage(s):** the collection tick, retention, `prepare-rollback`. Branch `step4-next`. Not deployed.

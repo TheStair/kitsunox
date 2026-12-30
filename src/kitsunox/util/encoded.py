@@ -39,6 +39,7 @@ import binascii
 import bisect
 import re
 import zlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -92,6 +93,13 @@ _PUSHED: Final = re.compile(
     rf"""(?<![\w$.])(?:[\w$.]{{1,40}}\.push\(\s*+["'`]{_CHARS}{{{CHAIN_SHORT[1]},}}+["'`]"""
     rf"""\s*+\)\s*+[;,]?\s*+){{{CHAIN_SHORT[0]},}}+"""
 )
+# What `_WRAPPED`, `_PUSHED` and `_BARE` can't match without, found faster than by trying them at
+# every word (decision 0055): a wrapped run's second full line; one literal pushed, of the
+# `CHAIN_SHORT[0]` in a run; and a run's characters among every `_STRIDE`th of the text.
+_WRAPPED_LINE: Final = re.compile(rf"\n[ \t]*+[A-Za-z0-9+/]{{{MIN_WRAP_WIDTH},}}+[ \t]*+\r?\n")
+_PUSH: Final = re.compile(rf"""\.push\(\s*+["'`]{_CHARS}{{{CHAIN_SHORT[1]},}}+["'`]\s*+\)""")
+_STRIDE: Final = 4
+_SAMPLED: Final = re.compile(rf"[A-Za-z0-9+/]{{{MIN_BARE // _STRIDE - 1},}}+")
 # A `data:` URI's head right before a body, or before the literal a body is joined to.
 _URI_BEFORE: Final = re.compile(
     r"data:([\w.+/-]{1,80})(?:;[\w=.+-]{1,40})*;base64,(?:[\"'`]\s*\+\s*)?[\"'`]?\Z"
@@ -194,7 +202,8 @@ def _spans(text: str) -> list[tuple[int, int]]:
         # Joined pieces are shorter than their chain: a short chain can't be a segment.
         if match.end() - match.start() > MIN_QUOTED:
             found.extend(_chain_spans(text, match))
-    found.extend((m.start(), m.end()) for m in _PUSHED.finditer(text))
+    if sum(1 for _ in _PUSH.finditer(text)) >= CHAIN_SHORT[0]:
+        found.extend((m.start(), m.end()) for m in _PUSHED.finditer(text))
     merged: list[tuple[int, int]] = []
     for start, end in sorted(found):
         if merged and start < merged[-1][1]:
@@ -217,7 +226,7 @@ def segments(text: str) -> list[Segment]:
     out.extend(_wrapped(text))
     covered = sorted((s.start, s.end) for s in out)
     starts = [start for start, _ in covered]
-    for match in _BARE.finditer(text):
+    for match in _bare_runs(text):
         at = bisect.bisect_right(starts, match.start()) - 1
         if at >= 0 and covered[at][1] >= match.end():
             continue
@@ -230,10 +239,23 @@ def segments(text: str) -> list[Segment]:
     return out
 
 
+def _bare_runs(text: str) -> Iterator[re.Match[str]]:
+    """`_BARE.finditer(text)`. A run of `MIN_BARE` characters holds that many over `_STRIDE` of
+    every `_STRIDE`th character of the text, so only the places where so many of those follow
+    each other are read; the sample before and after such a place is no base64 character, so
+    no run crosses its edges."""
+    for sampled in _SAMPLED.finditer(text[::_STRIDE]):
+        start = max(0, (sampled.start() - 1) * _STRIDE + 1)
+        end = sampled.end() * _STRIDE + 2  # the run ends before that sample; `==` may follow
+        yield from _BARE.finditer(text, start, end)
+
+
 def _wrapped(text: str) -> list[Segment]:
     """The wrapped runs of `text` (module doc): lines of base64 or hex of one width of at
     least `MIN_WRAP_WIDTH`, the last no longer, `MIN_BARE` characters in all."""
-    out = []
+    out: list[Segment] = []
+    if not _WRAPPED_LINE.search(text):
+        return out
     for match in _WRAPPED.finditer(text):
         lines = _LINE.findall(match.group(0))
         # The first line may start after other text (`p = \``, a `data:` head): no longer.

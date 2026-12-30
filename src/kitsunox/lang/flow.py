@@ -38,7 +38,16 @@ from typing import Final
 import tree_sitter as ts
 
 from kitsunox.lang.cursor import parsed
-from kitsunox.lang.javascript import _FUNCTIONS, _function_name, _parser, _scope_node, _text
+from kitsunox.lang.javascript import (
+    _FUNCTIONS,
+    _function_name,
+    _language,
+    _parser,
+    _scope_node,
+    _text,
+)
+from kitsunox.lang.memo import per_file
+from kitsunox.lang.scopes import function_nodes
 
 MAX_STEPS: Final = 4000  # values followed per call
 MAX_REFERENCES: Final = 1000  # uses of one name examined per file
@@ -527,13 +536,23 @@ class _Flow:
         if self.functions is None:
             self.functions = {}
             for file in sorted(self.files):
-                stack = [self.root(file)]
-                while stack:
-                    node = stack.pop()
-                    if node.type in _FUNCTIONS and (own := _function_name(node)):
-                        self.functions.setdefault(own, []).append((file, node))
-                    stack.extend(node.named_children)
+                for own, node in named_functions(self.root(file), self.files[file][1]):
+                    self.functions.setdefault(own, []).append((file, node))
         return name in self.functions
+
+
+def named_functions(root: ts.Node, language: str) -> list[tuple[str, ts.Node]]:
+    """The functions of a file that have a name (`_function_name`), as (name, node), in
+    `lang.scopes.function_nodes`' order. Callers must not change the list."""
+    return per_file(
+        ("named functions", root.id, root.start_byte, root.end_byte),
+        root,
+        lambda: [
+            (own, node)
+            for node in function_nodes(root, _language(language)[0])
+            if (own := _function_name(node))
+        ],
+    )
 
 
 def _runs_writer(call: ts.Node, name: str, index: int) -> bool:

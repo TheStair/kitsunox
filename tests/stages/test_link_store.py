@@ -4,6 +4,7 @@ only: `example.invalid` hosts, TEST-NET addresses, made-up code."""
 
 import dataclasses
 import json
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -11,6 +12,8 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from kitsunox.collect import _prune_links
 from kitsunox.core.models import Candidate, Change, PackageVersionRef, PublishInfo, VersionSnapshot
@@ -668,3 +671,57 @@ def test_prune_links_in_collect(tmp_path: Path) -> None:
     assert _prune_links(data, T0) == f"link store: 1 releases older than {KEY_DAYS} days pruned"
     data.links_db.write_bytes(b"not a database" * 100)
     assert _prune_links(data, T0).startswith("link store not pruned: DatabaseError")
+
+
+ENDPOINT_PIECES = (
+    b"https://203.0.113.9",
+    b"http://198.51.100.7:80/",
+    b"://",
+    b"'93.184.216.34'",
+    b'"9.9.1.2:443"',
+    b"v'8.8.4.4'",
+    b"'1.2.3.4",
+    b".",
+    b"x",
+    b" ",
+    b"/",
+    b"-",
+    b"a1.oastify.com",
+    b"k.interact.sh",
+    b"interactive",
+    b"q.b.OAST.fun",
+    b"foo.oast.",
+    b"Tame-Sun.trycloudflare.com",
+    b"a.ngrok-free.app",
+    b"ngrok",
+    b"b.loca.lt",
+    b"r.requestbin.net",
+    b"z.ceye.io",
+    b"y.beeceptor.com",
+    b"wss://45.33.32.156",
+    b"p.pipedream.net",
+    b"c.canarytokens.com",
+    b"d.dnslog.cn",
+    b"e.serveo.net",
+    b"\n",
+    b"f.requestcatcher.com",
+    b"g.burpcollaborator.net",
+    b"h.interactsh.com",
+)
+
+
+@given(content=st.lists(st.sampled_from(ENDPOINT_PIECES), max_size=8).map(b"".join))
+def test_endpoints_are_those_of_reading_every_word(content: bytes) -> None:
+    """Decision 0055: `endpoint_keys` before each pattern waited for what it needs."""
+    before: set[tuple[str, str]] = set()
+    quoted = re.compile(rb"""(?<![\w.])["'`]((?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?["'`](?![\w.])""")
+    for pattern in (links_module._URL_IP, quoted):
+        for match in pattern.finditer(content):
+            if links_module._public_ip(text := match.group(1).decode()):
+                before.add(("ip", text))
+    for kind, pattern in (("oast", links_module._OAST_HOST), ("tunnel", links_module._TUNNEL_HOST)):
+        for match in pattern.finditer(content):
+            host = match.group(1).decode().lower()
+            if not links_module._PLACEHOLDER.match(host.split(".", 1)[0]):
+                before.add((kind, host))
+    assert endpoint_keys(content) == tuple(sorted(before))

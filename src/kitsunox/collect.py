@@ -243,7 +243,8 @@ def collect(
     mock. Default: a real client per step. `funnel`: the funnel's mode (decision 0030: `shadow`
     records the gates and drops nothing, `enforce` drops). `stage3_processes`: Stage 3's worker
     processes (decision 0041; 1, the default: its threads, as before; only with the default
-    clients, `stages.ast.record_ast`). Returns what the tick did: the new
+    clients, `stages.ast.record_ast`), and the processes Stage 2 runs its file rules in
+    (decision 0055). Returns what the tick did: the new
     run's manifest (None if the registry couldn't be read), the reports written, and the steps
     that failed."""
 
@@ -586,7 +587,8 @@ def run_stages(
     (offline it could only re-record its seed), and Stage 4 runs without a GitHub token (the
     live ticks have none, and an offline replay can't ask the API).
 
-    `stage3_processes`: Stage 3's worker processes (`collect`; decision 0041). `guarded`
+    `stage3_processes`: Stage 3's worker processes (`collect`; decision 0041), and with
+    `guarded` the processes of Stage 2's file rules (decision 0055). `guarded`
     (`collect`'s ticks): Stages 1 to 4 each run in a process of their own, ended if it stalls
     (`stages/steps.py`, `run_correlate_guarded`), and Stage 4's attempts are counted
     (`_stage4_attempt`); only with the default client and no seed, which can't cross to another
@@ -638,7 +640,7 @@ def run_stages(
         targets = triaged.targets
         clock = time.monotonic()
         read = (
-            static_apart(data, run_id)
+            static_apart(data, run_id, processes=stage3_processes)
             if guarded
             else Read.of(
                 record_static(

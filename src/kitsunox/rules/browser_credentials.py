@@ -156,14 +156,16 @@ _COMMENT_LINE: Final = re.compile(r"\s*(?://|/\*|\*|#|<#|--|;|::|rem\s)", _I)
 _TRAILING_COMMENT: Final = re.compile(r"""(?<![:"'`\\])//""")
 COMMENT_LOOKBACK: Final = 4096
 # What every file the rule reads further names, lower case, searched in the lower-cased text
-# (one case-sensitive pass: an IGNORECASE alternation is ten times slower on a 13 MB bundle):
+# (an IGNORECASE alternation is ten times slower on a 13 MB bundle, one that doesn't ignore
+# case three times; decision 0055):
 # a master key, its key field or what unprotects it, as written. `KEY_GATE`: a master key.
 KEY_GATE: Final = re.compile(r"local[ _]state|safe[ _]storage|peanuts")
-GATE: Final = re.compile(
-    KEY_GATE.pattern + r"|encrypted_key|os_crypt|protecteddata|cryptunprotectdata|dpapi"
-    r"|win32crypt|generic-?password|libsecret|secretstorage|secret-tool|kwallet"
-    r"|freedesktop\.secrets|saltysalt"
-)
+GATE_WORDS: Final = (
+    "local state", "local_state", "safe storage", "safe_storage", "peanuts", "encrypted_key",
+    "os_crypt", "protecteddata", "cryptunprotectdata", "dpapi", "win32crypt", "genericpassword",
+    "generic-password", "libsecret", "secretstorage", "secret-tool", "kwallet",
+    "freedesktop.secrets", "saltysalt",
+)  # fmt: skip
 # Adjacent string literals, joined by `+` or nothing: `"Local " + 'State'`. Each `\s*` is
 # followed by a token it can't match, so a run of spaces is read once (review of the rule: two
 # `\s*` around an optional `+` took minutes on 200,000 spaces).
@@ -427,7 +429,7 @@ class BrowserCredentialDecrypt:
 
     def evaluate_text(self, text: str) -> Sequence[FileMatch]:
         lowered = text.lower()
-        if not GATE.search(lowered):
+        if not any(word in lowered for word in GATE_WORDS):
             return ()
         found = found_near(text) if KEY_GATE.search(lowered) else NOTHING
         if not found.complete:

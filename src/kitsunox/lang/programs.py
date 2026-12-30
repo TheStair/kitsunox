@@ -71,8 +71,11 @@ import tree_sitter as ts
 from kitsunox.lang.at_load import COMMAND_RUNNERS, load_reach
 from kitsunox.lang.callee import aliases, callee_name
 from kitsunox.lang.cursor import cursor, joint_matches
+from kitsunox.lang.nodes import node_text
 from kitsunox.lang.words import root_words
 from kitsunox.lang.work import Work
+
+_text = node_text
 
 COPY_CALLS: Final = frozenset(
     {
@@ -124,12 +127,6 @@ _VALUES_QUERY: Final = """
 @cache
 def _queries(language: ts.Language) -> tuple[ts.Query, ts.Query]:
     return ts.Query(language, _CALLS_QUERY), ts.Query(language, _VALUES_QUERY)
-
-
-def _text(node: ts.Node | None) -> str:
-    if node is None or node.text is None:
-        return ""
-    return node.text.decode("utf-8", errors="replace")
 
 
 _ESCAPE: Final = re.compile(r"\\u(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))")
@@ -451,29 +448,35 @@ class _Scopes:
         self.functions: dict[int, ts.Node | None] = {}  # a node's id -> its nearest function
         self.parameters: dict[int, frozenset[str]] = {}  # a function's id -> its parameters
         self.declared: dict[str, dict[int | None, list[ts.Node]]] = {}
-        self.visible: dict[tuple[str, int | None], list[ts.Node]] = {}
+        # A name's values by the scope each belongs to (at most `MAX_VALUES` each), and how
+        # many of `every`'s have been placed.
+        self.placed: dict[str, tuple[dict[int | None, list[ts.Node]], int]] = {}
 
     def seen(self, name: str, use: ts.Node) -> list[ts.Node]:
         """The values of `name` that its use `use` sees, at most `MAX_VALUES`."""
         scope = self._scope(name, use)
-        key = (name, scope)
-        if key not in self.visible:
-            out = []
-            for value in self.every.get(name, ()):
-                binding = value.parent
-                if binding is None:
-                    continue
-                declared = (
-                    self._id(self._function(binding))
-                    if binding.type == "variable_declarator"
-                    else self._scope(name, binding)
-                )
-                if declared == scope:
-                    out.append(value)
-                    if len(out) >= MAX_VALUES:
-                        break
-            self.visible[key] = out
-        return self.visible[key]
+        # Each value is placed once, only as far as a use needs (2026-12-30: every use's scope
+        # read all the values of a minified file's `e` again); the same values, and the same
+        # steps of `work`, as reading them from the first for each scope.
+        by_scope, count = self.placed.get(name, ({}, 0))
+        values = self.every.get(name, ())
+        out = by_scope.setdefault(scope, [])
+        while len(out) < MAX_VALUES and count < len(values):
+            value = values[count]
+            count += 1
+            binding = value.parent
+            if binding is None:
+                continue
+            declared = (
+                self._id(self._function(binding))
+                if binding.type == "variable_declarator"
+                else self._scope(name, binding)
+            )
+            given = by_scope.setdefault(declared, [])
+            if len(given) < MAX_VALUES:
+                given.append(value)
+        self.placed[name] = (by_scope, count)
+        return out
 
     def _scope(self, name: str, node: ts.Node) -> int | None:
         """The id of the nearest function around `node` that declares `name`, or None (the

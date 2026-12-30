@@ -3753,6 +3753,24 @@ is not a constant is an item (`for (let i...) follow(list[i])`, `for (const k in
 a platform by `api.github.com` or `octokit` only. Not covered: the author renaming its own
 client method (`addConnection` for `follow`): which method acts is in another file.
 
+## What reading a file costs (decision 0055, 2026-12-30)
+
+Large bundles are nearly all of it: 1% of the files take three quarters of the analysis. So nothing in the
+extractor should visit every node of a tree, or try an expression at every character, in Python:
+
+- **One walk made by tree-sitter** gives a file's functions and declarations (`lang/scopes.py`), and the
+  comments and messages to blank (`mask_comments_and_messages`), instead of a Python loop over the tree.
+- **One tree a file.** Inside `lang.memo.file_scope`, `lang.cursor.parsed` gives the file's own tree again.
+- **Expressions tried only where they can match:** `lang/agent_paths.py`, `taint._alias_hints` and
+  `at_load._Clients`.
+- **All sizes read their queries in one joint walk** (`cursor.MAX_JOINT_BYTES`, 4 MB before).
+- **No reference cycles** in what a file's readers share, so its tree is freed when the file is done.
+- **Same bytes, asked once:** what a file loads and its link fingerprints are kept by content hash, in
+  memory only (`util/content_memo.py`), for the other versions of the batch.
+
+The output is the same, so `EXTRACTOR_VERSION` stays. `tests/lang/test_one_walk.py` keeps the old ways and
+compares them over random code.
+
 ## Worker processes (decision 0041, 2026-12-27)
 
 Since step 4 the tick's Stage 3 takes 2.3-2.8 hours for a 3.5-feed-hour run (69-79% of the

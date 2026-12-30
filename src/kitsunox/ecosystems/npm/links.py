@@ -45,8 +45,9 @@ from kitsunox.stages.links import (
     endpoint_keys,
 )
 from kitsunox.util import jsonsafe
+from kitsunox.util.content_memo import ContentMemo
 from kitsunox.util.hashing import sha256_hex
-from kitsunox.util.sketch import sketch
+from kitsunox.util.sketch import CodeSketch, sketch
 
 NPM_ACCOUNTS: Final = frozenset({"npm", "npm-support", "npmjs", "npm-security"})
 _GMAIL: Final = frozenset({"gmail.com", "googlemail.com"})
@@ -170,14 +171,27 @@ class RoleBase:
     prior: Mapping[str, PriorKeys] = field(default_factory=dict)
 
 
+Fingerprints = tuple[CodeSketch, tuple[tuple[str, str], ...]]
+MAX_KEPT_ENDPOINTS: Final = 256
+# A changed role file is fingerprinted as the version's own and again as the next version's
+# base, and an unchanged one in every version of the batch (a sixth of a warm Stage 3).
+_FINGERPRINTS: Final[ContentMemo[Fingerprints]] = ContentMemo(
+    keep=lambda found: len(found[1]) <= MAX_KEPT_ENDPOINTS
+)
+
+
+def _fingerprints(content: bytes) -> Fingerprints:
+    """A role file's sketch and strong endpoints."""
+    return _FINGERPRINTS.get(content, lambda: (sketch(content), endpoint_keys(content)))
+
+
 def role_base(snapshot: VersionSnapshot | None, tree: Mapping[str, bytes]) -> RoleBase:
     """`tree` (the release `snapshot`) as a later release's base."""
     published = snapshot.publish.published_at if snapshot is not None else None
     prior = {}
     if published is not None:
         for path in sorted(role_files(tree)):
-            found = sketch(tree[path])
-            endpoints = endpoint_keys(tree[path])
+            found, endpoints = _fingerprints(tree[path])
             if found.linkable or endpoints:
                 prior[path] = PriorKeys(
                     published_at=published,
@@ -209,8 +223,7 @@ def file_keys(
         digest = sha256_hex(content)
         if base is not None and base.get(path) == digest:
             continue
-        found = sketch(content)
-        endpoints = endpoint_keys(content)
+        found, endpoints = _fingerprints(content)
         if not found.linkable and not endpoints:
             continue
         out.append(

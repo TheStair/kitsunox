@@ -358,7 +358,7 @@ def engagements(
     if not social(content) or not _NETWORK_HINT.search(content):
         return []
     shared = _Shared()
-    names = shared.names = _Names(shared, root)
+    names = shared.names = _Names(shared.words, root)
     found = [n for kind, n in _sources(root, grammar) if kind != "env"]
     seen = {(n.start_byte, n.end_byte) for n in found}
     found += [

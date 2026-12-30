@@ -25,6 +25,7 @@ from kitsunox.rules.invisible import InvisibleUnicode
 from kitsunox.rules.padding import PaddedCode
 from kitsunox.rules.self_publish import SelfPublish
 from kitsunox.rules.signatures import KnownSignature, decoded_strings
+from kitsunox.rules.words import finditer
 from kitsunox.util import jsonsafe
 
 MAX_MATCHES_PER_RULE: Final = 3
@@ -54,6 +55,11 @@ class RegexRule:
     weight: ClassVar[float]
     title: ClassVar[str]
     pattern: ClassVar[re.Pattern[str]]
+    # Lower-case words one of which every match of `pattern` holds, in any case: a text with
+    # none is not searched (`rules.words`). Empty: every text is.
+    words: ClassVar[tuple[str, ...]] = ()
+    # Every match starts with one of `words`: `pattern` is tried only where one is written.
+    leading: ClassVar[bool] = False
 
     def accept(self, match: re.Match[str]) -> bool:
         return True
@@ -79,7 +85,7 @@ class RegexRule:
         out: list[FileMatch] = []
         kept = 0
         demoted = {Severity.LOW: 0, Severity.MEDIUM: 0}
-        for match in self.pattern.finditer(text):
+        for match in finditer(self.pattern, text, self.words, leading=self.leading):
             if not self.accept(match):
                 continue
             severity, weight = self.severity, self.weight
@@ -237,6 +243,13 @@ class ExfilEndpoint(RegexRule):
         r"|interact\.sh(?![\w-])|\.ngrok(?:-free)?\.(?:io|app)|\.trycloudflare\.com|\.serveo\.net",
         re.IGNORECASE,
     )
+    words = (
+        "discord", "hooks.slack.com/services/", "api.telegram.org/bot", "pastebin.com/",
+        "paste.ee/", "hastebin.", "webhook.site", "requestbin.", "pipedream.net", ".oast.",
+        "oastify.com", "burpcollaborator.net", "interact.sh", ".ngrok", ".trycloudflare.com",
+        ".serveo.net",
+    )  # fmt: skip
+    leading = True
 
     def accept(self, match: re.Match[str]) -> bool:
         if match.group(0).lower().endswith("/bot") and _TELEGRAM_PLACEHOLDER.match(
@@ -973,6 +986,8 @@ class WebhookPlaceholder(RegexRule):
         r"discord(?:app)?\.com/api/(?:v\d{1,2}/)?webhooks/\d|hooks\.slack\.com/services/[A-Z0-9]",
         re.IGNORECASE,
     )
+    words = ("discord", "hooks.slack.com/services/")
+    leading = True
 
     def accept(self, match: re.Match[str]) -> bool:
         real = ExfilEndpoint.pattern.match(match.string, match.start())
@@ -1060,6 +1075,7 @@ class FunctionRequire(RegexRule):
         # (32k spaces took 0.44 s; a 16 MB file of them would stall Stage 2).
         r"""(?<![\w$])Function(?:\s*+\.\s*+constructor)?\s*+\)?\s*+\(\s*+["'`]require["'`]\s*+,"""
     )
+    words = ('"require', "'require", "`require")
 
     def lowered(self, match: re.Match[str]) -> str | None:
         if not _MODULE_WRAPPER.match(match.string, match.end()):
@@ -1552,7 +1568,9 @@ class DynamicCode(RegexRule):
     weight = 1.0
     title = "Runs dynamically built code"
     pattern = re.compile(
-        r"(?<![\w.$])eval\s*\(|new\s+Function\s*\(|vm\.runIn(?:New|This)?Context\s*\("
+        # `eval` with nothing of a name before it, its lookbehind after the word: every
+        # alternative then starts with a letter the regex engine skips to (decision 0055)
+        r"eval(?<![\w.$]eval)\s*\(|new\s+Function\s*\(|vm\.runIn(?:New|This)?Context\s*\("
         r"|vm\.Script\s*\(",
     )
     _POLYFILL = re.compile(r"Function\s*\(\s*[\"']return this[\"']\s*\)")
@@ -1584,6 +1602,8 @@ class Obfuscated(RegexRule):
     pattern = re.compile(r"\b_0x[0-9a-f]{4,6}\b")
 
     def evaluate_text(self, text: str) -> Sequence[FileMatch]:
+        if text.count("_0x") < self.MIN_IDENTIFIERS:
+            return []
         matches = list(self.pattern.finditer(text))
         if len(matches) < self.MIN_IDENTIFIERS:
             return []

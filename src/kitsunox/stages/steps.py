@@ -105,9 +105,9 @@ def triage_apart(data: DataDir, run_id: str, *, funnel: FunnelMode) -> Triaged:
     )
 
 
-def static_apart(data: DataDir, run_id: str) -> Read:
-    """`record_static` for npm with its default client."""
-    step = partial(_static, data.root, run_id)
+def static_apart(data: DataDir, run_id: str, *, processes: int = 1) -> Read:
+    """`record_static` for npm with its default client (`processes`: its `rule_processes`)."""
+    step = partial(_static, data.root, run_id, processes)
     return _stage(data, run_id, step, ("static.jsonl",), "Stage 2", STALL_LIMIT)
 
 
@@ -162,9 +162,13 @@ def _triage(root: Path, run_id: str, funnel: FunnelMode, progress: Progress) -> 
     return Triaged.of(candidates)
 
 
-def _static(root: Path, run_id: str, progress: Progress) -> Read:
+def _static(root: Path, run_id: str, processes: int, progress: Progress) -> Read:
     limit_malloc()
-    return Read.of(record_static(DataDir(root), run_id, NpmEcosystem, progress=progress))
+    return Read.of(
+        record_static(
+            DataDir(root), run_id, NpmEcosystem, progress=progress, rule_processes=processes
+        )
+    )
 
 
 def _code(root: Path, run_id: str, funnel: FunnelMode, processes: int, progress: Progress) -> int:

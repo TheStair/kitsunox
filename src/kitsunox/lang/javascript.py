@@ -38,7 +38,14 @@ import tree_sitter_typescript as tsts
 
 from kitsunox.core.models import Record
 from kitsunox.lang.at_load import commands, identity_reads, network_calls, run_commands
-from kitsunox.lang.cursor import MAX_QUERY_DEPTH, cursor, joint_matches, parsed, too_deep
+from kitsunox.lang.cursor import (
+    MAX_QUERY_DEPTH,
+    cursor,
+    joint_matches,
+    parsed,
+    share_tree,
+    too_deep,
+)
 from kitsunox.lang.fold import (
     BROWSER_GLOBALS,
     CANONICAL_NAMES,
@@ -56,8 +63,12 @@ from kitsunox.lang.fold import (
 )
 from kitsunox.lang.fold import fold_string as fold_string
 from kitsunox.lang.memo import file_scope
+from kitsunox.lang.nodes import node_text
 from kitsunox.lang.payloads import payloads
 from kitsunox.lang.work import Work
+from kitsunox.util.content_memo import ContentMemo
+
+_text = node_text
 
 # Bump whenever extraction changes: it keys the on-disk cache (`stages/ast.py`).
 # 2: `eval`, `Function(...)` and `new Function(...)` whose every argument is a short constant
@@ -679,6 +690,7 @@ _LOCAL_QUERY: Final = """
  (#eq? @ctor "URL"))
 """
 
+MAX_KEPT_LOADS: Final = 16 * 1024  # characters of one file's loads kept (`_LOADS`)
 _TS_SUFFIXES: Final = (".ts", ".mts", ".cts")
 
 
@@ -707,9 +719,20 @@ def local_paths(content: bytes, language: str) -> tuple[str, ...]:
 def load_specifiers(content: bytes, language: str) -> tuple[str, ...]:
     """`local_paths` and the constant bare specifiers `content` loads (`"kx/bin/x.js"`,
     `"lodash"`; review round 2 of the fix loop: a package loads its own files by its name
-    too, as `node_modules/kx` resolves during its own install)."""
+    too, as `node_modules/kx` resolves during its own install). Asked of an entry file by each
+    reader that follows loads, and again for every version that ships it unchanged: kept for
+    the last files read (`util.content_memo`)."""
     if len(content) > MAX_SOURCE_BYTES:
         return ()
+    return _LOADS.get(content, lambda: _load_specifiers(content, language), language)
+
+
+_LOADS: Final[ContentMemo[tuple[str, ...]]] = ContentMemo(
+    keep=lambda loads: sum(map(len, loads)) <= MAX_KEPT_LOADS
+)
+
+
+def _load_specifiers(content: bytes, language: str) -> tuple[str, ...]:
     parser, _ = _parser(language)
     found: dict[str, None] = {}
     matches = cursor(_local_query(language)).matches(parsed(parser, content).root_node)
@@ -1202,6 +1225,7 @@ def _analyse_source(content: bytes, language: str, *, nested: bool) -> FileCapab
         return FileCapabilities(
             language=language, parse_errors=True, uses=(), unread=TOO_DEEP_UNREAD
         )
+    share_tree(parser, content, tree)
     uses: dict[Capability, list[Use]] = {}
     kept: dict[tuple[Capability, str], int] = {}
     loads: list[tuple[str, ts.Node]] = []
@@ -2575,15 +2599,44 @@ def mask_comments_and_messages(content: bytes, language: str) -> bytes:
     if len(content) > MAX_SOURCE_BYTES:
         return content
     parser, _ = _parser(language)
+    root = parsed(parser, content).root_node
+    spans: list[tuple[int, int]] = []
+    for _, match in cursor(_message_query(language)).matches(root):
+        if "comment" in match:
+            spans.extend((n.start_byte, n.end_byte) for n in match["comment"])
+        elif _message_call(match["call"][0]):
+            spans.extend(_message_text(match["arguments"][0]))
     out = bytearray(content)
-    for node, inside in _walk_messages(parsed(parser, content).root_node, _message_call):
-        if node.type == "comment" or (
-            inside and node.type in ("string_fragment", "escape_sequence")
-        ):
-            for i in range(node.start_byte, node.end_byte):
-                if out[i] != 0x0A:
-                    out[i] = 0x20
+    for start, end in spans:
+        out[start:end] = _NOT_NEWLINE.sub(b" ", content[start:end])
     return bytes(out)
+
+
+_NOT_NEWLINE: Final = re.compile(rb"[^\n]")
+
+
+@cache
+def _message_query(language: str) -> ts.Query:
+    return ts.Query(
+        _language(language)[0],
+        "(comment) @comment\n"
+        "(call_expression (arguments) @arguments) @call\n"
+        "(new_expression (arguments) @arguments) @call",
+    )
+
+
+def _message_text(arguments: ts.Node) -> Iterator[tuple[int, int]]:
+    """The spans of a message's text in the `arguments` of the call that takes it, as
+    `_walk_messages` finds them, without a walk of the whole file (2026-12-30: 0.2 to 0.6 s of
+    a 2 MB bundle's analysis)."""
+    stack = [arguments]
+    while stack:
+        for child in stack.pop().children:
+            kind = child.type
+            if kind in ("string_fragment", "escape_sequence"):
+                yield child.start_byte, child.end_byte
+            elif kind != "arguments" and kind in _PRINTED_PATH and _plus_only(child):
+                stack.append(child)  # `arguments`: its own call says whether it is a message
 
 
 def _walk_messages(
@@ -3020,12 +3073,6 @@ def _parameters(function: ts.Node) -> list[str | None]:
         )
         out.append(_text(left) if off else None)
     return out
-
-
-def _text(node: ts.Node | None) -> str:
-    if node is None or node.text is None:
-        return ""
-    return node.text.decode("utf-8", errors="replace")
 
 
 def _snippet(content: bytes, node: ts.Node) -> str:

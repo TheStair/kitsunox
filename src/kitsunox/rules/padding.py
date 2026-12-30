@@ -66,7 +66,10 @@ class PaddedCode:
     WINDOW: ClassVar[int] = 1_000
     # A run starts where the whitespace does (the lookbehind), so a long run is matched once.
     # v3: NUL bytes may sit in a run (the text has them) but don't count towards `MIN_RUN`.
-    _RUN: ClassVar[re.Pattern[str]] = re.compile(r"(?<![ \t\x00])[ \t\x00]{100,}(?=[^\s\x00])")
+    # Its lookbehind comes after the first character, so that the regex engine skips to one.
+    _RUN: ClassVar[re.Pattern[str]] = re.compile(
+        r"[ \t\x00](?<![ \t\x00][ \t\x00])[ \t\x00]{99,}(?=[^\s\x00])"
+    )
     _NOT_CODE: ClassVar[re.Pattern[str]] = re.compile(r"(?://|/\*|\*|#|<!--|\||<)")
     # v2: shell code has neither `(` nor `=`: a tail that chains a command (`; curl -s x | sh`,
     # `&& ./x`) or pipes into a shell or `iex` is code too.

@@ -273,6 +273,20 @@ added when they are attributed. A content is stored as read as text; a binary on
 source file is skipped before the cache is asked, so the same bytes are still read under a
 `.js` name.
 
+### What reading new files costs (decision 0055, 2026-12-30)
+
+The file rules on contents no cache has are most of Stage 2's CPU time.
+
+- **Only where it can match.** An expression that ignores case, or whose alternatives start in
+  different ways, is tried at every character. A `RegexRule` can name `words`, one of which every match
+  holds (`leading`: starts with), and the text is searched for those first (`rules/words.py`). The same is
+  done by hand for the known signatures, the browser-credential gate, `util/encoded.py`'s runs and a few
+  patterns whose lookbehind now follows their first letter. `tests/rules/test_words.py` compares each with
+  the plain search: when you change a pattern, change its words, and that test says if one is missing.
+- **In worker processes.** With `collect --stage3-processes N` above 1, files of 4 KB or more are read by N
+  processes (`stages/rule_workers.py`), one file at a time each. Everything else stays in the stage's
+  process, the request snapshot included. If a worker dies, the stage reads the file itself.
+
 ## Rules (first set, ecosystem-agnostic, `rules/static.py`)
 
 | Rule | Looks for | Severity |

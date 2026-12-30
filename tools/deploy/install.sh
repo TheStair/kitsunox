@@ -25,9 +25,9 @@ Usage: sudo tools/deploy/install.sh --repo PATH --ref REF --uv PATH --reviewer U
   --keep-small-tarball-days N
                            retention for the service (decision 0023); every option is written
                            into the unit, defaults included
-  --stage3-processes N     worker processes for Stage 3 (1-8; decision 0041): 1, the default, keeps
-                           Stage 3 in the tick's own process (threads) and writes nothing into the
-                           unit; 2 uses both of the VM's cores
+  --stage3-processes N     worker processes for Stage 3 (1-8; decision 0041) and Stage 2's file rules
+                           (decision 0055): 1, the default, keeps both in their stage's own process
+                           (threads) and writes nothing into the unit; 2 uses both of the VM's cores
 EOF
 }
 

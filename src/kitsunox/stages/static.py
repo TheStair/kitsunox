@@ -262,8 +262,12 @@ class ContentCache:
         rules: Sequence[FileRule],
         *,
         clock: Callable[[], float] = time.time,
+        apart: Callable[[bytes], tuple[FileMatch, ...]] | None = None,
     ) -> None:
+        """`apart`: gives `analyse(content, rules, source=True)` of a whole file from somewhere
+        else (`stages.rule_workers`)."""
         self.rules = rules
+        self.apart = apart
         self.fingerprint = rules_fingerprint([*rules, TEXT_READING])
         self.store = SqliteCache(path, self.fingerprint, clock=clock) if path else None
 
@@ -282,7 +286,10 @@ class ContentCache:
                 return tuple(FileMatch.model_validate(m) for m in json.loads(cached))
             except ValueError, TypeError:
                 pass  # a damaged entry is a miss: recompute and overwrite it
-        result = analyse(content, self.rules, source=True)
+        if self.apart is not None and isinstance(content, bytes):
+            result = self.apart(content)
+        else:
+            result = analyse(content, self.rules, source=True)
         # A rule that raised (`unanalysed_match`) is tried again next time, not cached.
         if self.store is not None and not any(m.rule_id == STATIC_UNANALYSED for m in result):
             self.store.put(digest, json.dumps([m.model_dump(mode="json") for m in result]).encode())
@@ -1406,14 +1413,18 @@ def record_static(
     client: httpx.Client | None = None,
     seed: Snapshot | None = None,
     progress: Callable[[], None] | None = None,
+    rule_processes: int = 1,
 ) -> tuple[PackageBatch, ...]:
     """Stage 2 on a recorded, triaged run, fetching live. Tarballs go into the data directory's
     blob store (immutable, so a tarball already fetched is not fetched again), and the requests
     are recorded in `static-snapshot.json` next to the run (before `static.jsonl` is
     written). A `seed` (the run's own earlier
     snapshot, when re-scoring) serves what it holds as recorded and keeps it. `progress` is
-    called (from any thread) for each version and each piece of a download. The caller holds
-    `DataDir.lock()`."""
+    called (from any thread) for each version and each piece of a download. `rule_processes`
+    above 1: new files' rules run in that many worker processes (`stages.rule_workers`,
+    decision 0055), with the same result. The caller holds `DataDir.lock()`."""
+    from kitsunox.stages.rule_workers import RuleWorkers  # here: it imports this module
+
     run_dir = data.run_dir(run_id)
     snapshot = seed if seed is not None else Snapshot()
     fetcher = HttpFetcher(
@@ -1424,7 +1435,10 @@ def record_static(
         client=client,
         progress=progress,
     )
-    cache = ContentCache(data.cache_db(STAGE_ID), RULES)
+    workers_apart = RuleWorkers(rule_processes, RULES) if rule_processes > 1 else None
+    cache = ContentCache(
+        data.cache_db(STAGE_ID), RULES, apart=workers_apart.analyse if workers_apart else None
+    )
     try:
         ecosystem = factory(fetcher)
         files = ArtifactFiles(ecosystem, wide=recorded_wide(run_dir))
@@ -1439,6 +1453,8 @@ def record_static(
             progress=progress,
         )
     finally:
+        if workers_apart is not None:
+            workers_apart.close()
         cache.close()
         fetcher.close()
     return batches

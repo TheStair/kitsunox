@@ -53,13 +53,12 @@ from kitsunox.lang.flow import (
 )
 from kitsunox.lang.fold import FUNCTION_NODES
 from kitsunox.lang.javascript import _function_name, _language, _parser
+from kitsunox.lang.scopes import declarations, pattern_names
 from kitsunox.lang.taint import (
     MIN_FUNCTION_NAME,
     PATH,
     _arguments,
     _callee,
-    _declarations,
-    _pattern_names,
     _Shared,
     _Taint,
     _text,
@@ -520,7 +519,7 @@ class _Trace(_Taint):
         if left.type != "identifier":
             return certain
         if self.shared.declared is None:
-            self.shared.declared = _declarations(self.root(PATH))
+            self.shared.declared = declarations(self.root(PATH), _language(self.files[PATH][1])[0])
         return not any("location" in names for names in self.shared.declared.values())
 
     def bind_callbacks(self, call: ts.Node) -> None:
@@ -656,7 +655,7 @@ def _parameters(function: ts.Node) -> list[ts.Node]:
 
 def _parameter_names(function: ts.Node) -> list[str]:
     """Each parameter's name (empty for a pattern of several)."""
-    names = [_pattern_names(p) for p in _parameters(function)]
+    names = [pattern_names(p) for p in _parameters(function)]
     return [_text(n[0]) if len(n) == 1 else "" for n in names]
 
 

@@ -48,8 +48,11 @@ from kitsunox.lang.at_load import COMMAND_RUNNERS, load_reach
 from kitsunox.lang.callee import aliases, callee_name
 from kitsunox.lang.cursor import cursor, joint_matches
 from kitsunox.lang.fold import FUNCTION_NODES, Folder, fold_string, unparenthesized
+from kitsunox.lang.nodes import node_text
 from kitsunox.lang.work import Work
 from kitsunox.util.encoded import MAX_DECODED_BYTES, Segment, decode, encoded_text
+
+_text = node_text
 
 ReadsAs = Literal["code", "command", "module"]
 
@@ -567,9 +570,3 @@ class _Walk:
                 yield from part.literals(min(taken, limit - offset))
             else:
                 yield part
-
-
-def _text(node: ts.Node | None) -> str:
-    if node is None or node.text is None:
-        return ""
-    return node.text.decode("utf-8", errors="replace")

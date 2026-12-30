@@ -126,7 +126,8 @@ own process (which share one interpreter lock: a tick's Stage 3 used one core). 
 the same. The default, 1, writes nothing into the unit, so installing code that has the option
 changes nothing until you pass it; `--stage3-processes 2` adds `--stage3-processes 2` to
 `ExecStart` (after `--funnel`). Running `install.sh` again without it writes the unit without
-it, back to threads. Because a unit without the option is the one older code wrote, rolling the
+it, back to threads. Since decision 0055 the same option gives Stage 2's file rules that many
+worker processes: a unit that already has `--stage3-processes 2` needs no change. Because a unit without the option is the one older code wrote, rolling the
 code back with `update.sh` past the option needs `install.sh` first only if the unit has it
 (older code refuses an option it doesn't know: the tick fails at once, `collect` never starts).
 The workers run inside the same unit, so `MemoryMax=13G` covers them, and an out-of-memory kill

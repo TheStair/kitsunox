@@ -214,8 +214,9 @@ class CampaignLink(Record):
 
 # Strong endpoints (`endpoint_keys`). Bytes patterns, each behind a cheap substring test.
 _URL_IP: Final = re.compile(rb"(?i)(?:https?|wss?|tcp|ftp)://((?:\d{1,3}\.){3}\d{1,3})(?![\d.])")
+_URL_DIGIT: Final = re.compile(rb"://\d")  # what `_URL_IP` can't match without
 _QUOTED_IP: Final = re.compile(
-    rb"""(?<![\w.])["'`]((?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?["'`](?![\w.])"""
+    rb"""["'`](?<![\w.]["'`])((?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?["'`](?![\w.])"""
 )
 # Object identifiers (`1.3.101.110`, `2.5.4.3`) look like addresses: the arcs that start them.
 _OID_ARCS: Final = ("0.", "1.2.", "1.3.", "2.5.", "2.16.")
@@ -229,23 +230,25 @@ _TUNNEL_HOST: Final = re.compile(
     rb"(?i)(?<![\w.-])((?:[a-z0-9-]+\.)+(?:ngrok(?:-free)?\.(?:io|app|dev)|trycloudflare\.com"
     rb"|serveo\.net|loca\.lt))(?![\w-])"
 )
-_HOST_HINTS: Final = (
-    b"oastify",
-    b"burpcollab",
-    b"interact",
-    b"oast.",
-    b"pipedream",
-    b"requestbin",
-    b"requestcatcher",
-    b"beeceptor",
-    b"dnslog",
-    b"ceye.io",
-    b"canarytokens",
-    b"ngrok",
-    b"trycloudflare",
-    b"serveo",
-    b"loca.lt",
-)
+# What a host of each kind must hold, in lower case: whole names, since `interact` alone is in
+# most bundles (`interactive`), whose every word the two patterns then read (decision 0055).
+_HOST_HINTS: Final[dict[str, tuple[bytes, ...]]] = {
+    "oast": (
+        b"oastify.com",
+        b"burpcollaborator.net",
+        b"interact.sh",
+        b"interactsh.com",
+        b"oast.",
+        b"pipedream.net",
+        b"requestbin.",
+        b"requestcatcher.com",
+        b"beeceptor.com",
+        b"dnslog.cn",
+        b"ceye.io",
+        b"canarytokens.com",
+    ),
+    "tunnel": (b"ngrok", b"trycloudflare.com", b"serveo.net", b"loca.lt"),
+}
 _PLACEHOLDER: Final = re.compile(
     r"^(?:examples?|x{2,}|your[-_]?[\w-]*|foo|bar|baz|test|random|my[-_]?\w*|api|www|abc\d*)$"
 )
@@ -275,14 +278,14 @@ def endpoint_keys(content: bytes) -> tuple[tuple[str, str], ...]:
     data = content[:MAX_ENDPOINT_BYTES]
     found: set[tuple[str, str]] = set()
     if b"." in data and re.search(rb"\d\.\d", data):
-        for pattern in (_URL_IP, _QUOTED_IP):
+        for pattern in (_URL_IP, _QUOTED_IP) if _URL_DIGIT.search(data) else (_QUOTED_IP,):
             for match in pattern.finditer(data):
                 text = match.group(1).decode("ascii")
                 if _public_ip(text):
                     found.add(("ip", text))
     low = data.lower()
-    if any(hint in low for hint in _HOST_HINTS):
-        for kind, pattern in (("oast", _OAST_HOST), ("tunnel", _TUNNEL_HOST)):
+    for kind, pattern in (("oast", _OAST_HOST), ("tunnel", _TUNNEL_HOST)):
+        if any(hint in low for hint in _HOST_HINTS[kind]):
             for match in pattern.finditer(data):
                 host = match.group(1).decode("ascii").lower()
                 if not _PLACEHOLDER.match(host.split(".", 1)[0]):

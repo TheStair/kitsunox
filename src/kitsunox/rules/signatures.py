@@ -51,6 +51,15 @@ class Signature:
     family: str
     patterns: tuple[re.Pattern[str], ...]  # all must match the text or a decoded string
     seen_in: tuple[str, ...]  # the malicious verdicts it was taken from (name@version)
+    # For each pattern, words one of which every match of it holds: a text with none is not
+    # searched for it (decision 0055). Empty: every text is.
+    words: tuple[tuple[str, ...], ...] = ()
+
+    def search(self, index: int, text: str) -> re.Match[str] | None:
+        """The first match of pattern `index` in `text`."""
+        if self.words and not any(word in text for word in self.words[index]):
+            return None
+        return self.patterns[index].search(text)
 
 
 def _p(*patterns: str) -> tuple[re.Pattern[str], ...]:
@@ -72,48 +81,60 @@ SIGNATURES: Final = (
             "character-ai-sdk@1.0.0",
             "persona-ai-sdk@1.0.0",
         ),
+        words=(
+            ("/create-foundation-model-agreement",),
+            ("AWSInvoicingService",),
+            ("Action=GetCaller",),
+        ),
     ),
     Signature(
         "KX-0002",
         "tavern LLM-credential stealer's TRON wallets",
         _p(r"\bT(?:MfKQEd7TJJa5xNZJZ2Lep838vrzrs7mAP|XfxHUet9pJVU1BgVkBAbrES4YUc1nGzcG)\b"),
         ("tavern-ai-sdk@1.0.0", "persona-ai-sdk@1.0.0"),
+        words=(("TMfKQEd7TJJ", "TXfxHUet9pJ"),),
     ),
     Signature(
         "KX-0003",
         "claims-* install-time recon (payload tarballs in the GamerD11/ping_test repository)",
         _p(r"GamerD11/ping_test"),
         ("claims-acct-unlock@25.2.1", "claims-ac1@1.0.0"),
+        words=(("GamerD11/ping_test",),),
     ),
     Signature(
         "KX-0004",
         "dependency-confusion probe sending user, host and directory to 38.242.235.206/depconf",
         _p(r"\b38\.242\.235\.206\b"),
         ("internal-renderers@1.0.0", "ms-client-portal@1.0.0", "pandafortunerush@1.0.0"),
+        words=(("38.242.235.206",),),
     ),
     Signature(
         "KX-0005",
         "notsemz probes posting host data (webhook.site token, 130.162.231.177:8443)",
         _p(r"d730a68c-27bd-4bb5-b1b9-d57a0a4b17ac|\b130\.162\.231\.177\b"),
         ("@pcb-dp/qa-commons@1.0.0", "ssite-mock-server@0.0.1"),
+        words=(("d730a68c-27bd", "130.162.231.177"),),
     ),
     Signature(
         "KX-0006",
         "out-of-band beacon ids of known probe authors (interactsh, Burp Collaborator)",
         _p(r"dbhmeq71af5395un3p70tujr84cuwuyg7|94bp9h8fte9kz9v8btc6in8qnht8h85x"),
         ("@mobile-platform/magnetic-components@0.0.3", "dependencykfeg@2.1.3"),
+        words=(("dbhmeq71af", "94bp9h8fte"),),
     ),
     Signature(
         "KX-0007",
         "Discord webhook of calculator-preinstall-hook-demo (hostname and user name at install)",
         _p(r"discord(?:app)?\.com/api/webhooks/1566215853794394162\b"),
         ("calculator-preinstall-hook-demo@1.1.2",),
+        words=(("/webhooks/1566215853794394162",),),
     ),
     Signature(
         "KX-0010",
         "Discord webhook of the cutekitten/bigdevin55 crypto-name squats (hostname and user name)",
         _p(r"discord(?:app)?\.com/api/webhooks/1566232728179843243\b"),
         ("sol-wallet-adapter@1.0.7", "wallet-adapter-base@1.0.0", "contracts-upgradeable@1.0.0"),
+        words=(("/webhooks/1566232728179843243",),),
     ),
 )
 
@@ -156,7 +177,8 @@ def _printable(data: bytes) -> str | None:
 def decoded_strings(text: str) -> Iterator[str]:
     """Strings a file's obfuscation hides, at most `MAX_DECODED` (see the module docstring)."""
     count = 0
-    for table in _XOR_TABLE.finditer(text):
+    # Both searches need words most files don't hold (decision 0055).
+    for table in _XOR_TABLE.finditer(text) if "];" in text and "0x" in text else ():
         key = int(table.group(2), 16)
         for item in _QUOTED.findall(table.group(1)):
             raw = _b64(item)
@@ -165,7 +187,7 @@ def decoded_strings(text: str) -> Iterator[str]:
                 count += 1
                 if count >= MAX_DECODED:
                     return
-    obfuscated = len(_OBFUSCATOR.findall(text, 0, 1_000_000)) >= 20
+    obfuscated = "_0x" in text and len(_OBFUSCATOR.findall(text, 0, 1_000_000)) >= 20
     for i, literal in enumerate(_B64_LITERAL.finditer(text)):
         if i >= MAX_LITERALS:
             return
@@ -199,14 +221,12 @@ class KnownSignature:
         decoded: str | None = None  # computed only when the text alone doesn't decide
         out = []
         for signature in self.signatures:
-            where = [p.search(text) for p in signature.patterns]
+            each = range(len(signature.patterns))
+            where = [signature.search(i, text) for i in each]
             if not all(where):
                 if decoded is None:
                     decoded = "\n".join(decoded_strings(text))
-                if not all(
-                    m is not None or p.search(decoded)
-                    for m, p in zip(where, signature.patterns, strict=True)
-                ):
+                if not all(where[i] is not None or signature.search(i, decoded) for i in each):
                     continue
             first = next((m for m in where if m is not None), None)
             line = text.count("\n", 0, first.start()) + 1 if first else 1
