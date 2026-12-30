@@ -2,6 +2,51 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-30: A run of 211,311 changes, and a cap on every run
+
+**Stage(s):** Stage 0 (ingest), the collection tick. No rule or stage version changed. Not deployed.
+**Context:** the tick of 2026-12-29 22:07Z ingested 211,311 changes in one run. Its Stage 1 needs about
+8.5 GB, all its stages 33 to 43 hours, and the unit ends a tick after 36. Decision
+[0054](decisions/0054-runs-bounded-by-size.md) has the details.
+
+### Decisions
+- **Bound the run, not each stage.** A chained run ends at 30,000 changes, and a larger one is cut into
+  parts that are ordinary runs. Two designs were compared. Streaming and checkpointing Stages 1 to 3
+  also bounds memory, but the large run would give one report after two to three days, need
+  exceptions to both age limits and touch four stages.
+- **Copy the lines, don't ingest again.** npm has deleted some of the versions since, so the recorded
+  metadata is the only copy. Copied lines also keep the output identical by construction.
+- **A tick stops starting work after 12 hours,** and reads the new run's tarballs before the older runs.
+- **Age limits:** 72 hours for a run's stages (as long as its packuments live) and 21 days for a chain.
+
+### Challenges
+- **The old limit measured the wrong thing.** 250,000 feed positions were 44,882 changes in one run and
+  211,311 in another. The feed lists a package at its latest change, so the busiest packages gather
+  at the end: the last of five pages held 88,980 changes.
+- **A part can't replay its own feed range.** The snapshot holds the pages the parent asked for, and a
+  part starts in the middle of one.
+  - **Resolution:** `part.json` names the parent's range. The replay lists that and keeps the part's.
+- **A new "given up, versions are lost" line would have been false** for a finished run that is only
+  resumed because one request had failed. Found while reading the code again; a run with a report is
+  never called lost now, and a test holds it.
+- **The cap could have made snapshots depend on timing:** how far the threads had fetched when the run
+  ended. The look-ahead is a fixed 256 packages, always finished.
+
+### Evaluation snapshot
+- The real run, copied: cut in 34 s and 185 MB into eight parts, every line in exactly one, no package in
+  two, the last part replayed identical.
+- Stage 1's peak on 4,000 / 8,000 / 16,000 changes: 298 / 431 / 682 MB whole, and at most 315 MB for
+  any part when cut at 4,000. The parts' lines are the whole run's.
+- The full test suite needed 25 minutes and more beside the live tick, which was throttled for
+  memory (about 77% full stall) in this run's Stage 2, and 4.5 minutes with its files in RAM.
+
+### Open questions / next steps
+- **Throughput is the real limit.** About 4,000 to 4,500 changes arrive an hour and the stages do 5,000
+  to 6,500. Stage 3 takes most of it.
+- No 30,000-change run has been through all stages with this code.
+- A small Stage 1 streaming change (prototyped, identical output) would bound its peak whatever the
+  run's size, if the cap is ever raised.
+
 ## 2026-12-29: Review of the stages' own processes: the prune, a slow outage, leftovers
 
 **Stage(s):** Stages 0-3 as `collect` runs them, the prune, alerts. Branch `step4-next`. Not deployed.

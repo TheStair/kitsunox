@@ -277,3 +277,9 @@ to write only the data directory, the reports clone and the NVMe cache
 oneshot service and the data-dir lock are unchanged; the deployment scripts take the same lock
 before they change code or ownership, so they never overlap a tick. `kitsunox schedule
 systemd` (the user timer) stays for a plain checkout.
+
+## Addendum (2026-12-30): slices are bounded by changes too
+
+250,000 feed positions gave 44,882, 78,242 and 211,311 changes, so a chained run now also ends at
+30,000 changes, and a larger run is cut into parts. `MAX_CHAIN_GAP` is 21 days and `STAGES_CATCH_UP`
+72 hours ([0054](0054-runs-bounded-by-size.md)).
