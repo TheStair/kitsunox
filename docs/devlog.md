@@ -38,11 +38,21 @@ at least 1.5 times the speed of Stages 2 and 3 with no finding changed. Decision
   before the last one had no memory limit, and a few ran beside a measurement while the collector worked, so
   one of the comparisons was timed again on its own.
 
+- **A review crashed Stage 3 with a 28 KB file.** tree-sitter can number 65,535 open matches, and a chain of 6,700
+  calls needs more in the joint walk. The live code has this too. This change had also spread it to files over 4 MB.
+  - **Resolution:** every query has a match limit. The joint walk gives up at 1,024 and each query walks alone. A
+    file one query can't follow is reported as not read. Files over 4 MB are walked once a query again.
+  - **Why it worked:** the limit is tree-sitter's own count of what overflows, so it holds for any shape of code. A
+    depth limit would not: a chain of subscripts crashed a single query at 22,000 levels, under the 60,000 allowed.
+- **A memo that counted entries, not size.** 200 crafted files kept 374 MB. It now measures the strings it keeps.
+
 ### Evaluation snapshot
 - 970 versions of two live runs: every Stage 2 and Stage 3 record and all link records identical.
-- CPU time: Stage 2 at 2.2 times the speed, Stage 3 at 1.4, and 1.6 to 2.0 on files of 4.4 to 4.6 MB.
-- Projected: 1.6 to 2.1 times for both stages together with Stage 2's workers. No whole run was measured.
-- **Gates:** 6,525 passed, 1 skipped (needs shellcheck), 1 deselected; ruff, format and mypy clean. The old-against-new
+- CPU time: Stage 2 at 2.2 times the speed, Stage 3 at 1.4 (1.16 and 1.30 on the review's samples), and 1.0 to 1.4 on
+  files of 4.4 to 4.6 MB.
+- After the review: 573 versions and the 200 costliest files, all identical.
+- Projected: 1.4 to 1.8 times for both stages together with Stage 2's workers. No whole run was measured.
+- **Gates:** 6,533 passed, 1 skipped (needs shellcheck), 1 deselected; ruff, format and mypy clean. The old-against-new
   comparisons also passed with 20,000 random cases each.
 
 ### Open questions / next steps

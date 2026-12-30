@@ -45,7 +45,7 @@ from kitsunox.stages.links import (
     endpoint_keys,
 )
 from kitsunox.util import jsonsafe
-from kitsunox.util.content_memo import ContentMemo
+from kitsunox.util.content_memo import ContentMemo, small_texts
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.sketch import CodeSketch, sketch
 
@@ -172,11 +172,10 @@ class RoleBase:
 
 
 Fingerprints = tuple[CodeSketch, tuple[tuple[str, str], ...]]
-MAX_KEPT_ENDPOINTS: Final = 256
 # A changed role file is fingerprinted as the version's own and again as the next version's
 # base, and an unchanged one in every version of the batch (a sixth of a warm Stage 3).
 _FINGERPRINTS: Final[ContentMemo[Fingerprints]] = ContentMemo(
-    keep=lambda found: len(found[1]) <= MAX_KEPT_ENDPOINTS
+    keep=lambda found: small_texts(text for endpoint in found[1] for text in endpoint)
 )
 
 

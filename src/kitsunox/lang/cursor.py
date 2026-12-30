@@ -6,6 +6,14 @@ and every later node is matched against all of them, so a query over such a file
 quadratically (70,000 terms: 20 s; 100,000: 37 s). Every query in `lang` uses `cursor`, which
 starts no pattern deeper than `MAX_QUERY_DEPTH`; `too_deep` tells a file that deep, which
 Stage 3 then reports as unparsed rather than half read (review fix, step 4).
+
+It also numbers a query's open matches (begun, not yet complete or given up) in 16 bits, and a
+walk that holds more than 65,535 of them reads memory that isn't its own: a segmentation fault,
+which no `except` catches and which ends Stage 3 for the whole run. A call chain keeps a match
+open at every level, so 27 KB of `x.a().a()...` was enough for the joint query (ten open
+matches a link), and 67 KB of `x[0][0]...` for the `uses` query alone. `cursor` therefore
+stops counting at `MAX_OPEN_MATCHES` and raises `TooManyOpenMatches` (review of decision 0055,
+2026-12-30).
 """
 
 from __future__ import annotations
@@ -19,20 +27,46 @@ import tree_sitter as ts
 from kitsunox.lang.memo import in_scope, per_file, share, shared
 
 MAX_QUERY_DEPTH: Final = 60_000
-# Files read with one walk for the joint queries (`joint_matches`): all Stage 3 reads
-# (`javascript.MAX_SOURCE_BYTES`). It was 4 MB until 2026-12-30 (a larger file walked once per
-# query, so that no more than one query's matches were held at once). One walk takes a fifth of
-# such a file's time away and adds 1 to 4% to its peak memory (three files of 4.4 to 4.6 MB).
-MAX_JOINT_BYTES: Final = 16 << 20
+MAX_OPEN_MATCHES: Final = 65_535  # tree-sitter can number no more (module docstring)
+# A joint walk with more open matches is given up and each reader walks alone, with the same
+# result. Ten a link of a call chain, so a chain of about 100 links; 431 files of the live runs
+# never needed 128. Low, because a walk's time grows with its open matches at every node, and
+# a walk given up is still made to its end (0.8 s for a chain of 7,000 links; 8 s at 8,192).
+MAX_JOINT_OPEN: Final = 1024
+# Larger files are walked once per query (`joint_matches`), so that no more than one query's
+# matches are held at once: for 5 MB files dense in calls, one walk took 41 to 84% more memory.
+MAX_JOINT_BYTES: Final = 4 << 20
 
 Matches = list[tuple[int, dict[str, list[ts.Node]]]]
 
 
-def cursor(query: ts.Query) -> ts.QueryCursor:
-    """A cursor for `query` that starts no pattern deeper than `MAX_QUERY_DEPTH`."""
-    out = ts.QueryCursor(query)
-    out.set_max_start_depth(MAX_QUERY_DEPTH)
-    return out
+class TooManyOpenMatches(Exception):
+    """A walk needed more open matches than its limit, so what it found is not everything."""
+
+
+class Cursor:
+    """A walk of `query` that starts no pattern deeper than `MAX_QUERY_DEPTH` and raises
+    `TooManyOpenMatches` rather than hold more than `limit` open matches."""
+
+    def __init__(self, query: ts.Query, limit: int = MAX_OPEN_MATCHES) -> None:
+        self._cursor = ts.QueryCursor(query, match_limit=limit)
+        self._cursor.set_max_start_depth(MAX_QUERY_DEPTH)
+
+    def matches(self, node: ts.Node) -> Matches:
+        return self._whole(self._cursor.matches(node))
+
+    def captures(self, node: ts.Node) -> dict[str, list[ts.Node]]:
+        return self._whole(self._cursor.captures(node))
+
+    def _whole[T](self, found: T) -> T:
+        if self._cursor.did_exceed_match_limit:
+            raise TooManyOpenMatches("more matches open at once than tree-sitter can hold")
+        return found
+
+
+def cursor(query: ts.Query) -> Cursor:
+    """The cursor every query in `lang` walks with (`Cursor`)."""
+    return Cursor(query)
 
 
 # The queries every file's analysis asks of its whole tree (Stage 3 speed-up, 2026-12-25), by
@@ -44,7 +78,8 @@ def cursor(query: ts.Query) -> ts.QueryCursor:
 # query's matches; checked on 1,017 files of 40 packages). `_SHARED_MEMBERS` are read by
 # more than one reader of a file and kept for the scope; the others are handed out once.
 # A joint walk that raises (`taint`'s source query has a `#match?`, for which py-tree-sitter
-# decodes text) gives nothing: each reader then walks alone and fails, or not, as it did.
+# decodes text) or holds over `MAX_JOINT_OPEN` open matches gives nothing: each reader then
+# walks alone and fails, or not, as it did.
 # Not here: queries a reader asks of a few files only, which hold many matches.
 _SHARED_MEMBERS: Final = frozenset({"runner", "alias", "reach_calls", "sources"})
 
@@ -114,7 +149,7 @@ def joint_matches(member: str, query: ts.Query, node: ts.Node, language: ts.Lang
 
 def _walk(query: ts.Query, node: ts.Node) -> Matches | None:
     try:
-        return cursor(query).matches(node)
+        return Cursor(query, MAX_JOINT_OPEN).matches(node)
     except Exception:  # each reader walks alone instead (`_SHARED_MEMBERS`'s comment)
         return None
 

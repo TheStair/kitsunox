@@ -3763,10 +3763,15 @@ extractor should visit every node of a tree, or try an expression at every chara
 - **One tree a file.** Inside `lang.memo.file_scope`, `lang.cursor.parsed` gives the file's own tree again.
 - **Expressions tried only where they can match:** `lang/agent_paths.py`, `taint._alias_hints` and
   `at_load._Clients`.
-- **All sizes read their queries in one joint walk** (`cursor.MAX_JOINT_BYTES`, 4 MB before).
+- **Files up to 4 MB read their queries in one joint walk** (`cursor.MAX_JOINT_BYTES`). Larger ones take one walk a
+  query, which holds fewer matches at once.
+- **A limit on open matches.** tree-sitter crashes the process when a walk has more than 65,535 begun and not yet
+  complete, as on a chain of thousands of calls. Every query goes through `lang.cursor.Cursor`, which stops there. The
+  joint walk stops at 1,024, and each query then walks alone with the same result. A file that one query can't
+  follow alone (a chain of about 22,000 subscripts) is not read, and `code.unanalysed` reports it.
 - **No reference cycles** in what a file's readers share, so its tree is freed when the file is done.
 - **Same bytes, asked once:** what a file loads and its link fingerprints are kept by content hash, in
-  memory only (`util/content_memo.py`), for the other versions of the batch.
+  memory only (`util/content_memo.py`), for the other versions of the batch. Results over 32 KB are not kept.
 
 The output is the same, so `EXTRACTOR_VERSION` stays. `tests/lang/test_one_walk.py` keeps the old ways and
 compares them over random code.

@@ -40,6 +40,7 @@ from kitsunox.core.models import Record
 from kitsunox.lang.at_load import commands, identity_reads, network_calls, run_commands
 from kitsunox.lang.cursor import (
     MAX_QUERY_DEPTH,
+    TooManyOpenMatches,
     cursor,
     joint_matches,
     parsed,
@@ -66,7 +67,7 @@ from kitsunox.lang.memo import file_scope
 from kitsunox.lang.nodes import node_text
 from kitsunox.lang.payloads import payloads
 from kitsunox.lang.work import Work
-from kitsunox.util.content_memo import ContentMemo
+from kitsunox.util.content_memo import ContentMemo, small_texts
 
 _text = node_text
 
@@ -296,6 +297,7 @@ MAX_PAYLOAD_CHARS: Final = 4096  # of each decoded payload's text kept
 MAX_RUN_COMMANDS: Final = 64  # command texts kept per file (distinct, in source order)
 MAX_PROGRAM_USES: Final = 64  # calls running or copying a named path kept per file
 TOO_DEEP_UNREAD: Final = f"nested deeper than {MAX_QUERY_DEPTH:,} levels"
+TOO_OPEN_UNREAD: Final = "its chains are longer than tree-sitter's queries can follow"
 FOLD_BUDGET_UNREAD: Final = "its folded strings are over the fold budget"
 WORK_UNREAD: Final = "its calls' arguments are over the reading budget"
 EXCERPTS_UNREAD: Final = (
@@ -481,9 +483,10 @@ class FileCapabilities(Record):
     uses: tuple[Use, ...]
     # Why the file was not read whole ("" when it was; extractor v21): the analysis raised
     # (`stages.ast.CapabilityCache`, the error's type and message), the tree nests deeper than
-    # `MAX_QUERY_DEPTH`, or the folds spent their budget (`lang.fold.MAX_FOLD_WORK`). Such a
-    # file also has `parse_errors`. A file over `MAX_SOURCE_BYTES` is not read either and has
-    # only `parse_errors`: Stage 2's `static.oversized-source` reports it.
+    # `MAX_QUERY_DEPTH` or a query can't follow it (`lang.cursor.TooManyOpenMatches`), or the
+    # folds spent their budget (`lang.fold.MAX_FOLD_WORK`). Such a file also has
+    # `parse_errors`. A file over `MAX_SOURCE_BYTES` is not read either and has only
+    # `parse_errors`: Stage 2's `static.oversized-source` reports it.
     unread: str = ""
     # Each package once, at its most direct load: at module load, else deferred, else guarded.
     packages: tuple[PackageLoad, ...] = ()
@@ -690,7 +693,6 @@ _LOCAL_QUERY: Final = """
  (#eq? @ctor "URL"))
 """
 
-MAX_KEPT_LOADS: Final = 16 * 1024  # characters of one file's loads kept (`_LOADS`)
 _TS_SUFFIXES: Final = (".ts", ".mts", ".cts")
 
 
@@ -727,9 +729,7 @@ def load_specifiers(content: bytes, language: str) -> tuple[str, ...]:
     return _LOADS.get(content, lambda: _load_specifiers(content, language), language)
 
 
-_LOADS: Final[ContentMemo[tuple[str, ...]]] = ContentMemo(
-    keep=lambda loads: sum(map(len, loads)) <= MAX_KEPT_LOADS
-)
+_LOADS: Final[ContentMemo[tuple[str, ...]]] = ContentMemo(keep=small_texts)
 
 
 def _load_specifiers(content: bytes, language: str) -> tuple[str, ...]:
@@ -1213,7 +1213,12 @@ def analyse_source(content: bytes, language: str, *, nested: bool = True) -> Fil
     without reading the decoded code itself (`_decoded_payloads` reads it one level deep).
     Its readers share what they would each compute again (`lang.memo.file_scope`)."""
     with file_scope():
-        return _analyse_source(content, language, nested=nested)
+        try:
+            return _analyse_source(content, language, nested=nested)
+        except TooManyOpenMatches:  # a segmentation fault before 2026-12-30 (`lang.cursor`)
+            return FileCapabilities(
+                language=language, parse_errors=True, uses=(), unread=TOO_OPEN_UNREAD
+            )
 
 
 def _analyse_source(content: bytes, language: str, *, nested: bool) -> FileCapabilities:

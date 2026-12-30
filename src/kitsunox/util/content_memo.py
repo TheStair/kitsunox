@@ -3,19 +3,33 @@
 One batch reads the same file many times: a base and each version after it ship files that
 didn't change, and one version's install code, load code and link keys each ask what its entry
 file loads. `ContentMemo` keeps the last results by the content's SHA-256 (never the content
-itself), so only small results of a pure function belong in it. It lives in memory only: a
-result never outlasts the code that computed it, so there is no version to bump.
+itself), so only small results of a pure function belong in it: `small_texts` measures those made
+of strings, since a crafted file's one string can be as long as the file. It lives in memory
+only: a result never outlasts the code that computed it, so there is no version to bump.
 """
 
 from __future__ import annotations
 
 import hashlib
+import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Final
 
 DEFAULT_ENTRIES: Final = 2048
+# Of one result's strings, as Python holds them: 64 MB for a full memo at most.
+MAX_KEPT_BYTES: Final = 32 * 1024
+
+
+def small_texts(texts: Iterable[str]) -> bool:
+    """Whether a result made of `texts` is small enough to keep (`MAX_KEPT_BYTES`)."""
+    total = 0
+    for text in texts:
+        total += sys.getsizeof(text)
+        if total > MAX_KEPT_BYTES:
+            return False
+    return True
 
 
 class ContentMemo[T]:
