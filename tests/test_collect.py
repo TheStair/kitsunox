@@ -25,10 +25,10 @@ import kitsunox.stages.triage
 from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
 from kitsunox.cli import app
 from kitsunox.collect import (
-    GIVEN_UP,
     MAX_STAGE4_ATTEMPTS,
     REPORT_ONLY,
     STAGE4_ATTEMPTS,
+    STAGES_CATCH_UP,
     _before_funnel,
     _resume_from,
     collect,
@@ -44,6 +44,7 @@ from kitsunox.core.run import (
     CAPTURE_LARGE_SNAPSHOT,
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
+    GIVEN_UP,
     MAX_RUN_FEED_SPAN,
     RESCORE_INFO,
     RESCORE_ORIGINALS,
@@ -772,21 +773,21 @@ def test_a_stage4_that_ended_the_whole_tick_each_time_is_given_up(
     assert tick.given_up == (run_dir.name,)
 
 
-def test_a_run_left_unfinished_for_48_hours_is_given_up_aloud(
+def test_a_run_left_unfinished_for_too_long_is_given_up_aloud(
     pending: tuple[DataDir, Path], registry: Router
 ) -> None:
     """`20261227T043947Z-npm`: its Stage 4 held the tick for 47 hours, so the next tick found it
     too old and skipped it without a word."""
     data, run_dir = pending
-    tick, log = next_tick(data, registry, 49)
+    late = int(STAGES_CATCH_UP / timedelta(hours=1)) + 1
+    tick, log = next_tick(data, registry, late)
     (line,) = [line for line in log if run_dir.name in line and line.startswith("stages")]
-    assert "FAILED (StepStoppedError: not finished 48 hours after it was ingested" in line, line
-    assert "stages given up" in line
+    assert "GIVEN UP, unfinished after 3 days" in line, line
     assert tick.given_up == (run_dir.name,) and len(tick.stopped) == 1
-    assert "not finished" in json.loads((run_dir / GIVEN_UP).read_bytes())["reason"]
+    assert "unfinished" in json.loads((run_dir / GIVEN_UP).read_bytes())["reason"]
     assert not (run_dir / "correlate.jsonl").exists()
     assert tick.manifest is not None and "stages" not in tick.failed  # its own run is finished
-    tick, log = next_tick(data, registry, 50)  # said once
+    tick, log = next_tick(data, registry, late + 1)  # said once
     assert tick.given_up == () and tick.stopped == ()
     assert not any(run_dir.name in line for line in log if line.startswith("stages")), log
 

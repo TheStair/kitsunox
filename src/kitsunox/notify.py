@@ -133,7 +133,7 @@ class Tick:
     # Steps ended for making no progress, or whose process died ("<exception type> in <step>",
     # decision 0047): the tick went on, but it is recorded and alerted like a crash.
     stopped: tuple[str, ...] = ()
-    # Runs whose Stage 4 was stopped too often, or not done within 48 hours (0047).
+    # Runs whose Stage 4 was stopped too often, or not done within 72 hours (0047, 0054).
     given_up: tuple[str, ...] = ()
 
 
@@ -557,10 +557,10 @@ def render_stopped(tick: Tick, *, started: datetime) -> Message:
     lost = ", ".join(f"`{escape(run_id)}`" for run_id in tick.given_up)
     after = (
         f"**{lost} is given up**: its Stage 4 was stopped too many times or was not done within "
-        "48 hours, so its versions have no report and no tick will finish it."
+        "72 hours, so its versions have no report and no tick will finish it."
         if lost
         else "The run is tried again on the next ticks (a stopped Stage 4 at most three times in "
-        "all, and only until the run is 48 hours old)."
+        "all, and only until the run is 72 hours old)."
     )
     after = (
         "The tick ended there: no run was recorded, and no earlier run was resumed. The next tick "
@@ -585,7 +585,7 @@ def render_killed(record: TickRecord) -> Message:
         _embed(
             f"🛑 Kitsunox tick killed · {record.started:%Y-%m-%d %H:%M} UTC",
             "It started then and never finished: it was killed (the unit's time limit, the "
-            "memory cap, or by hand) or the machine went down. Its unfinished runs under 48 hours "
+            "memory cap, or by hand) or the machine went down. Its unfinished runs under 72 hours "
             "old are resumed now.",
             RED,
             [],

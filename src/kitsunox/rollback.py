@@ -25,10 +25,10 @@ from compression import zstd
 from pathlib import Path
 from typing import Final
 
-from kitsunox.collect import GIVEN_UP
 from kitsunox.core.run import (
     CAPTURE_LARGE_SNAPSHOT,
     CAPTURE_SNAPSHOT,
+    GIVEN_UP,
     RESCORE_ORIGINALS,
     DataDir,
 )

@@ -18,7 +18,7 @@ import kitsunox.stages.intel
 import kitsunox.stages.review
 import kitsunox.stages.steps
 from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
-from kitsunox.collect import GIVEN_UP, collect
+from kitsunox.collect import collect
 from kitsunox.core.models import (
     ArtifactRef,
     Candidate,
@@ -31,6 +31,7 @@ from kitsunox.core.models import (
 )
 from kitsunox.core.run import (
     AUDIT_SALT,
+    GIVEN_UP,
     STATIC_SNAPSHOT,
     DataDir,
     IngestRequest,

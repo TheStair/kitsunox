@@ -92,7 +92,7 @@ REPORT_INDEX: Final = Path("report") / "index.md"
 ZSTD_LEVEL: Final = 10
 # A run left unfinished this long after its as_of will not be finished by `collect`
 # (collect.STAGES_CATCH_UP): its versions are an operational loss.
-UNFINISHED_AFTER: Final = timedelta(hours=48)
+UNFINISHED_AFTER: Final = timedelta(hours=72)
 SCORE: Final = re.compile(r"score (-?\d+(?:\.\d+)?)")
 
 Variant = Literal["tick", "rescored"]

@@ -86,12 +86,8 @@ MEMORY_HIGH: Final = "11G"
 MEMORY_MAX: Final = "13G"
 # A oneshot unit has no start timeout by default, and the timer starts no tick while one runs:
 # a tick stuck in any stage would stop collection for good, as one did for 47 hours (decision
-# 0047). The longest tick so far took 9.9 hours, for 44,882 changes (75 a minute). A slice can be
-# much larger (78,242 on 2026-12-29; up to about 95,000, `core.run.MAX_RUN_FEED_SPAN`): at that rate
-# a tick that resumes one of 78,000 from Stage 1 and ingests another takes about 35 hours, and one
-# with two of 95,000 is ended before it is done; the next tick resumes at the stage it had reached.
-# Not 48: a run that old is no longer resumed (`collect.STAGES_CATCH_UP`), so a tick ended then
-# would lose its own.
+# 0047). A tick starts no run's stages after 12 hours (`collect.TICK_STAGES_FOR`), and a run
+# takes about 6, so one that works ends within about 20 (decision 0054).
 TICK_TIMEOUT: Final = "36h"
 
 _SAFE_PATH: Final = re.compile(r"/[A-Za-z0-9._+/-]*")

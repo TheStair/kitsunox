@@ -75,6 +75,7 @@ from pydantic import Field
 from kitsunox.core.models import Entered, Persisted, Record, Severity, Via
 from kitsunox.core.retention import HOLD_DAYS, HeldBlob, HoldReason
 from kitsunox.core.run import DataDir, RunManifest
+from kitsunox.core.split import is_split
 from kitsunox.ecosystems.npm.rules.correlate import KnownMalwarePrevious, KnownMalwareSelf
 from kitsunox.evaluation.confirmations import TAKEDOWNS_DIR
 from kitsunox.evaluation.confirmed import (
@@ -754,6 +755,8 @@ def _unfinished(
             continue
         if manifest.ecosystem != sources.ecosystem or manifest.as_of > as_of:
             continue
+        if is_split(run_dir):
+            continue  # its parts are counted
         gone = (run_dir / "retention.json").exists() or as_of - manifest.as_of > UNFINISHED_AFTER
         (lost if gone else pending)[manifest.run_id] = manifest.change_count
     return lost, pending

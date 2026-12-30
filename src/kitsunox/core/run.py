@@ -13,6 +13,7 @@ Layout under the data directory (gitignored):
         changes.jsonl           Stage 0 output, one Change per line (`.jsonl.zst` once pruned)
         skipped.jsonl           packages Stage 0 could not process, with reasons
         retention.json          only on pruned runs: which blobs were kept (core/retention.py)
+        split.json, part.json   on a run cut into parts, and on each part (core/split.py)
 
 Chained runs (`IngestRequest.chain`, used by `kitsunox collect`) continue from the checkpoint the
 previous run left. Their window starts `CHAIN_OVERLAP` before the previous run's `as_of`, so a
@@ -26,6 +27,9 @@ several runs, one per tick, each the size the stages already handle. The feed li
 once, at its latest change, so the slices split the packages between the runs; each slice uses
 the whole gap's window. Until a run reaches the feed head the checkpoint keeps the earlier
 `as_of` (every package is covered up to then), so the next slice's window starts there too.
+Positions don't bound the changes: 250,000 gave 44,882, 78,242 and 211,311, since packages that
+publish often gather at the feed's end. So a chained run also ends before the package that would
+take it past `MAX_RUN_CHANGES` (decision 0054); the next run continues from there.
 
 Network failures (decision 0009): a package skipped because of the network is kept in the
 checkpoint's retry list and fetched again by the next run, over the window it was missed in. A run
@@ -119,6 +123,12 @@ STAGE_SNAPSHOTS = (
 # re-score, the ledger and retention all import.
 RESCORE_ORIGINALS = "before-rescore"
 RESCORE_INFO = "rescore.json"
+# In a part of a run that was cut up (`core/split.py`): its `RunPart`.
+PART_INFO = "part.json"
+# In a run directory: no tick runs its stages again. They hit the blob floor as a catch-up, its
+# Stage 4 stopped `collect.MAX_STAGE4_ATTEMPTS` times, or it wasn't finished in time: then its
+# versions are an operational loss. Or it was cut into parts, which are runs of their own.
+GIVEN_UP = "stages-given-up.json"
 # The deployment's audit salt (decision 0030), in `data/state/`: `AUDIT_SALT_BYTES` random bytes,
 # made once (`DataDir.audit_salt`). The one random input of the pipeline, fixed once made.
 AUDIT_SALT = "audit-salt"
@@ -126,12 +136,17 @@ AUDIT_SALT_BYTES = 32
 AUDIT_SALT_MODE = 0o640
 PROC_LOCKS = "/proc/locks"  # the file locks held now (`DataDir.in_use`)
 CHAIN_OVERLAP = timedelta(minutes=15)
-# A run catches up on a gap this long (the machine was off or offline). Matches retention.
-MAX_CHAIN_GAP = timedelta(days=7)
-# The most of the feed one chained run reads (see "Catching up" above). The four-day gap of
-# 2026-11-07 averaged 0.38 changes per sequence number, so a slice is ~95k changes (Stage 0
-# ~68 KB each in memory: ~6.5 GB); an hourly tick reads ~11k. Measured, not tuned.
+# A run catches up on a gap this long, measured from the time everything is covered up to, which
+# stands still until a catch-up reaches the feed's head. It was 7 days (the retention) until
+# capped runs made catch-ups longer: past it the next run isn't chained, and what is left of the
+# gap is never read (decision 0054).
+MAX_CHAIN_GAP = timedelta(days=21)
+# The most of the feed one chained run reads (see "Catching up" above).
 MAX_RUN_FEED_SPAN = 250_000
+# The most changes one chained run takes, and `collect` runs stages on at once (`core/split.py`):
+# 5 to 6 hours of Stages 1-4 at the 5,000 to 6,500 changes an hour of 2026-12-29, and about 2 GB
+# in Stage 0, whose changes take the most memory (~68 KB each). Never less than one package.
+MAX_RUN_CHANGES = 30_000
 MAX_TRANSIENT_FRACTION = 0.2
 MIN_PACKAGES_FOR_DEGRADED = 20
 
@@ -145,6 +160,16 @@ class Checkpoint:
     run_id: str | None = None
     as_of: datetime | None = None
     retry: tuple[RetryItem, ...] = ()
+
+
+class RunPart(Persisted):
+    """`PART_INFO`: a run made of some of another run's packages (`core/split.py`)."""
+
+    parent: str
+    part: int = Field(description="From 1, in feed order.")
+    of: int
+    feed_since: int = Field(description="The range whose pages the snapshot holds, from here")
+    feed_until: int = Field(description="to here: the range the recorded run listed.")
 
 
 class RunManifest(Persisted):
@@ -326,6 +351,7 @@ class IngestRequest:
     watchlist_id: str | None = None
     chain: bool = False
     max_feed_span: int = MAX_RUN_FEED_SPAN
+    max_changes: int = MAX_RUN_CHANGES  # as `max_feed_span`: chained runs only
 
 
 def make_run_id(ecosystem: str, as_of: datetime) -> str:
@@ -433,10 +459,15 @@ def record_ingest(
             retry=retry,
             diff_base=DIFF_BASE,
             progress=progress,
+            max_changes=request.max_changes if chained_from is not None else None,
         )
     finally:
         fetcher.close()
 
+    if result.stopped_at is not None:
+        until = result.stopped_at
+    deferred = tuple(item for item in retry if item.name in result.deferred)
+    retry = tuple(item for item in retry if item.name not in result.deferred)
     transient = [s for s in result.skipped if s.transient]
     if (
         result.packages_seen >= MIN_PACKAGES_FOR_DEGRADED
@@ -490,7 +521,7 @@ def record_ingest(
             covered = checkpoint.as_of
         data.write_checkpoint(
             ecosystem.name,
-            Checkpoint(cursor=until, run_id=run_id, as_of=covered, retry=carry),
+            Checkpoint(cursor=until, run_id=run_id, as_of=covered, retry=(*carry, *deferred)),
         )
     return manifest
 
@@ -507,11 +538,16 @@ def _chain_parent(request: IngestRequest, checkpoint: Checkpoint | None) -> str 
     return checkpoint.run_id if timedelta(0) < gap <= MAX_CHAIN_GAP else None
 
 
-def replay_ingest(data: DataDir, factory: EcosystemFactory, run_id: str) -> IngestResult:
-    """Re-run Stage 0 for a recorded run using only its snapshot (and the exact watchlist it
-    used, verified by hash). No network access."""
+def run_part(run_dir: Path) -> RunPart | None:
+    """What a run is a part of, or None for a run recorded whole."""
+    path = run_dir / PART_INFO
+    return RunPart.load_json(path.read_bytes()) if path.exists() else None
+
+
+@contextmanager
+def recorded(data: DataDir, factory: EcosystemFactory, run_id: str) -> Iterator[Ecosystem]:
+    """The ecosystem as the run saw it: answered from its snapshot only, never the network."""
     run_dir = data.run_dir(run_id)
-    manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
     if (run_dir / "retention.json").exists():
         raise RunPrunedError(f"run {run_id} was pruned; its HTTP bodies are no longer stored")
     fetcher = HttpFetcher(
@@ -521,7 +557,18 @@ def replay_ingest(data: DataDir, factory: EcosystemFactory, run_id: str) -> Inge
         client=httpx.Client(transport=_OfflineTransport()),
     )
     try:
-        ecosystem = factory(fetcher)
+        yield factory(fetcher)
+    finally:
+        fetcher.close()
+
+
+def replay_ingest(data: DataDir, factory: EcosystemFactory, run_id: str) -> IngestResult:
+    """Re-run Stage 0 for a recorded run using only its snapshot (and the exact watchlist it
+    used, verified by hash). No network access."""
+    run_dir = data.run_dir(run_id)
+    manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())
+    part = run_part(run_dir)
+    with recorded(data, factory, run_id) as ecosystem:
         source: PopularitySource | None = None
         if manifest.popularity_mode is PopularityMode.WATCHLIST and manifest.watchlist_id:
             watchlist = data.watchlists.load(
@@ -539,9 +586,8 @@ def replay_ingest(data: DataDir, factory: EcosystemFactory, run_id: str) -> Inge
             popularity=source,
             retry=manifest.retried,
             diff_base=manifest.diff_base,
+            listing=(part.feed_since, part.feed_until) if part is not None else None,
         )
-    finally:
-        fetcher.close()
 
 
 def changes_digest(result: IngestResult) -> str:

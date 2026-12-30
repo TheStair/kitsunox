@@ -582,7 +582,7 @@ def test_a_stopped_stage_says_whether_it_is_tried_again() -> None:
     lost = Tick(manifest=manifest(), stopped=stopped, given_up=("20261227T043947Z-npm",))
     text = str(render_stopped(lost, started=T0))
     assert "given up" in text and "20261227T043947Z" in text and "tried again" not in text
-    assert "48 hours" in text and "48 hours" in retried  # the other way to lose a run
+    assert "72 hours" in text and "72 hours" in retried  # the other way to lose a run
 
 
 def test_a_stopped_ingest_says_the_tick_ended_there() -> None:

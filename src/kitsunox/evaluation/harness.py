@@ -25,6 +25,7 @@ from pathlib import Path
 import httpx
 
 from kitsunox.core.run import DataDir
+from kitsunox.core.split import is_split
 from kitsunox.core.store import RecordStore
 from kitsunox.core.watchlist import Watchlist
 from kitsunox.evaluation.confirmed import label_text_store
@@ -479,5 +480,5 @@ def _runs_for(runs_root: Path, ecosystem: str) -> list[str]:
     return sorted(
         p.name
         for p in runs_root.iterdir()
-        if p.name.endswith(f"-{ecosystem}") and changes_file(p).exists()
+        if p.name.endswith(f"-{ecosystem}") and changes_file(p).exists() and not is_split(p)
     )
