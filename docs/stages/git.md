@@ -280,7 +280,7 @@ GraphQL queries ≈ seconds; G2, ~400 compares an hour ≈ 2 min. To measure in 
   retry items, in a deterministic priority order: tags, then default branches, then downloads.
   The budget counts requests, not seconds: analysis never reads the clock.
 - **G2/G3 retry items** live in the git state, like Stage 0's `RetryItem`, and expire after
-  `MAX_CHAIN_GAP` (7 days). A compare or file that answers 404 (commit force-pushed away and
+  `MAX_CHAIN_GAP` (21 days). A compare or file that answers 404 (commit force-pushed away and
   collected) is permanent. It is recorded as `commit unavailable`, which is itself evidence for
   `git.history-rewritten`.
 

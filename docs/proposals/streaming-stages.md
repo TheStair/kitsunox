@@ -6,6 +6,9 @@
 > read-only on `20261107T163310Z-npm` (405,710 changes, the 4-day catch-up) before any code
 > changed. Each step is a separate task (one stage per task), and each needs the owner's
 > go-ahead.
+>
+> **2026-12-30:** runs are now at most 30,000 changes ([0054](../decisions/0054-runs-bounded-by-size.md)),
+> so no stage meets a run of the size this proposal is about.
 
 ## Summary
 

@@ -159,11 +159,14 @@ sequenceDiagram
    long gap the catch-up is split over several runs, one per `collect` tick, each with the
    whole gap's window (the checkpoint keeps the earlier `as_of` until a run reaches the feed
    head, recorded as `feed_head`). See the 2026-11-08 addendum to
-   [0006](../decisions/0006-scheduled-collection-and-retention.md). A slice whose stages
+   [0006](../decisions/0006-scheduled-collection-and-retention.md). It also takes at most
+   `MAX_RUN_CHANGES` (30,000) changes: packages in feed order, whole, until the next would pass the
+   cap ([Runs bounded by size](#runs-bounded-by-size)). A slice whose stages
    later hit the blob store's floor is given up (`stages-given-up.json` in its run directory;
    0006 addendum 2026-11-24), so it can't hold up every later run's stages. So is a run whose
    Stage 4 had to be ended three times
-   ([0047](../decisions/0047-stage4-memory-and-stall-guard.md)).
+   ([0047](../decisions/0047-stage4-memory-and-stall-guard.md)), and one that has no report 72 hours
+   after its ingest (`STAGES_CATCH_UP`).
 2. **Feed.** `_changes` returns `{seq, id}` only (see
    [decision 0002](../decisions/0002-data-sources.md)). A package appears once, at its latest
    sequence. `_design/` documents are ignored. Paging stops if the feed doesn't advance.
@@ -234,6 +237,30 @@ sequenceDiagram
    normalized to `https://github.com/<owner>/<repo>` where possible, dropping any monorepo
    sub-path.
 
+## Runs bounded by size
+
+Every stage's memory and time grow with the run, and positions in the feed don't bound the changes
+in them ([0054](../decisions/0054-runs-bounded-by-size.md)). So:
+
+- **A chained run ends before the package that would take it past 30,000 changes.** Its
+  `cursor_until` is the last package it took, and the next tick goes on from there. The log says
+  `catching up (N of the feed left for the next ticks)`. Unchained runs and explicit ranges have no
+  cap.
+- **A larger run is cut into parts before Stage 1** (`core/split.py`): one an older build ingested, or
+  an unchained one. The log says `split RUN: 8 runs (29999, ... changes), FIRST to LAST`. Each part is
+  an ordinary run of whole packages, dated from the tick's start, with a copy of the parent's
+  snapshot. `ingest replay` works on the parts and on the parent.
+
+| File | In | What |
+|---|---|---|
+| `split.json` | the parent | The plan: each part's id, date, feed range and size. `complete` once all are in `runs/`; until then the next tick continues. No parts: a single package, which is staged whole. |
+| `stages-given-up.json` | the parent | So that no version of the code runs stages on it. Its reason says it was cut and nothing is lost. |
+| `part.json` | a part | The parent, the part's number, and the feed range whose pages its snapshot holds (`replay_ingest` lists that range and keeps the part's). |
+
+**A tick with older runs waiting** does the new run's Stages 1 and 2 and its capture (`stages 1-2: ...`),
+then the older runs, oldest first, then the new run's Stages 3 and 4. It starts no run's stages
+after 12 hours (`TICK_STAGES_FOR`): `stages: ... left to the next tick`.
+
 ## Safety
 
 - Packuments are untrusted. Every field is type-checked, and wrong types are ignored instead of
@@ -303,7 +330,10 @@ See also [validation.md](../validation.md) for measured results.
   shows up in the feed again, and its in-window versions are emitted again. Chained runs add a
   15-minute overlap on purpose. Datasets dedupe across runs (the earliest run wins); runs
   themselves don't. A sliced catch-up adds more: a package that changes again during it is read
-  again by a later slice, over the whole gap's window.
+  again by a later slice, over the whole gap's window. The parts of a run that was cut don't
+  overlap.
+- **A capped run fetches up to 256 packages past its end** (`LOOK_AHEAD`), which the next run fetches
+  again. They stay in its snapshot and are not used.
 - **Full packuments are large.** Packages with thousands of versions produce multi-MB documents.
   The abbreviated format lacks the per-version `time` map and `_npmUser`, so it can't replace
   them.

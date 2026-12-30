@@ -50,14 +50,14 @@ was not inspected.
    | 3 | 4 hours without the next batch in order | its workers answer once a batch, and one batch can hold hundreds of versions |
 
    An ended stage is recorded and alerted like an ended Stage 4, and leaves no partial output. The next
-   tick resumes the run. These stages have no limit on attempts: a run not done after 48 hours is
-   given up (decision [0052](0052-going-back-and-held-out-review.md)). After an ended ingest the tick
+   tick resumes the run. These stages have no limit on attempts: a run not done after 48 hours (72 since
+   [0054](0054-runs-bounded-by-size.md)) is given up (decision [0052](0052-going-back-and-held-out-review.md)). After an ended ingest the tick
    stops, as it does in an outage, and the next one covers its range; the alert says so.
 5. **The daily prune waits for a run whose Stage 2 is still to be finished** (`collect._unread`). Stage 2
    saves the list of what it fetched when it ends, and the prune deletes every blob no list names. Now
    that the tick outlives a killed Stage 2, the same tick could delete its tarballs, and npm may have
    removed the malicious ones by the next. The wait ends when the run is resumed or given up, at most
-   48 hours after its ingest. Below 60 GB free the prune runs all the same: a full disk loses more.
+   48 hours (now 72) after its ingest. Below 60 GB free the prune runs all the same: a full disk loses more.
 
 `kitsunox run`, `rescore` and the single-stage commands run as before, in one process, with point 1.
 

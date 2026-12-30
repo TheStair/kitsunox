@@ -167,6 +167,28 @@ commit is rebuilt and the script fails. It doesn't touch the units: if a release
 (`--require-mount`, `--interval-minutes`, optional writable paths, the mounts wanted rather
 than required): deploy them with `install.sh`.
 
+### A tick that is catching up (decision 0054)
+
+- **`update.sh` waits for the running tick** (180 minutes unless `--lock-wait-minutes` says more). A tick
+  that is catching up can run for 20 hours. To deploy sooner, stop it, and the timer first, which would
+  otherwise start the next tick at once:
+
+  ```sh
+  sudo systemctl stop kitsunox-collect.timer kitsunox-collect.service
+  sudo /opt/kitsunox/app/tools/deploy/update.sh REF
+  sudo systemctl start kitsunox-collect.timer
+  ```
+
+  Best just after a `stages` line in the journal: the run it was on is resumed from the first stage
+  without output, and the tarballs and results it had are reused.
+- **A run of more than 30,000 changes that older code ingested** is cut into parts by the first tick of
+  the new code, whatever Stage 1 to 3 outputs it has. Look for `split RUN: N runs (...)`. That tick must
+  start within 72 hours of the run's ingest, or the run is given up.
+- **Rolling back** to older code is safe once that line is there: the older code finishes the parts as
+  ordinary runs and leaves the parent alone. It only can't replay a part's Stage 0. Runs older than its 48
+  hours are dropped, so finish the parts first if you can.
+- Several runs waiting is normal then. `stages: ... left to the next tick` is not a failure.
+
 ## Undo
 
 ```sh
