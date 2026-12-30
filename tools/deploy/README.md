@@ -225,11 +225,16 @@ with the build that wrote it, and keep the timer stopped in between:
 sudo systemctl stop kitsunox-collect.timer
 systemctl is-active kitsunox-collect.service   # wait for `inactive` (or `failed`): the tick is over
 k="sudo -u kitsunox /opt/kitsunox/venv/bin/kitsunox prepare-rollback --data-dir /srv/kitsunox/data"
-$k           # lists what it would change
+$k           # lists what it would change, and the waiting runs the old build will never finish
 $k --apply
 sudo /opt/kitsunox/app/tools/deploy/update.sh d5b3fb31c28cd8a591582f4ea95ab8d230e46094
 sudo systemctl start kitsunox-collect.timer
 ```
+
+Before you start, go through "Rolling back" under
+[a tick that is catching up](#a-tick-that-is-catching-up-decision-0054): the feed must be read to its
+head, and a large run cut. If runs over 48 hours old are listed, their reports are lost with the old
+build, so let this one finish them first if you can. The same steps lead to `503742a`.
 
 The units can stay: the old code runs under them, and gains the 36-hour limit. An unfinished run is
 done again from Stage 1. The ledgers as they were are in `data/eval/live/ledger-before-rollback/`; to

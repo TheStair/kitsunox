@@ -69,7 +69,8 @@ its latest change: this run's five feed pages hold 22,743 / 27,661 / 34,983 / 36
    - A run past its limit without a report is marked, logged and named as a failed step. Before, it was
      dropped in silence. One that has a report is never called lost, also when this code can't load it.
    - The prune leaves the runs that are still to be finished whole (`waiting_runs`), packuments included. It used
-     to delete the stage outputs of every run over 3 days old.
+     to delete the stage outputs of every run over 3 days old. It also keeps the tarballs Stage 2 fetched for
+     them (addendum below).
    - A day's review sample waits for the day's last run, or for that run to be given up, so samples are
      drawn for the last 9 days, not 2.
 7. **`MAX_CHAIN_GAP` is 21 days, not 7.** It is measured from the time everything is covered up to. Past it,
@@ -194,3 +195,27 @@ identical with both.
 - **Not measured:** no 30,000-change run has gone through Stages 1 to 4 with this code. From the
   measured slope (32 KB a change), the larger JSON of the later parts and the full label set, Stage 1
   should peak between 1.5 and 2 GB.
+
+## Addendum (2026-12-30): on `step4-next`
+
+Found while bringing this to the branch with step 4's rules (decisions 0042 to 0052).
+
+- **A waiting run could lose the tarballs its Stage 3 reads.** Point 6 counts on large ones living 7 days,
+  the default. The VM's unit has `--keep-tarball-days 4`, so a run that waits 4 to 6 days would have had
+  its tarballs over 1 MiB deleted. Stage 3 would then ask npm again, which has removed the malicious ones.
+  The prune now keeps what a waiting run's next stages read, whatever the lifetimes
+  (`retention.STILL_READ`). The captures keep their own time, since no stage reads them. The cost is up to
+  2 more days of Stage 2's large tarballs, about 24 GB a day, and only while runs wait that long.
+  `step4-stable` needs this too.
+- **Gate 1's `reported` route ([0042](0042-known-routes.md)) sees less while runs wait.** It reads updates
+  of packages an earlier run reported. New runs go through Stages 1 and 2 before the older ones are
+  finished, so reports still to come are missing. In the ledgers since 2026-12-17 (286.7 feed-hours) the
+  route would have read 1,383 dropped versions. For 722 of them the only report was less than 48 hours
+  old, and for 923 less than 72. So with a queue of two to three days it loses half to two thirds of its
+  reads. The label routes, and Stage 4's follow-on rule on what was read, don't change. Not fixed: it
+  would need Stage 1 to look again before Stage 3.
+- **The capture of 1 to 16 MiB ([0024](0024-capture-dropped-tarballs.md), addendum 2) has 8 GiB declared a
+  run.** A run of 30,000 is about 6 hours of feed, which declares about 15 GiB (from the 2.5 GiB an hour
+  measured there), so about half is left out, the largest first. A single 78,000-change slice would have
+  left out more. The budget is the owner's to change.
+- A run given up for its age is alerted, as decision [0052](0052-going-back-and-held-out-review.md) has it.

@@ -8,7 +8,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Final, Literal
@@ -169,7 +169,7 @@ from kitsunox.reporting.verdicts import (
     verdict_label,
     verdict_record,
 )
-from kitsunox.rollback import ROLLBACK_TO, prepare_rollback
+from kitsunox.rollback import OLD_CATCH_UP, ROLLBACK_TO, never_finished, prepare_rollback
 from kitsunox.stages.code import run_code_stage
 from kitsunox.stages.intel import TRIAGE_INFO, run_triage_stage
 from kitsunox.stages.review import run_correlate_stage
@@ -723,6 +723,7 @@ def prepare_rollback_cmd(
     data = DataDir(data_dir)
     try:
         with data.lock(), group_writable_umask():
+            lost = never_finished(data, datetime.now(UTC))
             found = prepare_rollback(data, apply=apply)
     except DataDirBusyError as exc:
         typer.echo(f"refused: {exc}", err=True)
@@ -731,6 +732,11 @@ def prepare_rollback_cmd(
         typer.echo(line)
     end = "changed" if apply else "to change; nothing was changed (--apply does it)"
     typer.echo(f"for {ROLLBACK_TO}: {len(found)} {end}")
+    if lost:
+        typer.echo(
+            f"{len(lost)} waiting runs are older than {OLD_CATCH_UP // timedelta(hours=1)} hours, "
+            f"and {ROLLBACK_TO} will never finish them: {', '.join(lost)}"
+        )
 
 
 @app.command("rescore")

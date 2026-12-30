@@ -3,6 +3,7 @@ That code isn't here to run, so these tests hold what it accepts; the two were r
 other once (the decision note)."""
 
 import json
+import os
 from datetime import timedelta
 from pathlib import Path
 
@@ -12,12 +13,15 @@ from typer.testing import CliRunner
 from conftest import AS_OF, Router, save_watchlist
 from kitsunox.cli import app
 from kitsunox.collect import _resume_from, collect
-from kitsunox.core.run import CAPTURE_LARGE_SNAPSHOT, CAPTURE_SNAPSHOT, DataDir
+from kitsunox.core.run import CAPTURE_LARGE_SNAPSHOT, CAPTURE_SNAPSHOT, GIVEN_UP, DataDir
+from kitsunox.core.split import is_split, read_split, split_run
+from kitsunox.ecosystems.npm.registry import NpmEcosystem
 from kitsunox.evaluation.labels import MalwareLabel
 from kitsunox.evaluation.ledger import LIVE_DIR, ledger_path, ledgers, read_ledger
-from kitsunox.rollback import LEDGERS_KEPT, prepare_rollback
+from kitsunox.rollback import LEDGERS_KEPT, never_finished, prepare_rollback
 from kitsunox.stages.correlate import FOLLOW_ON_HISTORY, FOLLOW_ON_INDEX, ReportedRelease
 from kitsunox.util.http import Snapshot
+from split_world import data_dir, ingest, lines, world
 from test_collect import QUIET_SIZE, feed_from, quiet_package, save_labels
 
 # `evaluation.ledger.Route` and `correlate.ReportedRelease` at d5b3fb3.
@@ -100,6 +104,54 @@ def test_a_finished_run_without_a_ledger_gets_one_first(written: tuple[DataDir, 
     assert not path.exists()
     prepare_rollback(data, apply=True)
     assert routes(path)["kx-quiet"] == "other"
+
+
+def test_a_run_half_cut_into_parts_is_cut_to_the_end(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Decision 0054: the old build knows only the marker, written after the last part. Without
+    it, it would run the whole run beside the parts that are there."""
+    world(registry, 20)
+    data = data_dir(tmp_path)
+    run_id = ingest(data, registry).run_id
+    run_dir = data.run_dir(run_id)
+    (run_dir / "static.jsonl").write_bytes(b"")  # an older build's Stage 2
+    real = os.rename
+    renamed: list[Path] = []
+
+    def killed(source: Path, target: Path) -> None:
+        if len(renamed) == 2:
+            raise KeyboardInterrupt
+        renamed.append(target)
+        real(source, target)
+
+    dated = AS_OF + timedelta(hours=1)
+    with monkeypatch.context() as patched:
+        patched.setattr("kitsunox.core.split.os.rename", killed)
+        with pytest.raises(KeyboardInterrupt):
+            split_run(data, NpmEcosystem, run_id, as_of=dated, max_changes=12)
+    assert len(renamed) == 2 and not (run_dir / GIVEN_UP).exists() and not is_split(run_dir)
+
+    found = prepare_rollback(data, apply=False)
+    assert len(found) == 1 and run_id in found[0] and "parts is finished" in found[0]
+    assert not (run_dir / GIVEN_UP).exists()
+    assert prepare_rollback(data, apply=True) == found
+    assert (run_dir / GIVEN_UP).exists() and is_split(run_dir)
+    plan = read_split(run_dir)
+    assert plan is not None and len(plan.parts) > 3
+    parts = [line for part in plan.parts for line in lines(data, part.run_id)]
+    assert sorted(parts) == sorted(lines(data, run_id))
+    assert prepare_rollback(data, apply=True) == []
+
+
+def test_the_runs_the_old_build_never_finishes_are_named(written: tuple[DataDir, Path]) -> None:
+    """They may wait 6 days here, and 48 hours there."""
+    data, run_dir = written
+    for name in ("correlate.jsonl", "ast.jsonl"):
+        (run_dir / name).unlink()
+    assert never_finished(data, AS_OF + timedelta(hours=47)) == []
+    assert never_finished(data, AS_OF + timedelta(hours=49)) == [run_dir.name]
+    assert never_finished(data, AS_OF + timedelta(days=7)) == []  # lost with either build
 
 
 def test_the_command_tells_first_and_needs_the_lock(written: tuple[DataDir, Path]) -> None:

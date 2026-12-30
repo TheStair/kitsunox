@@ -2,6 +2,41 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-30: Capped runs meet step 4's rules
+
+**Stage(s):** the collection tick, retention, `prepare-rollback`. Branch `step4-next`. Not deployed.
+**Context:** the capped and cut runs of [decision 0054](decisions/0054-runs-bounded-by-size.md) were written on
+`step4-stable`. They were cherry-picked here (47317fa, 8866b18, a8fd2a8), beside the rules of step 4 and
+the give-up alert and `prepare-rollback` of [decision 0052](decisions/0052-going-back-and-held-out-review.md).
+
+### Decisions
+- **One way to give up an old run.** Both branches had one. 0054's limits stay (72 hours unread, 6 days once
+  read), and so does 0052's alert, since only it says that versions were lost.
+- **`prepare-rollback` finishes a half-cut run and names the runs the old build will drop.** Cutting an uncut
+  one there too was left out: the next tick does it, and the deploy notes say to wait for that.
+
+### Challenges
+- **The 6-day wait counted on a default the VM doesn't use.** Large tarballs live 7 days by default and 4 on
+  the VM, so the prune would have deleted what a waiting run's Stage 3 still had to read. Found by
+  checking the live unit's options, not by a test.
+  - **Resolution:** the prune keeps what a waiting run's next stages read, whatever the lifetimes.
+  - **Why it worked:** a test with a 4-day policy and a 5-day-old run fails without it. `step4-stable`
+    doesn't have the fix yet.
+- **Reading new runs first hides reports from gate 1.** The `reported` route needs earlier runs' reports,
+  which don't exist yet. Counted on the ledgers: with a queue of 2 to 3 days it loses half to two thirds
+  of its reads. Not fixed; the numbers are in 0054's addendum.
+
+### Evaluation snapshot
+- No rule or stage version changed.
+- `d5b3fb3` and `503742a` each finished a mock run that this build had cut and half worked through, after
+  `prepare-rollback`. This build finished one that `step4-stable` had left the same way.
+- **Gates:** 6,482 passed, 1 skipped (needs shellcheck), 1 deselected; ruff, format and mypy clean.
+
+### Open questions / next steps
+- Bring the retention fix to `step4-stable` before it is deployed.
+- Should Stage 1 look again at the `reported` route before a run's Stage 3?
+- The large capture's 8 GiB a run covers about half of a full 30,000-change run. The owner's to change.
+
 ## 2026-12-30: A run of 211,311 changes, and a cap on every run
 
 **Stage(s):** Stage 0 (ingest), the collection tick. No rule or stage version changed. Not deployed.

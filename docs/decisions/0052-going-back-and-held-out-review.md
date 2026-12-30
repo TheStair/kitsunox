@@ -97,3 +97,18 @@ It helps less than the review said. Of the 96 reported releases it counted, only
 - The deploy needs `install.sh`, not `update.sh`: the units change (decision 0047).
 - `prepare-rollback` is only right for `d5b3fb3`. Once that build is no longer a way back, delete
   the command.
+
+## Addendum (2026-12-30): with runs cut into parts
+
+[0054](0054-runs-bounded-by-size.md) changes two things here.
+
+- **`prepare-rollback` also finishes cutting a run** that a killed tick left half cut. The old build doesn't
+  know `split.json`. It would run the whole run beside the parts already there, and count both. Nothing
+  else about the parts needs preparing. Tried on 2026-12-30: this build cut a mock run into five parts,
+  finished one and read two. After `prepare-rollback --apply`, `d5b3fb3` and `503742a` each finished
+  the other four and left the parent alone. Each version has one ledger row.
+- **It names the runs the old build will never finish.** They wait up to 6 days here, and `d5b3fb3` skips a
+  run older than 48 hours without a word. The command can't save them, so read the list first.
+- **Point 2 now covers more.** A run is given up after 72 hours if Stage 2 isn't done, else after 6 days,
+  and also when it was scored but has no report by then. It is still a failed step and an alert.
+  `collect._too_old` replaces `TOO_OLD`.

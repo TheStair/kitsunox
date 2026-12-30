@@ -13,6 +13,12 @@ what this build has written that the old one stops on or silently loses.
 - **The 1-16 MiB capture** (`CAPTURE_LARGE_SNAPSHOT`): the old prune doesn't know the file, and
   would delete every tarball only it names. Its entries are added to `CAPTURE_SNAPSHOT`. (A run
   that starts again from Stage 1 writes that file anew, so its large capture is lost.)
+- **A run whose cutting into parts was interrupted** (decision 0054): the old code doesn't know
+  `split.json`, and would run the whole run beside the parts there are. The cutting is finished,
+  which marks the run. The parts themselves are ordinary runs to the old code.
+
+Runs it can't save: the old code finishes none older than `OLD_CATCH_UP`, while with this build
+they may wait for days (`never_finished` names them).
 
 Run it with this build, with the timer stopped, just before the old one is installed: a tick of
 this build in between writes the same things again. Running it twice changes nothing more.
@@ -22,16 +28,21 @@ from __future__ import annotations
 
 import json
 from compression import zstd
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
 
+from kitsunox.collect import waiting_runs
 from kitsunox.core.run import (
     CAPTURE_LARGE_SNAPSHOT,
     CAPTURE_SNAPSHOT,
     GIVEN_UP,
     RESCORE_ORIGINALS,
     DataDir,
+    RunManifest,
 )
+from kitsunox.core.split import SplitPlan, read_split, split_run
+from kitsunox.ecosystems.npm.registry import NpmEcosystem
 from kitsunox.evaluation.ledger import (
     LIVE_DIR,
     ZSTD_LEVEL,
@@ -49,6 +60,7 @@ ROLLBACK_TO: Final = "d5b3fb3"
 NEW_ROUTES: Final = frozenset({"labelled", "labelled-name", "labelled-account", "reported"})
 VARIANTS: Final[tuple[Variant, ...]] = ("tick", "rescored")
 LEDGERS_KEPT: Final = "ledger-before-rollback"  # under data/eval/live/
+OLD_CATCH_UP: Final = timedelta(hours=48)  # `collect.STAGES_CATCH_UP` at `ROLLBACK_TO`
 
 
 def prepare_rollback(data: DataDir, *, apply: bool) -> list[str]:
@@ -58,7 +70,15 @@ def prepare_rollback(data: DataDir, *, apply: bool) -> list[str]:
     live = data.root / LIVE_DIR
     runs = data.root / "runs"
     for run_dir in sorted(p for p in runs.iterdir() if p.is_dir()) if runs.exists() else ():
-        done += _run(run_dir, live, apply)
+        if (plan := _half_cut(run_dir)) is not None:
+            done.append(f"{run_dir.name}: its cutting into {len(plan.parts)} parts is finished")
+            if apply:
+                dated = plan.parts[0].as_of
+                split_run(
+                    data, NpmEcosystem, plan.parent, as_of=dated, max_changes=plan.max_changes
+                )
+        else:
+            done += _run(run_dir, live, apply)
     for path in sorted(ledger_dir(live).glob("*.jsonl.zst")):
         rows, changed = _ledger_rows(path)
         if not changed:
@@ -70,6 +90,31 @@ def prepare_rollback(data: DataDir, *, apply: bool) -> list[str]:
                 atomic_write(kept, path.read_bytes())
             atomic_write(path, rows)
     return done
+
+
+def never_finished(data: DataDir, now: datetime) -> list[str]:
+    """The runs this build would still finish and `ROLLBACK_TO` never will: it skips one older
+    than `OLD_CATCH_UP` without a word. Asked before `prepare_rollback` changes them. Not one it
+    finishes cutting: its parts are dated later."""
+    return [
+        run_id
+        for run_id in waiting_runs(data, now)
+        if now - _as_of(data, run_id) > OLD_CATCH_UP and _half_cut(data.run_dir(run_id)) is None
+    ]
+
+
+def _as_of(data: DataDir, run_id: str) -> datetime:
+    return RunManifest.load_json((data.run_dir(run_id) / "manifest.json").read_bytes()).as_of
+
+
+def _half_cut(run_dir: Path) -> SplitPlan | None:
+    """The plan of a run some of whose parts stand in `runs/` while the run isn't marked: killed
+    between the two. With no part there yet, it is an uncut run to any code."""
+    plan = read_split(run_dir)
+    if plan is None or (run_dir / GIVEN_UP).exists():
+        return None
+    there = any((run_dir.parent / part.run_id).exists() for part in plan.parts)
+    return plan if there else None
 
 
 def _run(run_dir: Path, live: Path, apply: bool) -> list[str]:
