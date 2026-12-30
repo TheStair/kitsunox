@@ -25,7 +25,6 @@ import kitsunox.stages.triage
 from conftest import AS_OF, Disk, Router, TarEntry, make_tar_gz, save_watchlist, sri_sha512
 from kitsunox.cli import app
 from kitsunox.collect import (
-    GIVEN_UP,
     MAX_STAGE4_ATTEMPTS,
     REPORT_ONLY,
     STAGE4_ATTEMPTS,
@@ -43,6 +42,7 @@ from kitsunox.core.run import (
     AUDIT_SALT_BYTES,
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
+    GIVEN_UP,
     MAX_RUN_FEED_SPAN,
     RESCORE_INFO,
     RESCORE_ORIGINALS,

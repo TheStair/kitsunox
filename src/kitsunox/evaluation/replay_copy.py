@@ -51,7 +51,7 @@ from pydantic import Field
 
 from kitsunox import __version__
 from kitsunox.core.models import Persisted
-from kitsunox.core.run import DataDir, RunManifest
+from kitsunox.core.run import PART_INFO, DataDir, RunManifest
 from kitsunox.reporting.report import REPORT_DIR
 from kitsunox.stages.intel import TRIAGE_INFO
 from kitsunox.util import disk
@@ -68,6 +68,7 @@ RUN_FILES: Final = (
     "manifest.json",
     "changes.jsonl",
     "changes.jsonl.zst",
+    PART_INFO,
     "correlate.jsonl",
     "correlate.json",
     TRIAGE_INFO,

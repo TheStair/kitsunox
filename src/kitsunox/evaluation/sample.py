@@ -35,6 +35,7 @@ from pydantic import Field
 
 from kitsunox.core.models import Persisted, Record, Severity
 from kitsunox.core.run import RunManifest
+from kitsunox.core.split import is_split
 from kitsunox.evaluation.intervals import wilson, zero_bound
 from kitsunox.evaluation.ledger import (
     UNFINISHED_AFTER,
@@ -221,8 +222,8 @@ def sample_path(live: Path, day: date) -> Path:
 
 def due_days(runs_root: Path, live: Path, *, since: date | None = None) -> list[date]:
     """Days with ledgers and no sample yet, once none of their runs can still finish: every
-    run of the day has a ledger, was pruned, or is `UNFINISHED_AFTER` older than the newest
-    ledger (the reference moment; the clock is never read)."""
+    run of the day has a ledger, was pruned or cut into parts, or is `UNFINISHED_AFTER` older
+    than the newest ledger (the reference moment; the clock is never read)."""
     found = ledgers(live)
     if not found:
         return []
@@ -232,6 +233,8 @@ def due_days(runs_root: Path, live: Path, *, since: date | None = None) -> list[
     open_days: set[date] = set()
     for run_dir in sorted(runs_root.iterdir()) if runs_root.exists() else ():
         if run_dir.name in ledgered or (run_dir / "retention.json").exists():
+            continue
+        if is_split(run_dir):
             continue
         try:
             manifest = RunManifest.load_json((run_dir / "manifest.json").read_bytes())

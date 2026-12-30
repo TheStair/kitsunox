@@ -5,17 +5,23 @@ never silently dropped. Skips caused by the network (`TransientFetchError`) are 
 `transient`; chained runs fetch those packages again in the next run, over the window they were
 missed in (`RetryItem`). Output order is fully determined by the input, regardless of how many
 worker threads fetched it.
+
+A run can be capped (`max_changes`, decision 0054): packages are then taken in feed order until
+the next one would pass the cap, so a run ends between two packages, never inside one.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from compression import zstd
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
-from typing import Protocol
+from typing import Final, Protocol
 
 from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError
@@ -29,6 +35,9 @@ from kitsunox.util.http import FetchError, TransientFetchError
 from kitsunox.util.text import scrub_tree
 
 STAGE_ID = "ingest"
+# Packages fetched ahead of the one a run takes next. A capped run fetches this many past its end,
+# always the same ones: a fixed count, so its snapshot doesn't depend on timing.
+LOOK_AHEAD: Final = 256
 
 
 class SkippedPackage(Persisted):
@@ -54,6 +63,8 @@ class IngestResult(Record):
     popularity_failures: tuple[str, ...] = ()
     feed_start_estimate: datetime | None = None
     window_covered: bool | None = None
+    stopped_at: int | None = None  # the cap ended the run: the last feed position it took
+    deferred: tuple[str, ...] = ()  # retries the feed lists past `stopped_at`: not done
 
 
 class PopularitySource(Protocol):
@@ -109,17 +120,26 @@ def run_ingest(
     retry: Sequence[RetryItem] = (),
     diff_base: int = DIFF_BASE,
     progress: Callable[[], None] | None = None,
+    max_changes: int | None = None,
+    listing: tuple[int, int] | None = None,
 ) -> IngestResult:
     """`retry`: packages to fetch again whatever the feed says; a package both in the feed and
     in `retry` is fetched once, over the wider window. `diff_base`: how each release's diff
     base is chosen (`interfaces.DIFF_BASE`; a replay passes the run's). `progress` is called as
-    each package is done, fetched or skipped."""
-    stubs = ecosystem.list_changes(since, until)
+    each package is done, fetched or skipped. `max_changes`: end before the first listed package
+    that would pass this many changes (`stopped_at`), but take at least one; retries the feed
+    doesn't list come first and are always taken. `listing`: the feed range to ask for when it
+    isn't `(since, until]` itself (a replay of part of a run, whose snapshot holds only the
+    pages the whole run asked for)."""
+    stubs = ecosystem.list_changes(*(listing or (since, until)))
+    if listing is not None:
+        stubs = [stub for stub in stubs if since < stub.cursor <= until]
     starts = {item.name: item.window_start for item in retry}
     listed = {stub.name for stub in stubs}
-    stubs = stubs + [
+    again = [
         ChangeStub(name=item.name, cursor=item.cursor) for item in retry if item.name not in listed
     ]
+    in_feed_order = sorted(stubs, key=lambda stub: (stub.cursor, stub.name))
 
     def build(stub: ChangeStub) -> PackageChanges | SkippedPackage:
         start = min(window.start, starts.get(stub.name, window.start))
@@ -138,12 +158,24 @@ def run_ingest(
             # malformed package), so record it loudly and carry on.
             return _skip(stub, exc, prefix="UNEXPECTED ")
 
-    outcomes = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for done in pool.map(build, stubs):
+    outcomes: list[PackageChanges | SkippedPackage] = []
+    found = 0
+    stopped_at: int | None = None
+    with closing(_ahead(build, [*again, *in_feed_order], workers)) as built:
+        for done in built:
+            size = 0 if isinstance(done, SkippedPackage) else len(done.changes)
+            if (
+                max_changes is not None
+                and found + size > max_changes
+                and len(outcomes) > len(again)
+            ):
+                stopped_at = in_feed_order[len(outcomes) - len(again) - 1].cursor
+                break
             outcomes.append(done)
+            found += size
             if progress is not None:
                 progress()
+    taken = {stub.name for stub in in_feed_order[: len(outcomes) - len(again)]}
 
     changes: list[Change] = []
     skipped: list[SkippedPackage] = []
@@ -162,13 +194,35 @@ def run_ingest(
     return IngestResult(
         changes=tuple(sorted(changes, key=lambda c: c.sort_key)),
         skipped=tuple(sorted(skipped, key=lambda s: s.name)),
-        packages_seen=len(stubs),
+        packages_seen=len(outcomes),
         popularity_failures=popularity_failures,
         feed_start_estimate=feed_start_estimate,
         # Releases before the feed range's start are only seen if their package changed again
         # later, so a window that starts earlier is only partly covered.
         window_covered=None if feed_start_estimate is None else feed_start_estimate <= window.start,
+        stopped_at=stopped_at,
+        deferred=tuple(i.name for i in retry if i.name in listed and i.name not in taken),
     )
+
+
+def _ahead[T](
+    build: Callable[[ChangeStub], T], stubs: Sequence[ChangeStub], workers: int
+) -> Generator[T]:
+    """`build` of each stub, in order, on `workers` threads, with at most `LOOK_AHEAD` more than
+    were taken. Closed early, it finishes what it started: so what was fetched is always the
+    same. An error stops the rest."""
+    rest = iter(stubs)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        waiting = deque(pool.submit(build, stub) for stub in islice(rest, LOOK_AHEAD))
+        try:
+            while waiting:
+                yield waiting.popleft().result()
+                waiting.extend(pool.submit(build, stub) for stub in islice(rest, 1))
+        except GeneratorExit:
+            raise
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
 
 
 def _feed_start_estimate(modified: list[datetime]) -> datetime | None:

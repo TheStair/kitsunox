@@ -13,12 +13,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Final
 
 from kitsunox.core.models import Candidate, PackageBatch
 from kitsunox.core.run import DataDir, IngestRequest, RunManifest, record_ingest
+from kitsunox.core.split import SplitPlan, split_run
 from kitsunox.ecosystems.npm.registry import NpmEcosystem
 from kitsunox.stages.ast import remove_answers
 from kitsunox.stages.capture import CaptureTarget, capture_targets
@@ -85,6 +87,12 @@ def ingest_apart(data: DataDir, request: IngestRequest) -> RunManifest:
     )
 
 
+def split_apart(data: DataDir, run_id: str, *, as_of: datetime, max_changes: int) -> SplitPlan:
+    """`split_run` for npm (decision 0054): it reads the run's whole snapshot and every line."""
+    step = partial(_split, data.root, run_id, as_of, max_changes)
+    return run_guarded(step, limit=STALL_LIMIT, what="the split")
+
+
 def triage_apart(data: DataDir, run_id: str, *, funnel: FunnelMode) -> Triaged:
     """`run_triage_stage` with its default client."""
     return _stage(
@@ -132,6 +140,20 @@ def _stage[T](
 def _ingest(root: Path, request: IngestRequest, progress: Progress) -> RunManifest:
     limit_malloc()
     return record_ingest(DataDir(root), NpmEcosystem, request, progress=progress)
+
+
+def _split(
+    root: Path, run_id: str, as_of: datetime, max_changes: int, progress: Progress
+) -> SplitPlan:
+    limit_malloc()
+    return split_run(
+        DataDir(root),
+        NpmEcosystem,
+        run_id,
+        as_of=as_of,
+        max_changes=max_changes,
+        progress=progress,
+    )
 
 
 def _triage(root: Path, run_id: str, funnel: FunnelMode, progress: Progress) -> Triaged:

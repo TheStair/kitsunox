@@ -4,7 +4,10 @@ Each tick, in order:
 
 1. Rebuild the watchlist if the newest is older than `WATCHLIST_MAX_AGE` (~12 min, 1 GB).
 2. Sync OSV labels if the newest set is older than `LABELS_MAX_AGE` (~15 s, 220 MB).
-3. Record a chained ingest run continuing from the checkpoint (see `core/run.py`).
+2b. Cut a run too large for the stages into parts, each a run of its own (`core/split.py`,
+   decision 0054): one an older build ingested, or an unchained one, whose ingest has no cap.
+3. Record a chained ingest run continuing from the checkpoint (see `core/run.py`), at most
+   `MAX_RUN_CHANGES` changes of it; the next ticks read the rest.
 4. Triage the run (Stage 1), run Stage 2 on its batches, then Stage 3 on the same versions,
    then Stage 4 (correlation, repository comparison, score) and the run's report. Stage 2 is
    what captures tarballs: npm deletes malicious ones, often within hours, so they are fetched
@@ -14,13 +17,16 @@ Each tick, in order:
    and its W10 addendum). Runs from the last `STAGES_CATCH_UP` with
    unfinished stages are resumed first, oldest first, from the first stage whose output is
    missing (from Stage 1 if Stage 2 hit network failures; cached tarballs and results make
-   this cheap). A catch-up whose stages hit the blob store's floor is given up (`GIVEN_UP` in
-   its run directory): the disk can't hold it, and retrying it every tick re-fetched and
-   pruned ~22 GB an hour and kept every later run's stages waiting (the last slice of the
-   4-day catch-up, 2026-11-24). Stage 4 runs in a process of its own; one that stops making
+   this cheap). When there are any, the new run's Stages 1 and 2 and the capture come before
+   them, since npm may delete its tarballs while they run, and the rest of it after them. No
+   run's stages start once the tick has run `TICK_STAGES_FOR`: the next tick, which the timer
+   starts at once, goes on. A catch-up whose stages hit the blob store's floor is given up
+   (`GIVEN_UP` in its run directory): the disk can't hold it, and retrying it every tick re-
+   fetched and pruned ~22 GB an hour and kept every later run's stages waiting (the last slice of
+   the 4-day catch-up, 2026-11-24). Stage 4 runs in a process of its own; one that stops making
    progress or takes hours is ended (`StepStoppedError`), alerted like a crash, and retried on
-   the next tick, and a run whose Stage 4 was ended `MAX_STAGE4_ATTEMPTS` times is given up
-   too (decision 0047).
+   the next tick, and a run whose Stage 4 was ended `MAX_STAGE4_ATTEMPTS` times is given up too
+   (decision 0047), as is one still unfinished after `STAGES_CATCH_UP`.
 5. Prune by data class (`RetentionPolicy`, decision 0023: packuments 3 days, tarballs 30 days
    up to 1 MiB and 7 days above, repository archives 1 day, the rest 7), after the cache
    rows unused for `CACHE_KEEP_DAYS` (`prune_caches`, SQLite, decision 0025; a step of its
@@ -49,7 +55,7 @@ Steps 1, 2 and 4-7 are best-effort: a failure is logged, and the tick carries on
 previous watchlist or label set, because a missed ingest is lost data while a stale list is not.
 If the registry is unreachable, or a run hits an outage (`IngestDegradedError`), the tick logs
 it and stops without writing anything: the checkpoint stays put, so the next tick covers the gap
-(up to `MAX_CHAIN_GAP`, 7 days). See decision 0009.
+(up to `MAX_CHAIN_GAP`, 21 days). See decision 0009.
 
 **Disk space** (`util/disk.py`; a full disk crashed the VM twice on 2026-11-03). The tick
 measures free space first. Below `PRUNE_BELOW` it prunes before anything else; below
@@ -96,6 +102,8 @@ from kitsunox.core.retention import (
 from kitsunox.core.run import (
     CAPTURE_SNAPSHOT,
     CORRELATE_SNAPSHOT,
+    GIVEN_UP,
+    MAX_RUN_CHANGES,
     RESCORE_INFO,
     RESCORE_ORIGINALS,
     STATIC_SNAPSHOT,
@@ -107,6 +115,7 @@ from kitsunox.core.run import (
     record_ingest,
     record_watchlist,
 )
+from kitsunox.core.split import is_split, read_split, split_run
 from kitsunox.core.watchlist import MONTHLY_CUTOFF
 from kitsunox.ecosystems.npm.packument import ECOSYSTEM as NPM
 from kitsunox.ecosystems.npm.packument import is_security_holder
@@ -148,6 +157,7 @@ from kitsunox.stages.steps import (
     code_apart,
     flagged_versions,
     ingest_apart,
+    split_apart,
     static_apart,
     triage_apart,
 )
@@ -175,8 +185,14 @@ PRUNE_BELOW: Final = 60 * GIB
 STOP_BELOW: Final = 25 * GIB
 # The review queue's window, independent of retention: a pruned run keeps its report.
 QUEUE_DAYS: Final = 7
-# Tarballs of malicious packages are usually deleted within a day or two; later retries are moot.
-STAGES_CATCH_UP = timedelta(hours=48)
+# How long a run may wait for its stages: as long as its packuments are kept (3 days, decision
+# 0023), which they read. It was 48 hours until runs were cut into parts, whose last one can be
+# two days old before it starts (0054). `evaluation.ledger.UNFINISHED_AFTER` is the same time.
+STAGES_CATCH_UP = timedelta(hours=72)
+# No run's stages start once a tick has run this long. A tick then ends within about 20 hours (12,
+# and one more run of `MAX_RUN_CHANGES`), so reports are published, new releases are read, and the
+# unit's 36 hours are not reached whatever is waiting (0054).
+TICK_STAGES_FOR: Final = 12 * 3600.0
 # In a run directory: how many times its Stage 4 was started in the tick and did not end by
 # itself (stalled, or its process or the whole tick was killed). At `MAX_STAGE4_ATTEMPTS` the
 # run is given up: retried first on every tick, it would keep later runs waiting (0047).
@@ -186,10 +202,6 @@ MAX_STAGE4_ATTEMPTS: Final = 3
 # Stage 4 is left to the next tick, a fresh process that begins with it (0047). Stage 4 can hold
 # about 7.5 GiB at worst, and the unit is throttled from 11.
 STAGE4_ROOM: Final = 7 * GIB // 2
-# In a run directory: its stages hit the blob floor as a catch-up, or its Stage 4 stopped
-# `MAX_STAGE4_ATTEMPTS` times, and won't be resumed. Its
-# versions are an operational loss, like a run left unfinished past STAGES_CATCH_UP.
-GIVEN_UP: Final = "stages-given-up.json"
 DEFAULT_KEEP_DAYS: Final = DEFAULT_RETENTION.other_days  # `--keep-days`: 7
 REPORT_ONLY = 5  # a `start` for `_stages`: Stages 1-4 are done, only the report is missing
 
@@ -199,9 +211,10 @@ PIPELINE: Final = pipeline_fingerprints()  # the rule versions this process's st
 Log = Callable[[str], None]
 
 
-class Stage4PutOffError(Exception):
-    """Not a failure: the run's Stages 1-3 are done, and its Stage 4 is left to the next tick
-    (`STAGE4_ROOM`). The text is the run's log line."""
+class StagesPutOffError(Exception):
+    """Not a failure: the run's first stages are done and the rest is left for later: Stage 4 to
+    the next tick (`STAGE4_ROOM`), or Stages 3 and 4 until older runs are finished
+    (`run_stages(read_only=True)`). The text is the run's log line."""
 
 
 def collect(
@@ -227,6 +240,7 @@ def collect(
 
     if clients is None:
         limit_malloc()  # the label sync and the capture run in this process
+    began = time.monotonic()
     failed: list[str] = []
     stopped: list[str] = []
     given_up: list[str] = []
@@ -296,7 +310,36 @@ def collect(
     if _age(label_store(data).latest_id(NPM), now) > LABELS_MAX_AGE:
         best_effort("labels", lambda: _labels(data, now, client()))
 
-    request = IngestRequest(as_of=now, chain=True)
+    def split(run_id: str) -> None:
+        """Cut an oversized run into parts, dated from `now` on, which then moves past them: the
+        new run stays the newest."""
+        nonlocal now
+        if not room(f"the split of {run_id}"):
+            return
+
+        def action() -> str:
+            plan = (
+                split_apart(data, run_id, as_of=now, max_changes=MAX_RUN_CHANGES)
+                if clients is None
+                else split_run(data, NpmEcosystem, run_id, as_of=now, max_changes=MAX_RUN_CHANGES)
+            )
+            if not plan.parts:
+                return "one package, not cut"
+            sizes = ", ".join(str(part.changes) for part in plan.parts)
+            return (
+                f"{len(plan.parts)} runs ({sizes} changes), {plan.parts[0].run_id} to "
+                f"{plan.parts[-1].run_id}"
+            )
+
+        best_effort(f"split {run_id}", action)
+        plan = read_split(data.run_dir(run_id))
+        if plan is not None and plan.parts:
+            now = max(now, plan.parts[-1].as_of + timedelta(seconds=1))
+
+    for run_id in _oversized_runs(data, now):
+        split(run_id)
+
+    request = IngestRequest(as_of=now, chain=True, max_changes=MAX_RUN_CHANGES)
     try:
         manifest = (
             ingest_apart(data, request)
@@ -328,9 +371,12 @@ def collect(
         f"window covered: {manifest.window_covered}"
     )
 
+    if _is_oversized(data.run_dir(manifest.run_id), manifest):  # an unchained run has no cap
+        split(manifest.run_id)
+
     staged: list[str] = []
 
-    def stages(run_id: str, start: int = 1) -> Callable[[], str]:
+    def stages(run_id: str, start: int = 1, *, read_only: bool = False) -> Callable[[], str]:
         def action() -> str:
             try:
                 summary, report = run_stages(
@@ -343,9 +389,10 @@ def collect(
                     guarded=clients is None,
                     # Only the new run waits: a catch-up may be past STAGES_CATCH_UP by then.
                     stage4_room=STAGE4_ROOM if run_id == manifest.run_id else None,
+                    read_only=read_only,
                     log=log,
                 )
-            except Stage4PutOffError as exc:
+            except StagesPutOffError as exc:
                 return str(exc)
             reports.append(report)
             staged.append(run_id)
@@ -372,14 +419,32 @@ def collect(
 
         return bounded
 
+    def time_left(what: str) -> bool:
+        spent = time.monotonic() - began
+        if spent < TICK_STAGES_FOR:
+            return True
+        log(f"stages: {what} left to the next tick (this one has run {spent / 3600:.1f} h)")
+        return False
+
+    for run_id in _too_old(data, now, exclude=manifest.run_id):
+        log(f"stages: {run_id} GIVEN UP, unfinished after {STAGES_CATCH_UP}: its versions are lost")
+        failed.append(f"stages of {run_id} (given up, too old)")
     pending = _stages_pending(data, now, exclude=manifest.run_id, log=log)
-    for run_id, start in pending:
-        if not room(f"stages of {run_id}"):
+    new = manifest.run_id
+    start: int | None = None if _is_uncut(data.run_dir(new), manifest) else 1
+    if pending and start and "disk" not in failed and room(f"stages of {new}"):
+        # Its tarballs first: npm may have deleted them by the time the older runs are done.
+        best_effort("stages 1-2", stages(new, read_only=True))
+        start = 3 if (data.run_dir(new) / "static.jsonl").exists() else None
+    waiting = [run_id for run_id, _ in pending]
+    for run_id, first in pending:
+        if not time_left(", ".join(waiting)) or not room(f"stages of {run_id}"):
             break
-        resume = f"Stage {start}" if start < REPORT_ONLY else "the report"
-        best_effort(f"stages (catch-up {run_id} from {resume})", catch_up(run_id, start))
-    if "disk" not in failed and room(f"stages of {manifest.run_id}"):
-        best_effort("stages", stages(manifest.run_id))
+        waiting.remove(run_id)
+        resume = f"Stage {first}" if first < REPORT_ONLY else "the report"
+        best_effort(f"stages (catch-up {run_id} from {resume})", catch_up(run_id, first))
+    if start and "disk" not in failed and time_left(new) and room(f"stages of {new}"):
+        best_effort("stages", stages(new, start))
     for run_id in staged:  # what the stages just decided, with this code's rule versions
         best_effort(f"ledger {run_id}", partial(_ledger, data, run_id))
 
@@ -394,7 +459,8 @@ def collect(
     if free < PRUNE_BELOW:
         prune_now(f" (disk low, {gib(free)} free)")
     elif not pruned and (last_prune is None or now - last_prune > PRUNE_EVERY):
-        prune_now("", _unread(data, [*(run_id for run_id, _ in pending), manifest.run_id]))
+        unfinished = [*_oversized_runs(data, now), *(run_id for run_id, _ in pending), new]
+        prune_now("", _unread(data, unfinished))
     best_effort("takedowns", lambda: _takedowns(data))
     best_effort("queue", lambda: _queue(data, max(policy.other_days, QUEUE_DAYS)))
     tick = finish(manifest)
@@ -432,6 +498,7 @@ def run_stages(
     stage3_processes: int = 1,
     guarded: bool = False,
     stage4_room: int | None = None,
+    read_only: bool = False,
     log: Log | None = None,
 ) -> tuple[str, Report]:
     """Stages 1-4 and the report on one run, from Stage `start` (a catch-up resumes where
@@ -462,7 +529,8 @@ def run_stages(
     (`stages/steps.py`, `run_correlate_guarded`), and Stage 4's attempts are counted
     (`_stage4_attempt`); only with the default client and no seed, which can't cross to another
     process. `log` then gets this process's memory before Stage 4, and with more than
-    `stage4_room` bytes of it left Stage 4 doesn't start: `Stage4PutOffError`."""
+    `stage4_room` bytes of it left Stage 4 doesn't start: `StagesPutOffError`, as after the
+    capture with `read_only` (Stages 1 and 2 only)."""
     if guarded and (seeded or offline is not None):
         raise ValueError("guarded stages take no seed and no offline client")
     run_dir = data.run_dir(run_id)
@@ -531,6 +599,8 @@ def run_stages(
         clock = time.monotonic()
         parts.append(_capture(data, run_id, targets, client, seed(CAPTURE_SNAPSHOT)))
         timings["capture"] = time.monotonic() - clock
+    if read_only:
+        raise StagesPutOffError("; ".join([*parts, "Stages 3-4 after the older runs"]))
     if start <= 3:
         clock = time.monotonic()
         stage3 = (
@@ -554,7 +624,7 @@ def run_stages(
                     f"Stage 4 left to the next tick: {gib(resident)} still resident here, more "
                     f"than {gib(stage4_room)}"
                 )
-                raise Stage4PutOffError("; ".join(parts))
+                raise StagesPutOffError("; ".join(parts))
             with _stage4_attempt(run_dir):
                 versions = run_correlate_guarded(
                     data, run_id, github_token=token, funnel=funnel, timings=timings
@@ -815,14 +885,14 @@ def _queue(data: DataDir, days: int) -> str:
     )
 
 
-def _stages_pending(
-    data: DataDir, now: datetime, *, exclude: str, log: Log | None = None
-) -> list[tuple[str, int]]:
-    """Recent runs with unfinished stages, oldest first, with the stage to resume from. A run
-    whose manifest can't be read is skipped (and logged): it must not stop every tick. The
-    prune refuses to run past it, and says so (`ManifestUnreadableError`)."""
+def _open_runs(
+    data: DataDir, *, exclude: str = "", log: Log | None = None
+) -> Iterator[tuple[pathlib.Path, RunManifest]]:
+    """The runs whose stages may still be run, oldest first: not pruned, given up or cut into
+    parts. A run whose manifest (or `split.json`) can't be read is skipped (and logged): it
+    must not stop every tick. The prune refuses to run past an unreadable manifest, and says so
+    (`ManifestUnreadableError`)."""
     runs = data.root / "runs"
-    pending = []
     for run_dir in sorted(runs.iterdir()) if runs.exists() else ():
         manifest_path = run_dir / "manifest.json"
         if run_dir.name == exclude or not manifest_path.exists():
@@ -831,6 +901,7 @@ def _stages_pending(
             continue
         try:
             manifest = RunManifest.load_json(manifest_path.read_bytes())
+            cut = is_split(run_dir)
         except (OSError, ValueError) as exc:
             if log is not None:
                 log(
@@ -838,12 +909,67 @@ def _stages_pending(
                     f"({type(exc).__name__})"
                 )
             continue
+        if not cut:
+            yield run_dir, manifest
+
+
+def _stages_pending(
+    data: DataDir, now: datetime, *, exclude: str, log: Log | None = None
+) -> list[tuple[str, int]]:
+    """Recent runs with unfinished stages, oldest first, with the stage to resume from. One that
+    still has to be cut into parts is left out, and logged: no stage runs on it whole."""
+    pending = []
+    for run_dir, manifest in _open_runs(data, exclude=exclude, log=log):
         if now - manifest.as_of > STAGES_CATCH_UP:
+            continue
+        if _is_uncut(run_dir, manifest):
+            if log is not None:
+                log(f"stages: {run_dir.name} skipped, it has to be split first")
             continue
         start = _resume_from(run_dir)
         if start is not None:
             pending.append((run_dir.name, start))
     return pending
+
+
+def _is_oversized(run_dir: pathlib.Path, manifest: RunManifest) -> bool:
+    """Whether the run is too large for the stages it still needs: Stages 1 to 3 hold a run in
+    memory, and take hours on it. One with only Stage 4 or the report left finishes whole: Stage
+    4 reads its versions from disk. So does one that had finished already and is only resumed
+    for a request that failed."""
+    return (
+        manifest.change_count > MAX_RUN_CHANGES
+        and not (run_dir / "correlate.jsonl").exists()
+        and (_resume_from(run_dir) or REPORT_ONLY) <= 3
+    )
+
+
+def _is_uncut(run_dir: pathlib.Path, manifest: RunManifest) -> bool:
+    """`_is_oversized`, unless the split found nothing to cut (a single package)."""
+    if not _is_oversized(run_dir, manifest):
+        return False
+    plan = read_split(run_dir)
+    return plan is None or bool(plan.parts)
+
+
+def _oversized_runs(data: DataDir, now: datetime) -> list[str]:
+    return [
+        run_dir.name
+        for run_dir, manifest in _open_runs(data)
+        if now - manifest.as_of <= STAGES_CATCH_UP and _is_uncut(run_dir, manifest)
+    ]
+
+
+def _too_old(data: DataDir, now: datetime, *, exclude: str) -> list[str]:
+    """Give up the runs that still have no report after `STAGES_CATCH_UP`, and name them. A run
+    that has one but would be resumed for a failed request is not lost."""
+    lost = []
+    for run_dir, manifest in _open_runs(data, exclude=exclude):
+        done = (run_dir / "correlate.jsonl").exists() and _report_complete(run_dir / REPORT_DIR)
+        if now - manifest.as_of > STAGES_CATCH_UP and not done:
+            _give_up(run_dir, now, TimeoutError(f"unfinished after {STAGES_CATCH_UP}"))
+            lost.append(run_dir.name)
+    return lost
 
 
 def _unread(data: DataDir, run_ids: Iterable[str]) -> list[str]:
