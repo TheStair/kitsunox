@@ -611,6 +611,22 @@ def shadow_versions() -> list[LiveVersion]:
     ]
 
 
+def test_the_parts_of_a_run_cover_its_feed_hours_once(tmp_path: Path) -> None:
+    """They share its window (decision 0054): counted once a part, the cost per feed-hour came out
+    as many times too low as there were parts."""
+    root, live = tmp_path / "data", tmp_path / "live"
+    parts = ("20261029T210501Z-npm", "20261029T210502Z-npm", "20261029T210503Z-npm")
+    for index, part in enumerate(parts):
+        versions = [LiveVersion(f"kx-{index}", g1="g1:drop:no-signal:clean")]
+        window = timedelta(hours=6)
+        write_live_run(root / "runs", part, versions, funnel="shadow", window=window)
+    save_labels(root, LABELS_AT, {})
+    backfill(root / "runs", live)
+    report, _, _ = E.run_live_eval(E.LiveSources(root, live), built_at=LABELS_AT, windows=())
+    assert report.feed_hours == {parts[0]: 6.0, parts[1]: 0.0, parts[2]: 0.0}
+    assert "| per feed-hour | 6 | 0.5 |" in E.render_live_markdown(report)
+
+
 def test_shadow_run_measures_each_gate_exactly(tmp_path: Path) -> None:
     """In shadow mode every drop is still carried on, so each gate's loss is exact: the
     reports enforce mode would reach only via an audit (`via` audit). The headline counts the

@@ -87,6 +87,7 @@ def prune_at(
     *,
     pinned: frozenset[str] = frozenset(),
     held: frozenset[str] = frozenset(),
+    unfinished: frozenset[str] = frozenset(),
     policy: RetentionPolicy = DEFAULT_RETENTION,
 ) -> PruneReport:
     return prune(
@@ -98,6 +99,7 @@ def prune_at(
         is_tarball=is_npm_tarball,
         is_archive=is_archive_url,
         held=held,
+        unfinished=unfinished,
     )
 
 
@@ -150,6 +152,23 @@ def test_runs_are_pruned_at_the_packument_lifetime(tmp_path: Path) -> None:
     report = prune_at(data, AS_OF + timedelta(days=29))
     assert small.exists() and report.kept["small-tarball"].blobs == 1
     assert (run_dir / "changes.jsonl.zst").exists()
+
+
+def test_an_unfinished_run_is_left_whole_until_it_is_finished(tmp_path: Path) -> None:
+    """Its next stages read the intermediate outputs, and its own prune pins the packuments of the
+    packages that are labeled by then (decision 0054)."""
+    data = DataDir(tmp_path)
+    packument = entry(packument_url("kx-evil"))
+    run_dir = make_run(data, "r1", AS_OF, {"snapshot.json": [packument]})
+    (run_dir / "static.jsonl").write_text("")
+    path = blob(data, packument.sha256, 10)
+    late = AS_OF + timedelta(days=5)
+    report = prune_at(data, late, unfinished=frozenset({"r1"}))
+    assert report.runs_pruned == () and report.blobs_deleted == 0
+    assert path.exists() and (run_dir / "static.jsonl").exists()
+    report = prune_at(data, late)
+    assert report.runs_pruned == ("r1",) and not path.exists()
+    assert not (run_dir / "static.jsonl").exists()
 
 
 def test_a_blob_lives_as_long_as_its_newest_and_longest_reference(tmp_path: Path) -> None:

@@ -170,8 +170,8 @@ than required): deploy them with `install.sh`.
 ### A tick that is catching up (decision 0054)
 
 - **`update.sh` waits for the running tick** (180 minutes unless `--lock-wait-minutes` says more). A tick
-  that is catching up can run for 20 hours. To deploy sooner, stop it, and the timer first, which would
-  otherwise start the next tick at once:
+  that is catching up takes about 10 hours, at worst about 24. To deploy sooner, stop it, and the timer
+  first, which would otherwise start the next tick at once:
 
   ```sh
   sudo systemctl stop kitsunox-collect.timer kitsunox-collect.service
@@ -182,11 +182,20 @@ than required): deploy them with `install.sh`.
   Best just after a `stages` line in the journal: the run it was on is resumed from the first stage
   without output, and the tarballs and results it had are reused.
 - **A run of more than 30,000 changes that older code ingested** is cut into parts by the first tick of
-  the new code, whatever Stage 1 to 3 outputs it has. Look for `split RUN: N runs (...)`. That tick must
-  start within 72 hours of the run's ingest, or the run is given up.
-- **Rolling back** to older code is safe once that line is there: the older code finishes the parts as
-  ordinary runs and leaves the parent alone. It only can't replay a part's Stage 0. Runs older than its 48
-  hours are dropped, so finish the parts first if you can.
+  the new code, whatever Stage 1 to 3 outputs it has. Look for `split RUN: N runs (...)`. Older code prunes
+  a run at its first prune after 3 days, finished or not: deploy before that.
+- **Several `ingest: run` lines** in one tick are normal after a long one. Only the last should not say
+  `catching up`. If it does, the tick ran out of time or disk, or the registry failed.
+- **Rolling back** to code from before this decision:
+  - Wait until the split line is there and the last `ingest` line doesn't say `catching up`. Older code
+    reads a gap of at most 7 days, counted from `as_of` in `data/state/npm.json`. Past that, its first tick
+    jumps to the feed's head, reads only the last 24 hours, skips every other unread release for good,
+    and still logs `window covered: True`. Check that `as_of` is recent before you roll back.
+  - It finishes the parts as ordinary runs and leaves the parent alone. It only can't replay a part's
+    Stage 0.
+  - It drops runs older than 48 hours without a word, and its prune deletes their stage outputs after 3
+    days. With runs waiting, that loses their reports: list them first (`stages: ... left to the next
+    tick`), and finish them on the new code if you can.
 - Several runs waiting is normal then. `stages: ... left to the next tick` is not a failure.
 
 ## Undo

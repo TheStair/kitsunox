@@ -63,6 +63,21 @@ def lines(message: Message) -> list[str]:
     return out
 
 
+def test_a_tick_of_several_runs_counts_them_all() -> None:
+    """The feed held more than a run takes (decision 0054)."""
+    runs = tuple(
+        manifest(run_id=f"20261029T21050{i}Z-npm", change_count=1000 * i, transient_skipped=i)
+        for i in (1, 2, 3)
+    )
+    tick = Tick(manifest=runs[-1], runs=runs)
+    record = notify.tick_record(tick, started=T0, elapsed=timedelta(hours=3))
+    assert (record.run_id, record.versions) == (runs[-1].run_id, 6000)
+    assert (record.transient_skipped, record.chained) == (6, True)
+    text = "\n".join(lines(render_tick(tick, started=T0, elapsed=timedelta(hours=3))))
+    assert "3,000 versions (after 2 earlier runs of this tick, with 3,000)" in text
+    assert "6 skipped on the network" in text
+
+
 def test_tick_update_is_brief_and_groups_releases_into_review_items() -> None:
     run = manifest()
     current = report(

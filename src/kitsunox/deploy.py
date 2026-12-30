@@ -86,8 +86,8 @@ MEMORY_HIGH: Final = "11G"
 MEMORY_MAX: Final = "13G"
 # A oneshot unit has no start timeout by default, and the timer starts no tick while one runs:
 # a tick stuck in any stage would stop collection for good, as one did for 47 hours (decision
-# 0047). A tick starts no run's stages after 12 hours (`collect.TICK_STAGES_FOR`), and a run
-# takes about 6, so one that works ends within about 20 (decision 0054).
+# 0047). After 6 hours a tick that has finished a run starts no other, and after 18 none at
+# all (`collect.TICK_STAGES_FOR`, `TICK_FIRST_RUN_FOR`); a run takes about 6 (decision 0054).
 TICK_TIMEOUT: Final = "36h"
 
 _SAFE_PATH: Final = re.compile(r"/[A-Za-z0-9._+/-]*")

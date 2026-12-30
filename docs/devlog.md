@@ -16,8 +16,11 @@ Reverse-chronological. Newest entry first.
   exceptions to both age limits and touch four stages.
 - **Copy the lines, don't ingest again.** npm has deleted some of the versions since, so the recorded
   metadata is the only copy. Copied lines also keep the output identical by construction.
-- **A tick stops starting work after 12 hours,** and reads the new run's tarballs before the older runs.
-- **Age limits:** 72 hours for a run's stages (as long as its packuments live) and 21 days for a chain.
+- **A tick reads to the feed's head, in as many capped runs as that takes,** saves all their tarballs, and
+  then finishes runs oldest first. After 6 hours it starts no other. The backlog waits on disk, not in
+  the feed.
+- **Age limits:** 72 hours for a run nobody has read, 6 days for one that only needs Stages 3 and 4, and 21
+  days for a chain. The prune leaves waiting runs whole.
 
 ### Challenges
 - **The old limit measured the wrong thing.** 250,000 feed positions were 44,882 changes in one run and
@@ -29,6 +32,17 @@ Reverse-chronological. Newest entry first.
 - **A new "given up, versions are lost" line would have been false** for a finished run that is only
   resumed because one request had failed. Found while reading the code again; a run with a report is
   never called lost now, and a test holds it.
+- **The first version never caught up.** It took one capped run a tick. Review replayed the real feed: until
+  a run reaches the head, the window's start stands still, so each run reads again what its packages
+  published since. After a 14-hour gap, 12,086 of a run's 30,000 changes were repeats by the ninth tick, and
+  the unread releases had tripled. After 21 days the chain would have broken and lost them.
+  - **Resolution:** the ingest loop. With it the first tick took all 62,404, and later ones repeat about 600.
+- **Limits that had fitted each other no longer did.** Runs were kept unfinished for 72 hours, but samples
+  drawn for the last 2 days only, so a day with a run that failed would have lost its sample in silence.
+  And the prune deleted a run's stage outputs at 3 days, so a longer wait alone would have been useless.
+- **Releases from the first minutes of a tick were never read,** since long before this: the window ended
+  at the tick's start, but the feed was read up to its head some seconds later, or 12 minutes with a new
+  watchlist. Several runs a tick would have widened that. A run is now dated when its ingest starts.
 - **The cap could have made snapshots depend on timing:** how far the threads had fetched when the run
   ended. The look-ahead is a fixed 256 packages, always finished.
 
@@ -41,8 +55,9 @@ Reverse-chronological. Newest entry first.
   memory (about 77% full stall) in this run's Stage 2, and 4.5 minutes with its files in RAM.
 
 ### Open questions / next steps
-- **Throughput is the real limit.** About 4,000 to 4,500 changes arrive an hour and the stages do 5,000
-  to 6,500. Stage 3 takes most of it.
+- **Throughput is the real limit.** On weekdays 4,800 to 5,000 releases arrive an hour, and a tick gets
+  through 4,500 to 5,000. In the simulation the queue stays at about three days' work. Stage 3 takes most
+  of it.
 - No 30,000-change run has been through all stages with this code.
 - A small Stage 1 streaming change (prototyped, identical output) would bound its peak whatever the
   run's size, if the cap is ever raised.

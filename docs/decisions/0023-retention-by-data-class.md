@@ -150,3 +150,10 @@ still read it.
   writable by the service, and the `PermissionError` stopped every prune before garbage
   collection. The re-score now makes that directory group-writable itself (decision 0027).
 - No rule or score changes: pipeline fingerprints are unchanged.
+
+## Addendum (2026-12-30): unfinished runs are not pruned
+
+A run was pruned 3 days after its `as_of` whatever its state, which deleted the stage outputs a
+catch-up still needed. The runs a later tick will finish (`collect.waiting_runs`) are now left whole,
+with their packuments, for at most 6 days ([0054](0054-runs-bounded-by-size.md)). `kitsunox data prune`
+leaves them too.

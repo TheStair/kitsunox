@@ -4,6 +4,7 @@ twice, and a bounded tick."""
 import json
 from collections.abc import Callable
 from datetime import timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +13,27 @@ import pytest
 import kitsunox.collect
 import kitsunox.stages.steps
 from conftest import AS_OF, Router
-from kitsunox.collect import STAGES_CATCH_UP, _resume_from, collect, run_stages
+from kitsunox.collect import (
+    READ_CATCH_UP,
+    STAGES_CATCH_UP,
+    _resume_from,
+    collect,
+    run_stages,
+    waiting_runs,
+)
 from kitsunox.core.models import Candidate
-from kitsunox.core.run import CAPTURE_SNAPSHOT, GIVEN_UP, DataDir, RunManifest
+from kitsunox.core.retention import DEFAULT_RETENTION
+from kitsunox.core.run import (
+    CAPTURE_SNAPSHOT,
+    CHAIN_OVERLAP,
+    GIVEN_UP,
+    DataDir,
+    RunManifest,
+    make_run_id,
+    record_ingest,
+)
 from kitsunox.core.split import SPLIT_INFO, read_split
+from kitsunox.ecosystems.npm.registry import REPLICATE_URL
 from kitsunox.evaluation.harness import _runs_for
 from kitsunox.evaluation.ledger import LIVE_DIR, UNFINISHED_AFTER, ledgers
 from kitsunox.evaluation.live import LiveSources, _unfinished
@@ -23,6 +41,10 @@ from kitsunox.evaluation.sample import due_days
 from kitsunox.notify import Tick
 from kitsunox.reporting.queue import build_queue
 from kitsunox.reporting.report import REPORT_DIR
+from kitsunox.stages.review import run_correlate_stage
+from kitsunox.util.disk import DiskSpaceError
+from kitsunox.util.guarded import ProcessDiedError
+from kitsunox.util.http import TransientFetchError
 from split_world import EVIL, data_dir, ingest, lines, world
 from stage4_workers import mocked_guard
 
@@ -51,6 +73,12 @@ def parts_of(data: DataDir, run_id: str) -> list[str]:
 
 def finished(data: DataDir, run_id: str) -> bool:
     return (data.run_dir(run_id) / REPORT_DIR / "index.md").exists()
+
+
+def data_head(registry: Router) -> int:
+    head = json.loads(registry.routes[f"{REPLICATE_URL}/"][1])["update_seq"]
+    assert isinstance(head, int)
+    return head
 
 
 def outputs(data: DataDir, run_ids: list[str]) -> dict[str, list[bytes]]:
@@ -215,16 +243,91 @@ def test_a_run_that_cannot_be_cut_is_never_run_whole(tmp_path: Path, registry: R
     assert done.manifest is not None and finished(data, done.manifest.run_id)  # the tick goes on
 
 
-def test_the_ticks_own_run_is_capped_and_an_unchained_one_is_cut(
-    tmp_path: Path, registry: Router
+def test_a_tick_reads_the_feed_to_its_head_in_runs_under_the_cap(
+    tmp_path: Path, registry: Router, whole: tuple[DataDir, str]
 ) -> None:
-    head = world(registry, 20)
+    """All of a gap in one tick, so that the next run's window starts anew: stopped short of the
+    head, every later run reads again what its packages published since the gap began."""
+    one, run_id = whole
     data = data_dir(tmp_path / "chained")
+    head = data_head(registry)
     done, log = tick(data, registry, 0)
-    assert done.manifest is not None and done.manifest.change_count <= CAP
-    assert done.manifest.cursor_until < head and "catching up" in "\n".join(log)
+    runs = done.runs
+    assert done.failed == () and len(runs) > 3 and done.manifest == runs[-1]
+    assert all(0 < run.change_count <= CAP for run in runs)
+    for before, after in pairwise(runs):
+        assert (after.cursor_since, after.chained_from) == (before.cursor_until, before.run_id)
+        assert after.as_of > before.as_of
+    checkpoint = data.read_checkpoint("npm")
+    assert checkpoint is not None
+    assert (checkpoint.cursor, checkpoint.as_of) == (head, runs[-1].as_of) and head > 0
+    # Each version once, each run finished, in feed order, with what one large run gives.
+    run_ids = [run.run_id for run in runs]
+    assert [r.run_id for r in done.reports] == run_ids
+    assert outputs(data, run_ids) == outputs(one, [run_id])
+    # Their tarballs were all fetched before the first run's Stage 3.
+    order = [line.split(":")[0] for line in log if line.startswith("stages")]
+    assert order == [f"stages 1-2 {r}" for r in run_ids] + [f"stages {r}" for r in run_ids]
+    again, log = tick(data, registry, 1)
+    assert again.manifest is not None and again.manifest.change_count == 0
+    assert again.manifest.window.start == runs[-1].as_of - CHAIN_OVERLAP
+    assert "stages 1-2" not in "\n".join(log)  # one run, in one go
 
-    data = data_dir(tmp_path / "unchained")
+
+def test_a_release_published_while_the_tick_syncs_its_lists_is_read(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The feed is read up to its head as it is then, so the run's window must end then too: no
+    later run looks behind its position."""
+    world(registry, 1)
+    clock = [0.0]
+    monkeypatch.setattr(kitsunox.collect.time, "monotonic", lambda: clock[0])  # type: ignore[attr-defined]
+    monkeypatch.setattr(kitsunox.collect, "WATCHLIST_MAX_AGE", timedelta(days=-1))
+
+    def slow(*_: object) -> str:
+        clock[0] += 1200
+        return "built"
+
+    monkeypatch.setattr(kitsunox.collect, "_watchlist", slow)
+    data = data_dir(tmp_path)
+    done, _ = tick(data, registry, -2)  # the package's releases: 10, 20 and 30 minutes later
+    assert done.manifest is not None and done.manifest.as_of == AS_OF - 2 * HOUR + HOUR / 3
+    assert done.manifest.change_count == 2 and finished(data, done.manifest.run_id)
+
+
+@pytest.mark.parametrize("error", [TransientFetchError, DiskSpaceError, ProcessDiedError])
+def test_a_tick_goes_on_with_the_runs_it_recorded_before_the_feed_failed(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    world(registry, 20)
+    data = data_dir(tmp_path)
+    real, calls = record_ingest, [0]
+
+    def fails_third(*args: Any, **options: Any) -> Any:
+        calls[0] += 1
+        if calls[0] == 3:
+            raise error("kx")
+        return real(*args, **options)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(kitsunox.collect, "record_ingest", fails_third)
+        done, _ = tick(data, registry, 0)
+    first = [run.run_id for run in done.runs]
+    assert len(first) == 2 and calls == [3]
+    checkpoint = data.read_checkpoint("npm")
+    assert checkpoint is not None and checkpoint.run_id == first[-1]
+    full = error is DiskSpaceError
+    assert ("disk" in done.failed, "ingest" in done.failed) == (full, error is ProcessDiedError)
+    assert [r.run_id for r in done.reports] == ([] if full else first)
+    again, _ = tick(data, registry, 1)  # the rest, whatever stopped it
+    assert again.failed == () and again.manifest is not None
+    assert again.manifest.cursor_until == again.manifest.feed_head
+    assert all(finished(data, r) for r in [*first, *(run.run_id for run in again.runs)])
+
+
+def test_an_unchained_run_has_no_cap_and_is_cut(tmp_path: Path, registry: Router) -> None:
+    head = world(registry, 20)
+    data = data_dir(tmp_path)
     data.checkpoint_path("npm").unlink()
     request = f"_changes?since={max(0, head - 400_000)}&"
     for url in list(registry.routes):
@@ -253,23 +356,67 @@ def test_a_tick_starts_no_stages_after_its_time(
     monkeypatch.setattr(kitsunox.collect.time, "monotonic", lambda: clock[0])  # type: ignore[attr-defined]
     reports: list[str] = []
     waiting: list[str] = []
-    for hour in range(1, 40, 13):
+    for hour in range(1, 80, 11):
         done, log = tick(data, registry, hour)
-        assert done.failed == () and done.manifest is not None and len(done.reports) <= 3
+        assert done.failed == () and done.manifest is not None and len(done.reports) <= 2
         # The new run's tarballs are fetched first, whatever waits.
         new = data.run_dir(done.manifest.run_id)
         assert (new / "static.jsonl").exists() and (new / CAPTURE_SNAPSHOT).exists()
         reports += [r.run_id for r in done.reports]
         waiting.append(done.manifest.run_id)
-        if not any("left to the next tick (this one has run 15.0 h)" in line for line in log):
+        if not any("left to the next tick (this one has run 10.0 h)" in line for line in log):
             break
     else:
         raise AssertionError("never caught up")
     assert reports == [*parts_of(data, run_id), *waiting]  # oldest first, each once
 
 
-def test_the_new_runs_tarballs_come_before_older_runs(tmp_path: Path, registry: Router) -> None:
+def test_a_tick_that_only_read_still_finishes_a_run(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a long outage the new runs' Stages 1 and 2 alone take longer than a tick's time: the
+    rest of them wait, and one run is finished all the same, so no tick makes no progress."""
     world(registry, 20)
+    data = data_dir(tmp_path)
+    clock = [0.0]
+    real = kitsunox.collect.run_stages
+
+    def slow(*args: Any, **options: Any) -> Any:
+        clock[0] += (2 if options.get("read_only") else 4) * 3600
+        return real(*args, **options)
+
+    monkeypatch.setattr(kitsunox.collect, "run_stages", slow)
+    monkeypatch.setattr(kitsunox.collect.time, "monotonic", lambda: clock[0])  # type: ignore[attr-defined]
+    done, _ = tick(data, registry, 0)
+    runs = [run.run_id for run in done.runs]
+    read = [r for r in runs if (data.run_dir(r) / "static.jsonl").exists()]
+    assert len(runs) > 3 and read == runs[:3] and [r.run_id for r in done.reports] == runs[:1]
+
+
+def test_a_run_unread_for_long_is_read_before_others_are_finished(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its turn may come after the time a run waits for its Stage 2."""
+    world(registry, 20)
+    data = data_dir(tmp_path)
+    old = [ingest(data, registry, hours=h, max_changes=CAP).run_id for h in range(3)]
+    order: list[tuple[str, bool]] = []
+    real = kitsunox.collect.run_stages
+
+    def noted(*args: Any, **options: Any) -> Any:
+        order.append((args[1], bool(options.get("read_only"))))
+        return real(*args, **options)
+
+    monkeypatch.setattr(kitsunox.collect, "run_stages", noted)
+    done, _ = tick(data, registry, STAGES_CATCH_UP / HOUR / 2 + 1.5)
+    new = [run.run_id for run in done.runs]
+    everything = [*old, *new]
+    assert done.failed == ()
+    assert order == [(r, True) for r in [*new, *old[:2]]] + [(r, False) for r in everything]
+
+
+def test_the_new_runs_tarballs_come_before_older_runs(tmp_path: Path, registry: Router) -> None:
+    world(registry, 4)  # one run under the cap
     plain = data_dir(tmp_path / "plain")
     alone, _ = tick(plain, registry, 1)
     data = data_dir(tmp_path / "behind")
@@ -278,7 +425,7 @@ def test_the_new_runs_tarballs_come_before_older_runs(tmp_path: Path, registry: 
     old = ingest(data, registry, max_changes=CAP).run_id
     data.write_checkpoint("npm", checkpoint)  # the new run reads the same range
     done, log = tick(data, registry, 1)
-    assert done.failed == () and done.manifest is not None
+    assert done.failed == () and done.manifest is not None and len(done.runs) == 1
     new = done.manifest.run_id
     order = [line.split(":")[0] for line in log if line.startswith("stages")]
     assert order == ["stages 1-2", f"stages (catch-up {old} from Stage 1)", "stages"]
@@ -289,7 +436,6 @@ def test_the_new_runs_tarballs_come_before_older_runs(tmp_path: Path, registry: 
 
 
 def test_a_run_too_old_to_finish_is_given_up_aloud(tmp_path: Path, registry: Router) -> None:
-    assert STAGES_CATCH_UP == UNFINISHED_AFTER
     world(registry, 4)
     data = data_dir(tmp_path)
     run_id = ingest(data, registry, max_changes=CAP).run_id
@@ -300,8 +446,89 @@ def test_a_run_too_old_to_finish_is_given_up_aloud(tmp_path: Path, registry: Rou
     )
     assert done.failed == (f"stages of {run_id} (given up, too old)",)
     assert (data.run_dir(run_id) / GIVEN_UP).exists() and not finished(data, run_id)
+    sources = LiveSources(data.root, data.root / LIVE_DIR)
+    ledgered = {lg.header.run_id for lg in ledgers(data.root / LIVE_DIR)}
+    lost, pending = _unfinished(sources, ledgered, AS_OF + (hours + 1) * HOUR)
+    assert set(lost) == {run_id} and pending == {}  # at once, not after `UNFINISHED_AFTER`
     done, log = tick(data, registry, hours + 2)
     assert done.failed == () and run_id not in "\n".join(line for line in log if "stages" in line)
+
+
+@pytest.mark.parametrize("missing", ["ast.jsonl", "correlate.jsonl"])
+def test_a_run_that_was_read_is_finished_long_after_and_never_pruned_before(
+    registry: Router,
+    whole: tuple[DataDir, str],
+    missing: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What Stages 3 and 4 need is on disk, for longer than the packuments: until it is finished
+    the prune leaves the run whole."""
+    monkeypatch.setattr(kitsunox.collect, "MAX_RUN_CHANGES", 1000)
+    data, run_id = whole
+    run_dir = data.run_dir(run_id)
+    expected = outputs(data, [run_id])
+    for name in ("ast.jsonl", "correlate.jsonl")[missing == "correlate.jsonl" :]:
+        (run_dir / name).unlink()
+    now = AS_OF + READ_CATCH_UP - HOUR
+    assert waiting_runs(data, now) == [run_id]
+    assert "pruned" in kitsunox.collect._prune(data, now, DEFAULT_RETENTION)
+    assert not (run_dir / "retention.json").exists() and (run_dir / "static.jsonl").exists()
+    done, log = tick(data, registry, READ_CATCH_UP / HOUR - 1)
+    assert done.failed == () and "GIVEN UP" not in "\n".join(log)
+    assert run_id in [r.run_id for r in done.reports]
+    assert waiting_runs(data, now) == []  # finished, it goes with the next prune
+    kitsunox.collect._prune(data, now, DEFAULT_RETENTION)
+    assert (run_dir / "retention.json").exists() and not (run_dir / "static.jsonl").exists()
+    assert sorted(lines(data, run_id, "correlate.jsonl")) == expected["correlate.jsonl"]
+
+
+def test_a_read_run_is_given_up_when_its_tarballs_go(
+    registry: Router, whole: tuple[DataDir, str]
+) -> None:
+    assert READ_CATCH_UP == UNFINISHED_AFTER < timedelta(days=DEFAULT_RETENTION.tarball_days)
+    data, run_id = whole
+    (data.run_dir(run_id) / "correlate.jsonl").unlink()
+    done, log = tick(data, registry, READ_CATCH_UP / HOUR + 1)
+    assert f"stages: {run_id} GIVEN UP, unfinished after 6 days" in "\n".join(log)
+    assert done.failed == (f"stages of {run_id} (given up, too old)",)
+
+
+def test_a_run_whose_report_this_code_cannot_read_is_not_lost(
+    registry: Router, whole: tuple[DataDir, str]
+) -> None:
+    """Another schema version, after a deploy: rebuilt while that is allowed, then left alone."""
+    data, run_id = whole
+    path = data.run_dir(run_id) / REPORT_DIR / "report.json"
+    raw = json.loads(path.read_bytes())
+    path.write_text(json.dumps({**raw, "schema_version": raw["schema_version"] + 1}))
+    done, log = tick(data, registry, READ_CATCH_UP / HOUR + 1)
+    assert done.failed == () and "GIVEN UP" not in "\n".join(log)
+    assert not (data.run_dir(run_id) / GIVEN_UP).exists()
+
+
+def test_a_day_whose_run_never_finished_still_gets_its_sample(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One early run of a day fails Stage 4 on every tick until it is given up: the day's sample
+    is drawn then, from the runs that finished."""
+    world(registry, 2)
+    data = data_dir(tmp_path)
+    bad = make_run_id("npm", AS_OF + 16 * HOUR)
+    real = run_correlate_stage
+
+    def fails(data: DataDir, run_id: str, **options: Any) -> Any:
+        if run_id == bad:
+            raise RuntimeError("Stage 4 fails on this run")
+        return real(data, run_id, **options)
+
+    monkeypatch.setattr(kitsunox.collect, "run_correlate_stage", fails)
+    for hour in range(0, 9 * 24, 16):
+        tick(data, registry, hour)
+    assert (data.run_dir(bad) / GIVEN_UP).exists()
+    drawn = {p.stem for p in (data.root / LIVE_DIR / "sample").glob("*.json")}
+    days = sorted({f"{lg.header.as_of:%Y-%m-%d}" for lg in ledgers(data.root / LIVE_DIR)})
+    # The last two days wait for the next live evaluation.
+    assert bad[:8] == days[1].replace("-", "") and drawn >= set(days[:-2])
 
 
 def test_a_finished_run_with_a_failed_request_is_never_called_lost(

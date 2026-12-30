@@ -243,9 +243,9 @@ Every stage's memory and time grow with the run, and positions in the feed don't
 in them ([0054](../decisions/0054-runs-bounded-by-size.md)). So:
 
 - **A chained run ends before the package that would take it past 30,000 changes.** Its
-  `cursor_until` is the last package it took, and the next tick goes on from there. The log says
-  `catching up (N of the feed left for the next ticks)`. Unchained runs and explicit ranges have no
-  cap.
+  `cursor_until` is the last package it took, and the tick's next run goes on from there, until one
+  reaches the feed's head. The log says `catching up (N of the feed left)` for each run but the last.
+  Unchained runs and explicit ranges have no cap.
 - **A larger run is cut into parts before Stage 1** (`core/split.py`): one an older build ingested, or
   an unchained one. The log says `split RUN: 8 runs (29999, ... changes), FIRST to LAST`. Each part is
   an ordinary run of whole packages, dated from the tick's start, with a copy of the parent's
@@ -257,9 +257,15 @@ in them ([0054](../decisions/0054-runs-bounded-by-size.md)). So:
 | `stages-given-up.json` | the parent | So that no version of the code runs stages on it. Its reason says it was cut and nothing is lost. |
 | `part.json` | a part | The parent, the part's number, and the feed range whose pages its snapshot holds (`replay_ingest` lists that range and keeps the part's). |
 
-**A tick with older runs waiting** does the new run's Stages 1 and 2 and its capture (`stages 1-2: ...`),
-then the older runs, oldest first, then the new run's Stages 3 and 4. It starts no run's stages
-after 12 hours (`TICK_STAGES_FOR`): `stages: ... left to the next tick`.
+**A tick with more than one run to finish** first does Stages 1 and 2 and the capture of every new run
+(`stages 1-2: ...`, with the run's id when there are several), and of older ones unread for 36 hours. Then
+it finishes all runs, oldest first. Once it has finished one and run for 6 hours (`TICK_STAGES_FOR`), it
+starts no more: `stages: ... left to the next tick`. A run waits up to 72 hours for its Stage 2
+(`STAGES_CATCH_UP`), and up to 6 days for the rest (`READ_CATCH_UP`). The prune leaves it whole
+meanwhile. After that: `stages: RUN GIVEN UP, unfinished after ...`.
+
+A run's `as_of` is the time its ingest starts, not the tick's start, so the releases of the minutes in
+between are in its window.
 
 ## Safety
 

@@ -97,6 +97,7 @@ def feed_from(registry: Router, since: int) -> None:
     )
     if since == 0:
         feed_from(registry, 150)
+        feed_from(registry, MAX_RUN_FEED_SPAN)  # where the second run of a long gap begins
 
 
 def test_ticks_chain_and_prune_once_a_day(tmp_path: Path, registry: Router) -> None:
@@ -213,9 +214,10 @@ def test_a_catch_up_slice_is_logged(tmp_path: Path, registry: Router) -> None:
     )
     log: list[str] = []
     tick = collect(data, now=AS_OF, log=log.append, clients=registry.client)
-    assert tick.manifest is not None and tick.manifest.cursor_until == MAX_RUN_FEED_SPAN
-    line = next(line for line in log if line.startswith("ingest: run"))
-    assert "catching up (50000 of the feed left for the next ticks)" in line, line
+    assert tick.manifest is not None and tick.runs[0].cursor_until == MAX_RUN_FEED_SPAN
+    first, second = (line for line in log if line.startswith("ingest: run"))
+    assert "catching up (50000 of the feed left)" in first, first
+    assert tick.manifest.cursor_until == head and "catching up" not in second
 
 
 def test_failed_refresh_is_logged_and_ingest_still_runs(tmp_path: Path, registry: Router) -> None:

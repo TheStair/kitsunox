@@ -181,6 +181,9 @@ def test_feed_hours_count_each_runs_own_part_of_the_window() -> None:
     hours = feed_hours(manifests)
     assert hours == {"r0": 1.0, "r1": 1.0, "r2": 1.0}
     assert feed_hours({"r1": manifests["r1"]}) == {"r1": 1.25}
+    # The parts of one run, and the slices of a catch-up, share its window (decision 0054).
+    parts = {f"s{i}": manifests["r1"].model_copy(update={"run_id": f"s{i}"}) for i in range(3)}
+    assert feed_hours(parts) == {"s0": 1.25, "s1": 0.0, "s2": 0.0}
 
 
 def _side(

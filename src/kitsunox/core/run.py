@@ -23,13 +23,15 @@ the feed ranges are contiguous, a chained run's window is covered by constructio
 Catching up (decision 0006 addendum 2026-11-08): a chained run reads at most
 `MAX_RUN_FEED_SPAN` of the feed. After a long gap (the machine was off for four days: 1.06M
 sequence numbers, 405,710 changes, 27.6 GB peak in Stage 0 on a 30 GB VM) the gap is split over
-several runs, one per tick, each the size the stages already handle. The feed lists each package
+several runs, each the size the stages already handle. The feed lists each package
 once, at its latest change, so the slices split the packages between the runs; each slice uses
 the whole gap's window. Until a run reaches the feed head the checkpoint keeps the earlier
 `as_of` (every package is covered up to then), so the next slice's window starts there too.
 Positions don't bound the changes: 250,000 gave 44,882, 78,242 and 211,311, since packages that
 publish often gather at the feed's end. So a chained run also ends before the package that would
-take it past `MAX_RUN_CHANGES` (decision 0054); the next run continues from there.
+take it past `MAX_RUN_CHANGES` (decision 0054); the next run continues from there. `collect`
+records runs until one reaches the head: while none does, the window grows and the same releases
+are read again.
 
 Network failures (decision 0009): a package skipped because of the network is kept in the
 checkpoint's retry list and fetched again by the next run, over the window it was missed in. A run
@@ -129,9 +131,8 @@ AUDIT_SALT_MODE = 0o640
 PROC_LOCKS = "/proc/locks"  # the file locks held now (`DataDir.in_use`)
 CHAIN_OVERLAP = timedelta(minutes=15)
 # A run catches up on a gap this long, measured from the time everything is covered up to, which
-# stands still until a catch-up reaches the feed's head. It was 7 days (the retention) until
-# capped runs made catch-ups longer: past it the next run isn't chained, and what is left of the
-# gap is never read (decision 0054).
+# stands still until a catch-up reaches the feed's head. Past it the next run isn't chained, and
+# what is left of the gap is never read. It was 7 days until 2026-12-30 (decision 0054).
 MAX_CHAIN_GAP = timedelta(days=21)
 # The most of the feed one chained run reads (see "Catching up" above).
 MAX_RUN_FEED_SPAN = 250_000

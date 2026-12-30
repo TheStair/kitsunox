@@ -124,7 +124,7 @@ class NotifyError(Exception):
 class Tick:
     """What one `collect` tick did."""
 
-    manifest: RunManifest | None  # None: registry offline, an outage or no disk space
+    manifest: RunManifest | None  # the newest run; None: registry offline, outage, no disk space
     reports: tuple[Report, ...] = ()  # reports written this tick (catch-ups first)
     failed: tuple[str, ...] = ()  # best-effort steps that failed
     disk_free: int | None = None  # bytes free at the end of the tick
@@ -134,6 +134,13 @@ class Tick:
     # decision 0047): the tick went on, but it is recorded and alerted like a crash.
     stopped: tuple[str, ...] = ()
     given_up: tuple[str, ...] = ()  # runs whose Stage 4 was stopped too often (0047)
+    # Every run it recorded, `manifest` last: more than one when the feed held more than a run
+    # takes (decision 0054). Empty: `manifest` alone.
+    runs: tuple[RunManifest, ...] = ()
+
+    @property
+    def recorded(self) -> tuple[RunManifest, ...]:
+        return self.runs or ((self.manifest,) if self.manifest else ())
 
 
 TICKS_FILE: Final = "ticks.jsonl"  # in data/state/
@@ -195,9 +202,9 @@ def tick_record(
         started=started,
         minutes=round(elapsed.total_seconds() / 60, 1),
         run_id=manifest.run_id if manifest else None,
-        versions=manifest.change_count if manifest else 0,
-        chained=manifest.chained_from is not None if manifest else None,
-        transient_skipped=manifest.transient_skipped if manifest else 0,
+        versions=sum(m.change_count for m in tick.recorded),
+        chained=all(m.chained_from is not None for m in tick.recorded) if manifest else None,
+        transient_skipped=sum(m.transient_skipped for m in tick.recorded),
         reports=tuple(r.run_id for r in tick.reports),
         failed=tick.failed,
         crashed="; ".join([*tick.stopped, *(f"{r} given up" for r in tick.given_up)]) or None,
@@ -481,12 +488,18 @@ def render_tick(tick: Tick, *, started: datetime, elapsed: timedelta) -> Message
     else:
         current = next((r for r in tick.reports if r.run_id == manifest.run_id), None)
         chain = "" if manifest.chained_from else "\n🛑 **NOT chained**: a coverage gap."
-        network = (
-            f"\n⚠️ {manifest.transient_skipped:,} skipped on the network (retried next tick)."
-            if manifest.transient_skipped
+        skipped = sum(m.transient_skipped for m in tick.recorded)
+        network = f"\n⚠️ {skipped:,} skipped on the network (retried next tick)." if skipped else ""
+        others = tick.recorded[:-1]
+        earlier = (
+            f" (after {len(others)} {_plural(len(others), 'earlier run')} of this tick, with "
+            f"{sum(m.change_count for m in others):,})"
+            if others
             else ""
         )
-        description = f"Run `{manifest.run_id}`: {manifest.change_count:,} versions{chain}{network}"
+        description = (
+            f"Run `{manifest.run_id}`: {manifest.change_count:,} versions{earlier}{chain}{network}"
+        )
         colour = RED if chain else AMBER if network or tick.failed else GREEN
         if current is None:
             description += (
