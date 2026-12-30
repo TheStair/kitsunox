@@ -262,7 +262,7 @@ in them ([0054](../decisions/0054-runs-bounded-by-size.md)). So:
 it finishes all runs, oldest first. Once it has finished one and run for 6 hours (`TICK_STAGES_FOR`), it
 starts no more: `stages: ... left to the next tick`. A run waits up to 72 hours for its Stage 2
 (`STAGES_CATCH_UP`), and up to 6 days for the rest (`READ_CATCH_UP`). The prune leaves it whole
-meanwhile. After that: `stages: RUN GIVEN UP, unfinished after ...`.
+meanwhile, with the tarballs Stage 2 fetched for it. After that: `stages: RUN GIVEN UP, unfinished after ...`.
 
 A run's `as_of` is the time its ingest starts, not the tick's start, so the releases of the minutes in
 between are in its window.

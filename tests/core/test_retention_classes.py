@@ -171,6 +171,29 @@ def test_an_unfinished_run_is_left_whole_until_it_is_finished(tmp_path: Path) ->
     assert not (run_dir / "static.jsonl").exists()
 
 
+def test_an_unfinished_run_keeps_the_tarballs_its_next_stage_reads(tmp_path: Path) -> None:
+    """A run may wait 6 days for its Stage 3, and the VM keeps large tarballs for 4: npm may no
+    longer have what the prune deletes. A capture is read by no stage, so it goes in its time."""
+    data = DataDir(tmp_path)
+    policy = RetentionPolicy(tarball_days=4)
+    read, captured = (entry(f"{REGISTRY_URL}/kx-{n}/-/kx-{n}-1.0.0.tgz") for n in "rc")
+    run_dir = make_run(data, "r1", AS_OF, {STATIC_SNAPSHOT: [read], CAPTURE_SNAPSHOT: [captured]})
+    wanted, unread = blob(data, read.sha256, 2 * MIB), blob(data, captured.sha256, 2 * MIB)
+    late = AS_OF + timedelta(days=5)
+    report = prune_at(data, late, unfinished=frozenset({"r1"}), policy=policy)
+    assert report.runs_pruned == () and wanted.exists() and not unread.exists()
+    report = prune_at(data, late, policy=policy)  # finished: its own time is over
+    assert report.runs_pruned == ("r1",) and not wanted.exists() and run_dir.exists()
+    # Also when every class is shorter than the wait.
+    short = RetentionPolicy(
+        packument_days=1, small_tarball_days=1, tarball_days=1, archive_days=1, other_days=1
+    )
+    make_run(data, "r2", AS_OF, {STATIC_SNAPSHOT: [read]})
+    wanted = blob(data, read.sha256, 2 * MIB)
+    prune_at(data, late, unfinished=frozenset({"r2"}), policy=short)
+    assert wanted.exists()
+
+
 def test_a_blob_lives_as_long_as_its_newest_and_longest_reference(tmp_path: Path) -> None:
     data = DataDir(tmp_path)
     shared = sha("shared")

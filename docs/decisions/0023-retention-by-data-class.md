@@ -155,5 +155,5 @@ still read it.
 
 A run was pruned 3 days after its `as_of` whatever its state, which deleted the stage outputs a
 catch-up still needed. The runs a later tick will finish (`collect.waiting_runs`) are now left whole,
-with their packuments, for at most 6 days ([0054](0054-runs-bounded-by-size.md)). `kitsunox data prune`
-leaves them too.
+with their packuments and the tarballs Stage 2 fetched, whatever the lifetimes above, for at most 6 days
+([0054](0054-runs-bounded-by-size.md)). `kitsunox data prune` leaves them too.

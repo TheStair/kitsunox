@@ -189,9 +189,10 @@ QUEUE_DAYS: Final = 7
 # longer, the more of its tarballs npm has deleted. It was 48 hours until runs were cut into parts
 # (0054). One still unread after half of it is read before other runs are finished.
 STAGES_CATCH_UP = timedelta(hours=72)
-# How long a run whose Stage 2 is done may wait for the rest: its tarballs are on disk, the large
-# ones for 7 days (decision 0023). While runs arrive as fast as they are finished, days' worth of
-# them wait here (0054). The prune leaves such runs whole (`waiting_runs`).
+# How long a run whose Stage 2 is done may wait for the rest: its tarballs are on disk, and the
+# prune leaves such a run whole and keeps them, also past their class's lifetime (`waiting_runs`,
+# `retention.STILL_READ`). While runs arrive as fast as they are finished, days' worth of them
+# wait here (0054).
 READ_CATCH_UP: Final = UNFINISHED_AFTER
 # Review samples are drawn for the days a run can still have been waited for: a day's sample is
 # drawn when its last run is finished or given up, a tick and `LIVE_EVAL_EVERY` later at worst.
