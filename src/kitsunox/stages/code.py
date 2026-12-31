@@ -31,6 +31,7 @@ from kitsunox.ecosystems.npm.rules.shipped_exe import RULES as NPM_SHIPPED_EXE_R
 from kitsunox.ecosystems.npm.rules.undeclared import RULES as NPM_UNDECLARED_RULES
 from kitsunox.rules.agent_write import RULES as AGENT_WRITE_RULES
 from kitsunox.rules.agents import RULES as AGENT_RULES
+from kitsunox.rules.beacon import RULES as BEACON_RULES
 from kitsunox.rules.capabilities import RULES as GENERIC_CODE_RULES
 from kitsunox.rules.decoded import RULES as DECODED_RULES
 from kitsunox.rules.engagement import RULES as ENGAGEMENT_RULES
@@ -52,6 +53,7 @@ CODE_RULES: Final[tuple[CodeRule, ...]] = (
     *REMOTE_EVAL_RULES,
     *LOAD_EXFIL_RULES,
     *ENGAGEMENT_RULES,
+    *BEACON_RULES,
     *AGENT_WRITE_RULES,
     *AGENT_RULES,
     *NPM_CODE_RULES,

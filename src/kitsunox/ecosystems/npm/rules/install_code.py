@@ -826,12 +826,12 @@ ROTATION_PROLOGUE: Final = re.compile(
 
 
 class InstallScriptObfuscated(BaseRule):
-    """A file `npm install` runs is obfuscated (javascript-obfuscator's `_0x` identifiers, the
-    `static.obfuscated` test, on the first 256 KiB kept of each install file). The code runs
-    with the user's privileges at install and reading it says nothing about what it does
-    (Stage 5's sandbox, which could have shown it, was removed: decision 0022); HIGH puts it in
-    front of the queue. For an update, only an obfuscated file that is new to the install code
-    or changed counts: the same bytes ran before.
+    """A file `npm install` runs is obfuscated (the `static.obfuscated` test, on the first
+    256 KiB kept of each install file: javascript-obfuscator's `_0x` identifiers, and v3's two
+    shapes). The code runs with the user's privileges at install and reading it says nothing
+    about what it does (Stage 5's sandbox, which could have shown it, was removed: decision
+    0022); HIGH puts it in front of the queue. For an update, only an obfuscated file that is
+    new to the install code or changed counts: the same bytes ran before.
 
     Added 2026-10-31 at the owner's request ("flag it"): five packages reviewed as inconclusive
     run obfuscated code at install (`sppurt`, `motionchart-cli`, `sino-bc-cli`, `whybug`,
@@ -840,10 +840,12 @@ class InstallScriptObfuscated(BaseRule):
     v2 (2026-11-01): also javascript-obfuscator output whose identifiers were renamed (no
     `_0x`), by its string-array rotation prologue, `while(!![]){try{const x=parseInt(`, which
     only that tool writes. `sino-bc-cli`'s `dist/index.js` (`const bg=b;(function(c,d){...`)
-    has it and no `_0x` identifier at all."""
+    has it and no `_0x` identifier at all.
+
+    v3 (2026-12-31, decision 0059): `static.obfuscated` v3's JS-Confuser and base91 shapes."""
 
     id = "npm.install-script-obfuscated"
-    version = 2
+    version = 3
     severity = Severity.HIGH
     weight = 4.0
     title = "Install script runs obfuscated code"

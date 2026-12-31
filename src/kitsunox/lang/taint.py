@@ -135,6 +135,10 @@ CARRYING_CALLS: Final = frozenset(
      "final", "gunzipSync", "inflateSync", "unzipSync", "brotliDecompressSync",
      "inflateRawSync", "decompress", "decrypt", "URLSearchParams", "Uint8Array"}
 )  # fmt: skip
+# What a `new URL(...)` carries (`_Exfil.call`).
+URL_CARRIED: Final = frozenset(
+    {"identity:hostname", "identity:userInfo", "identity:networkInterfaces"}
+)
 CONTENT_WRITES: Final = frozenset(
     {"writeFile", "writeFileSync", "outputFile", "outputFileSync", "appendFile",
      "appendFileSync"}
@@ -1260,6 +1264,16 @@ class _Exfil(_Taint):
                 return True
             name = _text(index).strip("\"'`")
         return secret_name(name)
+
+    def call(self, call: ts.Node, index: int) -> str:
+        """Extractor v37 (decision 0058): `new URL(x)` carries the machine's identity (`https.get(
+        new URL(base + "?h=" + os.hostname()))`). A secret or a home directory in a URL object
+        is not followed yet: that added 5 flows of ordinary tools in 12,207 new packages."""
+        if call.type == "new_expression" and self.kind in URL_CARRIED:
+            callee = call.child_by_field_name("constructor")
+            if callee is not None and _text(callee) in ("URL", "url.URL"):
+                return "flow"
+        return super().call(call, index)
 
     def is_sink(self, call: ts.Node, receiver: str, name: str, index: int) -> bool:
         names = self.shared.names or _Names(None)

@@ -1580,7 +1580,20 @@ class DynamicCode(RegexRule):
 
 
 class Obfuscated(RegexRule):
-    """javascript-obfuscator style output: many `_0x1a2b3c` identifiers.
+    """An obfuscator's output: many `_0x1a2b3c` identifiers (javascript-obfuscator's), or (v3)
+    one of two shapes of code whose strings are packed.
+
+    v3 (2026-12-31, decision 0059), both at the same severity and under the same exceptions:
+
+    - **JS-Confuser's own names**: a `__p_<4 characters>_array`, `_globalVar` or `_dlrArray`, and
+      its helper `utf8ArrayToStr`. `pixel-shell-assets-c5ee22` (labelled by OSV) is one.
+    - **A base91 string decoder in a packed line**, whatever the names are: the step only that
+      decoder has, `(x & 8191) > 88 ? 13 : 14`, on a line of at least `PACKED_LINE` characters,
+      with what it decoded returned through a call (`return String.fromCharCode.apply(...)`), in
+      a file that takes `Function` or `eval`. `secure-cookie-validator` hides a wallet stealer
+      so inside `validate()`. A base91 codec written to be read has short lines
+      (`open-hrmonitor`), and a WebAssembly module kept in base91 is returned as its bytes
+      (`@hpcc-js/wasm-*`).
 
     v2 (2026-11-11, `docs/proposals/precision-round5-L.md` L1): LOW, weight 1, in Emscripten
     glue whose `_0x` names are a minifier's, not an obfuscator's: a file with Emscripten's
@@ -1592,21 +1605,23 @@ class Obfuscated(RegexRule):
     obfuscator.io payload on `vm-day1` and live has the string array, and stays MEDIUM."""
 
     id = "static.obfuscated"
-    version = 2
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Obfuscated code"
     MIN_IDENTIFIERS: ClassVar[int] = 20
     EMSCRIPTEN_MARKERS: ClassVar[int] = 20
     GLUE_NAMES: ClassVar[int] = 100
+    PACKED_LINE: ClassVar[int] = 10_000
+    AFTER_STEP: ClassVar[int] = 300  # characters from the decoder's step to its `return`
     pattern = re.compile(r"\b_0x[0-9a-f]{4,6}\b")
 
     def evaluate_text(self, text: str) -> Sequence[FileMatch]:
         if text.count("_0x") < self.MIN_IDENTIFIERS:
-            return []
+            return self._packed(text)
         matches = list(self.pattern.finditer(text))
         if len(matches) < self.MIN_IDENTIFIERS:
-            return []
+            return self._packed(text)
         first = matches[0]
         line, snippet = _line_and_snippet(text, first.start(), first.end())
         glue = self._emscripten_glue(text, {m.group(0) for m in matches})
@@ -1624,6 +1639,45 @@ class Obfuscated(RegexRule):
             )
         ]
 
+    def _packed(self, text: str) -> Sequence[FileMatch]:
+        """v3: JS-Confuser's names, or a base91 decoder in a packed line (class docstring)."""
+        what = ""
+        found = _CONFUSER_NAME.search(text) if "utf8ArrayToStr" in text else None
+        if found is not None:
+            what = "JS-Confuser's names and its string decoder."
+        elif found := self._base91(text):
+            what = (
+                "A base91 string decoder in a packed line, in a file that takes `Function` or"
+                " `eval`: the code's strings, or the code itself, are packed."
+            )
+        if found is None:
+            return []
+        line, snippet = _line_and_snippet(text, found.start(), found.end())
+        return [
+            FileMatch(
+                rule_id=self.id,
+                rule_version=self.version,
+                severity=self.severity,
+                weight=self.weight,
+                title=self.title,
+                explanation=what,
+                line=line,
+                snippet=snippet,
+            )
+        ]
+
+    def _base91(self, text: str) -> re.Match[str] | None:
+        if "8191" not in text and "0x1fff" not in text and "0x1FFF" not in text:
+            return None
+        for match in _BASE91_STEP.finditer(text):
+            start = text.rfind("\n", 0, match.start())
+            end = text.find("\n", match.end())
+            if (len(text) if end < 0 else end) - start <= self.PACKED_LINE:
+                continue
+            if _RETURNS_CALL.search(text, match.end(), match.end() + self.AFTER_STEP):
+                return match if _CODE_BUILDER.search(text) else None
+        return None
+
     def _emscripten_glue(self, text: str, names: set[str]) -> bool:
         if len(names) >= self.GLUE_NAMES or _STRING_ARRAY.search(text):
             return False
@@ -1631,6 +1685,13 @@ class Obfuscated(RegexRule):
         return sum(1 for _ in markers) >= self.EMSCRIPTEN_MARKERS
 
 
+# v3: JS-Confuser's names, the base91 decoder's step, and what runs text as code.
+_CONFUSER_NAME: Final = re.compile(r"\b__p_\w{4}_(?:array|globalVar|dlrArray)\b")
+_BASE91_STEP: Final = re.compile(
+    r"&\s*(?:8191|0x1[fF]{3})\s*\)?\s*>\s*(?:88|0x58)\s*\?\s*(?:13|0x[dD])\s*:\s*(?:14|0x[eE])"
+)
+_RETURNS_CALL: Final = re.compile(r"\breturn\s*\(?[\w$][\w$.]*\s*\(")
+_CODE_BUILDER: Final = re.compile(r"(?<![\w$.\"'`])(?:Function|eval)\s*[(;,)\]}]")
 # v2: Emscripten's runtime glue, and javascript-obfuscator's string array (the part of its
 # output that hides strings; renaming alone hides nothing a reader needs).
 _EMSCRIPTEN: Final = re.compile(
@@ -2011,6 +2072,14 @@ class ChannelFollow:
     _CHAR_CODES: ClassVar[re.Pattern[str]] = re.compile(
         r"\[\s*+(?:\d{2,3}\s*+,\s*+){7,}\d{2,3}\s*+\]"
     )
+    # Decision 0057: a channel id written as numbers under a constant key (`supunfernando-bail`
+    # 0.0.29 to 0.0.33: `[107, 104, ...].map(c => String.fromCharCode(c ^ 0x5a))`) is read too.
+    # Off: whether such a fork is reported is the owner's open question about decision 0031.
+    READ_KEYED_IDS: ClassVar[bool] = False
+    _KEYED: ClassVar[re.Pattern[str]] = re.compile(
+        r"\s*\.\s*map\s*\(\s*\(?\s*(\w+)\s*\)?\s*=>\s*String\s*\.\s*fromCharCode\s*\(\s*\1\s*"
+        r"\^\s*(0x[0-9a-fA-F]{1,2}|\d{1,3})\s*\)"
+    )
     API_WINDOW: ClassVar[int] = 220
     OPT_IN_WINDOW: ClassVar[int] = 600
 
@@ -2058,6 +2127,8 @@ class ChannelFollow:
         out = []
         for match in self._CHAR_CODES.finditer(text):
             codes = [int(n) for n in re.findall(r"\d+", match.group(0))]
+            if self.READ_KEYED_IDS and (keyed := self._KEYED.match(text, match.end())):
+                codes = [code ^ int(keyed.group(2), 0) for code in codes]
             if all(32 <= c < 127 for c in codes):
                 out.append("".join(map(chr, codes)))
         return out

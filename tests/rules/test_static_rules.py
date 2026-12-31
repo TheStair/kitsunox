@@ -96,6 +96,55 @@ def test_obfuscation_needs_many_identifiers() -> None:
     assert len(Obfuscated().evaluate_text(many)) == 1
 
 
+# v3 (decision 0059): the two shapes of packed code, inert: names and the decoder's step only.
+CONFUSER = "var __p_aB3x_array=[1],__p_9kQz_globalVar=0;function utf8ArrayToStr(a){return a}"
+BASE91 = (
+    "f=Function;b|=v<<n;n+=(v&8191)>88?13:14;do{r.push(b&255);b>>=8;n-=8}while(n>7);v=-1}}"
+    "return String.fromCharCode.apply(String,r)}"
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        CONFUSER,
+        CONFUSER.replace("__p_aB3x_array", "__p_aB3x_dlrArray"),
+        "// a validator\n" + BASE91 + "x();" * 3_000 + "\nmodule.exports = 1;\n",
+        BASE91.replace("8191)>88?13:14", "0x1FFF ) > 0x58 ? 0xd : 0xe") + "x();" * 3_000,
+        BASE91.replace("f=Function", "eval(s)") + "x();" * 3_000,
+    ],
+)
+def test_packed_code_is_obfuscated(text: str) -> None:
+    (match,) = Obfuscated().evaluate_text(text)
+    assert (match.rule_id, str(match.severity), match.weight) == (
+        "static.obfuscated",
+        "medium",
+        3.0,
+    )
+    assert match.line == (2 if text.startswith("//") else 1)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        CONFUSER.replace("utf8ArrayToStr", "decode"),
+        "const __p_YYYY_MM = 1; utf8ArrayToStr(x);",  # a date format, not a name of the tool's
+        BASE91,  # a codec in short lines
+        "\n".join([BASE91, *["x();"] * 5_000]),
+        BASE91.replace("f=Function;", "") + "x();" * 3_000,  # runs no text as code
+        BASE91.replace("f=Function", "f=isFunction") + "x();" * 3_000,
+        BASE91.replace(">88", ">64") + "x();" * 3_000,
+        # `@hpcc-js/wasm-base91`'s: a WebAssembly module's bytes, and `Function` in a message
+        BASE91.replace("return String.fromCharCode.apply(String,r)", "return v>=0&&(r[s]=b),r")
+        + "x();" * 3_000,
+        BASE91.replace("f=Function;", "`Function '${t}' called with ${u}`;") + "x();" * 3_000,
+        "x&8191;" * 200_000,
+    ],
+)
+def test_what_only_looks_packed_is_not(text: str) -> None:
+    assert Obfuscated().evaluate_text(text) == []
+
+
 def test_binary_files_are_skipped() -> None:
     elf = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56 + b"eval(x)"
     assert analyse(elf) == ()  # a binary format's magic number

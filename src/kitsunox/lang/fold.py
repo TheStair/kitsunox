@@ -34,6 +34,7 @@ import bisect
 import html
 import math
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -42,6 +43,9 @@ import tree_sitter as ts
 from kitsunox.lang.nodes import node_text
 
 _text = node_text
+
+# A helper's parameter and the numbers it is given (`Folder._helper`).
+Given = Mapping[str, Sequence[int | str]]
 
 MAX_FOLD_CHARS: Final = 64 * 1024  # characters of one folded value
 MAX_FOLD_DEPTH: Final = 8  # nested folds: a name's value, a decoder's argument, a substitution
@@ -262,24 +266,29 @@ def fold_string(node: ts.Node | None) -> str | None:
     return "".join(out)
 
 
+Spans = tuple[tuple[int, int], ...]
+
+
 @dataclass(frozen=True, slots=True)
 class Fold:
-    """A folded string, and the spans of it written as they are within one literal."""
+    """A folded string, the spans of it written as they are within one literal, and (decision
+    0057) the spans decoded from numbers (`Folder._decoded`)."""
 
     value: str
-    verbatim: tuple[tuple[int, int], ...] = ()
+    verbatim: Spans = ()
+    coded: Spans = ()
 
     def __add__(self, other: Fold) -> Fold:
-        shift = len(self.value)
-        return Fold(
-            self.value + other.value,
-            self.verbatim + tuple((start + shift, end + shift) for start, end in other.verbatim),
-        )
+        return concat([self, other])
 
     def part(self, start: int, end: int) -> Fold:
         """`value[start:end]`, verbatim where it lies within one verbatim span."""
         inside = end > start and visible(self.verbatim, start, end)
-        return Fold(self.value[start:end], ((0, end - start),) if inside else ())
+        return Fold(
+            self.value[start:end],
+            ((0, end - start),) if inside else (),
+            cut_spans(self.coded, start, end),
+        )
 
     @property
     def hidden(self) -> bool:
@@ -287,7 +296,14 @@ class Fold:
         return self.verbatim != ((0, len(self.value)),)
 
 
-def visible(verbatim: tuple[tuple[int, int], ...], start: int, end: int) -> bool:
+def cut_spans(spans: Spans, start: int, end: int) -> Spans:
+    """The parts of `spans` within `[start, end)`, from `start`."""
+    return tuple(
+        (max(s, start) - start, min(e, end) - start) for s, e in spans if s < end > start < e
+    )
+
+
+def visible(verbatim: Spans, start: int, end: int) -> bool:
     """Whether `[start, end)` of a folded value lies within one verbatim span: written as it
     is in one literal of the file, so a regular expression over the file sees it too. The
     spans are in order and don't overlap (every fold builds them so), so only the last span
@@ -309,11 +325,13 @@ def concat(parts: list[Fold]) -> Fold:
     if len(parts) == 1:
         return parts[0]
     spans: list[tuple[int, int]] = []
+    coded: list[tuple[int, int]] = []
     shift = 0
     for part in parts:
         spans.extend((start + shift, end + shift) for start, end in part.verbatim)
+        coded.extend((start + shift, end + shift) for start, end in part.coded)
         shift += len(part.value)
-    return Fold("".join(part.value for part in parts), tuple(spans))
+    return Fold("".join(part.value for part in parts), tuple(spans), tuple(coded))
 
 
 def _joined(items: list[Fold], separator: Fold) -> Fold:
@@ -338,6 +356,9 @@ class Folder:
         self._folds: dict[tuple[int, int, str, int], Fold | None] = {}
         self._scopes: dict[tuple[int, int, str, str], ts.Node | None] = {}
         self._parents: dict[tuple[int, int, str], ts.Node] = {}
+        # An array's integers, and the function a name stands for (`_codes`, `_function`).
+        self._arrays: dict[tuple[int, int], list[int] | None] = {}
+        self._functions: dict[tuple[int, int, str, str], ts.Node | None] = {}
         # `s.split(sep)` by the split value (held, so its id stays its own) and separator:
         # one `const` split at many call sites is split once (R6-4).
         self._splits: dict[tuple[int, str], tuple[Fold, list[Fold] | None]] = {}
@@ -391,7 +412,9 @@ class Folder:
             value = self.binding(node)
             out = self.fold(value, depth + 1) if value is not None else None
         elif kind == "call_expression":
-            out = self._call(node, depth)
+            out = self._call(node, depth) or self._decoded(node, depth)
+        elif kind == "augmented_assignment_expression":
+            out = self._loop(node, depth)
         else:
             return None
         if out is None or len(out.value) > MAX_FOLD_CHARS:
@@ -505,7 +528,7 @@ class Folder:
             codes = [_integer(a) for a in args]
             if any(c is None for c in codes) or len(codes) > MAX_FOLD_CHARS:
                 return None
-            return _well_formed_fold(Fold("".join(chr((c or 0) & 0xFFFF) for c in codes)))
+            return _characters([c or 0 for c in codes])
         if name == "toString" and len(args) <= 1:
             return self._buffer_text(target, args[0] if args else None, depth)
         return None
@@ -642,6 +665,263 @@ class Folder:
                 return None
             return [piece.value for piece in pieces]
         return None
+
+    # Text decoded from a list of numbers (decision 0057). `given`: the numbers a helper's
+    # parameter holds while its body is read.
+
+    def _decoded(self, node: ts.Node, depth: int, given: Given | None = None) -> Fold | None:
+        """What a call decodes from a list of numbers built from constants (`_codes`):
+        `[..].map(c => String.fromCharCode(c ^ 90)).join("")`, `String.fromCharCode(...[..])`
+        and its `.apply(null, [..])`, `Buffer.from([..]).toString()`, `new
+        TextDecoder().decode(new Uint8Array([..]))`, and a call of the file's own function of
+        one parameter that only does one of these, or a loop (`_loop`), to it."""
+        given = given or {}
+        function = unparenthesized(node.child_by_field_name("function"))
+        args = _arguments(node)
+        if function is None or depth > MAX_FOLD_DEPTH:
+            return None
+        if function.type == "identifier":
+            return self._helper(function, args[0], depth, given) if len(args) == 1 else None
+        if function.type != "member_expression":
+            return None
+        name = _text(function.child_by_field_name("property"))
+        target = unparenthesized(function.child_by_field_name("object"))
+        if target is None:
+            return None
+        if name == "join" and len(args) == 1 and self.value(args[0], depth + 1) == "":
+            items = self._codes(target, depth, given)
+            if items is None or not all(isinstance(i, str) for i in items):
+                return None
+            return _from_numbers("".join(str(i) for i in items))
+        if name == "fromCharCode" and _text(target) == "String" and len(args) == 1:
+            if args[0].type != "spread_element" or not args[0].named_children:
+                return None
+            return _characters(self._codes(args[0].named_children[0], depth, given))
+        if name == "apply" and _text(target) == "String.fromCharCode" and len(args) == 2:
+            return _characters(self._codes(args[1], depth, given))
+        if name == "toString" and len(args) <= 1:
+            encoding = "utf8" if not args else self.value(args[0], depth + 1)
+            if target.type != "call_expression" or len(_arguments(target)) != 1:
+                return None
+            if _text(target.child_by_field_name("function")) != "Buffer.from":
+                return None
+            return self._bytes_text(_arguments(target)[0], encoding, depth, given)
+        if name == "decode" and len(args) == 1 and target.type == "new_expression":
+            if _text(target.child_by_field_name("constructor")) != "TextDecoder":
+                return None
+            return self._bytes_text(args[0], "utf8", depth, given)
+        return None
+
+    def _bytes_text(
+        self, node: ts.Node, encoding: str | None, depth: int, given: Given
+    ) -> Fold | None:
+        codec = TEXT_ENCODINGS.get(encoding or "")
+        codes = self._codes(node, depth, given)
+        if codec is None or codes is None or not all(isinstance(c, int) for c in codes):
+            return None
+        raw = bytes(int(c) & 0xFF for c in codes)
+        return _from_numbers(raw.decode(codec, errors="replace"))
+
+    def _codes(
+        self, node: ts.Node | None, depth: int, given: Given, steps: int = 0
+    ) -> list[int | str] | None:
+        """The items of a list of numbers built from constants: an array literal of integers
+        (or a `const` naming one, or a name in `given`), `new Uint8Array` of one,
+        `.reverse()`, and `.map(f)` where `f` is constant arithmetic of its parameter, or
+        `String.fromCharCode` of that (then the items are characters)."""
+        node = unparenthesized(node)
+        if node is None or depth > MAX_FOLD_DEPTH or steps > MAX_CHAIN:
+            return None
+        if node.type == "identifier":
+            if (known := given.get(_text(node))) is not None:
+                return list(known)
+            value = self.binding(node)
+            return self._codes(value, depth + 1, given, steps) if value is not None else None
+        if node.type == "array":
+            if not 0 < node.named_child_count <= MAX_LIST:
+                return None
+            key = (node.start_byte, node.end_byte)
+            if key not in self._arrays:
+                numbers = [_integer(c) for c in node.named_children if c.type != "comment"]
+                whole = all(n is not None for n in numbers) and self.spend(len(numbers))
+                self._arrays[key] = [n or 0 for n in numbers] if whole else None
+            read = self._arrays[key]
+            return None if read is None else list(read)
+        if node.type == "new_expression":
+            args = _arguments(node)
+            if _text(node.child_by_field_name("constructor")) != "Uint8Array" or len(args) != 1:
+                return None
+            return self._codes(args[0], depth, given, steps + 1)
+        if node.type != "call_expression":
+            return None
+        function = unparenthesized(node.child_by_field_name("function"))
+        if function is None or function.type != "member_expression":
+            return None
+        name = _text(function.child_by_field_name("property"))
+        args = _arguments(node)
+        if (name, len(args)) not in (("reverse", 0), ("map", 1)):
+            return None
+        items = self._codes(function.child_by_field_name("object"), depth, given, steps + 1)
+        if items is None:
+            return None
+        if name == "reverse":
+            return items[::-1]
+        mapper = _one_parameter(args[0])
+        return None if mapper is None else self._each(mapper[1], mapper[0], items)
+
+    def _each(self, body: ts.Node, name: str, items: list[int | str]) -> list[int | str] | None:
+        """`body` for each of `items`, held by `name` (a parameter, or `list[i]` as it is
+        written): constant arithmetic of it, or `String.fromCharCode` of that. Read once for
+        each distinct item."""
+        plain = unparenthesized(body)
+        if plain is None or not self.spend(len(items)):
+            return None
+        characters = plain.type == "call_expression" and (
+            _text(plain.child_by_field_name("function")) == "String.fromCharCode"
+        )
+        if characters:
+            args = _arguments(plain)
+            if len(args) != 1:
+                return None
+            plain = args[0]
+        names = self._constants(plain, name)
+        read: dict[int | str, int | str | None] = {}
+        for item in items:
+            if item not in read:
+                value = _value_of(plain, {**names, name: item})
+                if characters:
+                    value = chr(value & 0xFFFF) if isinstance(value, int) else None
+                read[item] = value
+        out = [read[item] for item in items]
+        return None if any(o is None for o in out) else [o for o in out if o is not None]
+
+    def _constants(self, body: ts.Node, name: str) -> dict[str, int | str]:
+        """The integers the `const` names in `body` stand for (a key: `c ^ KEY`)."""
+        out: dict[str, int | str] = {}
+        stack, visited = [body], 0
+        while stack and visited < MAX_MAPPER_NODES:
+            node = stack.pop()
+            visited += 1
+            if node.type == "identifier" and _text(node) != name:
+                number = _integer(self.binding(node))
+                if number is not None:
+                    out[_text(node)] = number
+            elif _text(node) != name:
+                stack.extend(node.named_children)
+        return out
+
+    def _loop(self, node: ts.Node, depth: int, given: Given | None = None) -> Fold | None:
+        """What the loop around `text += String.fromCharCode(<arithmetic of an item>)` adds to
+        `text`, when that is all the loop does: `for (let i = 0; i < codes.length; i++)` with
+        `codes[i]`, `for (const c of codes)`, `codes.forEach(c => ...)`."""
+        right = node.child_by_field_name("right")
+        if right is None or _text(node.child_by_field_name("operator")) != "+=":
+            return None
+        inner, outer = node, node.parent
+        while outer is not None and (
+            outer.type in ("expression_statement", "parenthesized_expression")
+            or (outer.type == "statement_block" and _only_child(outer) is not None)
+        ):
+            inner, outer = outer, outer.parent
+        if outer is None:
+            return None
+        codes: ts.Node | None = None
+        name = ""
+        if outer.type == "for_statement" and _same_node(inner, outer.child_by_field_name("body")):
+            name = _counted(outer, right) or ""
+            codes = _subscripted(right, name)
+        elif outer.type == "for_in_statement":
+            left = outer.child_by_field_name("left")
+            if left is not None and _text(outer.child_by_field_name("operator")) == "of":
+                name, codes = _text(left), outer.child_by_field_name("right")
+        elif outer.type in FUNCTION_NODES:
+            mapper, call = _one_parameter(outer, any_body=True), outer.parent
+            call = call.parent if call is not None and call.type == "arguments" else None
+            function = call.child_by_field_name("function") if call is not None else None
+            if (
+                mapper is not None
+                and function is not None
+                and function.type == "member_expression"
+                and _text(function.child_by_field_name("property")) == "forEach"
+            ):
+                name, codes = mapper[0], function.child_by_field_name("object")
+        if codes is None or not name:
+            return None
+        items = self._codes(codes, depth, given or {})
+        read = self._each(right, name, items) if items is not None else None
+        if read is None or not all(isinstance(r, str) for r in read):
+            return None
+        return _from_numbers("".join(str(r) for r in read))
+
+    def _helper(self, name: ts.Node, argument: ts.Node, depth: int, given: Given) -> Fold | None:
+        """A call `d([..])` of the file's own `d`, a function of one parameter whose body
+        returns what `_decoded` reads, or `text` after a loop that builds it (`_loop`)."""
+        if argument.type not in _LISTS:  # most calls: nothing to look up
+            return None
+        codes = self._codes(argument, depth, given)
+        function = self._function(name) if codes is not None else None
+        read = _one_parameter(function, any_body=True) if function is not None else None
+        if codes is None or read is None:
+            return None
+        parameter, body = read
+        held: Given = {parameter: codes}
+        if body.type != "statement_block":
+            plain = unparenthesized(body)
+            is_call = plain is not None and plain.type == "call_expression"
+            return self._decoded(plain, depth + 1, held) if is_call and plain is not None else None
+        statements = [c for c in body.named_children if c.type != "comment"]
+        if not statements or len(statements) > MAX_HELPER_STATEMENTS:
+            return None
+        if statements[-1].type != "return_statement":
+            return None
+        returned = [c for c in statements[-1].named_children if c.type != "comment"]
+        value = unparenthesized(returned[0]) if len(returned) == 1 else None
+        if value is None:
+            return None
+        if value.type == "call_expression":
+            return self._decoded(value, depth + 1, held) if len(statements) == 1 else None
+        if value.type != "identifier":
+            return None
+        for statement in statements[:-1]:
+            added = _added(statement, _text(value))
+            if added is not None:
+                return self._loop(added, depth + 1, held)
+        return None
+
+    def _function(self, identifier: ts.Node) -> ts.Node | None:
+        """The function `identifier` names where it is called: a `const`'s, or one declared in
+        a block around the call."""
+        bound = self.binding(identifier)
+        if bound is not None:
+            return bound if bound.type in FUNCTION_NODES else None
+        name = _text(identifier)
+        node = identifier
+        visited: list[tuple[int, int, str, str]] = []
+        found: ts.Node | None = None
+        while (parent := self.parent(node)) is not None:  # as `_resolve` climbs
+            key = (parent.start_byte, parent.end_byte, parent.type, name)
+            if key in self._functions:
+                found = self._functions[key]
+                break
+            visited.append(key)
+            if parent.type in FUNCTION_NODES and name in self._parameters_of(parent):
+                break
+            if parent.type in _CONTAINERS and name in self._declarations(parent):
+                found = self._declared_function(parent, name)
+                break
+            node = parent
+        for key in visited:
+            self._functions[key] = found
+        return found
+
+    def _declared_function(self, container: ts.Node, name: str) -> ts.Node | None:
+        """The one function declaration of `name` directly in `container`."""
+        named = [
+            c
+            for c in container.named_children
+            if c.type in _DECLARES_NAME and _text(c.child_by_field_name("name")) == name
+        ]
+        return named[0] if len(named) == 1 and named[0].type == "function_declaration" else None
 
     def binding(self, identifier: ts.Node) -> ts.Node | None:
         """The value of the `const` that `identifier` names where it is used, or None: no
@@ -832,7 +1112,22 @@ def reached(owner: str, key: str | None) -> str | None:
 
 def _well_formed_fold(fold: Fold) -> Fold:
     value = _well_formed(fold.value)
-    return fold if value == fold.value else Fold(value)
+    if value == fold.value:
+        return fold
+    return Fold(value, coded=((0, len(value)),) if fold.coded else ())
+
+
+def _from_numbers(value: str) -> Fold:
+    """Text decoded from numbers, all of it."""
+    value = _well_formed(value)
+    return Fold(value, coded=((0, len(value)),) if value else ())
+
+
+def _characters(codes: Sequence[int | str] | None) -> Fold | None:
+    """`String.fromCharCode(...codes)`."""
+    if codes is None or not all(isinstance(c, int) for c in codes):
+        return None
+    return _from_numbers("".join(chr(int(c) & 0xFFFF) for c in codes))
 
 
 def _arguments(call: ts.Node) -> list[ts.Node]:
@@ -937,7 +1232,7 @@ def _arithmetic(node: ts.Node | None, names: dict[str, int | str], depth: int = 
     kind = node.type
     if kind == "number":
         return _integer(node)
-    if kind == "identifier":
+    if kind in ("identifier", "subscript_expression"):
         value = names.get(_text(node))
         return value if isinstance(value, int) else None
     if kind == "unary_expression":
@@ -992,7 +1287,7 @@ def _value_of(
     node = unparenthesized(node)
     if node is None or depth > 32:
         return None
-    if node.type == "identifier":
+    if node.type in ("identifier", "subscript_expression"):  # `codes[i]`: `Folder._loop`
         return names.get(_text(node))
     if node.type == "call_expression" and not _arguments(node):
         function = unparenthesized(node.child_by_field_name("function"))
@@ -1033,6 +1328,99 @@ def _mapped(function: ts.Node, item: int | str) -> int | str | None:
         returned = [c for c in statements[0].named_children if c.type != "comment"]
         body = returned[0] if len(returned) == 1 else None
     return _value_of(body, {_text(parameter): item})
+
+
+# What `_codes` reads a list from.
+_LISTS: Final = frozenset({"array", "identifier", "call_expression", "new_expression"})
+MAX_MAPPER_NODES: Final = 32  # nodes of a decoder's body searched for a key's name
+MAX_HELPER_STATEMENTS: Final = 4  # `let s = ""; for (...) s += ...; return s`
+
+
+def _one_parameter(function: ts.Node, *, any_body: bool = False) -> tuple[str, ts.Node] | None:
+    """The parameter and body of a function of one plain parameter. Of a body that is a block,
+    the expression it returns when that is all it does; with `any_body`, the block."""
+    if function.type not in FUNCTION_NODES:
+        return None
+    parameter = function.child_by_field_name("parameter")
+    if parameter is None:
+        parameters = function.child_by_field_name("parameters")
+        named = [c for c in parameters.named_children if c.type != "comment"] if parameters else []
+        if len(named) != 1:
+            return None
+        parameter = named[0]
+    if parameter.type == "required_parameter":  # TypeScript: `(codes: number[])`
+        parameter = parameter.child_by_field_name("pattern") or parameter
+    body = function.child_by_field_name("body")
+    if parameter.type != "identifier" or body is None:
+        return None
+    if body.type == "statement_block" and not any_body:
+        only = _only_child(body)
+        returned = only.named_children if only and only.type == "return_statement" else []
+        if len(returned) != 1:
+            return None
+        body = returned[0]
+    return _text(parameter), body
+
+
+def _only_child(block: ts.Node) -> ts.Node | None:
+    children = [c for c in block.named_children if c.type != "comment"]
+    return children[0] if len(children) == 1 else None
+
+
+def _same_node(a: ts.Node, b: ts.Node | None) -> bool:
+    return b is not None and a.id == b.id
+
+
+def _counted(loop: ts.Node, body: ts.Node) -> str | None:
+    """`codes[i]` as `body` writes it, when `loop` counts `i` up from 0 by one."""
+    start = loop.child_by_field_name("initializer")
+    declared = [c for c in start.named_children if c.type == "variable_declarator"] if start else []
+    if not declared or _integer(declared[0].child_by_field_name("value")) != 0:
+        return None
+    counter = _text(declared[0].child_by_field_name("name"))
+    condition = _text(loop.child_by_field_name("condition")).replace(" ", "")
+    step = _text(loop.child_by_field_name("increment")).replace(" ", "")
+    if not condition.startswith(counter + "<") or condition.startswith(counter + "<="):
+        return None
+    if step not in (f"{counter}++", f"++{counter}", f"{counter}+=1"):
+        return None
+    stack, visited = [body], 0
+    while stack and visited < MAX_MAPPER_NODES:
+        node = stack.pop()
+        visited += 1
+        if node.type == "subscript_expression":
+            return _text(node) if _text(node.child_by_field_name("index")) == counter else None
+        stack.extend(node.named_children)
+    return None
+
+
+def _subscripted(body: ts.Node, text: str) -> ts.Node | None:
+    """The list of the subscript `body` writes as `text` (`_counted`)."""
+    stack, visited = [body], 0
+    while text and stack and visited < MAX_MAPPER_NODES:
+        node = stack.pop()
+        visited += 1
+        if node.type == "subscript_expression":
+            return node.child_by_field_name("object")
+        stack.extend(node.named_children)
+    return None
+
+
+def _added(statement: ts.Node, name: str) -> ts.Node | None:
+    """The `name += ...` that is all a loop statement does."""
+    node: ts.Node | None = statement
+    for _ in range(MAX_CHAIN):
+        if node is None:
+            return None
+        if node.type == "augmented_assignment_expression":
+            return node if _text(node.child_by_field_name("left")) == name else None
+        if node.type in ("for_statement", "for_in_statement"):
+            node = node.child_by_field_name("body")
+        elif node.type in ("expression_statement", "statement_block"):
+            node = _only_child(node)
+        else:
+            return None
+    return None
 
 
 def _base64(text: str) -> bytes | None:

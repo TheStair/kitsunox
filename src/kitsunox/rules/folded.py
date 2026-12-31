@@ -7,6 +7,12 @@ expressions read the file as written, so they never see them. `code.folded-indic
 Stage 2's own patterns over those strings, and fires when one matches text that is in no
 single literal of the file: a match Stage 2 would have made had the string been written
 plainly. Ecosystem-agnostic.
+
+v3 (decision 0057): a **URL decoded from numbers** counts too, whatever its host. The
+`format-lite` packages (2026-12-23, unlabelled) hide `https://api-grenval.net/meta` as numbers
+XOR 0x42 and post the name of the project they run in there every half hour. No pattern names
+that host, but nothing writes a server's address as character codes except to hide it: none of
+16,861 packages it was measured on does.
 """
 
 from __future__ import annotations
@@ -17,7 +23,8 @@ from typing import Final
 
 from kitsunox.core.models import Evidence, EvidenceKind, Finding, Severity
 from kitsunox.core.rules import BaseRule
-from kitsunox.lang.fold import visible
+from kitsunox.lang.engagement import LOCAL_HOST
+from kitsunox.lang.fold import cut_spans, visible
 from kitsunox.lang.javascript import FoldedString
 from kitsunox.rules.static import (
     TELEGRAM_NOTE,
@@ -54,6 +61,16 @@ NON_EXECUTING_NOTE: Final = (
     " Only in documentation, test or example files that neither installing nor loading the"
     " package reads: LOW, as Stage 2 lowers the same string written plainly there."
 )
+# v3: a web address with a host. Its host must be decoded from numbers (`FoldedString.coded`).
+DECODED_URL: Final = re.compile(
+    r"(?<![A-Za-z0-9+.-])(?:https?|wss?)://(?P<host>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)[^\s\"'`<>]*",
+    re.IGNORECASE,
+)
+DECODED_URL_ID: Final = "decoded-url"
+# Not a server: the machine itself, documentation's domains, and WhatsApp's own links. A fork that
+# hides the channel it follows is the channel rules' question (`static.channel-follow`), and the
+# owner's (decision 0031).
+NO_SERVER: Final = re.compile(rf"{LOCAL_HOST.pattern}|(?:^|\.)whatsapp\.com$", re.IGNORECASE)
 VALUE_CHARS: Final = 120  # of the folded value shown in the evidence
 
 
@@ -74,6 +91,7 @@ def indicators(folded: FoldedString) -> Iterator[tuple[str, str]]:
     else:
         head, text = "", value
     low, high = len(head), len(head) + len(value)
+    named = False
     for rule in PATTERNS:
         for match in rule.pattern.finditer(text, low):
             if match.start() >= high:
@@ -87,10 +105,16 @@ def indicators(folded: FoldedString) -> Iterator[tuple[str, str]]:
             note = rule.lowered(match)
             if rule.id not in KEEP_LOWERED and note is not None and note not in FILE_CONTEXT_NOTES:
                 continue
+            named = True
             yield rule.id, match.group(0)
     for match in CHILD_PROCESS.finditer(value):
         if not visible(folded.verbatim, match.start(), match.end()):
             yield CHILD_PROCESS_ID, match.group(0)
+    if folded.coded and not named:  # one name for one address
+        for match in DECODED_URL.finditer(value):
+            decoded = cut_spans(folded.coded, *match.span("host"))
+            if decoded and not NO_SERVER.search(match.group("host")):
+                yield DECODED_URL_ID, match.group(0)
 
 
 def found(
@@ -113,16 +137,17 @@ def _paths(*profiles: Profile | None) -> frozenset[str]:
 class FoldedIndicator(BaseRule):
     """Code builds, from pieces, a string that Stage 2 would flag if it were written plainly:
     an exfiltration endpoint or webhook, a URL to a public IP address, a credential store's
-    path, or `child_process`. Writing such a string in pieces (concatenation, escapes,
-    `join`, a reversed split, character codes, base64 or hex) only keeps it from being found
-    by searching the file; nothing else needs it. New packages count; on an update, only an
-    indicator the previous version's code didn't build. MEDIUM, weight 3."""
+    path, or `child_process`; or (v3) any URL it decodes from numbers. Writing such a string in
+    pieces (concatenation, escapes, `join`, a reversed split, character codes, base64 or hex)
+    only keeps it from being found by searching the file; nothing else needs it. New packages
+    count; on an update, only an indicator the previous version's code didn't build. MEDIUM,
+    weight 3."""
 
     id = "code.folded-indicator"
-    version = 2
+    version = 3
     severity = Severity.MEDIUM
     weight = 3.0
-    title = "Builds a flagged string from pieces"
+    title = "Builds a flagged string from pieces or numbers"
 
     def evaluate_code(self, change: CodeChange) -> Sequence[Finding]:
         """v2 (fix loop F7, review of #6): matches read in their source context (R6-22,

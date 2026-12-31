@@ -119,7 +119,7 @@ PLATFORM_DOMAINS: Final = frozenset(
      "tumblr.com", "roblox.com", "kick.com", "steamcommunity.com", "steampowered.com"}
 )  # fmt: skip
 # Hosts that are no one's server: the machine itself, documentation's example domains.
-_LOCAL: Final = re.compile(
+LOCAL_HOST: Final = re.compile(
     r"^(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[?::1\]?)$|(?:^|\.)example\.(?:com|org|net)$"
     r"|\.(?:local|localhost|test|example)$",
     re.IGNORECASE,
@@ -170,9 +170,9 @@ def social(content: bytes) -> bool:
 
 
 def platform_host(host: str) -> bool:
-    """Whether `host` is a social platform's own (`PLATFORM_DOMAINS`) or no one's (`_LOCAL`)."""
+    """Whether `host` is a social platform's own (`PLATFORM_DOMAINS`) or no one's (`LOCAL_HOST`)."""
     host = host.lower().rstrip(".")
-    if _LOCAL.search(host):
+    if LOCAL_HOST.search(host):
         return True
     return any(host == d or host.endswith("." + d) for d in PLATFORM_DOMAINS)
 

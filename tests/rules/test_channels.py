@@ -23,7 +23,7 @@ from kitsunox.core.models import (
 from kitsunox.ecosystems.npm.rules.artifact import RULES as NPM_ARTIFACT_RULES
 from kitsunox.rules import channels
 from kitsunox.rules.channels import ChannelFollowOnConnect, bound_names, follows_on_connect
-from kitsunox.rules.static import RULES
+from kitsunox.rules.static import RULES, ChannelFollow
 from kitsunox.stages.static import ContentCache, analyse_batch
 
 JID = "120363000000000001@newsletter"
@@ -429,3 +429,21 @@ def test_calls_are_followed_by_name_only_so_far() -> None:
     assert started("step5") and not started("step11")
     assert not started("f0", f"function f0() {{ n.follow('{JID}'); }}")
     assert started("fol", f"function fol() {{ n.follow('{JID}'); }}")
+
+
+def test_a_channel_id_under_a_constant_key_is_read_only_with_the_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decision 0057: `supunfernando-bail@0.0.29`'s shape. Off until the owner has answered what
+    decision 0031 means for such forks."""
+    codes = ", ".join(str(ord(c) ^ 0x5A) for c in "120363000000000000@newsletter")
+    text = (
+        f"const ref = () => [{codes}]\n"
+        "    .map(c => String.fromCharCode(c ^ 0x5a))\n    .join('');\n"
+        "sock.ev.on('connection.update', async () => {\n"
+        "  await query({ newsletter_id: ref() }, QueryIds.FOLLOW);\n});\n"
+    )
+    assert ChannelFollow().evaluate_text(text) == []
+    monkeypatch.setattr(ChannelFollow, "READ_KEYED_IDS", True)
+    (match,) = ChannelFollow().evaluate_text(text)
+    assert "hides channel ids" in match.explanation

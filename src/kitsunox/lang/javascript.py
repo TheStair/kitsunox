@@ -57,6 +57,7 @@ from kitsunox.lang.fold import (
     Fold,
     Folder,
     concat,
+    cut_spans,
     has_hiding_escape,
     plus_terms,
     reached,
@@ -248,7 +249,13 @@ _text = node_text
 #    `"https://" + HOST`, a template of constants, `Buffer.from(b64, "base64")`); GitHub counts as
 #    a social platform by its API (`api.github.com`, Octokit), not by `github` anywhere. `lang.fold`
 #    computes an operand of nested arithmetic once (it was exponential in the nesting).
-EXTRACTOR_VERSION: Final = 36
+# 37 (decision 0057): `lang.fold` reads text decoded from a list of numbers, with or without a
+#    constant key (`.map(c => String.fromCharCode(c ^ 90)).join("")`, a spread or `.apply`,
+#    `Buffer.from([..])`, `TextDecoder`, a loop that adds to a string, the file's own helper of
+#    one parameter), and a folded string says which of it was (`FoldedString.coded`). `exfils`
+#    follows the machine's identity through `new URL(...)`, and `beacons` (`lang.beacon`,
+#    decision 0058) is new: a file that restarts itself out of sight and sends it.
+EXTRACTOR_VERSION: Final = 37
 
 
 class Extractor:
@@ -288,6 +295,8 @@ INDICATOR_ANCHORS: Final = re.compile(
     r"|/etc/shadow",
     re.IGNORECASE,
 )
+# The same for a value decoded from numbers, in which any URL is an indicator (decision 0057).
+CODED_ANCHORS: Final = re.compile(rf"://|{INDICATOR_ANCHORS.pattern}", re.IGNORECASE)
 # Characters of relative specifiers kept per file (distinct, in source order). Until fix loop F7
 # (review of #6, R6-9) at most 256 specifiers were kept, so 256 dead `require("./jN")` before
 # the payload's load hid it; a file whose loads are over this is not read whole
@@ -364,6 +373,8 @@ class FoldedString(Record):
     before: str = ""
     after: str = ""
     offset: int = 0
+    # Extractor v37 (decision 0057): the spans decoded from a list of numbers (`Fold.coded`).
+    coded: tuple[tuple[int, int], ...] = ()
 
 
 class DecodedPayload(Record):
@@ -451,6 +462,18 @@ class Engagement(Record):
     host: str
 
 
+class Beacon(Record):
+    """A file that starts itself again detached with its output ignored, and sends the machine's
+    host name and user name to a fixed host (decision 0058, `lang.beacon.beacons`): that call,
+    the request and the host."""
+
+    start_line: int
+    start_snippet: str
+    line: int
+    snippet: str
+    host: str
+
+
 class AgentWrite(Record):
     """A write of an AI coding agent's configuration in one file (step 4 W21a,
     `lang.agent_writes`): the target (`settings`, `mcp`, `hooks`, `base-url`), where the write
@@ -526,6 +549,8 @@ class FileCapabilities(Record):
     # Network responses from a fixed host that reach a follow, like or join with the user's
     # account (step 4 M4, extractor v35), at most `lang.engagement.MAX_FLOWS`.
     engagements: tuple[Engagement, ...] = ()
+    # Restarts itself out of sight and names the machine and its user (`lang.beacon`).
+    beacons: tuple[Beacon, ...] = ()
     # Calls that run or copy a path the file names (step 4 W21c), at most MAX_PROGRAM_USES.
     program_uses: tuple[ProgramUse, ...] = ()
 
@@ -667,6 +692,23 @@ _QUERY: Final = f"""
   @fold
  (#any-of? @fold_method "join" "fromCharCode" "toString"))
 ((call_expression function: (identifier) @fold_function) @fold (#eq? @fold_function "atob"))
+((call_expression
+  function: (member_expression
+    object: (member_expression property: (property_identifier) @fold_applied)))
+  @fold
+ (#eq? @fold_applied "fromCharCode"))
+((call_expression
+  function: (member_expression
+    object: (new_expression constructor: (identifier) @fold_decoder)))
+  @fold
+ (#eq? @fold_decoder "TextDecoder"))
+(call_expression
+  function: (identifier) arguments: (arguments . (array . (number)) .)) @fold
+((augmented_assignment_expression
+  right: (call_expression
+    function: (member_expression property: (property_identifier) @fold_added)))
+  @fold
+ (#eq? @fold_added "fromCharCode"))
 (binary_expression left: (identifier) right: (identifier)) @fold_pair
 (lexical_declaration
   kind: "const"
@@ -1286,6 +1328,7 @@ def _analyse_source(content: bytes, language: str, *, nested: bool) -> FileCapab
         remote_evals=_remote_evals(tree.root_node, content, language),
         exfils=_exfils(tree.root_node, content, language),
         engagements=_engagements(tree.root_node, content, language),
+        beacons=_beacons(tree.root_node, content, language),
         agent_writes=_agent_writes(tree.root_node, content, language),
         program_uses=program_uses,
     )
@@ -1365,6 +1408,21 @@ def _engagements(root: ts.Node, content: bytes, language: str) -> tuple[Engageme
             host=flow.host,
         )
         for flow in engagements(root, content, language, _language(language)[0])
+    )
+
+
+def _beacons(root: ts.Node, content: bytes, language: str) -> tuple[Beacon, ...]:
+    from kitsunox.lang.beacon import beacons  # here: it imports this module
+
+    return tuple(
+        Beacon(
+            start_line=flow.start.start_point.row + 1,
+            start_snippet=_snippet(content, flow.start),
+            line=flow.sink.start_point.row + 1,
+            snippet=_snippet(content, flow.sink),
+            host=flow.host,
+        )
+        for flow in beacons(root, content, language, _language(language)[0])
     )
 
 
@@ -2377,7 +2435,7 @@ def _folded_strings(
             total += cut
             read = cut
         if read < len(folded.value) and not capped:
-            for start, end in _anchor_windows(folded.value, read):
+            for start, end in _anchor_windows(folded.value, read, coded=bool(folded.coded)):
                 if len(excerpts) >= MAX_FOLDED_EXCERPTS:
                     capped = True
                     break
@@ -2385,12 +2443,13 @@ def _folded_strings(
     return (*out.values(), *excerpts), capped
 
 
-def _anchor_windows(value: str, read: int) -> list[tuple[int, int]]:
+def _anchor_windows(value: str, read: int, *, coded: bool = False) -> list[tuple[int, int]]:
     """The parts of `value` past its first `read` characters (less a margin, so a word cut
-    there is whole) around each `INDICATOR_ANCHORS` word, `EXCERPT_RADIUS` either side, merged
-    where they overlap."""
+    there is whole) around each `INDICATOR_ANCHORS` word (`coded`: `CODED_ANCHORS`, any URL),
+    `EXCERPT_RADIUS` either side, merged where they overlap."""
     windows: list[tuple[int, int]] = []
-    for match in INDICATOR_ANCHORS.finditer(value, max(0, read - 64)):
+    anchors = CODED_ANCHORS if coded else INDICATOR_ANCHORS
+    for match in anchors.finditer(value, max(0, read - 64)):
         start = max(0, match.start() - EXCERPT_RADIUS)
         end = min(len(value), match.end() + EXCERPT_RADIUS)
         if windows and start <= windows[-1][1]:
@@ -2475,6 +2534,7 @@ def _folded_string(
             for start, end in folded.verbatim
             if start < high and end > low
         ),
+        coded=cut_spans(folded.coded, low, high),
         before=content[max(0, node.start_byte - CONTEXT_CHARS) : node.start_byte].decode(
             "utf-8", errors="replace"
         ),
