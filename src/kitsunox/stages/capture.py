@@ -465,7 +465,7 @@ def _fetch_all(
         if halt is not None and _is_new(fetcher, target) and (reason := halt()) is not None:
             return reason
         try:
-            return _capture(fetcher, target)
+            return capture_one(fetcher, target)
         except DiskSpaceError:
             stop.set()
             raise
@@ -474,7 +474,8 @@ def _fetch_all(
         return list(pool.map(one, targets))
 
 
-def _capture(fetcher: HttpFetcher, target: CaptureTarget) -> int | CaptureFailure:
+def capture_one(fetcher: HttpFetcher, target: CaptureTarget) -> int | CaptureFailure:
+    """Fetch one tarball into the blob store and check its digest: its size, or why it failed."""
     artifact = target.artifact
 
     def failure(reason: str, transient: bool = False) -> CaptureFailure:

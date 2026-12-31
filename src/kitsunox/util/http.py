@@ -318,6 +318,23 @@ class HttpFetcher:
                 return False
         return not (immutable and self._immutable_lookup(key) is not None)
 
+    def adopt_stored(self, url: str) -> SnapshotEntry | None:
+        """The answer to an `immutable` request for `url` that is on disk, from this run's
+        snapshot or the immutable index, recorded in the snapshot without reading its body.
+        None if there is none. Never sends a request."""
+        key = request_key(url, None)
+        with self._lock:
+            entry = self.snapshot.entries.get(key)
+        if entry is not None and self.store.exists(entry.sha256):
+            return entry
+        entry = self._immutable_lookup(key)
+        with self._lock:
+            if entry is not None:
+                self.snapshot.entries[key] = entry
+            else:  # recorded, but its blob is gone: a request would be sent again
+                self.snapshot.entries.pop(key, None)
+        return entry
+
     def get(
         self, url: str, *, headers: Mapping[str, str] | None = None, immutable: bool = False
     ) -> FetchedResponse:

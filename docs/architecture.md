@@ -245,9 +245,11 @@ run of its own ([ingest.md](stages/ingest.md#runs-bounded-by-size), decision
 
 Ingest volume, measured once on 2026-10-27: about 6,000 distinct packages changed in roughly
 80 minutes of `_changes` sequence. That's on the order of 100k package changes per day, so
-Stage 0 and Stage 1 must cope with all of them. Tarballs are fetched only from Stage 2 on:
-Stage 2's, and right after it those of the small versions (at most 1 MiB declared) Stage 1
-dropped, captured as data and never read, for labels that arrive later
+Stage 0 and Stage 1 must cope with all of them. A tick fetches the tarballs of small versions and
+of new packages before any stage, since npm deletes malicious ones within hours
+([0056](decisions/0056-tarballs-before-any-stage.md)). Stage 2 fetches the rest of what it reads. The
+tarballs of small versions (at most 1 MiB declared) that Stage 1 dropped are kept as data and never read,
+for labels that arrive later
 ([0024](decisions/0024-capture-dropped-tarballs.md)).
 
 ## Data sources

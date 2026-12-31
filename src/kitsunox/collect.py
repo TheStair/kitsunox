@@ -8,10 +8,11 @@ Each tick, in order:
    decision 0054): one an older build ingested, or an unchained one, whose ingest has no cap.
 3. Record chained ingest runs continuing from the checkpoint (see `core/run.py`) until one reaches
    the feed's head, each of at most `MAX_RUN_CHANGES` changes: usually one.
+3b. Fetch the tarballs of every run whose Stage 2 has not run, and read none of them: npm
+   deletes malicious ones within hours (`stages/prefetch.py`, decision 0056).
 4. Triage the run (Stage 1), run Stage 2 on its batches, then Stage 3 on the same versions,
    then Stage 4 (correlation, repository comparison, score) and the run's report. Stage 2 is
-   what captures tarballs: npm deletes malicious ones, often within hours, so they are fetched
-   in the same tick. Right after Stage 2, the tarballs of the small versions Stage 1 dropped
+   what fetches the other tarballs. Right after it, those of the small versions Stage 1 dropped
    (declared unpacked size at most 1 MiB; up to 16 MiB within a budget a run) are captured as
    data, unread, for labels that arrive later, with the diff bases of those that are updates
    (`stages/capture.py`, decision 0024 and its addenda). Recent runs with unfinished stages
@@ -153,6 +154,7 @@ from kitsunox.stages.correlate import CORRELATE_INFO, repo_network_failures, rep
 from kitsunox.stages.funnel import FunnelMode
 from kitsunox.stages.intel import TRIAGE_INFO, registry_records, run_triage_stage
 from kitsunox.stages.links import KEY_DAYS, LinkStore
+from kitsunox.stages.prefetch import Prefetched, prefetch
 from kitsunox.stages.review import run_correlate_guarded, run_correlate_stage
 from kitsunox.stages.static import WILL_RETRY, needs_retry, record_static
 from kitsunox.stages.steps import (
@@ -477,10 +479,32 @@ def collect(
     def named(step: str, run_id: str) -> str:
         return step if [run_id] == new else f"{step} {run_id}"
 
+    # Tarballs before everything else, since npm deletes malicious ones within hours: first those
+    # of every run not read yet, without reading them (decision 0056).
+    unread = _unread(data, [run.run_id for run in pending] + new)
+    prefetched = Prefetched()
+
+    def fetch_ahead() -> str:
+        nonlocal prefetched
+
+        def halt() -> str | None:
+            return "time" if spent() >= TICK_STAGES_FOR else None
+
+        prefetched = prefetch(data, unread, client=client, halt=halt)
+        return prefetched.describe()
+
+    if unread and "disk" not in failed and room("the tarballs of waiting runs"):
+        best_effort("prefetch", fetch_ahead)
+
+    def waits_since(run: Pending) -> datetime:
+        """When the oldest release came out that the run still has no tarball of. A run's own time
+        is no guide: a part of a cut run (decision 0054) is dated when it was cut."""
+        return min(run.as_of, prefetched.oldest.get(run.run_id) or run.as_of)
+
     if len(waiting) > 1:
-        # Tarballs first: npm may have deleted a new run's by the time the others are finished,
-        # and a run that waits too long to be read is given up.
-        late = [run.run_id for run in pending if now - run.as_of > STAGES_CATCH_UP / 2]
+        # Then Stages 1 and 2 of the new runs, which fetch the rest, and of the runs that have
+        # waited too long for them: one that is never read is given up.
+        late = [run.run_id for run in pending if now - waits_since(run) > STAGES_CATCH_UP / 2]
         for run_id in (*new, *_unread(data, late)):
             if spent() >= TICK_STAGES_FOR or "disk" in failed or not room(f"stages of {run_id}"):
                 break

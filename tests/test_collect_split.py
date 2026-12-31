@@ -41,6 +41,7 @@ from kitsunox.evaluation.sample import due_days
 from kitsunox.notify import Tick
 from kitsunox.reporting.queue import build_queue
 from kitsunox.reporting.report import REPORT_DIR
+from kitsunox.stages.ingest import changes_file, iter_changes
 from kitsunox.stages.review import run_correlate_stage
 from kitsunox.util.disk import DiskSpaceError
 from kitsunox.util.guarded import ProcessDiedError
@@ -413,6 +414,58 @@ def test_a_run_unread_for_long_is_read_before_others_are_finished(
     everything = [*old, *new]
     assert done.failed == ()
     assert order == [(r, True) for r in [*new, *old[:2]]] + [(r, False) for r in everything]
+
+
+def test_every_waiting_run_has_its_tarballs_before_any_stage(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Decision 0056: the parts of a cut run waited behind the stages of other runs."""
+    world(registry, 20)
+    data = data_dir(tmp_path)
+    run_id = ingest(data, registry).run_id
+    had: list[set[str]] = []
+    real = kitsunox.collect.run_stages
+
+    def noted(*args: Any, **options: Any) -> Any:
+        had.append({u for u in registry.requests if u.endswith(".tgz")})
+        return real(*args, **options)
+
+    monkeypatch.setattr(kitsunox.collect, "run_stages", noted)
+    done, log = tick(data, registry, 1)
+    parts = parts_of(data, run_id)
+    released = {
+        change.new.artifact.url
+        for r in (*parts, *(m.run_id for m in done.runs))
+        for change in iter_changes(changes_file(data.run_dir(r)))
+        if change.new.artifact is not None
+    }
+    assert done.failed == () and len(parts) > 3 and had[0] == released
+    assert any(line.startswith(f"prefetch: {len(released)} tarballs of ") for line in log)
+
+
+def test_a_part_ages_by_its_oldest_unread_release(
+    tmp_path: Path, registry: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A part is dated when its run was cut, days after its releases came out."""
+    world(registry, 20)
+    data = data_dir(tmp_path)
+    run_id = ingest(data, registry).run_id
+    waited = STAGES_CATCH_UP / HOUR / 2 + 1
+    order: list[tuple[str, bool]] = []
+    real = kitsunox.collect.run_stages
+
+    def noted(*args: Any, **options: Any) -> Any:
+        order.append((args[1], bool(options.get("read_only"))))
+        return real(*args, **options)
+
+    monkeypatch.setattr(kitsunox.collect, "run_stages", noted)
+    for url in list(registry.routes):  # every fetch fails: the releases stay unread
+        if url.endswith(".tgz"):
+            registry.offline.add(url)
+    tick(data, registry, waited)
+    parts = parts_of(data, run_id)
+    read_first = [r for r, read_only in order if read_only]
+    assert set(parts) <= set(read_first)
 
 
 def test_the_new_runs_tarballs_come_before_older_runs(tmp_path: Path, registry: Router) -> None:

@@ -1011,6 +1011,8 @@ def test_a_tick_captures_the_tarballs_of_small_versions_stage1_dropped(
     data = DataDir(tmp_path)
     save_watchlist(data, AS_OF - timedelta(hours=1))
     save_labels(data)
+    (tmp_path / "state").mkdir(exist_ok=True)  # a random salt audits the version now and then
+    (tmp_path / "state" / AUDIT_SALT).write_bytes(b"s" * AUDIT_SALT_BYTES)
     url, body = quiet_package(registry)
     log: list[str] = []
     tick = collect(data, now=AS_OF, log=log.append, clients=registry.client)
