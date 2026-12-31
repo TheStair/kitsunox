@@ -21,19 +21,25 @@ reported nothing: no pattern of `code.folded-indicator` names that host.
 
 ## Decision
 
-1. **`lang.fold` decodes a list of integers** written in the file (an array, or a `const` naming one), with or
-   without constant arithmetic on each (a key, also held in a `const`):
-   - `.map(c => String.fromCharCode(c ^ K)).join("")`,
+1. **`lang.fold` decodes a list of integers,** negative ones too, written in the file (an array, a `const` naming
+   one, or a `Uint8Array` or `Buffer` of one), with or without constant arithmetic on each (a key, also held in a
+   `const`):
+   - `.map(c => String.fromCharCode(c ^ K)).join("")`, `Array.from(list, f).join("")` and `.reduce((s, c) => s + ..., "")`,
    - `String.fromCharCode(...list)` and `.apply(null, list)`,
    - `Buffer.from(list).toString()` and `new TextDecoder().decode(new Uint8Array(list))`,
-   - a loop that only adds one decoded character at a time (`for`, `for ... of`, `forEach`),
+   - a loop that only adds one decoded character at a time (`for`, `for ... of`, `forEach`; `s += c` or `s = s + c`),
    - a call of the file's own function of one parameter that does one of these.
 
-   A list has at most 4,096 items, and each list and loop is paid from the file's fold budget.
+   `String.fromCodePoint` counts as `fromCharCode`. A list has at most 4,096 items. Each list and loop is paid from the
+   file's fold budget, and so is **each item by the size of the arithmetic done to it**. A file that spends the
+   budget is reported as not read whole (`code.unanalysed`).
 2. **A folded string says which of it came from numbers** (`Fold.coded`, `FoldedString.coded`).
 3. **`code.folded-indicator` v3 reports a URL** (`http`, `https`, `ws`, `wss`) **whose host came from numbers,** MEDIUM
    as its other indicators, and LOW in files that never run. Left out: hosts that are no server of anyone's
-   (`localhost`, `example.com`) and `whatsapp.com` links, which are the channel rules' question.
+   (`localhost`, `example.com`) and `whatsapp.com` links, which are the channel rules' question. The host is what
+   follows the last `@`: `https://whatsapp.com@evil.net/` goes to `evil.net`. **A host decoded alone counts when it is given as a
+   request's `host` or `hostname`** (`decoded-host`), directly or by a name. Any other dotted text doesn't: it may be a
+   file name or a client id.
 4. **The channel part is built and off** (`READ_KEYED_IDS = False`). With it `static.channel-follow` reads an id under
    a constant key. It is one constant, because what it would report is what the owner has not decided:
    decision [0031](0031-unwanted-removed.md) calls a fork that forces a follow benign unless the follow spreads
@@ -57,7 +63,11 @@ reported nothing: no pattern of `code.folded-indicator` names that host.
   none either.
 - **Speed:** 11,435 files (120 MB) of 350 packages take 102 s of CPU instead of 100, everything of extractor v37 included.
   The results are identical but for one folded string.
-- Crafted files (40,000 loops or helper calls, a list of 500,000 numbers) stay under 3 s.
+- Crafted files stay under 3 s: 40,000 loops or helper calls, a list of 500,000 numbers, and since the review a body of
+  12,000 nodes over 4,096 items (24 s before) and one list mapped 1,000 times (17 s before).
+- **After the review's changes:** 0 fires in 20,000 stored packages (8,000 new, 12,000 updated ones with every file taken as new; some may
+  be in the earlier samples), no file over the fold budget, and 2% more CPU than before
+  on the 463 files of 1,200 packages that hold what these readers look for.
 
 ## Consequences
 
@@ -66,7 +76,9 @@ reported nothing: no pattern of `code.folded-indicator` names that host.
 - `supunfernando-bail@0.0.29`, which 80414ea reports because OSV names the release before it, now also has
   `code.folded-indicator`, for its author's site hidden in a banner. Such a fork can so be reported for its hidden
   address, whatever is decided about the channel. The sample had no other case.
-- **Not seen:** a key that isn't constant, a rotating key, two steps of decoding in one loop, a list in a `let` or `var`,
-  characters pushed to an array, a string XORed character by character.
+- **Not seen:** a key that isn't constant, a rotating key, two steps of decoding in one loop, a list in a `let` or `var`
+  or in an object's property (`d(c.a)`), a helper of two parameters (`d(list, key)`) or that is a method, characters
+  pushed to an array, a string XORed character by character, a `Buffer` made text by `+ ""`, and a decoded host given
+  by position (`net.connect(443, host)`).
 - Stage 3's cache starts again (`EXTRACTOR_VERSION` 37), as with every extractor change: the first runs with
   this build parse every file once more.

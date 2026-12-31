@@ -292,7 +292,8 @@ in them ([0054](../decisions/0054-runs-bounded-by-size.md)). So:
 1 to 16 MiB of new packages, the run with the oldest unread release first. It reads nothing in them. What is
 stored already is skipped, and it stops at the tick's 6 hours and below 60 GiB free. The log says
 `prefetch: N tarballs of M waiting runs fetched before their stages (... MB), K stored already`, and what it
-left. The requests go into the run's `static-snapshot.json`, which Stage 2 writes anew when it ends.
+left. A run whose changes can't be read is left out and named (`RUN not read (why)`); the others go on. The requests go
+into the run's `static-snapshot.json`, which Stage 2 writes anew when it ends.
 
 **A tick with more than one run to finish** then does Stages 1 and 2 and the capture of every new run
 (`stages 1-2: ...`, with the run's id when there are several), and of older ones with a release that has had no

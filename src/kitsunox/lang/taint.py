@@ -135,7 +135,7 @@ CARRYING_CALLS: Final = frozenset(
      "final", "gunzipSync", "inflateSync", "unzipSync", "brotliDecompressSync",
      "inflateRawSync", "decompress", "decrypt", "URLSearchParams", "Uint8Array"}
 )  # fmt: skip
-# What a `new URL(...)` carries (`_Exfil.call`).
+# What a `new URL(...)` carries (`_Exfil.call`), or a parameter set on one (`_url_given`).
 URL_CARRIED: Final = frozenset(
     {"identity:hostname", "identity:userInfo", "identity:networkInterfaces"}
 )
@@ -1267,12 +1267,16 @@ class _Exfil(_Taint):
 
     def call(self, call: ts.Node, index: int) -> str:
         """Extractor v37 (decision 0058): `new URL(x)` carries the machine's identity (`https.get(
-        new URL(base + "?h=" + os.hostname()))`). A secret or a home directory in a URL object
+        new URL(base + "?h=" + os.hostname()))`), and so does the URL a parameter is set on
+        (`url.searchParams.set("h", os.hostname())`). A secret or a home directory in a URL object
         is not followed yet: that added 5 flows of ordinary tools in 12,207 new packages."""
-        if call.type == "new_expression" and self.kind in URL_CARRIED:
+        if self.kind in URL_CARRIED:
             callee = call.child_by_field_name("constructor")
             if callee is not None and _text(callee) in ("URL", "url.URL"):
                 return "flow"
+            if index == 1 and (url := _url_given(call)) is not None:
+                self.bind(PATH, _text(url), self.declaring_scope(url))
+                return "stop"
         return super().call(call, index)
 
     def is_sink(self, call: ts.Node, receiver: str, name: str, index: int) -> bool:
@@ -1297,6 +1301,23 @@ class _Exfil(_Taint):
         callee = call.child_by_field_name("function")
         target = callee.child_by_field_name("object") if callee is not None else None
         return target is not None and names.produced(target)
+
+
+def _url_given(call: ts.Node) -> ts.Node | None:
+    """The name of the URL that `call` sets or adds a parameter on: `u.searchParams.set(k, v)`."""
+    callee = call.child_by_field_name("function")
+    if callee is None or callee.type != "member_expression":
+        return None
+    if _text(callee.child_by_field_name("property")) not in ("set", "append"):
+        return None
+    params = callee.child_by_field_name("object")
+    if params is None or params.type != "member_expression":
+        return None
+    url = params.child_by_field_name("object")
+    named = url is not None and url.type == "identifier"
+    return (
+        url if named and _text(params.child_by_field_name("property")) == "searchParams" else None
+    )
 
 
 _HEADER_HOLDERS: Final = frozenset(

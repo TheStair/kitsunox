@@ -112,6 +112,15 @@ BASE91 = (
         "// a validator\n" + BASE91 + "x();" * 3_000 + "\nmodule.exports = 1;\n",
         BASE91.replace("8191)>88?13:14", "0x1FFF ) > 0x58 ? 0xd : 0xe") + "x();" * 3_000,
         BASE91.replace("f=Function", "eval(s)") + "x();" * 3_000,
+        # the bytes made into text, and a helper that does it
+        *(
+            BASE91.replace("return String.fromCharCode.apply(String,r)", ending) + "x();" * 3_000
+            for ending in (
+                "return Buffer.from(r).toString()",
+                'return Array.from(r,c=>String.fromCharCode(c)).join("")',
+                "return s(r)",
+            )
+        ),
     ],
 )
 def test_packed_code_is_obfuscated(text: str) -> None:
@@ -139,6 +148,17 @@ def test_packed_code_is_obfuscated(text: str) -> None:
         + "x();" * 3_000,
         BASE91.replace("f=Function;", "`Function '${t}' called with ${u}`;") + "x();" * 3_000,
         "x&8191;" * 200_000,
+        # a library's codec in a bundle returns the bytes, whatever it calls to make them
+        *(
+            BASE91.replace("return String.fromCharCode.apply(String,r)", ending) + "x();" * 3_000
+            for ending in (
+                "return Buffer.from(r)",
+                "return n.from( r )",
+                "return(0,Buffer.from(r))",
+                "return new Uint8Array(r)}function g(e){return h(e)",  # the next function's call
+                "return r}function g(e){return h(e)",
+            )
+        ),
     ],
 )
 def test_what_only_looks_packed_is_not(text: str) -> None:

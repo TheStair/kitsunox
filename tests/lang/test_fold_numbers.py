@@ -6,8 +6,8 @@ import time
 import pytest
 
 from kitsunox.lang.fold import MAX_LIST, Fold, concat, cut_spans
-from kitsunox.lang.javascript import FoldedString, analyse_source
-from kitsunox.rules.folded import DECODED_URL_ID, indicators
+from kitsunox.lang.javascript import FOLD_BUDGET_UNREAD, FoldedString, analyse_source
+from kitsunox.rules.folded import DECODED_HOST_ID, DECODED_URL_ID, indicators
 
 URL = "https://api.kx-collector.invalid/meta"
 
@@ -19,6 +19,8 @@ def numbers(text: str, key: int = 0) -> str:
 PLAIN, KEYED = numbers(URL), numbers(URL, 0x42)
 CHAR = "String.fromCharCode"
 Q = f"const q = {KEYED}; let d = '';"
+HELPER = f"function h(a) {{ return a.map(c => {CHAR}(c ^ 66)).join(''); }}"
+SHIFTED = "[" + ", ".join(str(ord(c) - 200) for c in URL) + "]"
 
 
 def folded(source: str, language: str = "javascript") -> list[FoldedString]:
@@ -52,6 +54,30 @@ def folded(source: str, language: str = "javascript") -> list[FoldedString]:
         f"fetch(h({KEYED})); function h(a) {{ return {CHAR}(...a.map(c => c ^ 66)); }}",
         f"function h(a) {{ let s = ''; for (const c of a) s += {CHAR}(c ^ 66); return s; }}"
         f" f(h({KEYED}));",
+        # the helper given a name for the list (review of decision 0057: never asked)
+        f"{HELPER} const q = {KEYED}; fetch(h(q));",
+        f"{HELPER} const q = {KEYED}, u = h(q); fetch(u);",
+        f"{HELPER} const q = new Uint8Array({KEYED}); fetch(h(q));",
+        f"{HELPER} fetch(h(new Uint8Array({KEYED})));",
+        f"{HELPER} const q = Uint8Array.from({KEYED}); fetch(h(q));",
+        # small variants of the same decoders (the same review)
+        f"const d = {SHIFTED}.map(c => {CHAR}(c + 200)).join('');",  # negative numbers
+        f"const K = -200; const d = {SHIFTED}.map(c => {CHAR}(c - K)).join('');",
+        f"function h(a) {{ return a.map(c => {CHAR}(c + 200)).join(''); }} f(h({SHIFTED}));",
+        f"const d = {KEYED}.map(c => String.fromCodePoint(c ^ 66)).join('');",
+        f"const d = String.fromCodePoint(...{PLAIN});",
+        f"const d = String.fromCodePoint({PLAIN[1:-1]});",
+        f"const d = {KEYED}.map((c, i) => {CHAR}(c ^ 66)).join('');",
+        f"const d = {KEYED}.reduce((s, c) => s + {CHAR}(c ^ 66), '');",
+        f"const d = {KEYED}.reduce(function (s, c) {{ return s + {CHAR}(c ^ 66); }}, '');",
+        f"const d = Array.from({KEYED}, c => {CHAR}(c ^ 66)).join('');",
+        f"const d = new TextDecoder().decode(Uint8Array.from({PLAIN}));",
+        f"const d = Buffer.from({PLAIN}).toString('ascii');",
+        f"{Q} for (const c of q) d = d + {CHAR}(c ^ 66);",
+        f"function h(a) {{ let s = ''; for (const c of a) s = s + {CHAR}(c ^ 66); return s; }}"
+        f" f(h({KEYED}));",
+        f"{Q} for (let i = 0, n = q.length; i < n; i++) d += {CHAR}(q[i] ^ 66);",
+        f"{Q} for (let i = 0; i <= q.length - 1; i++) d += {CHAR}(q[i] ^ 66);",
     ],
 )
 def test_numbers_fold_to_the_text(source: str) -> None:
@@ -89,6 +115,16 @@ def test_a_typescript_helper_folds() -> None:
         f"const d = {CHAR}(...rest);",
         f"const d = Buffer.from({PLAIN});",
         "const d = Buffer.from([104, 105]).toString('utf16le');",
+        f"let q = {KEYED}; {HELPER} fetch(h(q));",  # may change
+        f"{HELPER} const q = {KEYED}; function g(q) {{ return h(q); }}",  # another `q`
+        f"{HELPER} const q = {KEYED}; fetch(h(q, 1));",
+        f"const d = {KEYED}.reduce((s, c) => {CHAR}(c ^ 66) + s, '');",  # backwards
+        f"const d = {KEYED}.reduce((s, c) => s + {CHAR}(c ^ 66), 'x');",
+        f"const d = {KEYED}.reduce((s, c) => s + {CHAR}(c ^ 66));",  # starts from a number
+        f"{Q} for (const c of q) d = e + {CHAR}(c ^ 66);",
+        f"{Q} for (const c of q) d = {CHAR}(c ^ 66) + d;",
+        "const d = String.fromCodePoint(...[104, -1]);",  # raises
+        f"for (let i = 0, q = other(); i < 3; i++) d += {CHAR}(q[i] ^ 66);" + f"const q = {KEYED};",
     ],
 )
 def test_anything_else_does_not(source: str) -> None:
@@ -128,6 +164,63 @@ def test_no_decoded_url(source: str) -> None:
     assert [hit for f in folded(source) for hit in indicators(f)] == []
 
 
+@pytest.mark.parametrize(
+    ("url", "found"),
+    [
+        # the request goes to what follows the last `@`
+        ("https://whatsapp.com@kx.invalid/x", True),
+        ("https://a@kx.invalid/x", True),
+        ("https://a:b@c@kx.invalid/x", True),
+        ("https://www.example.com:80@kx.invalid/x", True),
+        ("https://kx@www.example.com/x", False),
+        ("https://kx.invalid@localhost/x", False),
+        ("https://www.example.com/@kx.invalid", False),  # a path, a query, a fragment
+        ("https://www.example.com?@kx.invalid", False),
+        ("https://www.example.com#@kx.invalid", False),
+        ("https://www.example.com\\\\@kx.invalid", False),  # `\\` ends a host as `/` does
+    ],
+)
+def test_a_urls_host_is_the_one_the_request_goes_to(url: str, found: bool) -> None:
+    hits = [h for f in folded(f"get({CHAR}(...{numbers(url)}));") for h in indicators(f)]
+    assert hits == ([(DECODED_URL_ID, url)] if found else [])
+
+
+HOST = "api.kx-collector.invalid"
+H = f"{numbers(HOST, 66)}.map(c => {CHAR}(c ^ 66)).join('')"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"https.request({{ hostname: {H}, path: '/' }});",
+        f"https.request({{ 'host': ({H}) }});",
+        f"const h = {H}; https.request({{ method: 'POST', hostname: h }});",
+        f"let h = {H}; https.request({{ host: h }});",
+        f"const hostname = {H}; https.request({{ hostname, port: 443 }});",
+        f"const o = {{}}; o.hostname = {H}; https.request(o);",
+        f"const o = {{}}, h = {H}; o.host = h; https.request(o);",
+    ],
+)
+def test_a_decoded_host_given_as_an_option_is_reported(source: str) -> None:
+    assert [h for f in folded(source) for h in indicators(f)] == [(DECODED_HOST_ID, HOST)]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"const label = {H};",  # any dotted text: `app.js`, an OAuth client's id
+        f"show({{ name: {H} }});",
+        f"const h = {H}; show({{ name: h, host: other }});",
+        f"https.request({{ hostname: {CHAR}(...{numbers('localhost')}) }});",
+        f"https.request({{ hostname: {CHAR}(...{numbers('127.0.0.1')}) }});",
+        f"https.request({{ hostname: {CHAR}(...{numbers('www.example.com')}) }});",
+        "https.request({ hostname: 'kx' + '.invalid' });",  # in pieces, not in numbers
+    ],
+)
+def test_no_decoded_host(source: str) -> None:
+    assert [hit for f in folded(source) for hit in indicators(f)] == []
+
+
 def test_a_known_service_is_named_once() -> None:
     (found,) = folded(f"const u = {CHAR}(...{numbers('https://webhook.site/x')});")
     assert list(indicators(found)) == [("static.exfil-endpoint", "webhook.site")]
@@ -164,3 +257,39 @@ def test_crafted_files_stay_cheap(source: str) -> None:
     started = time.process_time()
     analyse_source(source.encode(), "javascript")
     assert time.process_time() - started < 20
+
+
+def nest(depth: int) -> str:
+    return "c" if depth == 0 else f"({nest(depth - 1)}^{nest(depth - 1)})"
+
+
+MANY = "[" + ",".join(str(n) for n in range(1000, 1000 + MAX_LIST)) + "]"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"const u = {MANY}.map(c => {CHAR}({nest(11)})).join('');",  # 24 s for 28 KB
+        f"const A = {MANY};" + f"x = A.map(c => {CHAR}(c ^ 1)).join('');" * 1_000,  # 17 s
+        f"function h(a) {{ return a.map(c => {CHAR}({nest(11)})).join(''); }}" + "h([1]);" * 5_000,
+        f"const A = {MANY}; function h(a) {{ return a.map(c => {CHAR}(c ^ 1)).join(''); }}"
+        + "h(A);" * 5_000,
+        f"const A = {MANY};" + "h(A);" * 20_000,  # no such helper
+        f"x = [{'9,' * 63}9].map(c => {nest(11)}).join('.');" * 40,  # an address (decision 0045)
+        f"x = {MANY}.reduce((s, c) => s + {CHAR}({nest(11)}), '');",
+        f"function h(a) {{ let s = ''; for (let i = 0; i < a.length /* {'x' * 500_000} */; i++)"
+        f" s += {CHAR}(a[i]); return s; }}" + "h([1]);" * 20_000,
+    ],
+)
+def test_an_item_costs_the_size_of_what_is_done_to_it(source: str) -> None:
+    """Review of decision 0057: the budget counted the items of a list, not the arithmetic on each,
+    so a small file took minutes. Past the budget the file is said not to be read whole."""
+    started = time.process_time()
+    found = analyse_source(source.encode(), "javascript")
+    assert time.process_time() - started < 12
+    assert found.unread == FOLD_BUDGET_UNREAD or "h(A)" in source
+
+
+def test_a_long_key_expression_still_folds() -> None:
+    body = "c" + " ^ 1 ^ 1" * 14 + " ^ 66"
+    assert URL in [f.value for f in folded(f"d = {KEYED}.map(c => {CHAR}({body})).join('');")]

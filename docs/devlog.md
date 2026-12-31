@@ -2,6 +2,47 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2026-12-31: Takedown hunt, review round: nine findings, all real
+
+**Stage(s):** the collection tick, Stage 2, Stage 3. Branch `step4-hunt2`, on top of 503d6ee. Not deployed.
+**Context:** A review of decisions [0056](decisions/0056-tarballs-before-any-stage.md) to
+[0059](decisions/0059-packed-code-without-0x-names.md) reported nine problems. Each was reproduced before it was fixed, with a
+test that failed first. None was rejected.
+
+### Decisions
+- **Charge an item for the arithmetic done to it, rather than cap the arithmetic.** A cap on the size of a decoder's body
+  would have been a way round: pad the key. Past the budget the file counts as not read whole, which is shown.
+- **A decoded host counts only as a request's `host` or `hostname`.** A dotted text alone may be a file name or a client id.
+- **`Function("return this")()` still counts for the base91 shape.** The reviewer's benign bundle has it, but so has
+  JS-Confuser's output, where it may be the only `Function`. What the decoder returns tells the two apart instead.
+- **`code.load-exfil` is version 7.** It reads more since extractor v37, and two findings of one version must mean the same.
+
+### Challenges
+- **Two crafted files could stop a stage.** The base91 step's pattern had two `\s*` around an optional `)`: 16 s for 128,000
+  blanks, and files of up to 16 MiB are read. A 28 KB file took Stage 3 24 s, because the budget counted a list's items but
+  not the size of the expression read for each.
+  - **Resolution:** possessive quantifiers, and a price for each reading. Looking for the ends of the line at every step was
+    quadratic too, which the review had not listed.
+  - **Why it worked:** 1,000,000 blanks take milliseconds; the crafted files of the review take about 2 s or less.
+- **The commonest form of the decoder was not seen,** although the decision said it was: the numbers in a `const`, given to
+  the file's own function. The query only took an array written in the call, and no test used the other form.
+- **`https://whatsapp.com@evil.net/` passed as a WhatsApp link.** The host is now what follows the last `@`.
+- **A URL built with `searchParams.set` hid the beacon,** and once the value was followed, a one-letter name (`const z = new URL(...)`)
+  still did: hosts are looked up by name, and names of a letter or two are left out for minified code. The beacon now also reads
+  the `const` its request names.
+- **One damaged run stopped the prefetch of all of them,** every tick. It is now left out and named in the log.
+
+### Evaluation snapshot
+- **Benign cost of the changes: 0** in 20,000 stored packages (8,000 new, 12,000 updated with every file taken as new). The only beacon
+  is `agentpost-cache-check`, and `code.load-exfil` fires on the same six packages as before. Only files with what these readers
+  look for were parsed (9,043).
+- **The eight releases** the decisions were written for are still reported, with the same rules (`funnel replay`, offline).
+- **Speed:** 69.5 s of CPU instead of 68.4 on the 463 such files of 1,200 packages, the same output.
+- **Gates:** 6,737 passed, 1 skipped (needs shellcheck), 1 deselected; ruff, format and mypy clean.
+
+### Open questions / next steps
+- What is still not seen is now listed in each decision. The likeliest next form is a helper of two parameters, `d(list, key)`.
+
 ## 2026-12-31: Takedown hunt: tarballs first, text written as numbers, a hidden beacon, packed code
 
 **Stage(s):** the collection tick, Stage 2, Stage 3. Branch `step4-hunt2`, cut from `step4-next` at 80414ea. Not deployed.

@@ -12,7 +12,9 @@ v3 (decision 0057): a **URL decoded from numbers** counts too, whatever its host
 `format-lite` packages (2026-12-23, unlabelled) hide `https://api-grenval.net/meta` as numbers
 XOR 0x42 and post the name of the project they run in there every half hour. No pattern names
 that host, but nothing writes a server's address as character codes except to hide it: none of
-16,861 packages it was measured on does.
+16,861 packages it was measured on does. So does a **host** decoded from numbers and given to a
+request on its own (`https.request({ hostname: ... })`, `FoldedString.host`). In a URL the host is
+what follows the last `@`: `https://whatsapp.com@api-grenval.net/` goes to `api-grenval.net`.
 """
 
 from __future__ import annotations
@@ -62,11 +64,14 @@ NON_EXECUTING_NOTE: Final = (
     " package reads: LOW, as Stage 2 lowers the same string written plainly there."
 )
 # v3: a web address with a host. Its host must be decoded from numbers (`FoldedString.coded`).
+# What comes before an `@` is a user name, not the host, and is never given back (`*+`).
 DECODED_URL: Final = re.compile(
-    r"(?<![A-Za-z0-9+.-])(?:https?|wss?)://(?P<host>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)[^\s\"'`<>]*",
+    r"(?<![A-Za-z0-9+.-])(?:https?|wss?)://(?:[^\s\"'`<>/?#\\@]*+@)*+"
+    r"(?P<host>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)[^\s\"'`<>]*",
     re.IGNORECASE,
 )
 DECODED_URL_ID: Final = "decoded-url"
+DECODED_HOST_ID: Final = "decoded-host"  # a host alone, given as a request's option
 # Not a server: the machine itself, documentation's domains, and WhatsApp's own links. A fork that
 # hides the channel it follows is the channel rules' question (`static.channel-follow`), and the
 # owner's (decision 0031).
@@ -115,6 +120,8 @@ def indicators(folded: FoldedString) -> Iterator[tuple[str, str]]:
             decoded = cut_spans(folded.coded, *match.span("host"))
             if decoded and not NO_SERVER.search(match.group("host")):
                 yield DECODED_URL_ID, match.group(0)
+        if folded.host and not NO_SERVER.search(value):
+            yield DECODED_HOST_ID, value
 
 
 def found(
@@ -137,7 +144,7 @@ def _paths(*profiles: Profile | None) -> frozenset[str]:
 class FoldedIndicator(BaseRule):
     """Code builds, from pieces, a string that Stage 2 would flag if it were written plainly:
     an exfiltration endpoint or webhook, a URL to a public IP address, a credential store's
-    path, or `child_process`; or (v3) any URL it decodes from numbers. Writing such a string in
+    path, or `child_process`; or (v3) any server it decodes from numbers. Writing such a string in
     pieces (concatenation, escapes, `join`, a reversed split, character codes, base64 or hex)
     only keeps it from being found by searching the file; nothing else needs it. New packages
     count; on an update, only an indicator the previous version's code didn't build. MEDIUM,

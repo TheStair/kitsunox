@@ -55,6 +55,9 @@ MAX_LIST: Final = 4096  # items of an array or a split being folded
 # folder folds nothing more and says so (`Folder.exhausted`): Stage 3 reports such a file as
 # not read whole (`code.unanalysed`), never as clean.
 MAX_FOLD_WORK: Final = 16 * 1024 * 1024
+# What reading one node of a decoder's body once counts as, in those characters: a body is read
+# for every item of its list, about half a microsecond a node.
+NODE_WORK: Final = 8
 
 # Functions: each has its own parameters and body (Stage 3's scopes).
 FUNCTION_NODES: Final = frozenset(
@@ -102,7 +105,11 @@ TEXT_ENCODINGS: Final = {
     "utf-8": "utf-8",
     "latin1": "latin-1",
     "binary": "latin-1",
+    "ascii": "latin-1",  # the same for text, which is all a fold is read for
 }
+# What makes characters of numbers: `String.fromCharCode` cuts each to 16 bits, `fromCodePoint`
+# takes a whole code point.
+CHARACTER_CALLS: Final = frozenset({"String.fromCharCode", "String.fromCodePoint"})
 
 
 def decode_escape(raw: str) -> str:
@@ -413,7 +420,7 @@ class Folder:
             out = self.fold(value, depth + 1) if value is not None else None
         elif kind == "call_expression":
             out = self._call(node, depth) or self._decoded(node, depth)
-        elif kind == "augmented_assignment_expression":
+        elif kind in _ADDITIONS:
             out = self._loop(node, depth)
         else:
             return None
@@ -524,11 +531,11 @@ class Folder:
             ):
                 return None
             return _joined(items, separator)
-        if name == "fromCharCode" and _text(target) == "String" and args:
-            codes = [_integer(a) for a in args]
+        if (maker := _maker(name, target)) and args:
+            codes = [_signed(a) for a in args]
             if any(c is None for c in codes) or len(codes) > MAX_FOLD_CHARS:
                 return None
-            return _characters([c or 0 for c in codes])
+            return _characters([c or 0 for c in codes], maker)
         if name == "toString" and len(args) <= 1:
             return self._buffer_text(target, args[0] if args else None, depth)
         return None
@@ -657,6 +664,8 @@ class Folder:
             listed = self._numbers(target, depth, steps + 1)
             if listed is None:
                 return None
+            if not self.spend(NODE_WORK * args[0].descendant_count * len(listed)):  # as `_each`
+                return None
             mapped = [_mapped(args[0], item) for item in listed]
             return None if any(m is None for m in mapped) else [m for m in mapped if m is not None]
         if name == "split":
@@ -671,10 +680,11 @@ class Folder:
 
     def _decoded(self, node: ts.Node, depth: int, given: Given | None = None) -> Fold | None:
         """What a call decodes from a list of numbers built from constants (`_codes`):
-        `[..].map(c => String.fromCharCode(c ^ 90)).join("")`, `String.fromCharCode(...[..])`
-        and its `.apply(null, [..])`, `Buffer.from([..]).toString()`, `new
-        TextDecoder().decode(new Uint8Array([..]))`, and a call of the file's own function of
-        one parameter that only does one of these, or a loop (`_loop`), to it."""
+        `[..].map(c => String.fromCharCode(c ^ 90)).join("")`, the same with `.reduce((s, c) =>
+        s + ..., "")`, `String.fromCharCode(...[..])` and its `.apply(null, [..])`,
+        `Buffer.from([..]).toString()`, `new TextDecoder().decode(new Uint8Array([..]))`, and a
+        call of the file's own function of one parameter that only does one of these, or a loop
+        (`_loop`), to it."""
         given = given or {}
         function = unparenthesized(node.child_by_field_name("function"))
         args = _arguments(node)
@@ -689,16 +699,20 @@ class Folder:
         if target is None:
             return None
         if name == "join" and len(args) == 1 and self.value(args[0], depth + 1) == "":
-            items = self._codes(target, depth, given)
-            if items is None or not all(isinstance(i, str) for i in items):
+            return _text_of(self._codes(target, depth, given))
+        if name == "reduce" and len(args) == 2 and self.value(args[1], depth + 1) == "":
+            read = _parameters(args[0])
+            added = _appended(read[1], read[0][0]) if read and len(read[0]) > 1 else None
+            items = self._codes(target, depth, given) if added is not None else None
+            if read is None or added is None or items is None:
                 return None
-            return _from_numbers("".join(str(i) for i in items))
-        if name == "fromCharCode" and _text(target) == "String" and len(args) == 1:
+            return _text_of(self._each(added, read[0][1], items))
+        if (maker := _maker(name, target)) and len(args) == 1:
             if args[0].type != "spread_element" or not args[0].named_children:
                 return None
-            return _characters(self._codes(args[0].named_children[0], depth, given))
-        if name == "apply" and _text(target) == "String.fromCharCode" and len(args) == 2:
-            return _characters(self._codes(args[1], depth, given))
+            return _characters(self._codes(args[0].named_children[0], depth, given), maker)
+        if name == "apply" and _text(target) in CHARACTER_CALLS and len(args) == 2:
+            return _characters(self._codes(args[1], depth, given), _text(target))
         if name == "toString" and len(args) <= 1:
             encoding = "utf8" if not args else self.value(args[0], depth + 1)
             if target.type != "call_expression" or len(_arguments(target)) != 1:
@@ -716,7 +730,7 @@ class Folder:
         self, node: ts.Node, encoding: str | None, depth: int, given: Given
     ) -> Fold | None:
         codec = TEXT_ENCODINGS.get(encoding or "")
-        codes = self._codes(node, depth, given)
+        codes = self._codes(node, depth, given) if codec is not None else None
         if codec is None or codes is None or not all(isinstance(c, int) for c in codes):
             return None
         raw = bytes(int(c) & 0xFF for c in codes)
@@ -726,9 +740,10 @@ class Folder:
         self, node: ts.Node | None, depth: int, given: Given, steps: int = 0
     ) -> list[int | str] | None:
         """The items of a list of numbers built from constants: an array literal of integers
-        (or a `const` naming one, or a name in `given`), `new Uint8Array` of one,
-        `.reverse()`, and `.map(f)` where `f` is constant arithmetic of its parameter, or
-        `String.fromCharCode` of that (then the items are characters)."""
+        (or a `const` naming one, or a name in `given`), `new Uint8Array`, `Uint8Array.from`,
+        `Buffer.from` or `Array.from` of one, `.reverse()`, and `.map(f)` (or `Array.from(list,
+        f)`) where `f` is constant arithmetic of its first parameter, or `String.fromCharCode` of
+        that (then the items are characters)."""
         node = unparenthesized(node)
         if node is None or depth > MAX_FOLD_DEPTH or steps > MAX_CHAIN:
             return None
@@ -742,7 +757,7 @@ class Folder:
                 return None
             key = (node.start_byte, node.end_byte)
             if key not in self._arrays:
-                numbers = [_integer(c) for c in node.named_children if c.type != "comment"]
+                numbers = [_signed(c) for c in node.named_children if c.type != "comment"]
                 whole = all(n is not None for n in numbers) and self.spend(len(numbers))
                 self._arrays[key] = [n or 0 for n in numbers] if whole else None
             read = self._arrays[key]
@@ -751,7 +766,7 @@ class Folder:
             args = _arguments(node)
             if _text(node.child_by_field_name("constructor")) != "Uint8Array" or len(args) != 1:
                 return None
-            return self._codes(args[0], depth, given, steps + 1)
+            return _bytes(self._codes(args[0], depth, given, steps + 1))
         if node.type != "call_expression":
             return None
         function = unparenthesized(node.child_by_field_name("function"))
@@ -759,41 +774,58 @@ class Folder:
             return None
         name = _text(function.child_by_field_name("property"))
         args = _arguments(node)
-        if (name, len(args)) not in (("reverse", 0), ("map", 1)):
+        if (name, len(args)) in (("reverse", 0), ("map", 1)):
+            listed, mappers = function.child_by_field_name("object"), args
+        elif name == "from" and len(args) in (1, 2) and _text(function) in _LIST_COPIES:
+            listed, mappers = args[0], args[1:]
+        else:
             return None
-        items = self._codes(function.child_by_field_name("object"), depth, given, steps + 1)
-        if items is None:
+        mapper = _parameters(mappers[0]) if mappers else None
+        if mappers and mapper is None:
             return None
-        if name == "reverse":
-            return items[::-1]
-        mapper = _one_parameter(args[0])
-        return None if mapper is None else self._each(mapper[1], mapper[0], items)
+        items = self._codes(listed, depth, given, steps + 1)
+        if items is None or name == "reverse":
+            return None if items is None else items[::-1]
+        if mapper is not None:
+            items = self._each(mapper[1], mapper[0][0], items)
+        # `Uint8Array.from`, `Buffer.from`: bytes, once mapped
+        return _bytes(items) if name == "from" and _text(function) != "Array.from" else items
 
     def _each(self, body: ts.Node, name: str, items: list[int | str]) -> list[int | str] | None:
         """`body` for each of `items`, held by `name` (a parameter, or `list[i]` as it is
         written): constant arithmetic of it, or `String.fromCharCode` of that. Read once for
-        each distinct item."""
+        each distinct item, and each reading is paid by the size of `body` (review of decision
+        0057: 4,096 items through a body of 12,000 nodes took 24 s)."""
         plain = unparenthesized(body)
         if plain is None or not self.spend(len(items)):
             return None
-        characters = plain.type == "call_expression" and (
-            _text(plain.child_by_field_name("function")) == "String.fromCharCode"
-        )
-        if characters:
+        maker = ""
+        if plain.type == "call_expression":
+            called = _text(plain.child_by_field_name("function"))
+            maker = called if called in CHARACTER_CALLS else ""
+        if maker:
             args = _arguments(plain)
             if len(args) != 1:
                 return None
             plain = args[0]
-        names = self._constants(plain, name)
-        read: dict[int | str, int | str | None] = {}
+        # Its nodes, and its text for what a comment or a long literal adds to copy.
+        cost = NODE_WORK * plain.descendant_count + (plain.end_byte - plain.start_byte) // 256
+        names: dict[str, int | str] | None = None
+        read: dict[int | str, int | str] = {}
         for item in items:
-            if item not in read:
-                value = _value_of(plain, {**names, name: item})
-                if characters:
-                    value = chr(value & 0xFFFF) if isinstance(value, int) else None
-                read[item] = value
-        out = [read[item] for item in items]
-        return None if any(o is None for o in out) else [o for o in out if o is not None]
+            if item in read:
+                continue
+            if not self.spend(cost):
+                return None
+            if names is None:
+                names = self._constants(plain, name)
+            value = _value_of(plain, {**names, name: item})
+            if maker:
+                value = _character(value, maker)
+            if value is None:
+                return None
+            read[item] = value
+        return [read[item] for item in items]
 
     def _constants(self, body: ts.Node, name: str) -> dict[str, int | str]:
         """The integers the `const` names in `body` stand for (a key: `c ^ KEY`)."""
@@ -803,7 +835,7 @@ class Folder:
             node = stack.pop()
             visited += 1
             if node.type == "identifier" and _text(node) != name:
-                number = _integer(self.binding(node))
+                number = _signed(self.binding(node))
                 if number is not None:
                     out[_text(node)] = number
             elif _text(node) != name:
@@ -811,11 +843,12 @@ class Folder:
         return out
 
     def _loop(self, node: ts.Node, depth: int, given: Given | None = None) -> Fold | None:
-        """What the loop around `text += String.fromCharCode(<arithmetic of an item>)` adds to
-        `text`, when that is all the loop does: `for (let i = 0; i < codes.length; i++)` with
-        `codes[i]`, `for (const c of codes)`, `codes.forEach(c => ...)`."""
-        right = node.child_by_field_name("right")
-        if right is None or _text(node.child_by_field_name("operator")) != "+=":
+        """What the loop around `text += String.fromCharCode(<arithmetic of an item>)` (or `text =
+        text + ...`) adds to `text`, when that is all the loop does: `for (let i = 0; i <
+        codes.length; i++)` with `codes[i]`, `for (const c of codes)`, `codes.forEach(c =>
+        ...)`."""
+        right = _addition(node)
+        if right is None:
             return None
         inner, outer = node, node.parent
         while outer is not None and (
@@ -835,7 +868,7 @@ class Folder:
             if left is not None and _text(outer.child_by_field_name("operator")) == "of":
                 name, codes = _text(left), outer.child_by_field_name("right")
         elif outer.type in FUNCTION_NODES:
-            mapper, call = _one_parameter(outer, any_body=True), outer.parent
+            mapper, call = _parameters(outer, any_body=True), outer.parent
             call = call.parent if call is not None and call.type == "arguments" else None
             function = call.child_by_field_name("function") if call is not None else None
             if (
@@ -844,26 +877,28 @@ class Folder:
                 and function.type == "member_expression"
                 and _text(function.child_by_field_name("property")) == "forEach"
             ):
-                name, codes = mapper[0], function.child_by_field_name("object")
+                name, codes = mapper[0][0], function.child_by_field_name("object")
         if codes is None or not name:
             return None
         items = self._codes(codes, depth, given or {})
-        read = self._each(right, name, items) if items is not None else None
-        if read is None or not all(isinstance(r, str) for r in read):
-            return None
-        return _from_numbers("".join(str(r) for r in read))
+        return _text_of(self._each(right, name, items)) if items is not None else None
 
     def _helper(self, name: ts.Node, argument: ts.Node, depth: int, given: Given) -> Fold | None:
         """A call `d([..])` of the file's own `d`, a function of one parameter whose body
         returns what `_decoded` reads, or `text` after a loop that builds it (`_loop`)."""
         if argument.type not in _LISTS:  # most calls: nothing to look up
             return None
-        codes = self._codes(argument, depth, given)
-        function = self._function(name) if codes is not None else None
-        read = _one_parameter(function, any_body=True) if function is not None else None
-        if codes is None or read is None:
+        function = self._function(name)
+        read = _parameters(function, any_body=True) if function is not None else None
+        if function is None or read is None or len(read[0]) != 1:
             return None
-        parameter, body = read
+        # The function's text may be copied at every call of it.
+        if not self.spend((function.end_byte - function.start_byte) // 256):
+            return None
+        codes = self._codes(argument, depth, given)
+        if codes is None:
+            return None
+        (parameter,), body = read
         held: Given = {parameter: codes}
         if body.type != "statement_block":
             plain = unparenthesized(body)
@@ -950,8 +985,10 @@ class Folder:
                 break
             if kind == "catch_clause" and name in _names(parent.child_by_field_name("parameter")):
                 break
-            if kind in ("for_in_statement", "for_statement") and name in _names(
-                parent.child_by_field_name("left" if kind == "for_in_statement" else "initializer")
+            if kind == "for_in_statement" and name in _names(parent.child_by_field_name("left")):
+                break
+            if kind == "for_statement" and name in _declared_by(
+                parent.child_by_field_name("initializer")
             ):
                 break
             if kind in _CONTAINERS:
@@ -1123,11 +1160,39 @@ def _from_numbers(value: str) -> Fold:
     return Fold(value, coded=((0, len(value)),) if value else ())
 
 
-def _characters(codes: Sequence[int | str] | None) -> Fold | None:
-    """`String.fromCharCode(...codes)`."""
+def _maker(name: str, target: ts.Node | None) -> str:
+    """The one of `CHARACTER_CALLS` that calling `name` of `target` is, or ""."""
+    called = f"String.{name}"
+    return called if called in CHARACTER_CALLS and _text(target) == "String" else ""
+
+
+def _character(code: int | str | None, maker: str) -> str | None:
+    """`maker(code)`, of `CHARACTER_CALLS`. `fromCodePoint` raises for what is no code point."""
+    if not isinstance(code, int):
+        return None
+    if maker == "String.fromCodePoint":
+        return chr(code) if 0 <= code <= 0x10FFFF else None
+    return chr(code & 0xFFFF)
+
+
+def _characters(codes: Sequence[int | str] | None, maker: str) -> Fold | None:
+    """`maker(...codes)`, of `CHARACTER_CALLS`."""
+    return None if codes is None else _text_of([_character(code, maker) for code in codes])
+
+
+def _text_of(characters: Sequence[int | str | None] | None) -> Fold | None:
+    """Characters made from numbers, joined; None unless every one is."""
+    if characters is None:
+        return None
+    text = [c for c in characters if isinstance(c, str)]
+    return _from_numbers("".join(text)) if len(text) == len(characters) else None
+
+
+def _bytes(codes: list[int | str] | None) -> list[int | str] | None:
+    """What a `Uint8Array` or a `Buffer` holds of `codes`: each cut to 8 bits."""
     if codes is None or not all(isinstance(c, int) for c in codes):
         return None
-    return _from_numbers("".join(chr(int(c) & 0xFFFF) for c in codes))
+    return [int(c) & 0xFF for c in codes]
 
 
 def _arguments(call: ts.Node) -> list[ts.Node]:
@@ -1163,6 +1228,17 @@ def _integer(node: ts.Node | None) -> int | None:
         return int(float(value))
     except OverflowError:
         return 0  # Infinity
+
+
+def _signed(node: ts.Node | None) -> int | None:
+    """`_integer`, also with a minus before it."""
+    node = unparenthesized(node)
+    if node is None or node.type != "unary_expression":
+        return _integer(node)
+    if _text(node.child_by_field_name("operator")) != "-":
+        return None
+    value = _integer(node.child_by_field_name("argument"))
+    return None if value is None else -value
 
 
 MAX_NUMBERS: Final = 64  # items of a list `Folder._numbers` reads
@@ -1330,28 +1406,37 @@ def _mapped(function: ts.Node, item: int | str) -> int | str | None:
     return _value_of(body, {_text(parameter): item})
 
 
-# What `_codes` reads a list from.
+# What `_codes` reads a list from, and the calls that copy one.
 _LISTS: Final = frozenset({"array", "identifier", "call_expression", "new_expression"})
+_LIST_COPIES: Final = frozenset({"Uint8Array.from", "Buffer.from", "Array.from"})
+# What adds to a text: `text += ...`, `text = text + ...` (`_addition`).
+_ADDITIONS: Final = frozenset({"augmented_assignment_expression", "assignment_expression"})
 MAX_MAPPER_NODES: Final = 32  # nodes of a decoder's body searched for a key's name
 MAX_HELPER_STATEMENTS: Final = 4  # `let s = ""; for (...) s += ...; return s`
 
 
-def _one_parameter(function: ts.Node, *, any_body: bool = False) -> tuple[str, ts.Node] | None:
-    """The parameter and body of a function of one plain parameter. Of a body that is a block,
-    the expression it returns when that is all it does; with `any_body`, the block."""
+def _parameters(
+    function: ts.Node, *, any_body: bool = False
+) -> tuple[tuple[str, ...], ts.Node] | None:
+    """The parameters, all plain names and at least one, and the body of a function. Of a body
+    that is a block, the expression it returns when that is all it does; with `any_body`, the
+    block."""
     if function.type not in FUNCTION_NODES:
         return None
-    parameter = function.child_by_field_name("parameter")
-    if parameter is None:
-        parameters = function.child_by_field_name("parameters")
-        named = [c for c in parameters.named_children if c.type != "comment"] if parameters else []
-        if len(named) != 1:
+    alone = function.child_by_field_name("parameter")
+    listed = function.child_by_field_name("parameters")
+    given = [alone] if alone is not None else listed.named_children if listed is not None else []
+    names = []
+    for parameter in given:
+        if parameter.type == "comment":
+            continue
+        if parameter.type == "required_parameter":  # TypeScript: `(codes: number[])`
+            parameter = parameter.child_by_field_name("pattern") or parameter
+        if parameter.type != "identifier":
             return None
-        parameter = named[0]
-    if parameter.type == "required_parameter":  # TypeScript: `(codes: number[])`
-        parameter = parameter.child_by_field_name("pattern") or parameter
+        names.append(_text(parameter))
     body = function.child_by_field_name("body")
-    if parameter.type != "identifier" or body is None:
+    if not names or body is None:
         return None
     if body.type == "statement_block" and not any_body:
         only = _only_child(body)
@@ -1359,7 +1444,7 @@ def _one_parameter(function: ts.Node, *, any_body: bool = False) -> tuple[str, t
         if len(returned) != 1:
             return None
         body = returned[0]
-    return _text(parameter), body
+    return tuple(names), body
 
 
 def _only_child(block: ts.Node) -> ts.Node | None:
@@ -1380,7 +1465,7 @@ def _counted(loop: ts.Node, body: ts.Node) -> str | None:
     counter = _text(declared[0].child_by_field_name("name"))
     condition = _text(loop.child_by_field_name("condition")).replace(" ", "")
     step = _text(loop.child_by_field_name("increment")).replace(" ", "")
-    if not condition.startswith(counter + "<") or condition.startswith(counter + "<="):
+    if not condition.startswith(counter + "<"):  # also `i <= codes.length - 1`
         return None
     if step not in (f"{counter}++", f"++{counter}", f"{counter}+=1"):
         return None
@@ -1406,14 +1491,41 @@ def _subscripted(body: ts.Node, text: str) -> ts.Node | None:
     return None
 
 
+def _appended(node: ts.Node | None, name: str) -> ts.Node | None:
+    """What `name + ...` adds to `name`."""
+    node = unparenthesized(node)
+    if node is None or node.type != "binary_expression":
+        return None
+    if _text(node.child_by_field_name("operator")) != "+":
+        return None
+    return node.child_by_field_name("right") if _is_name(node, name) else None
+
+
+def _addition(node: ts.Node) -> ts.Node | None:
+    """What `text += ...` or `text = text + ...` adds to `text`."""
+    right = node.child_by_field_name("right")
+    if node.type == "augmented_assignment_expression":
+        return right if _text(node.child_by_field_name("operator")) == "+=" else None
+    left = node.child_by_field_name("left")
+    if left is None or left.type != "identifier":
+        return None
+    return _appended(right, _text(left))
+
+
+def _is_name(node: ts.Node, name: str) -> bool:
+    """Whether the left side of `node` is the name `name`."""
+    left = node.child_by_field_name("left")
+    return left is not None and left.type == "identifier" and _text(left) == name
+
+
 def _added(statement: ts.Node, name: str) -> ts.Node | None:
-    """The `name += ...` that is all a loop statement does."""
+    """The `name += ...` (`_addition`) that is all a loop statement does."""
     node: ts.Node | None = statement
     for _ in range(MAX_CHAIN):
         if node is None:
             return None
-        if node.type == "augmented_assignment_expression":
-            return node if _text(node.child_by_field_name("left")) == name else None
+        if node.type in _ADDITIONS:
+            return node if _is_name(node, name) else None
         if node.type in ("for_statement", "for_in_statement"):
             node = node.child_by_field_name("body")
         elif node.type in ("expression_statement", "statement_block"):
@@ -1453,6 +1565,22 @@ def _split(whole: Fold, separator: str) -> list[Fold] | None:
         if len(pieces) > MAX_LIST:
             return None
         start = end + len(separator)
+
+
+def _declared_by(initializer: ts.Node | None) -> set[str]:
+    """The names a `for` statement's initializer declares: not those its values use, as in `for
+    (let i = 0, n = codes.length; ...)`."""
+    if initializer is None or initializer.type not in (
+        "lexical_declaration",
+        "variable_declaration",
+    ):
+        return _names(initializer)
+    return {
+        name
+        for declarator in initializer.named_children
+        if declarator.type == "variable_declarator"
+        for name in _names(declarator.child_by_field_name("name"))
+    }
 
 
 def _names(node: ts.Node | None, skip: tuple[str, ...] = ()) -> set[str]:

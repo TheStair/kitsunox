@@ -251,10 +251,12 @@ _text = node_text
 #    computes an operand of nested arithmetic once (it was exponential in the nesting).
 # 37 (decision 0057): `lang.fold` reads text decoded from a list of numbers, with or without a
 #    constant key (`.map(c => String.fromCharCode(c ^ 90)).join("")`, a spread or `.apply`,
-#    `Buffer.from([..])`, `TextDecoder`, a loop that adds to a string, the file's own helper of
-#    one parameter), and a folded string says which of it was (`FoldedString.coded`). `exfils`
-#    follows the machine's identity through `new URL(...)`, and `beacons` (`lang.beacon`,
-#    decision 0058) is new: a file that restarts itself out of sight and sends it.
+#    `Buffer.from([..])`, `TextDecoder`, a loop that adds to a string, `.reduce`, the file's own
+#    helper of one parameter, given the list or a `const` holding it), and a folded string says
+#    which of it was (`FoldedString.coded`) and whether it is a request's host (`host`). `exfils`
+#    follows the machine's identity through `new URL(...)` and `url.searchParams.set(...)`, and
+#    `beacons` (`lang.beacon`, decision 0058) is new: a file that restarts itself out of sight and
+#    sends it.
 EXTRACTOR_VERSION: Final = 37
 
 
@@ -375,6 +377,8 @@ class FoldedString(Record):
     offset: int = 0
     # Extractor v37 (decision 0057): the spans decoded from a list of numbers (`Fold.coded`).
     coded: tuple[tuple[int, int], ...] = ()
+    # It is a host name with such a span, given as a `host` or `hostname` (`_is_host`).
+    host: bool = False
 
 
 class DecodedPayload(Record):
@@ -658,6 +662,7 @@ _CONSTRUCTOR_KEYS: Final = '"\\"constructor\\"" "\'constructor\'" "`constructor`
 # and templates with escapes, templates with substitutions, `+` with a literal operand, and
 # the decoders `lang.fold` reads; and `a + b` of two names (`@fold_pair`), tried only when
 # one of them is a `const` declared with a string, a template or a `+` (`@const_name`).
+_NUMBER: Final = "[(number) (unary_expression argument: (number))]"
 _QUERY: Final = f"""
 ((call_expression
   function: (identifier) @callee
@@ -690,25 +695,39 @@ _QUERY: Final = f"""
 (binary_expression) @plus
 ((call_expression function: (member_expression property: (property_identifier) @fold_method))
   @fold
- (#any-of? @fold_method "join" "fromCharCode" "toString"))
+ (#any-of? @fold_method "join" "fromCharCode" "fromCodePoint" "toString" "reduce"))
 ((call_expression function: (identifier) @fold_function) @fold (#eq? @fold_function "atob"))
 ((call_expression
   function: (member_expression
     object: (member_expression property: (property_identifier) @fold_applied)))
   @fold
- (#eq? @fold_applied "fromCharCode"))
+ (#any-of? @fold_applied "fromCharCode" "fromCodePoint"))
 ((call_expression
   function: (member_expression
     object: (new_expression constructor: (identifier) @fold_decoder)))
   @fold
  (#eq? @fold_decoder "TextDecoder"))
 (call_expression
-  function: (identifier) arguments: (arguments . (array . (number)) .)) @fold
+  function: (identifier)
+  arguments: (arguments . [(array . {_NUMBER}) (_ arguments: (arguments . (array . {_NUMBER})))] .))
+  @fold
 ((augmented_assignment_expression
   right: (call_expression
     function: (member_expression property: (property_identifier) @fold_added)))
   @fold
- (#eq? @fold_added "fromCharCode"))
+ (#any-of? @fold_added "fromCharCode" "fromCodePoint"))
+((assignment_expression
+  right: (binary_expression
+    left: (identifier)
+    right: (call_expression
+      function: (member_expression property: (property_identifier) @fold_added))))
+  @fold
+ (#any-of? @fold_added "fromCharCode" "fromCodePoint"))
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @list_name
+    value: [(array . {_NUMBER}) (_ arguments: (arguments . (array . {_NUMBER})))]))
 (binary_expression left: (identifier) right: (identifier)) @fold_pair
 (lexical_declaration
   kind: "const"
@@ -735,6 +754,23 @@ _LOCAL_QUERY: Final = """
  (#eq? @ctor "URL"))
 """
 
+# Asked only of a file that needs it (`_folded_strings`): the calls of a name with one name, which
+# may be a list of numbers (`@list_name`) given to the file's own decoder; and the names given as
+# a request's host.
+_GIVEN_QUERY: Final = """
+(call_expression function: (identifier) arguments: (arguments . (identifier) @given .)) @call
+"""
+# The captures of `_QUERY` that `_folded_strings` reads.
+_FOLD_CAPTURES: Final = frozenset({"fold", "fold_pair", "const_name", "list_name", "plus"})
+_HOST_KEYS: Final = frozenset({"host", "hostname"})
+_HOST_QUERY: Final = """
+(pair key: [(property_identifier) (string)] @key value: (identifier) @name)
+(assignment_expression
+  left: (member_expression property: (property_identifier) @key) right: (identifier) @name)
+((shorthand_property_identifier) @key @name (#any-of? @key "host" "hostname"))
+"""
+_HOST_NAME: Final = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.?")
+
 _TS_SUFFIXES: Final = (".ts", ".mts", ".cts")
 
 
@@ -751,6 +787,11 @@ def _language(language: str) -> tuple[ts.Language, ts.Query]:
 @cache
 def _local_query(language: str) -> ts.Query:
     return ts.Query(_language(language)[0], _LOCAL_QUERY)
+
+
+@cache
+def _small_query(language: str, query: str) -> ts.Query:
+    return ts.Query(_language(language)[0], query)
 
 
 def local_paths(content: bytes, language: str) -> tuple[str, ...]:
@@ -1295,7 +1336,7 @@ def _analyse_source(content: bytes, language: str, *, nested: bool) -> FileCapab
                 )
             )
     ordered = tuple(u for capability in Capability for u in uses.get(capability, ()))
-    folded, excerpts_capped = _folded_strings(folds, content, folder)
+    folded, excerpts_capped = _folded_strings(folds, content, folder, tree.root_node, language)
     # The walks of sink and runner arguments (fix loop F2): each its own budget of nodes.
     payload_work, program_work = Work(len(content)), Work(len(content))
     target_work = Work(len(content))  # extractor v32's walks (`programs.program_uses`)
@@ -1734,7 +1775,7 @@ def _uses(
             continue
         if "plus" in match:
             folder.note_plus(match["plus"][0])
-        if "fold" in match or "fold_pair" in match or "const_name" in match or "plus" in match:
+        if not _FOLD_CAPTURES.isdisjoint(match):
             folds.append(match)
             continue
         if "passed" in match:
@@ -2367,7 +2408,11 @@ def _root_name(node: ts.Node) -> str:
 
 
 def _folded_strings(
-    folds: list[dict[str, list[ts.Node]]], content: bytes, folder: Folder
+    folds: list[dict[str, list[ts.Node]]],
+    content: bytes,
+    folder: Folder,
+    root: ts.Node,
+    language: str,
 ) -> tuple[tuple[FoldedString, ...], bool]:
     """The strings the file builds that exist only after folding (step 4 W5): outermost
     first, each fold grown through the `+` around it while that still folds. A lone string
@@ -2394,7 +2439,12 @@ def _folded_strings(
         else:
             continue
         nodes[(node.start_byte, -node.end_byte)] = node
+    for node in _given_lists(
+        {_text(m["list_name"][0]) for m in folds if "list_name" in m}, root, language
+    ):
+        nodes[(node.start_byte, -node.end_byte)] = node
     out: dict[str, FoldedString] = {}
+    hosts: frozenset[str] | None = None  # the names given as a request's host, once asked
     excerpts: list[FoldedString] = []
     seen: set[str] = set()
     total = 0
@@ -2431,7 +2481,11 @@ def _folded_strings(
         read = 0  # how much of the value the kept item holds
         cut = min(len(folded.value), MAX_FOLDED_CHARS)
         if len(out) < MAX_FOLDED_STRINGS and total + cut <= MAX_FOLDED_TOTAL:
-            out[folded.value] = _folded_string(folded, top, content)
+            kept = _folded_string(folded, top, content)
+            if folded.coded and _HOST_NAME.fullmatch(folded.value):
+                hosts = _host_names(root, language) if hosts is None else hosts
+                kept = kept.model_copy(update={"host": _is_host(top, hosts)})
+            out[folded.value] = kept
             total += cut
             read = cut
         if read < len(folded.value) and not capped:
@@ -2441,6 +2495,41 @@ def _folded_strings(
                     break
                 excerpts.append(_folded_string(folded, top, content, (start, end)))
     return (*out.values(), *excerpts), capped
+
+
+def _given_lists(lists: set[str], root: ts.Node, language: str) -> list[ts.Node]:
+    """The calls `d(A)` of a name with one of `lists` (a `const` holding numbers)."""
+    if not lists:
+        return []
+    matches = cursor(_small_query(language, _GIVEN_QUERY)).matches(root)
+    return [m["call"][0] for _, m in matches if _text(m["given"][0]) in lists]
+
+
+def _host_names(root: ts.Node, language: str) -> frozenset[str]:
+    """The names the file gives as a `host` or `hostname`: `{ hostname: h }`, `o.host = h`, `{
+    hostname }`."""
+    matches = cursor(_small_query(language, _HOST_QUERY)).matches(root)
+    return frozenset(
+        _text(m["name"][0]) for _, m in matches if _text(m["key"][0]).strip("\"'") in _HOST_KEYS
+    )
+
+
+def _is_host(node: ts.Node, names: frozenset[str]) -> bool:
+    """Whether the value of `node` is given as a `host` or `hostname`, itself or by a name of
+    `names`."""
+    parent = node.parent
+    while parent is not None and parent.type == "parenthesized_expression":
+        node, parent = parent, parent.parent
+    if parent is None:
+        return False
+    if parent.type == "pair":
+        return _text(parent.child_by_field_name("key")).strip("\"'") in _HOST_KEYS
+    held = parent.child_by_field_name("left" if parent.type == "assignment_expression" else "name")
+    if held is None:
+        return False
+    if held.type == "member_expression":
+        return _text(held.child_by_field_name("property")) in _HOST_KEYS
+    return held.type == "identifier" and _text(held) in names
 
 
 def _anchor_windows(value: str, read: int, *, coded: bool = False) -> list[tuple[int, int]]:

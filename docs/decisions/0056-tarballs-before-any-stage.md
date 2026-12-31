@@ -29,7 +29,9 @@ npm. Under the old rule the parts would have counted as late only on 2027-01-01 
    100 GiB). A full disk ends it with what it fetched recorded.
 6. **The requests go into the run's `static-snapshot.json`,** which Stage 2 writes anew when it ends. Retention
    already keeps what that file names, in the builds before this one too.
-7. **A waiting run is as old as its oldest release without a tarball** when a tick decides which runs to read
+7. **A run whose changes can't be read is left out,** and the log names it (`..., RUN not read (why)`). It
+   ages by its own date, as before. Until the review one damaged file ended the pass for every run, each tick.
+8. **A waiting run is as old as its oldest release without a tarball** when a tick decides which runs to read
    early, not only as old as its own date. A tarball npm refuses doesn't count.
 
 Nothing is analysed differently: Stage 2 and the capture find the tarballs in the immutable index.
@@ -49,7 +51,7 @@ Nothing is analysed differently: Stage 2 and the capture find the tarballs in th
 - The capture of 2026-12-30 fetched 14,092 tarballs and 6,000 bases (1.8 GB) in 6 minutes. At that rate the pass
   takes 35 to 50 minutes once, for 8 to 15 GB (an estimate, not a measurement).
 - Tests: the two bands and their order, a flood of one package, stored and vanished blobs, refusals, network
-  failures, the time and disk limits, a full disk mid-pass, and ticks where the first stage starts only after
+  failures, a damaged run beside a healthy one, the time and disk limits, a full disk mid-pass, and ticks where the first stage starts only after
   every release's tarball was asked for.
 
 ## Consequences

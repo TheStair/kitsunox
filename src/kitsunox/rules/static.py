@@ -1589,11 +1589,12 @@ class Obfuscated(RegexRule):
       its helper `utf8ArrayToStr`. `pixel-shell-assets-c5ee22` (labelled by OSV) is one.
     - **A base91 string decoder in a packed line**, whatever the names are: the step only that
       decoder has, `(x & 8191) > 88 ? 13 : 14`, on a line of at least `PACKED_LINE` characters,
-      with what it decoded returned through a call (`return String.fromCharCode.apply(...)`), in
-      a file that takes `Function` or `eval`. `secure-cookie-validator` hides a wallet stealer
-      so inside `validate()`. A base91 codec written to be read has short lines
-      (`open-hrmonitor`), and a WebAssembly module kept in base91 is returned as its bytes
-      (`@hpcc-js/wasm-*`).
+      with what it decoded returned through a call that makes text of it (`return
+      String.fromCharCode.apply(...)`, or a helper's), in a file that takes `Function` or
+      `eval`. `secure-cookie-validator` hides a wallet stealer so inside `validate()`. A base91
+      codec written to be read has short lines (`open-hrmonitor`), and a library's in a bundle
+      returns the bytes: a WebAssembly module's (`@hpcc-js/wasm-*`), `Buffer.from(bytes)`. One
+      that returns text through a call can't be told from the packer's.
 
     v2 (2026-11-11, `docs/proposals/precision-round5-L.md` L1): LOW, weight 1, in Emscripten
     glue whose `_0x` names are a minifier's, not an obfuscator's: a file with Emscripten's
@@ -1669,12 +1670,19 @@ class Obfuscated(RegexRule):
     def _base91(self, text: str) -> re.Match[str] | None:
         if "8191" not in text and "0x1fff" not in text and "0x1FFF" not in text:
             return None
+        start = end = -1  # of the line read last: many steps in one line look for them once
         for match in _BASE91_STEP.finditer(text):
-            start = text.rfind("\n", 0, match.start())
-            end = text.find("\n", match.end())
-            if (len(text) if end < 0 else end) - start <= self.PACKED_LINE:
+            if match.end() > end:
+                start = text.rfind("\n", 0, match.start())
+                end = text.find("\n", match.end())
+                end = len(text) if end < 0 else end
+            if end - start <= self.PACKED_LINE:
                 continue
-            if _RETURNS_CALL.search(text, match.end(), match.end() + self.AFTER_STEP):
+            limit = match.end() + self.AFTER_STEP
+            # The first `return` after the step is the decoder's own; a later one is another
+            # function's.
+            returned = _RETURN.search(text, match.end(), limit)
+            if returned and _RETURNS_TEXT.match(text, returned.end()):
                 return match if _CODE_BUILDER.search(text) else None
         return None
 
@@ -1687,10 +1695,17 @@ class Obfuscated(RegexRule):
 
 # v3: JS-Confuser's names, the base91 decoder's step, and what runs text as code.
 _CONFUSER_NAME: Final = re.compile(r"\b__p_\w{4}_(?:array|globalVar|dlrArray)\b")
+# Possessive (`*+`): two `\s*` around an optional `)` were quadratic on a run of blanks.
 _BASE91_STEP: Final = re.compile(
-    r"&\s*(?:8191|0x1[fF]{3})\s*\)?\s*>\s*(?:88|0x58)\s*\?\s*(?:13|0x[dD])\s*:\s*(?:14|0x[eE])"
+    r"&\s*+(?:8191|0x1[fF]{3})\s*+(?:\)\s*+)?+>\s*+(?:88|0x58)\s*+\?\s*+(?:13|0x[dD])\s*+:\s*+"
+    r"(?:14|0x[eE])"
 )
-_RETURNS_CALL: Final = re.compile(r"\breturn\s*\(?[\w$][\w$.]*\s*\(")
+_RETURN: Final = re.compile(r"\breturn\b")
+# A call, but for one that only makes bytes of the array: `Buffer.from(r)`, also as a bundle
+# names it (`n.from(r)`), with nothing called on the result (`.toString()`).
+_RETURNS_TEXT: Final = re.compile(
+    r"\s*+\(?+(?![\w$.]*\.from\s*+\([^()]*+\)(?!\s*+\.))[\w$][\w$.]*+\s*+\("
+)
 _CODE_BUILDER: Final = re.compile(r"(?<![\w$.\"'`])(?:Function|eval)\s*[(;,)\]}]")
 # v2: Emscripten's runtime glue, and javascript-obfuscator's string array (the part of its
 # output that hides strings; renaming alone hides nothing a reader needs).
@@ -2077,8 +2092,8 @@ class ChannelFollow:
     # Off: whether such a fork is reported is the owner's open question about decision 0031.
     READ_KEYED_IDS: ClassVar[bool] = False
     _KEYED: ClassVar[re.Pattern[str]] = re.compile(
-        r"\s*\.\s*map\s*\(\s*\(?\s*(\w+)\s*\)?\s*=>\s*String\s*\.\s*fromCharCode\s*\(\s*\1\s*"
-        r"\^\s*(0x[0-9a-fA-F]{1,2}|\d{1,3})\s*\)"
+        r"\s*+\.\s*+map\s*+\(\s*+(?:\(\s*+)?+(\w++)\s*+(?:\)\s*+)?+=>\s*+String\s*+\.\s*+"
+        r"fromCharCode\s*+\(\s*+\1\s*+\^\s*+(0x[0-9a-fA-F]{1,2}|\d{1,3})\s*+\)"
     )
     API_WINDOW: ClassVar[int] = 220
     OPT_IN_WINDOW: ClassVar[int] = 600

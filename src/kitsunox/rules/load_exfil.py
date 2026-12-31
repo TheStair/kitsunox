@@ -226,10 +226,14 @@ class LoadExfil(BaseRule):
     is not sent (`url.searchParams.get(...)` is no request), unless the file itself puts a
     client there (`{ searchParams: require("https") }`, `const URLSearchParams = axios`:
     extractor v31).
+
+    v7 (2026-12-31, decision 0058, extractor v37): the machine's identity (host name, user info,
+    network interfaces) is followed through a URL object, `https.get(new URL(base + "?h=" +
+    os.hostname()))` or a parameter set on one (`url.searchParams.set("h", os.hostname())`).
     """
 
     id = "code.load-exfil"
-    version = 6
+    version = 7
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Sends secrets to the network at load"

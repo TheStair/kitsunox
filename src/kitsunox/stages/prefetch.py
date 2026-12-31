@@ -23,7 +23,9 @@ have: the pass changes when a tarball is fetched, never what is analysed.
 
 It starts no download once `halt` says so (the tick's time), nor with less than `PREFETCH_FLOOR`
 free (the large band: `CAPTURE_LARGE_FLOOR`); what is left is fetched by its own stages.
-A `DiskSpaceError` ends the pass, with what it has fetched recorded.
+A `DiskSpaceError` ends the pass, with what it has fetched recorded. A run whose `changes` can't be
+read (damaged, truncated) is left out and named: Stage 1 fails on it by itself, and the tarballs of
+the others can't wait for it.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from __future__ import annotations
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
+from compression.zstd import ZstdError
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -64,6 +67,7 @@ from kitsunox.util.http import FetchMode, HttpFetcher, Snapshot
 PREFETCH_FLOOR: Final = 60 * GIB
 # Targets handed to the workers at a time; the run's snapshot is saved after each.
 PREFETCH_BATCH: Final = 2_000
+WHY_CHARS: Final = 120  # of the error that left a run out, in the log
 
 
 @dataclass(slots=True)
@@ -87,7 +91,8 @@ class RunPlan:
 
 @dataclass(slots=True)
 class Prefetched:
-    """What the pass did; `oldest`: each run's oldest release still without a tarball."""
+    """What the pass did; `oldest`: each run's oldest release still without a tarball; `unread`:
+    the runs left out because their changes can't be read, and why."""
 
     runs: int = 0
     stored: int = 0
@@ -98,6 +103,7 @@ class Prefetched:
     skipped: int = 0
     why: str | None = None
     oldest: dict[str, datetime | None] = field(default_factory=dict)
+    unread: dict[str, str] = field(default_factory=dict)
 
     def describe(self) -> str:
         text = (
@@ -108,6 +114,8 @@ class Prefetched:
             text += f", {self.failed} not fetched ({self.transient} on the network)"
         if self.skipped:
             text += f", {self.skipped} left to the stages ({self.why})"
+        for run_id, why in self.unread.items():
+            text += f", {run_id} not read ({why})"
         return text
 
 
@@ -181,7 +189,11 @@ def prefetch(
             fetchers[0].snapshot = snapshot = _load(data, run_id)
             before = len(snapshot.entries)
             changes = iter_changes(changes_file(data.run_dir(run_id)))
-            plans.append(plan_run(run_id, changes, fetchers[0]))
+            try:
+                plans.append(plan_run(run_id, changes, fetchers[0]))
+            except (OSError, EOFError, ValueError, ZstdError) as exc:  # never `DiskSpaceError`
+                done.unread[run_id] = f"{type(exc).__name__}: {str(exc)[:WHY_CHARS]}"
+                continue
             done.stored += plans[-1].stored
             if len(snapshot.entries) != before:
                 _save(data, run_id, snapshot)

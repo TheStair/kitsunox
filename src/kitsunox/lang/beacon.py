@@ -19,7 +19,9 @@ at install or when the package is loaded, so `code.load-exfil` has nothing to re
 
 The three words of `HINTS` are looked for first, so nearly every file costs three searches of its
 text. Not seen: the worker in a file of its own, one identity alone, an identity read through a
-shell command or `process.env.USER`. Nothing runs: tree-sitter parses the file.
+shell command or `process.env.USER`, the two names in two requests, the file named by a path
+written out (`require.resolve("./index.js")`: a file is read without its own name), output that is
+piped and never read instead of ignored. Nothing runs: tree-sitter parses the file.
 """
 
 from __future__ import annotations
@@ -30,7 +32,7 @@ from typing import Final
 
 import tree_sitter as ts
 
-from kitsunox.lang.engagement import LOCAL_HOST, fixed_hosts
+from kitsunox.lang.engagement import _URL_HOST, LOCAL_HOST, fixed_hosts
 from kitsunox.lang.fold import Folder
 from kitsunox.lang.nodes import node_text
 from kitsunox.lang.taint import MAX_TAINT_BYTES, _arguments, _callee, _Names, _Words, exfils
@@ -43,12 +45,14 @@ REQUIRED: Final = ("identity:hostname", "identity:userInfo")
 STARTERS: Final = frozenset({"spawn", "fork", "execFile"})
 # The running file's own path.
 SELF: Final = re.compile(
-    r"(?<![\w$.])__filename\b|\bimport\.meta\.(?:url|filename)\b|\bprocess\.argv\[\s*1\s*\]"
+    r"(?<![\w$.])__filename\b|\bimport\.meta\.(?:url|filename)\b"
+    r"|\bprocess\.argv(?:\[\s*1\s*\]|\.slice\(\s*1\s*\))"
     r"|\brequire\.main\.filename\b"
 )
 MAX_STARTS: Final = 64  # mentions of `detached` read in one file
 NAME_DEPTH: Final = 2
 MAX_NAMES: Final = 16  # names of one start's arguments looked up
+_TRUE: Final = frozenset({"true", "!0", "1"})
 _HOST_OPTION: Final = re.compile(r"\bhost(?:name)?: \"([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\"")
 
 
@@ -80,11 +84,27 @@ def beacons(root: ts.Node, content: bytes, language: str, grammar: ts.Language) 
         if not named[at].issuperset(REQUIRED):
             continue
         sink, destination = sinks[at]
-        hosts = [*_HOST_OPTION.findall(destination), *fixed_hosts(sink, root, content, folder)]
+        hosts = [
+            *_HOST_OPTION.findall(destination),
+            *fixed_hosts(sink, root, content, folder),
+            *_const_hosts(sink, folder),
+        ]
         outside = [h for h in hosts if not LOCAL_HOST.search(h)]
         if outside:
             out.append(BeaconFlow(start, sink, outside[0]))
     return out
+
+
+def _const_hosts(sink: ts.Node, folder: Folder) -> list[str]:
+    """The URL hosts written in the `const` a request's first argument names. `fixed_hosts` finds a
+    name by its text, so not one of a letter or two (`const u = new URL("https://...")`), which a
+    minifier gives to many things; this one is found by its scope."""
+    value = next(iter(_arguments(sink)), None)
+    for _ in range(NAME_DEPTH):
+        if value is None or value.type != "identifier":
+            break
+        value = folder.binding(value)
+    return [host.lower() for host in _URL_HOST.findall(_text(value))]
 
 
 def _restarts(root: ts.Node) -> ts.Node | None:
@@ -92,7 +112,7 @@ def _restarts(root: ts.Node) -> ts.Node | None:
     names = _Names(_Words(), root)
     for start in root_words(root)[0].get(b"detached")[:MAX_STARTS]:
         key = root.descendant_for_byte_range(start, start + len(b"detached"))
-        options = _options(key)
+        options = _options(key, names)
         if options is None:
             continue
         for call in _calls_given(options, names, root):
@@ -101,18 +121,25 @@ def _restarts(root: ts.Node) -> ts.Node | None:
     return None
 
 
-def _options(key: ts.Node | None) -> ts.Node | None:
-    """The object literal with `detached: true` (at `key`) and an ignored `stdio`."""
+def _options(key: ts.Node | None, names: _Names) -> ts.Node | None:
+    """The object literal with `detached: true` (at `key`, or `{ detached }` of a name that is
+    true) and an ignored `stdio`."""
     if key is not None and key.type == "string_fragment":
         key = key.parent
-    pair = key.parent if key is not None else None
-    if pair is None or pair.type != "pair" or pair.parent is None:
+    parent = key.parent if key is not None else None
+    if key is None or parent is None:
         return None
-    if _text(pair.child_by_field_name("value")).replace(" ", "") not in ("true", "!0"):
+    if key.type == "shorthand_property_identifier":
+        options: ts.Node | None = parent
+        values = [value for _, value, _ in names.bindings(_text(key))]
+    else:
+        options = parent.parent if parent.type == "pair" else None
+        values = [parent.child_by_field_name("value")]
+    if options is None or not any(_text(v).replace(" ", "") in _TRUE for v in values):
         return None
-    for entry in pair.parent.named_children:
+    for entry in options.named_children:
         if entry.type == "pair" and _plain(entry.child_by_field_name("key")) == "stdio":
-            return pair.parent if _ignored(entry.child_by_field_name("value")) else None
+            return options if _ignored(entry.child_by_field_name("value")) else None
     return None
 
 

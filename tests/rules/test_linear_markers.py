@@ -18,6 +18,7 @@ import pytest
 from kitsunox.rules.disguised import disguise, script_language
 from kitsunox.rules.encoded import classify
 from kitsunox.rules.format_mismatch import inspect
+from kitsunox.rules.static import Obfuscated
 from kitsunox.stages.funnel import _data_hash
 from kitsunox.util.hashing import sha256_hex
 from kitsunox.util.volatile import MAX_MASKED_BYTES, VOLATILE, masked
@@ -116,3 +117,21 @@ def test_a_big_named_data_file_is_hashed_as_it_is() -> None:
     assert _data_hash("data.json", small) == _data_hash("data.json", b'{"version": "1.2.4"}')
     big = b'{"version": "1.2.3", "pad": "' + b"x" * MAX_MASKED_BYTES + b'"}'
     assert _data_hash("data.json", big) == sha256_hex(big)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x & 8191" + " " * 1_000_000,
+        "x & 8191" + "\n" * 1_000_000,
+        "x & 0x1fff)" + " " * 1_000_000,
+        "x & 8191 > 88 ? 13" + " " * 1_000_000,
+        "(x&8191)>88?13:14;" * 400_000,  # one line: its ends are looked for once
+        "(x&8191)>88?13:14;return a" * 200_000,
+        "(x&8191)>88?13:14;return" + " " * 1_000_000,
+    ],
+)
+def test_the_base91_shape_is_linear(text: str) -> None:
+    """Review of decision 0059: two `\\s*` around an optional `)` were quadratic, 16 s for 128,000
+    blanks, in a rule that reads files of up to 16 MiB."""
+    assert timed(lambda: Obfuscated().evaluate_text(text)) == []

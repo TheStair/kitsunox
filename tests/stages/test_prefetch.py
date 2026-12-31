@@ -209,3 +209,40 @@ def test_a_damaged_record_of_an_earlier_pass_is_written_anew(
     data = world(tmp_path, router, {A: [release("one")]})
     (data.run_dir(A) / STATIC_SNAPSHOT).write_text("{")
     assert run(data, router, A).fetched == 1 and recorded(data, A) == {url("one")}
+
+
+@pytest.mark.parametrize("damage", ["cut", "bytes", "missing", "zst"])
+def test_a_run_that_cannot_be_read_does_not_stop_the_others(
+    tmp_path: Path, router: Router, damage: str
+) -> None:
+    """Review of decision 0056: one damaged `changes.jsonl` raised out of the plan, every tick, and
+    no run's tarballs were fetched."""
+    data = world(tmp_path, router, {A: [release("a1"), release("a2")], B: [release("b", age=5)]})
+    changes = data.run_dir(A) / "changes.jsonl"
+    whole = changes.read_bytes()
+    if damage == "cut":
+        changes.write_bytes(whole[:-40])
+    elif damage == "bytes":
+        changes.write_bytes(whole[:-40] + b"\xff\xfe\n")
+    else:
+        changes.unlink()
+        if damage == "zst":
+            (data.run_dir(A) / "changes.jsonl.zst").write_bytes(b"not a zstd frame")
+    done = run(data, router, A, B)
+    assert router.requests == [url("b")] and recorded(data, B) == {url("b")}
+    assert (done.fetched, done.runs, list(done.unread)) == (1, 2, [A])
+    # It ages by its own date (`collect.waits_since`), as before the pass knew any better.
+    assert A not in done.oldest and done.oldest[B] is None
+    assert f"{A} not read (" in done.describe()
+
+
+def test_a_full_disk_while_planning_is_not_one_runs_failure(
+    tmp_path: Path, router: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*_: object) -> None:
+        raise DiskSpaceError("full")
+
+    data = world(tmp_path, router, {A: [release("a")]})
+    monkeypatch.setattr("kitsunox.stages.prefetch.plan_run", full)
+    with pytest.raises(DiskSpaceError):
+        run(data, router, A)
