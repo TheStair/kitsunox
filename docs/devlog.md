@@ -2,6 +2,42 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2027-01-01: javascript-obfuscator without its `_0x` names, review round: five findings, all real
+
+**Stage(s):** Stage 2, and the install rule of Stage 3. Branch `step4-hunt3`, on top of 842a899. Not deployed.
+**Context:** a review of decision [0060](decisions/0060-string-array-under-any-names.md). Each finding was reproduced before its fix, and
+each code fix has a test that failed first.
+
+### Decisions
+- **The lookup is also read where terser inlines it** (`return t-=428,c()[t]`, `c()[t-=428]`, `c()[t-428]`). Without it, switching the
+  rotation off and minifying gave no finding.
+- **Names can have any length.** A 61-character one turned the test off, and the tool's `identifiersPrefix` takes any text. Long names
+  are made short before the search, only in a file that has the array's function. A higher limit was the alternative. It would have
+  needed larger windows everywhere, and some other limit to step over.
+- **A lookup needs the tool's own kind of array and constant.** A hand-written table read at `c - 32` matched. The constant must be 0, at
+  least 100, or arithmetic, and the array must end with a string. All 618 lookups read from stored files fit.
+
+### Challenges
+- **The coverage was overstated.** 178,556 updated packages was the sum of two overlapping passes, one of them cut at 30,000, and two
+  packages that timed out counted as read.
+  - **Resolution:** all stored updated packages were scanned again with the fixed rule, in one pass without a limit.
+  - **Why it worked:** 194,716 different packages, no timeout. 7,735 more have no tarball any more.
+- **The benign cost went up with it.** 13 more packages match. `@sankhyalabs/ezui` adds two review items. Packages whose previous release
+  isn't stored are now all counted in the upper figure: five, not two.
+- **An offset isn't the file's any more once names are shortened.**
+  - **Resolution:** offsets are mapped back before the evidence is cut. A test reads the array at the offsets it gets.
+
+### Evaluation snapshot
+- **Updated packages:** 46 of 194,716 match, none malicious by what can be read. The strings of `sheetxl`'s packages and of `wsper-js` can't be.
+- **Benign cost: about 1.0 to 1.3 review items a day** (0.7 to 0.9 was written before).
+- **Nothing lost:** the 879 files matched before are all matched, 20 of them now by their lookup too. New packages (58,576), the random
+  sample and the DataDog tuning half (957 samples, 5 matches) are unchanged.
+- **Speed:** 0.57 s of CPU for 150 MB, as before.
+- **Gates:** 6,859 passed, 1 skipped, 1 deselected, in ten parts; ruff, format and mypy clean.
+
+### Open questions / next steps
+- Show what an array hides when a minifier wrote it as one long string with `.split('.')`.
+
 ## 2027-01-01: javascript-obfuscator without its `_0x` names
 
 **Stage(s):** Stage 2, and the install rule of Stage 3. Branch `step4-hunt3`, on top of c06503d. Not deployed.
@@ -11,7 +47,7 @@ obfuscated with one-letter names. Decision [0060](decisions/0060-string-array-un
 ### Decisions
 - **Recognise the tool's string array by its structure:** the function that replaces itself, with the lookup that calls it or the
   rotation loop. One part alone was the alternative. The tool always writes the function, so asking for two loses nothing.
-- **No narrower condition.** The cost is under one benign review item a day. An install hook, or network use
+- **No narrower condition.** The cost is about one benign review item a day (see the review above). An install hook, or network use
   beside it, would lose the very package this was written for, which has no other finding.
 - **Show the hidden strings in the evidence.** The array holds `http://`, `/getRule.php` and `98, 103, 49, 235`, so the
   reviewer sees the address's four numbers without a tool.
@@ -40,8 +76,9 @@ obfuscated with one-letter names. Decision [0060](decisions/0060-string-array-un
 
 ### Evaluation snapshot
 - **New detections:** `updated-license-checker@1.0.0` from 0 to 3, reported. No other malicious release among 58,576 new
-  packages (all that are stored), 25,000 random ones and 178,556 updated ones.
-- **Benign cost: about 0.7 to 0.9 review items a day.** 6 new packages in 14.4 days, and 6 releases of 4 updated ones,
+  packages (all that are stored), 25,000 random ones and the updated ones (178,556 was written here; it was wrong, see the
+  review above).
+- **Benign cost: about 0.7 to 0.9 review items a day** (1.0 to 1.3 after review). 6 new packages in 14.4 days, and 6 releases of 4 updated ones,
   with two more whose previous release isn't stored.
 - **DataDog tuning half, 957 samples:** 5 match that the names missed, three of them known to the install rule already.
 - **Gates:** 6,785 passed, 1 skipped, 1 deselected, in ten parts; ruff, format and mypy clean.

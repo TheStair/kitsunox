@@ -2,6 +2,7 @@
 samples are written by hand: the tool's shape around harmless words, read as text, never run."""
 
 import base64
+import re
 import string
 import time
 
@@ -74,6 +75,58 @@ def test_the_tools_structure_is_found_whatever_the_names(text: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "lookup",
+    [
+        # as terser writes it into the call: `mgtbcli@1.0.0`, `kline-orderbook-chart@2.8.0`,
+        # `@rtzh/gy-cesium@0.0.114`
+        "function d(n,t){return n-=428,c()[n]}",
+        "function d(e,t){return e=e-428,c()[e]}",
+        "function d(t,n){return c()[t-=428]}",
+        "function d(t, n) {\n  return t -= 428, c()[t];\n}",
+        "function d(t){return c()[t-428]}",
+        "const d=(t,n)=>c()[t-=428];",
+        "function d(t,n){var r=c()[t-=428];return r}",
+        "function d(t,n){const r=c();return r[t-428]}",
+        # `stringArrayIndexShift: false`, and `numbersToExpressions`
+        "function d(a,b){a=a-0x0;const e=c();let f=e[a];return f;}",
+        "function d(a,b){a=a-(0x2*0x1+0x1aa);const e=c();let f=e[a];return f;}",
+        "function d(a,b){a=a-(-0x1*-0x2+0x1aa);const e=c();let f=e[a];return f;}",
+    ],
+)
+@pytest.mark.parametrize(
+    "array",
+    [
+        ARRAY,
+        # as a minifier writes a long list
+        ARRAY.replace("['1one','2two','3three','4four','hello']", '"1one.2two.hello".split(".")'),
+        # an item that another tool has hidden again (`@hfyidu/uni-vswiper@0.2.2`)
+        ARRAY.replace("'hello'", "q7[12]"),
+    ],
+)
+def test_the_lookup_is_enough_without_a_rotation(array: str, lookup: str) -> None:
+    """`stringArrayRotate: false`: only the lookup is left beside the array."""
+    assert len(Obfuscated().evaluate_text(array + lookup)) == 1
+
+
+@pytest.mark.parametrize("size", [20, 59, 60, 61, 300, 50_000])
+@pytest.mark.parametrize(
+    "text", [MANGLED, TERSED, ROTATE + ARRAY, ARRAY + LOOKUP, ARRAY + "d=t=>c()[t-=428];"]
+)
+def test_names_of_any_length(text: str, size: int) -> None:
+    """`identifiersPrefix` and `identifiersDictionary` take any text."""
+    prefix = "p" * size
+    # the array's function alone, as the prefix does, and every one-letter name
+    for names in ("c", "[a-zA-Z]"):
+        long = re.sub(rf"(?<![\w$'])(?<!\\)({names})(?![\w$'])", rf"{prefix}\1", text)
+        assert prefix in long
+        (match,) = Obfuscated().evaluate_text(long)
+        assert match.line == 1
+        found = string_array(long)
+        assert found is not None and long[slice(*found.array)].startswith(f"function {prefix}c(){{")
+        assert "'hello'" in long[slice(*found.array)]
+
+
+@pytest.mark.parametrize(
     "text",
     [
         # one part alone
@@ -83,6 +136,20 @@ def test_the_tools_structure_is_found_whatever_the_names(text: str) -> None:
         # a function that replaces itself, and a table read at an offset, with nothing in common
         ARRAY + LOOKUP.replace("c()", "table()"),
         ARRAY.replace("c", "once") + "function d(a){a=a-32;const e=once();let f=e[b];return f;}",
+        # one table written by hand, with both: an offset of a character or a month is under 100
+        "function table(){const t=[1,2,3];table=function(){return t;};return table();}\n"
+        "function glyph(c){c=c-32;const t=table();return t[c];}",
+        "function table(){const t=['a','b'];table=function(){return t;};return table();}\n"
+        "function glyph(c){c=c-0x41;const t=table();return t[c];}",
+        "function months(){const t=['Jan','Feb'];months=function(){return t;};return months();}\n"
+        "const name=m=>months()[m-1];",
+        # a table of numbers or objects, or one that is filled, at any offset
+        "function table(){const t=[1,2,3];table=function(){return t;};return table();}\n"
+        "function glyph(c){c=c-0x300;const t=table();return t[c];}",
+        "function table(){const t=[{w:1},{w:2}];table=()=>t;return table();}\n"
+        "const glyph=c=>table()[c-0x300];",
+        "function table(){const t=[];for(const w of q)t.push(w);table=()=>t;return table();}\n"
+        "const glyph=c=>table()[c-0x300];",
         # written by hand: something computed once, a character table, a queue that turns
         "function env(){const e=load();env=function(){return e;};return env();}\n"
         "function glyph(c){c=c-32;const t=table();return t[c];}\n"
@@ -184,6 +251,11 @@ def test_default_names_give_one_finding_as_before() -> None:
         "a" * 3_000_000,
         "$ = " * 600_000,
         "".join(f"a{i}=()=>b,a{i}();" for i in range(100_000)),
+        "a" * 2_000_000 + "=()=>b,c();" * 100_000,
+        ("a" * 200 + "=()=>b,c();") * 15_000,
+        "".join(f"{i:0300}=c();" for i in range(10_000)),
+        "c()[a" * 500_000,
+        "[a-=1" * 500_000,
     ],
     ids=lambda text: text[:12],
 )
@@ -197,7 +269,12 @@ def test_the_search_is_linear(text: str) -> None:
 
 @pytest.mark.parametrize(
     "inside",
-    ["'" + "\\'" * 1_000_000, "'a'," * 1_000_000, "'" * 2_000_001, "'" + "1," * 1_000_000],
+    [
+        "'" + "\\'" * 1_000_000,
+        "'a'," * 1_000_000,
+        "'" * 2_000_001,
+        "'" + "1," * 1_000_000 + "\n'z'",
+    ],
     ids=lambda text: text[:12],
 )
 def test_reading_a_big_array_is_linear(inside: str) -> None:
