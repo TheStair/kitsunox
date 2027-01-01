@@ -25,6 +25,7 @@ from kitsunox.rules.invisible import InvisibleUnicode
 from kitsunox.rules.padding import PaddedCode
 from kitsunox.rules.self_publish import SelfPublish
 from kitsunox.rules.signatures import KnownSignature, decoded_strings
+from kitsunox.rules.string_array import string_array, telling
 from kitsunox.rules.words import finditer
 from kitsunox.util import jsonsafe
 
@@ -1581,7 +1582,16 @@ class DynamicCode(RegexRule):
 
 class Obfuscated(RegexRule):
     """An obfuscator's output: many `_0x1a2b3c` identifiers (javascript-obfuscator's), or (v3)
-    one of two shapes of code whose strings are packed.
+    one of two shapes of code whose strings are packed, or (v4) javascript-obfuscator's string
+    array under other names.
+
+    v4 (2027-01-01, decision 0060): the same tool with short or chosen names (`mangled`,
+    `dictionary`) writes no `_0x`. Its string array keeps its structure (`rules.string_array`):
+    at least two of the array's function that replaces itself, the lookup by a number less a
+    constant, and the loop that rotates the array. `updated-license-checker@1.0.0` (labelled by
+    OSV, score 0 before) hides its server so. Read only where the names decided nothing, so a
+    file still has one finding, at the same severity and under the same exceptions. The snippet
+    ends with the hidden strings that name a server or a command.
 
     v3 (2026-12-31, decision 0059), both at the same severity and under the same exceptions:
 
@@ -1606,7 +1616,7 @@ class Obfuscated(RegexRule):
     obfuscator.io payload on `vm-day1` and live has the string array, and stays MEDIUM."""
 
     id = "static.obfuscated"
-    version = 3
+    version = 4
     severity = Severity.MEDIUM
     weight = 3.0
     title = "Obfuscated code"
@@ -1641,19 +1651,30 @@ class Obfuscated(RegexRule):
         ]
 
     def _packed(self, text: str) -> Sequence[FileMatch]:
-        """v3: JS-Confuser's names, or a base91 decoder in a packed line (class docstring)."""
-        what = ""
+        """v3: JS-Confuser's names, or a base91 decoder in a packed line; v4: a string array under
+        any names (class docstring)."""
+        what, hidden = "", ""
         found = _CONFUSER_NAME.search(text) if "utf8ArrayToStr" in text else None
-        if found is not None:
+        span = found.span() if found is not None else None
+        if span is not None:
             what = "JS-Confuser's names and its string decoder."
         elif found := self._base91(text):
+            span = found.span()
             what = (
                 "A base91 string decoder in a packed line, in a file that takes `Function` or"
                 " `eval`: the code's strings, or the code itself, are packed."
             )
-        if found is None:
+        elif array := string_array(text):
+            span = (array.start, array.end)
+            # The count and the note that Stage 2 leaves out (`CONTEXT_NOTES`): a release that only
+            # changed the names its obfuscator writes has no new match.
+            count = len(self.pattern.findall(text))
+            what = f"{count} obfuscator-style identifiers." + STRING_ARRAY_NOTE
+            if strings := telling(text, array):
+                hidden = " ... hidden strings: " + ", ".join(repr(s) for s in strings)
+        if span is None:
             return []
-        line, snippet = _line_and_snippet(text, found.start(), found.end())
+        line, snippet = _line_and_snippet(text, *span)
         return [
             FileMatch(
                 rule_id=self.id,
@@ -1663,7 +1684,7 @@ class Obfuscated(RegexRule):
                 title=self.title,
                 explanation=what,
                 line=line,
-                snippet=snippet,
+                snippet=snippet + hidden,
             )
         ]
 
@@ -1718,6 +1739,10 @@ _STRING_ARRAY: Final = re.compile(
     r"|while\s*\(\s*!!\[\]\s*\)"
     r"|\[[\"']push[\"']\]\(\s*_0x[0-9a-f]+\[[\"']shift[\"']\]\(\)\)"
     r"|\.push\(\s*_0x[0-9a-f]+\.shift\(\)\)|parseInt\(\s*_0x[0-9a-f]+\("
+)
+STRING_ARRAY_NOTE: Final = (
+    " But javascript-obfuscator's string array is here under other names: a function that replaces"
+    " itself by one that returns the array, with the lookup or the rotation that goes with it."
 )
 EMSCRIPTEN_NOTE: Final = (
     " In Emscripten glue (its runtime, a few renamed locals, no string array): a minifier's"
@@ -2179,6 +2204,8 @@ CONTEXT_NOTES: Final = (
     HOST_CHECK_NOTE,
     PROSE_LIST_NOTE,
     CATALOG_NOTE,
+    # Decision 0060: the same obfuscated product, built with other names.
+    STRING_ARRAY_NOTE,
     ENV_DEFAULT_NOTE,
     COMPARED_NOTE,
     # Round 7 (X): an enclosing `example` object or an option declaration can sit outside the

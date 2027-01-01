@@ -509,6 +509,20 @@ def test_renamed_obfuscator_output_is_found_by_its_rotation_prologue() -> None:
     assert InstallScriptObfuscated().evaluate_code(change(plain, None)) == ()
 
 
+def test_a_string_array_under_any_names_is_obfuscated_install_code() -> None:
+    """v4 (decision 0060): the same test as `static.obfuscated`, here without a rotation."""
+    code = (
+        b"function c(){const Z=['one','two'];c=function(){return Z;};return c();}"
+        b"function d(a,b){a=a-0x1ac;const e=c();let f=e[a];return f;}greet(d(0x1ac));"
+    )
+    rule = InstallScriptObfuscated()
+    new = pkg("node setup.js", {"setup.js": code})
+    (found,) = rule.evaluate_code(change(new, None))
+    assert (found.rule_version, found.severity) == (4, Severity.HIGH)
+    assert found.evidence[0].snippet is not None and "string array" in found.evidence[0].snippet
+    assert rule.evaluate_code(change(new, new)) == ()
+
+
 def _hooked(scripts: dict[str, str], files: dict[str, bytes] | None = None) -> CodeChange:
     snapshot = SNAP.model_copy(update={"manifest": {"scripts": scripts}})
     tree = dict(PLAIN) | (files or {})

@@ -23,6 +23,9 @@ HELPER = f"function h(a) {{ return a.map(c => {CHAR}(c ^ 66)).join(''); }}"
 SHIFTED = "[" + ", ".join(str(ord(c) - 200) for c in URL) + "]"
 
 
+OFFSET = "[" + ", ".join(str((ord(c) + 0x25) % 0x100) for c in URL) + "]"
+
+
 def folded(source: str, language: str = "javascript") -> list[FoldedString]:
     return list(analyse_source(source.encode(), language).folded_strings)
 
@@ -42,6 +45,11 @@ def folded(source: str, language: str = "javascript") -> list[FoldedString]:
         f"const d = {KEYED}.map(function (c) {{ return {CHAR}(c ^ 66); }}).join('');",
         f"const K = 0x42, q = {KEYED}; const d = q.map((c) => {CHAR}(c ^ K)).join('');",
         f"const d = {CHAR}(...{KEYED}.map(c => c ^ 66));",
+        # an offset instead of a key, as `updated-license-checker` writes it (decision 0060)
+        f"const d = {OFFSET}.map(c => {CHAR}((c - 0x25 + 0x100) % 0x100)).join('');",
+        f"const d = Buffer.from({OFFSET}.map(c => (c - 37 + 256) % 256)).toString();",
+        f"const K = 37, M = 256, q = {OFFSET}; let d = '';"
+        f" for (const c of q) d += {CHAR}((c - K + M) % M);",
         # no key
         f"const d = {CHAR}(...{PLAIN});",
         f"const d = {CHAR}.apply(null, {PLAIN});",

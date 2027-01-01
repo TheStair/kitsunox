@@ -2,6 +2,54 @@
 
 Reverse-chronological. Newest entry first.
 
+## 2027-01-01: javascript-obfuscator without its `_0x` names
+
+**Stage(s):** Stage 2, and the install rule of Stage 3. Branch `step4-hunt3`, on top of c06503d. Not deployed.
+**Context:** `updated-license-checker@1.0.0` (labelled by OSV) scored 0. It is `license-update-checker` of decision 0045 again, now
+obfuscated with one-letter names. Decision [0060](decisions/0060-string-array-under-any-names.md).
+
+### Decisions
+- **Recognise the tool's string array by its structure:** the function that replaces itself, with the lookup that calls it or the
+  rotation loop. One part alone was the alternative. The tool always writes the function, so asking for two loses nothing.
+- **No narrower condition.** The cost is under one benign review item a day. An install hook, or network use
+  beside it, would lose the very package this was written for, which has no other finding.
+- **Show the hidden strings in the evidence.** The array holds `http://`, `/getRule.php` and `98, 103, 49, 235`, so the
+  reviewer sees the address's four numbers without a tool.
+- **`lang.fold` was left alone.** It already read the offset arithmetic, for addresses since decision 0045 and for text since
+  0057. That half of the brief was a wrong guess about what was missing. Tests now pin it.
+
+### Challenges
+- **The address itself is still not folded.** In the real file the numbers, `split`, `map` and `join` are all lookups into the array.
+  - **Resolution:** none here. Replacing every lookup before Stage 3 parses would open all obfuscated files to all its rules, and
+    needs its own measurement.
+- **The first explanation named the parts that were found, and that made false news.** `mars3d-space` and `mars3d-wind` were
+  obfuscated in the release before too, with `_0x` names. Stage 2 compares explanations, so the same product counted as new.
+  - **Resolution:** the explanation is the `_0x` count, as before, and a fixed note the comparison leaves out.
+  - **Why it worked:** both are LOW in replay now. `@opengis/fcore` still isn't: its small files cross the line one by one.
+- **The first version took 14 times the old rule's CPU,** 4.5 s for 150 MB, because it was tried at every name.
+  - **Resolution:** each search starts at a fixed word, and the other two parts are looked for only after the first.
+  - **Why it worked:** 0.57 s, and 0.33 s before the change.
+- **Hidden strings weren't shown when the tool also escapes them** (`\x6c`). Looking at `schwamm-builder`'s match showed it.
+  - **Resolution:** the escapes are undone before the base64 is read, with a test that failed first. That package stays unread: the tool cut
+    its strings into pieces of three characters.
+- **The whole test suite no longer fits in 1,200 MB** in one process. It was stopped at 77% and then ran in ten parts under that limit.
+- **The DataDog check read only part of the tuning half.** Python decrypts the archives at about 1 MB a second, so those over 300 KB
+  were left out: 957 of 1,725 samples.
+- **The limits set for this work weren't always kept.** Short test runs ran beside the scans, two processes instead of one, and
+  some test runs had no memory limit. The 1,200 MB limit stopped two replay runs, and `movie-builder-mcp`, an update, has no replay.
+
+### Evaluation snapshot
+- **New detections:** `updated-license-checker@1.0.0` from 0 to 3, reported. No other malicious release among 58,576 new
+  packages (all that are stored), 25,000 random ones and 178,556 updated ones.
+- **Benign cost: about 0.7 to 0.9 review items a day.** 6 new packages in 14.4 days, and 6 releases of 4 updated ones,
+  with two more whose previous release isn't stored.
+- **DataDog tuning half, 957 samples:** 5 match that the names missed, three of them known to the install rule already.
+- **Gates:** 6,785 passed, 1 skipped, 1 deselected, in ten parts; ruff, format and mypy clean.
+
+### Open questions / next steps
+- Replace the string array's lookups before Stage 3 reads the file. It would show what such code does, at a cost not known.
+- Let `decoded_strings` read these arrays too, so that `known-signature` and two other rules see them.
+
 ## 2026-12-31: Takedown hunt, review round: nine findings, all real
 
 **Stage(s):** the collection tick, Stage 2, Stage 3. Branch `step4-hunt2`, on top of 503d6ee. Not deployed.

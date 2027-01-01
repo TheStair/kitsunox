@@ -827,8 +827,8 @@ ROTATION_PROLOGUE: Final = re.compile(
 
 class InstallScriptObfuscated(BaseRule):
     """A file `npm install` runs is obfuscated (the `static.obfuscated` test, on the first
-    256 KiB kept of each install file: javascript-obfuscator's `_0x` identifiers, and v3's two
-    shapes). The code runs with the user's privileges at install and reading it says nothing
+    256 KiB kept of each install file: javascript-obfuscator's `_0x` identifiers, and v3's and
+    v4's shapes). The code runs with the user's privileges at install and reading it says nothing
     about what it does (Stage 5's sandbox, which could have shown it, was removed: decision
     0022); HIGH puts it in front of the queue. For an update, only an obfuscated file that is
     new to the install code or changed counts: the same bytes ran before.
@@ -842,10 +842,14 @@ class InstallScriptObfuscated(BaseRule):
     only that tool writes. `sino-bc-cli`'s `dist/index.js` (`const bg=b;(function(c,d){...`)
     has it and no `_0x` identifier at all.
 
-    v3 (2026-12-31, decision 0059): `static.obfuscated` v3's JS-Confuser and base91 shapes."""
+    v3 (2026-12-31, decision 0059): `static.obfuscated` v3's JS-Confuser and base91 shapes.
+
+    v4 (2027-01-01, decision 0060): `static.obfuscated` v4's string array under any names, also
+    without a rotation or as terser rewrites it. v2's prologue stays for a file whose array is
+    past the 256 KiB kept."""
 
     id = "npm.install-script-obfuscated"
-    version = 3
+    version = 4
     severity = Severity.HIGH
     weight = 4.0
     title = "Install script runs obfuscated code"
